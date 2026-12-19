@@ -121,3 +121,41 @@ test("skips long-term memory injection for ended threads while keeping it for op
     assert.ok(res?.appendSystemPrompt?.some((chunk) => chunk.startsWith(BOT_MEMORY_MARKER)));
   }
 });
+
+test("skips Codex non-create opens while keeping Codex create and non-Codex resume working", async () => {
+  for (const provider of ["codex", "codex/gpt-5"]) {
+    for (const reason of ["resume", "refresh", "import"] as const) {
+      assert.equal(
+        await appendBotPrompt(
+          { ...request, provider, reason },
+          async () => assert.fail("Codex non-create open must not reload Bot prompt"),
+        ),
+        undefined,
+      );
+    }
+
+    const created = await appendBotPrompt(
+      { ...request, provider, reason: "create" },
+      async () => [bot],
+    );
+    assert.ok(created?.appendSystemPrompt?.some((chunk) => chunk.includes(BOT_PROMPT_MARKER)));
+  }
+
+  for (const provider of ["antigravity", "claude"]) {
+    const resumed = await appendBotPrompt(
+      { ...request, provider, reason: "resume" },
+      async () => [bot],
+    );
+    assert.ok(resumed);
+    assert.ok(resumed.appendSystemPrompt?.some((chunk) => chunk.includes(BOT_PROMPT_MARKER)));
+    assert.equal(await appendBotPrompt(resumed, async () => [bot]), undefined);
+  }
+
+  assert.equal(
+    await appendBotPrompt(
+      { ...request, internal: true },
+      async () => assert.fail("internal session must be skipped"),
+    ),
+    undefined,
+  );
+});

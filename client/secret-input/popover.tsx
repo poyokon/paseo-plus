@@ -7,6 +7,8 @@ import {
   type PluginButtonRegistration,
   type PluginClientContext,
   useComposers,
+  usePaseo,
+  useSettings,
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, View } from "react-native";
@@ -15,9 +17,11 @@ import {
   formatSecretRemainingTtl,
   MAX_SECRET_FIELDS,
   SECRET_TTL_OPTIONS,
+  secretInputSettings,
+  type SecretAgentSummary,
   type SecretKind,
   type SecretMetadata,
-  watchSecretsSub,
+  watchActiveSecretsSub,
 } from "../../shared/secret-input";
 import {
   buildSecretCreatePayload,
@@ -50,11 +54,35 @@ function errorMessage(error: unknown): string {
 interface PillEntry {
   workspaceId: string;
   registration: PluginButtonRegistration;
-  stopWatch: () => void;
+}
+
+const DEFAULT_PILL_APPEARANCE = {
+  icon: "KeyRound",
+  label: "加密输入",
+  title: "临时加密输入",
+} as const;
+
+function pillAppearanceFor(summary?: SecretAgentSummary) {
+  if (summary?.hasPending) {
+    return {
+      icon: "AlertTriangle",
+      label: "凭据待确认",
+      title: "查看并确认本次凭据使用请求",
+    };
+  }
+  if (summary && summary.count > 0) {
+    return {
+      icon: "ShieldCheck",
+      label: `加密输入 (${summary.count})`,
+      title: `临时加密输入（当前会话已暂存 ${summary.count} 条）`,
+    };
+  }
+  return DEFAULT_PILL_APPEARANCE;
 }
 
 export function registerSecretInputPills(client: PluginClientContext): () => void {
   const pills = new Map<string, PillEntry>();
+  const summaries = new Map<string, SecretAgentSummary>();
   let stopped = false;
   let detachListener: (() => void) | undefined;
   let releaseSubscription: (() => Promise<void>) | undefined;
@@ -63,7 +91,6 @@ export function registerSecretInputPills(client: PluginClientContext): () => voi
   const removePill = (agentId: string) => {
     const existing = pills.get(agentId);
     if (!existing) return;
-    existing.stopWatch();
     existing.registration.remove();
     pills.delete(agentId);
   };
@@ -82,9 +109,7 @@ export function registerSecretInputPills(client: PluginClientContext): () => voi
       workspaceId: agent.workspaceId,
       agentId: agent.id,
       button: {
-        title: "临时加密输入",
-        icon: "KeyRound",
-        label: "加密输入",
+        ...pillAppearanceFor(summaries.get(agent.id)),
         behavior: {
           kind: "popover",
           Content: SecretInputPopover,
@@ -92,35 +117,29 @@ export function registerSecretInputPills(client: PluginClientContext): () => voi
       },
     });
 
-    const handle = client.subscribe(
-      watchSecretsSub,
-      { agentId: agent.id },
-      (snapshot) => {
-        if (stopped) return;
-        if (snapshot.pending) {
-          registration.update({ icon: "AlertTriangle", label: "凭据待确认", title: "查看并确认本次凭据使用请求" });
-          return;
-        }
-        const count = snapshot.secrets.length;
-        registration.update({
-          icon: count > 0 ? "ShieldCheck" : "KeyRound",
-          label: count > 0 ? `加密输入 (${count})` : "加密输入",
-          title:
-            count > 0
-              ? `临时加密输入（当前会话已暂存 ${count} 条）`
-              : "临时加密输入",
-        });
-      },
-    );
-
     pills.set(agent.id, {
       workspaceId: agent.workspaceId,
       registration,
-      stopWatch: () => {
-        void handle.release().catch(() => undefined);
-      },
     });
   };
+
+  const activeWatch = client.subscribe(watchActiveSecretsSub, {}, (snapshot) => {
+    if (stopped) return;
+    const affected = new Set<string>(summaries.keys());
+    summaries.clear();
+    for (const entry of snapshot.agents) {
+      if (entry.count > 0 || entry.hasPending) {
+        summaries.set(entry.agentId, entry);
+        affected.add(entry.agentId);
+      }
+    }
+    for (const agentId of affected) {
+      const pill = pills.get(agentId);
+      if (pill) {
+        pill.registration.update(pillAppearanceFor(summaries.get(agentId)));
+      }
+    }
+  });
 
   void client.paseo.agents
     .list({ subscribe: {}, signal: lifetime.signal })
@@ -161,6 +180,8 @@ export function registerSecretInputPills(client: PluginClientContext): () => voi
     const release = releaseSubscription;
     releaseSubscription = undefined;
     if (release) void release();
+    void activeWatch.release().catch(() => undefined);
+    summaries.clear();
     for (const agentId of [...pills.keys()]) {
       removePill(agentId);
     }
@@ -219,6 +240,8 @@ function SecretInputBody({
 }) {
   const selector = useMemo(() => ({ agentId }), [agentId]);
   const [composer] = useComposers(selector);
+  const paseo = usePaseo();
+  const settings = useSettings(secretInputSettings);
   const store = useAgentSecrets(agentId);
   const toast = useToast();
 
@@ -230,6 +253,13 @@ function SecretInputBody({
   const [nextFieldSeq, setNextFieldSeq] = useState(2);
   const [formError, setFormError] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [reloadingSession, setReloadingSession] = useState(false);
+
+  const settingsReady = settings.status === "ready";
+  const settingsEnabled = settingsReady ? settings.values.enabled : false;
+  const toolsReady = store.toolsReady;
+  const canCreateSecret = store.status === "ready" && toolsReady;
 
   const isPopover = mode === "popover";
 
@@ -452,8 +482,86 @@ function SecretInputBody({
     return true;
   }
 
+  async function reloadSessionForTools(): Promise<"done" | "busy" | "failed"> {
+    setReloadingSession(true);
+    try {
+      const handle = paseo.agents.ref(agentId);
+      const agent = (await handle.refresh())?.agent;
+      if (!agent) return "failed";
+      if (
+        agent.status === "running" ||
+        agent.status === "initializing" ||
+        agent.activeTurn ||
+        agent.pendingPermissions?.length
+      ) {
+        return "busy";
+      }
+      const reloaded = await handle.reload();
+      if (!reloaded) return "failed";
+      await store.reload();
+      return "done";
+    } catch {
+      return "failed";
+    } finally {
+      setReloadingSession(false);
+    }
+  }
+
+  async function handleToggleSecretInput(nextEnabled: boolean, autoReload = false) {
+    if (settings.status !== "ready" || savingSettings) return;
+    setFormError(null);
+    setSavingSettings(true);
+    try {
+      const ok = await settings.save({ enabled: nextEnabled }, settings.revision);
+      if (!ok) {
+        toast.error("设置已被其他窗口更新，请重试。");
+        return;
+      }
+      if (!nextEnabled) {
+        toast.show("已关闭临时加密输入默认注入（对新会话或重载后的会话生效）", { variant: "info" });
+        return;
+      }
+      if (autoReload && !toolsReady) {
+        const outcome = await reloadSessionForTools();
+        if (outcome === "done") {
+          toast.show("已开启临时加密输入并重新加载当前会话", { variant: "success" });
+        } else if (outcome === "busy") {
+          toast.show("已开启临时加密输入；当前会话运行中，请待本轮结束后点击「重新加载当前会话」或新建会话", { variant: "info" });
+        } else {
+          toast.show("已开启临时加密输入；请重新加载当前会话或新建会话以加载凭据工具", { variant: "info" });
+        }
+      } else {
+        toast.show("已开启临时加密输入（新会话将自动加载凭据工具）", { variant: "success" });
+      }
+    } catch (error) {
+      toast.error(`更新设置失败：${errorMessage(error)}`);
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function handleReloadSession() {
+    if (reloadingSession) return;
+    const outcome = await reloadSessionForTools();
+    if (outcome === "done") {
+      toast.show("当前会话已重新加载", { variant: "success" });
+    } else if (outcome === "busy") {
+      toast.show("当前会话正在运行，请待本轮结束后再重试", { variant: "info" });
+    } else {
+      toast.error("无法重新加载当前会话，请新建会话后使用临时加密输入。");
+    }
+  }
+
   async function handleCreate() {
     setFormError(null);
+    if (!canCreateSecret) {
+      setFormError(
+        settingsEnabled
+          ? "当前会话尚未加载加密凭据工具，请先点击「重新加载当前会话」或新建会话。"
+          : "临时加密输入当前处于关闭状态，请先开启并加载到当前会话后再暂存凭据。",
+      );
+      return;
+    }
     const built = buildSecretCreatePayload(agentId, draft);
     if (!built.ok) {
       setFormError(built.error);
@@ -597,6 +705,68 @@ function SecretInputBody({
       {activeView === "create" ? (
         <>
           <ScrollView keyboardShouldPersistTaps="handled" style={styles.scroll} contentContainerStyle={styles.scrollContent}>
+            {settingsReady && !settingsEnabled && !toolsReady ? (
+              <Notice
+                theme={theme}
+                tone="warning"
+                message="临时加密输入默认关闭，以避免向普通会话注入额外工具与提示词。开启并重载当前会话（或新建会话）后即可安全暂存凭据。"
+              >
+                <Button
+                  theme={theme}
+                  size="sm"
+                  variant="primary"
+                  label={savingSettings || reloadingSession ? "正在开启…" : "开启并加载到当前会话"}
+                  disabled={savingSettings || reloadingSession}
+                  onPress={() => void handleToggleSecretInput(true, true)}
+                />
+              </Notice>
+            ) : settingsReady && settingsEnabled && store.status === "ready" && !toolsReady ? (
+              <Notice
+                theme={theme}
+                tone="warning"
+                message="已开启临时加密输入，但当前会话尚未加载凭据工具（在开启前创建，或属于后台/子代理会话）。"
+              >
+                <Button
+                  theme={theme}
+                  size="sm"
+                  variant="primary"
+                  label={reloadingSession ? "正在重新加载…" : "重新加载当前会话"}
+                  disabled={reloadingSession}
+                  onPress={() => void handleReloadSession()}
+                />
+              </Notice>
+            ) : null}
+            {settingsReady && (settingsEnabled || toolsReady) ? (
+              <View style={styles.toggleCard}>
+                <Pressable
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: settingsEnabled, disabled: savingSettings }}
+                  disabled={savingSettings}
+                  onPress={() => void handleToggleSecretInput(!settingsEnabled, false)}
+                  style={styles.toggleRow}
+                >
+                  <View style={styles.toggleMeta}>
+                    <Text style={styles.toggleTitle}>新会话默认启用临时加密输入工具</Text>
+                    <Text style={styles.toggleHint}>
+                      关闭后新会话不再自动注入 5 个凭据工具与提示词，仅在已暂存凭据或重新开启时加载。
+                    </Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.checkbox,
+                      {
+                        borderColor: settingsEnabled ? theme.colors.accent : theme.colors.border,
+                        backgroundColor: settingsEnabled ? theme.colors.accent : "transparent",
+                      },
+                    ]}
+                  >
+                    {settingsEnabled ? (
+                      <Icon name="Check" size={12} color={theme.colors.accentForeground} />
+                    ) : null}
+                  </View>
+                </Pressable>
+              </View>
+            ) : null}
             <Text style={styles.mutedText}>
               名称和字段名会出现在聊天中。执行命令或写入文件前，请在此核对并确认操作。
             </Text>
@@ -953,8 +1123,8 @@ function SecretInputBody({
             {formError && <Notice theme={theme} tone="danger" message={formError} />}
           </ScrollView>
           <View style={styles.footer}>
-            <Button theme={theme} label={store.creating ? "正在加密暂存…" : "加密暂存并插入占位符"}
-              icon="Lock" variant="primary" disabled={store.creating} onPress={() => void handleCreate()} />
+            <Button theme={theme} label={store.creating ? "正在加密暂存…" : !canCreateSecret && store.status === "ready" ? "请先开启并加载凭据工具" : "加密暂存并插入占位符"}
+              icon="Lock" variant="primary" disabled={store.creating || !canCreateSecret} onPress={() => void handleCreate()} />
           </View>
         </>
       ) : (

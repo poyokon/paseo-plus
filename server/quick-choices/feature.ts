@@ -1,42 +1,14 @@
-import type { PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   QUICK_CHOICES_PROMPT_MARKER,
   QUICK_CHOICES_SYSTEM_PROMPT,
   quickChoicesSettings,
 } from "../../shared/quick-choices";
-
-const EXCLUDED_LABELS = [
-  "paseo.parent-agent-id",
-  "paseo.parent-server-id",
-  "paseo-team-manager.role",
-  "paseo-plus.factory-run",
-  "paseo.schedule-id",
-  "paseo.schedule-run",
-  "observatory.role",
-] as const;
-
-type OpenRequestWithOptionalMeta = PluginSessionOpenRequest & {
-  capabilities?: {
-    appendSystemPrompt?: boolean;
-  };
-  parentAgentId?: string | null;
-};
-
-function isExcludedSession(request: OpenRequestWithOptionalMeta): boolean {
-  if (request.purpose === "history" || request.background) {
-    return true;
-  }
-  if (request.parentAgentId) {
-    return true;
-  }
-  if (request.capabilities?.appendSystemPrompt === false) {
-    return true;
-  }
-  if (request.labels && EXCLUDED_LABELS.some((key) => Boolean(request.labels[key]))) {
-    return true;
-  }
-  return false;
-}
+import {
+  isExcludedInteractiveSession,
+  shouldSkipPromptAppend,
+  type OpenRequestWithOptionalMeta,
+} from "../session-open-guard";
 
 export function registerQuickChoices(server: PluginServerContext): () => Promise<void> {
   const settings = server.registerSettings(quickChoicesSettings);
@@ -45,10 +17,11 @@ export function registerQuickChoices(server: PluginServerContext): () => Promise
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }) => {
     if (disposed) return;
     const meta = request as OpenRequestWithOptionalMeta;
-    if (isExcludedSession(meta)) return;
+    if (isExcludedInteractiveSession(meta) || meta.capabilities?.appendSystemPrompt === false) {
+      return;
+    }
 
-    const existingPrompts = request.appendSystemPrompt ?? [];
-    if (existingPrompts.some((chunk) => chunk.includes(QUICK_CHOICES_PROMPT_MARKER))) {
+    if (shouldSkipPromptAppend(request, QUICK_CHOICES_PROMPT_MARKER)) {
       return;
     }
 
@@ -61,6 +34,7 @@ export function registerQuickChoices(server: PluginServerContext): () => Promise
     }
     if (disposed || !enabled) return;
 
+    const existingPrompts = request.appendSystemPrompt ?? [];
     return {
       ...request,
       appendSystemPrompt: [...existingPrompts, QUICK_CHOICES_SYSTEM_PROMPT],

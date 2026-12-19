@@ -29,8 +29,8 @@ export function targetKey(target: TargetIdentity): string {
 }
 
 export const fingerprintSettingsSchema = z.object({
-  enabled: z.boolean().default(true),
-  intervalMinutes: z.union([z.literal(15), z.literal(30), z.literal(60), z.literal(120)]).default(30),
+  enabled: z.boolean().default(false),
+  intervalMinutes: z.union([z.literal(15), z.literal(30), z.literal(60), z.literal(120)]).default(120),
   baselineRounds: z.number().int().min(2).max(15).default(5),
   confirmRounds: z.number().int().min(1).max(5).default(2),
   targets: z.array(targetSchema).max(32).default([]).refine(
@@ -42,11 +42,27 @@ export const fingerprintSettingsSchema = z.object({
 export type FingerprintSettingsValues = z.infer<typeof fingerprintSettingsSchema>;
 export const DEFAULT_FINGERPRINT_SETTINGS = fingerprintSettingsSchema.parse({});
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export const fingerprintSettings = defineSettings({
   id: FINGERPRINT_SETTINGS_ID,
   scope: "host",
-  version: 1,
+  version: 2,
   schema: fingerprintSettingsSchema,
+  migrate(values, fromVersion) {
+    if (fromVersion < 2 && isPlainRecord(values)) {
+      return {
+        ...values,
+        enabled: false,
+        intervalMinutes: values.intervalMinutes === 30 || values.intervalMinutes === undefined
+          ? 120
+          : values.intervalMinutes,
+      };
+    }
+    return values;
+  },
 });
 
 export const probeResultSchema = z.object({

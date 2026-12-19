@@ -1,6 +1,6 @@
 import { defineSettings, type PluginTimelineItem, type PluginTimelineTransformResult } from "@getpaseo/plugin";
 import { z } from "zod";
-import { closesFence, fenceContent, openingFence, type MarkdownFence } from "./markdown-fence";
+import { parseJsonWithRepair, repairMalformedJson, segmentMarkdownFences } from "./markdown-fence";
 import {
   QUICK_CHOICES_BLOCK_KIND,
   QUICK_CHOICES_TEXT_KIND,
@@ -289,7 +289,7 @@ export function parseRichReplyBlock(code: string): ParseRichReplyResult {
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(trimmed);
+    parsed = parseJsonWithRepair(trimmed);
   } catch {
     return { ok: false, reason: "invalid JSON" };
   }
@@ -522,6 +522,21 @@ function collectStreamingJsonCandidates(trimmed: string): string[] {
   return candidates;
 }
 
+function tryParseStreamingCandidates(source: string): NormalizedRichReplySpec | null {
+  for (const candidate of collectStreamingJsonCandidates(source)) {
+    try {
+      const parsed: unknown = parseJsonWithRepair(candidate);
+      const normalized = normalizePartialRichReply(parsed);
+      if (normalized) {
+        return normalized;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
 export function parseStreamingRichReplyBlock(code: string): ParseRichReplyResult {
   const strict = parseRichReplyBlock(code);
   if (strict.ok) return strict;
@@ -529,128 +544,190 @@ export function parseStreamingRichReplyBlock(code: string): ParseRichReplyResult
   const trimmed = code.replace(/^\uFEFF/, "").trim();
   if (!trimmed.startsWith("{")) return strict;
 
-  for (const candidate of collectStreamingJsonCandidates(trimmed)) {
-    try {
-      const parsed: unknown = JSON.parse(candidate);
-      const normalized = normalizePartialRichReply(parsed);
-      if (normalized) {
-        return { ok: true, spec: normalized };
-      }
-    } catch {
-      continue;
+  const direct = tryParseStreamingCandidates(trimmed);
+  if (direct) {
+    return { ok: true, spec: direct };
+  }
+
+  const repaired = repairMalformedJson(trimmed);
+  if (repaired !== trimmed) {
+    const recovered = tryParseStreamingCandidates(repaired);
+    if (recovered) {
+      return { ok: true, spec: recovered };
     }
   }
+
   return strict;
 }
 
-function resolveFenceKind(line: string, fence: MarkdownFence): "reply" | "choices" | null {
-  const info = line.slice(fence.indent + fence.marker.length).trim();
-  if (!info) return null;
-  const language = info.split(/\s+/)[0]?.toLowerCase();
-  if (language === "reply") return "reply";
-  if (language === "choices") return "choices";
-  return null;
+const FALLBACK_METADATA_KEYS = new Set(["id", "tone", "status", "badge", "collapsed"]);
+const FALLBACK_UNAVAILABLE_TEXT = "结构化回复内容格式异常，未能完整渲染。";
+
+function formatParsedJsonFallback(value: unknown): string {
+  if (typeof value === "string") {
+    return value.trim();
+  }
+  if (Array.isArray(value)) {
+    const lines: string[] = [];
+    for (const entry of value) {
+      const formatted = formatParsedJsonFallback(entry);
+      if (formatted) {
+        lines.push(`- ${formatted.replace(/\n/g, "\n  ")}`);
+      }
+    }
+    return lines.join("\n");
+  }
+  if (!isRecord(value)) {
+    return "";
+  }
+
+  const parts: string[] = [];
+  if (typeof value.title === "string" && value.title.trim().length > 0) {
+    parts.push(`**${value.title.trim()}**`);
+  }
+  if (typeof value.summary === "string" && value.summary.trim().length > 0) {
+    parts.push(value.summary.trim());
+  }
+  if (Array.isArray(value.metrics)) {
+    const metricTokens: string[] = [];
+    for (const entry of value.metrics) {
+      if (!isRecord(entry)) continue;
+      const label = typeof entry.label === "string" ? entry.label.trim() : "";
+      const metricVal =
+        typeof entry.value === "number" && Number.isFinite(entry.value)
+          ? String(entry.value)
+          : typeof entry.value === "string"
+            ? entry.value.trim()
+            : "";
+      if (label && metricVal) {
+        metricTokens.push(`${label} ${metricVal}`);
+      }
+    }
+    if (metricTokens.length > 0) {
+      parts.push(metricTokens.join(" · "));
+    }
+  }
+  if (Array.isArray(value.callouts)) {
+    for (const entry of value.callouts) {
+      if (!isRecord(entry)) continue;
+      const body = typeof entry.body === "string" ? entry.body.trim() : "";
+      if (!body) continue;
+      const title = typeof entry.title === "string" ? entry.title.trim() : "";
+      parts.push(title ? `**${title}**：${body}` : body);
+    }
+  }
+  if (Array.isArray(value.sections)) {
+    for (const entry of value.sections) {
+      if (!isRecord(entry)) continue;
+      const sectionParts: string[] = [];
+      if (typeof entry.title === "string" && entry.title.trim().length > 0) {
+        sectionParts.push(`**${entry.title.trim()}**`);
+      }
+      if (typeof entry.body === "string" && entry.body.trim().length > 0) {
+        sectionParts.push(entry.body.trim());
+      }
+      if (Array.isArray(entry.items)) {
+        const bullets = entry.items
+          .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+          .map((item) => `- ${item.trim().replace(/\n/g, "\n  ")}`);
+        if (bullets.length > 0) {
+          sectionParts.push(bullets.join("\n"));
+        }
+      }
+      if (sectionParts.length > 0) {
+        parts.push(sectionParts.join("\n\n"));
+      }
+    }
+  }
+  if (typeof value.footer === "string" && value.footer.trim().length > 0) {
+    parts.push(value.footer.trim());
+  }
+
+  if (parts.length > 0) {
+    return parts.join("\n\n");
+  }
+
+  for (const [key, entry] of Object.entries(value)) {
+    if (FALLBACK_METADATA_KEYS.has(key)) continue;
+    const formatted = formatParsedJsonFallback(entry);
+    if (formatted) {
+      parts.push(formatted);
+    }
+  }
+  return parts.join("\n\n");
 }
 
-type RawSegment =
-  | { kind: "text"; text: string }
-  | { kind: "reply"; code: string; complete: boolean; fenceIndex: number }
-  | { kind: "choices"; code: string; complete: boolean; fenceIndex: number };
+function unescapeLooseJsonString(raw: string): string {
+  return raw
+    .replace(/\\n/g, "\n")
+    .replace(/\\r/g, "")
+    .replace(/\\t/g, "\t")
+    .replace(/\\"/g, '"')
+    .replace(/\\'/g, "'")
+    .replace(/\\\\/g, "\\")
+    .trim();
+}
+
+function extractLooseFieldStrings(trimmed: string): string {
+  const parts: string[] = [];
+  const fieldPattern =
+    /(?:["']?(title|summary|body|footer|message|text|content)["']?)\s*:\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')/g;
+  for (const match of trimmed.matchAll(fieldPattern)) {
+    const key = match[1];
+    const rawValue = match[2] ?? match[3] ?? "";
+    const text = unescapeLooseJsonString(rawValue);
+    if (!text) continue;
+    parts.push(key === "title" ? `**${text}**` : text);
+  }
+
+  const itemsPattern = /["']?items["']?\s*:\s*\[([^\]]*)/g;
+  for (const match of trimmed.matchAll(itemsPattern)) {
+    const body = match[1] ?? "";
+    const bullets: string[] = [];
+    for (const itemMatch of body.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'/g)) {
+      const text = unescapeLooseJsonString(itemMatch[1] ?? itemMatch[2] ?? "");
+      if (text) {
+        bullets.push(`- ${text.replace(/\n/g, "\n  ")}`);
+      }
+    }
+    if (bullets.length > 0) {
+      parts.push(bullets.join("\n"));
+    }
+  }
+
+  return parts.join("\n\n");
+}
+
+export function extractReadableReplyFallback(code: string): string {
+  if (typeof code !== "string") return "";
+  const trimmed = code.replace(/^\uFEFF/, "").trim();
+  if (!trimmed) return "";
+
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+    return trimmed;
+  }
+
+  try {
+    const parsed = parseJsonWithRepair(trimmed);
+    const formatted = formatParsedJsonFallback(parsed);
+    if (formatted) {
+      return formatted;
+    }
+  } catch {
+  }
+
+  const extracted = extractLooseFieldStrings(trimmed);
+  if (extracted) {
+    return extracted;
+  }
+
+  return FALLBACK_UNAVAILABLE_TEXT;
+}
 
 export function segmentRichReplyMessage(text: string, phase: QuickChoicesPhase): RichReplySegment[] {
-  const normalized = text.replace(/\r\n?/g, "\n");
-  const lines = normalized.split("\n");
-  const rawSegments: RawSegment[] = [];
-  let textLines: string[] = [];
-  let replyFenceCount = 0;
-  let choicesFenceCount = 0;
-  let activeFence:
-    | { kind: "reply" | "choices"; fence: MarkdownFence; lines: string[]; fenceIndex: number }
-    | { kind: "other"; fence: MarkdownFence }
-    | null = null;
-
-  const flushText = () => {
-    if (textLines.length === 0) return;
-    const joined = textLines.join("\n");
-    textLines = [];
-    if (joined.trim().length > 0) {
-      rawSegments.push({ kind: "text", text: joined.replace(/^\n+|\n+$/g, "") });
-    }
-  };
-
-  for (const line of lines) {
-    if (activeFence) {
-      if (activeFence.kind === "reply" || activeFence.kind === "choices") {
-        if (closesFence(line, activeFence.fence)) {
-          rawSegments.push({
-            kind: activeFence.kind,
-            code: activeFence.lines.join("\n"),
-            complete: true,
-            fenceIndex: activeFence.fenceIndex,
-          });
-          activeFence = null;
-        } else {
-          activeFence.lines.push(fenceContent(line, activeFence.fence) ?? line);
-        }
-        continue;
-      }
-
-      if (closesFence(line, activeFence.fence)) {
-        textLines.push(line);
-        activeFence = null;
-        continue;
-      }
-
-      if (activeFence.fence.containers.length > 0 && fenceContent(line, activeFence.fence) === undefined) {
-        activeFence = null;
-      } else {
-        textLines.push(line);
-        continue;
-      }
-    }
-
-    const fence = openingFence(line);
-    if (fence) {
-      const targetKind = fence.containers.length === 0 ? resolveFenceKind(line, fence) : null;
-      if (targetKind) {
-        flushText();
-        const fenceIndex = targetKind === "reply" ? replyFenceCount : choicesFenceCount;
-        if (targetKind === "reply") replyFenceCount += 1;
-        else choicesFenceCount += 1;
-        activeFence = { kind: targetKind, fence, lines: [], fenceIndex };
-        continue;
-      }
-      activeFence = { kind: "other", fence };
-    }
-
-    textLines.push(line);
-  }
-
-  if (activeFence && (activeFence.kind === "reply" || activeFence.kind === "choices")) {
-    rawSegments.push({
-      kind: activeFence.kind,
-      code: activeFence.lines.join("\n"),
-      complete: phase === "complete",
-      fenceIndex: activeFence.fenceIndex,
-    });
-  } else {
-    flushText();
-  }
-
-  if (replyFenceCount === 0 && choicesFenceCount === 0) {
-    return text.length > 0 ? [{ kind: "text", text, phase }] : [];
-  }
-
-  return rawSegments.map((segment, index): RichReplySegment => {
-    if (segment.kind === "reply" || segment.kind === "choices") {
-      return segment;
-    }
-    return {
-      kind: "text",
-      text: segment.text,
-      phase: index < rawSegments.length - 1 ? "complete" : phase,
-    };
-  });
+  return segmentMarkdownFences(text, phase, (language) =>
+    language === "reply" || language === "choices" ? language : null,
+  );
 }
 
 export function splitRichReplyAndChoicesTimelineMessage(

@@ -14,6 +14,7 @@ const {
   RICH_REPLY_SETTINGS_ID,
   RICH_REPLY_SYSTEM_PROMPT,
   RICH_REPLY_TIMELINE_VERSION,
+  extractReadableReplyFallback,
   parseRichReplyBlock,
   parseStreamingRichReplyBlock,
   richReplyBlockDataSchema,
@@ -258,4 +259,95 @@ test("parseStreamingRichReplyBlock incrementally parses partial JSON without thr
     assert.equal(partialSections.spec.sections.length, 1);
     assert.equal(partialSections.spec.sections[0]?.title, "一");
   }
+
+  const streamingWithUnescapedCodeQuotes = parseStreamingRichReplyBlock(
+    '{"summary":"OK","sections":[{"title":"参数","items":["空数组、`k=v`、`{"key","value"}` 自动转平铺对象"]},{"title":"二"',
+  );
+  assert.equal(streamingWithUnescapedCodeQuotes.ok, true);
+  if (streamingWithUnescapedCodeQuotes.ok) {
+    assert.equal(streamingWithUnescapedCodeQuotes.spec.sections.length, 1);
+    assert.equal(
+      streamingWithUnescapedCodeQuotes.spec.sections[0]?.items[0],
+      '空数组、`k=v`、`{"key","value"}` 自动转平铺对象',
+    );
+  }
+});
+
+test("parseRichReplyBlock repairs unescaped quotes in inline code spans, prose, and trailing commas", () => {
+  const realBugComma = `{
+    "title": "兼容性说明",
+    "summary": "解析逻辑已覆盖常见格式。",
+    "sections": [
+      {
+        "title": "参数解析",
+        "items": [
+          "参数解析（空数组、\`k=v\`、\`{"key","value"}\` 自动转平铺对象）",
+          "支持 \`{"key":"value"}\` 与多键 \`{"a":"b","c":"d"}\` 格式",
+          "支持含空格值 \`{"key": " value ", "k2": "v2"}\` 示例"
+        ]
+      }
+    ]
+  }`;
+
+  const parsedRealBug = parseRichReplyBlock(realBugComma);
+  assert.equal(parsedRealBug.ok, true);
+  if (parsedRealBug.ok) {
+    assert.equal(parsedRealBug.spec.title, "兼容性说明");
+    assert.deepEqual(parsedRealBug.spec.sections[0]?.items, [
+      '参数解析（空数组、`k=v`、`{"key","value"}` 自动转平铺对象）',
+      '支持 `{"key":"value"}` 与多键 `{"a":"b","c":"d"}` 格式',
+      '支持含空格值 `{"key": " value ", "k2": "v2"}` 示例',
+    ]);
+  }
+
+  const proseAndTrailingComma = `{
+    "title": "use \` char",
+    "summary": "foo "bar" baz and say "hello", then "world"",
+    "sections": [
+      {
+        "title": "细节",
+        "body": "monitor is 27" wide with \\"escaped\\" and "raw" quotes",
+        "items": [
+          "empty "" check",
+          "ends with "word"",
+        ],
+      },
+    ],
+    "footer": "done",
+  }`;
+
+  const parsedProse = parseRichReplyBlock(proseAndTrailingComma);
+  assert.equal(parsedProse.ok, true);
+  if (parsedProse.ok) {
+    assert.equal(parsedProse.spec.title, "use ` char");
+    assert.equal(parsedProse.spec.summary, 'foo "bar" baz and say "hello", then "world"');
+    assert.equal(parsedProse.spec.sections[0]?.body, 'monitor is 27" wide with "escaped" and "raw" quotes');
+    assert.deepEqual(parsedProse.spec.sections[0]?.items, ['empty "" check', 'ends with "word"']);
+    assert.equal(parsedProse.spec.footer, "done");
+  }
+
+  const validUnmodified = JSON.stringify({
+    summary: 'list [a, b,] and `{"k":"v"}`',
+    sections: [{ title: "s", items: ['"quoted"', "open brace {", "close brace }"] }],
+  });
+  const parsedValid = parseRichReplyBlock(validUnmodified);
+  assert.equal(parsedValid.ok, true);
+  if (parsedValid.ok) {
+    assert.equal(parsedValid.spec.summary, 'list [a, b,] and `{"k":"v"}`');
+    assert.deepEqual(parsedValid.spec.sections[0]?.items, ['"quoted"', "open brace {", "close brace }"]);
+  }
+});
+
+test("extractReadableReplyFallback renders prose or extracts readable text instead of raw broken JSON", () => {
+  assert.equal(extractReadableReplyFallback("   "), "");
+  assert.equal(extractReadableReplyFallback("## 总结\n\n- 完成 A\n- 完成 B"), "## 总结\n\n- 完成 A\n- 完成 B");
+  assert.equal(extractReadableReplyFallback(JSON.stringify({ title: "仅标题" })), "**仅标题**");
+  assert.equal(
+    extractReadableReplyFallback('{ title: "排查结果", summary: "延迟偏高", items: ["检查主库", "检查连接池"] }'),
+    "**排查结果**\n\n延迟偏高\n\n- 检查主库\n- 检查连接池",
+  );
+  const garbled = extractReadableReplyFallback("{{{not-json");
+  assert.ok(garbled.length > 0);
+  assert.ok(!garbled.includes("```"));
+  assert.ok(!garbled.includes("{{{"));
 });

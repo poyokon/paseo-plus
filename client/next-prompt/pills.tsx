@@ -397,7 +397,24 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
   const prefillController = createPrefillController(
     (agentId) => client.composers({ agentId })[0],
   );
-  const eligibleController = createEligiblePredictionController(client);
+  let autoPredictEnabled =
+    DEFAULT_NEXT_PROMPT_SETTINGS.enabled && DEFAULT_NEXT_PROMPT_SETTINGS.autoPredictOnTurnEnd;
+  const eligibleController = createEligiblePredictionController(client, {
+    enabled: autoPredictEnabled,
+  });
+  let focusFlushScheduled = false;
+  const scheduleFocusFlush = () => {
+    if (disposed || focusFlushScheduled) {
+      return;
+    }
+    focusFlushScheduled = true;
+    void Promise.resolve().then(() => {
+      focusFlushScheduled = false;
+      if (!disposed) {
+        eligibleController.flushFocused("focus");
+      }
+    });
+  };
   const workspaceIdCache = new Map<AgentId, WorkspaceId>();
   const pendingWorkspaceLookups = new Map<AgentId, Promise<NullableString>>();
   const settingsContract = settingsRpc(SETTINGS_ID);
@@ -434,6 +451,8 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
       const parsed = nextPromptSettingsSchema.safeParse(result.values);
       if (parsed.success) {
         autoFillEmptyComposer = parsed.data.autoFillEmptyComposer;
+        autoPredictEnabled = parsed.data.enabled && parsed.data.autoPredictOnTurnEnd;
+        eligibleController.setEnabled(autoPredictEnabled);
       }
     } catch {
     }
@@ -874,6 +893,10 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
         getPrefillVersion,
       );
       const toast = useToast();
+
+      if (agentId && eligibleController.hasPending(agentId)) {
+        scheduleFocusFlush();
+      }
 
       if (!agentId || !state) {
         return null;
