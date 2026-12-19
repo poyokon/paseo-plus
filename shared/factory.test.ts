@@ -599,6 +599,9 @@ test("FactoryRunSchema, CheckRun, Preview, Delivery, Event, Snapshot, Diff, and 
     settings: DEFAULT_FACTORY_SETTINGS,
   });
   assert.equal(snapshot.runs.length, 1);
+  assert.equal(snapshot.hostId, undefined);
+  assert.equal(FactorySnapshotSchema.parse({ ...snapshot, hostId: "host-a" }).hostId, "host-a");
+  assert.equal(FactorySnapshotSchema.parse({ ...snapshot, hostId: null }).hostId, null);
 
   const diff = FactoryDiffSchema.parse({
     branch: "factory/demo",

@@ -254,6 +254,9 @@ function createFakePaseo(
   }
 
   const paseo = {
+    hosts: {
+      list: async () => ({ self: { serverId: "factory-host" } }),
+    },
     config: {
       get: async () => ({
         config: {
@@ -774,6 +777,8 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
     paseo,
   );
   assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0]?.hostId, "factory-host");
+  assert.equal((await runner.snapshot({}, paseo)).hostId, "factory-host");
 
   const started = await runner.startRun(
     { projectId: "proj-1", title: "Feature X", requirement: "Implement Feature X" },
@@ -843,6 +848,7 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
   assert.equal(archivedIds.length, 3);
   assert.deepEqual(new Set(archivedIds), new Set(createdAgents.map(({ agentId }) => agentId)));
   assert.equal(snapshots.length > 1, true);
+  assert.ok(snapshots.every((snapshot) => snapshot.hostId === "factory-host"));
 
   abortController.abort();
 });

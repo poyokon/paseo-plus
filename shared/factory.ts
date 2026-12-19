@@ -796,7 +796,7 @@ export function factoryRecoveryNotice(
 }
 
 export const FactorySnapshotSchema = z.object({
-  hostId: z.string().min(1).optional(),
+  hostId: z.string().trim().min(1).nullable().optional(),
   runs: z.array(FactoryRunSchema),
   profiles: z.array(FactoryProfileInfoSchema),
   slotBindings: z.record(FactorySlotSchema, nullableString),

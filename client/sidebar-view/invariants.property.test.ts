@@ -331,6 +331,7 @@ test("S3 buildSidebarProjection conserves projects, workspaces, depth, and sever
       hosts: [],
       unreadCount: 0,
       runningCount: 0,
+      factoryTaskCount: 0,
       recentCount: 0,
       pinnedCount: 0,
       mainGroupCount: projection.mainGroups.length,
@@ -442,5 +443,59 @@ test("S4 optimistic workspace controller & device write queue preserve sequence 
     assert.equal(errors.at(-1) ?? null, null);
   } finally {
     queue.dispose();
+  }
+});
+
+test("factory origins respect top-section precedence and are independent of pin and recent limits", () => {
+  const rng = createRng(0x51deba05);
+  const {
+    buildFactoryTaskWorkspaceKeys, isEffectivelyPinned, isWorkspaceFactoryTask,
+    isWorkspaceRecentCandidate, partitionRunningWorkspaces, DEFAULT_RECENT_WORKSPACE_LIMIT,
+  } = modelModule;
+  const hosts = [{ serverId: "host-a" }, { serverId: "host-b" }];
+  for (let sample = 0; sample < 60; sample++) {
+    const workspaces = hosts.flatMap(({ serverId }) => Array.from({ length: 50 }, (_, id) => ({
+      ref: { key: JSON.stringify([serverId, String(id)]) },
+      originWorkspaceId: String(id),
+      onSourceHost: serverId === "host-a",
+      background: false,
+      unread: rng() < 0.1,
+      running: rng() < 0.1,
+      executing: rng() < 0.4,
+      activeOrigin: rng() < 0.85,
+      pinnedAt: rng() < 0.5 ? "2026-12-19T00:00:00Z" : null,
+    })));
+    const snapshot = {
+      hostId: "host-a",
+      runs: workspaces.filter((ws) => ws.onSourceHost && ws.activeOrigin).map((ws) => ({
+        phase: "build" as const, status: "running" as const, archivedAt: null,
+        originWorkspaceId: ws.originWorkspaceId, originAgentId: "agent",
+      })),
+    };
+    const keysOf = (refs: readonly { key: string }[]) => new Set(refs.map((ref) => ref.key));
+    const unread = keysOf(workspaces.filter((ws) => ws.unread).map((ws) => ws.ref));
+    const ordinary = keysOf(workspaces.filter((ws) => ws.running).map((ws) => ws.ref));
+    const executing = keysOf(workspaces.filter((ws) => ws.executing).map((ws) => ws.ref));
+    const running = workspaces.filter((ws) => !ws.unread && (ws.running || ws.executing)).map((ws) => ws.ref);
+    const sections = partitionRunningWorkspaces(running, executing, ordinary);
+    const standard = keysOf(sections.standard);
+    const origins = buildFactoryTaskWorkspaceKeys(snapshot, "connected", null, hosts);
+    const tasks = keysOf(workspaces.filter((ws) => isWorkspaceFactoryTask(ws, origins, unread, standard)).map((ws) => ws.ref));
+    const factory = keysOf(sections.factory.filter((ref) => !tasks.has(ref.key)));
+    const excluded = new Set([...unread, ...standard, ...tasks, ...factory]);
+    const pinned = keysOf(workspaces.filter((ws) => isEffectivelyPinned(ws.ref.key, ws.pinnedAt)).map((ws) => ws.ref));
+    const recent = keysOf(workspaces.filter((ws) =>
+      !pinned.has(ws.ref.key) && isWorkspaceRecentCandidate(ws, excluded)
+    ).slice(0, DEFAULT_RECENT_WORKSPACE_LIMIT).map((ws) => ws.ref));
+
+    assert.ok(tasks.size > DEFAULT_RECENT_WORKSPACE_LIMIT);
+    assert.ok(recent.size <= DEFAULT_RECENT_WORKSPACE_LIMIT);
+    for (const ws of workspaces) {
+      const { key } = ws.ref;
+      assert.ok([unread, standard, tasks, factory, recent].filter((section) => section.has(key)).length <= 1);
+      assert.equal(tasks.has(key), ws.onSourceHost && ws.activeOrigin && !ws.unread && !ws.running);
+      assert.equal(factory.has(key), ws.executing && !ws.unread && !ws.running && !tasks.has(key));
+      assert.equal(pinned.has(key), ws.pinnedAt !== null);
+    }
   }
 });

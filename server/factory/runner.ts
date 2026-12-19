@@ -2444,9 +2444,13 @@ export class FactoryRunner {
     await this.ensureLoaded();
     const activePaseo = paseo ?? this.lastPaseo;
     const settings = await this.readSettings();
-    const hostId = await activePaseo?.hosts?.list().then(({ self }) => self.serverId, () => undefined);
+    let hostId: string | null = null;
     let profiles: FactoryProfileInfo[] = [];
     if (activePaseo) {
+      try {
+        const res = await activePaseo.hosts?.list();
+        hostId = res?.self?.serverId?.trim() || null;
+      } catch {}
       try {
         const rawProfiles = await readProfiles(activePaseo);
         profiles = rawProfiles.map(toProfileInfo);
@@ -2474,8 +2478,8 @@ export class FactoryRunner {
       return true;
     });
     return FactorySnapshotSchema.parse({
-      runs: filteredRuns,
       hostId,
+      runs: filteredRuns,
       profiles,
       slotBindings,
       settings,
