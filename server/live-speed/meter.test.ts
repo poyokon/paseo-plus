@@ -3302,6 +3302,10 @@ test("collector backs off native polling and suppresses duplicate broadcasts whe
   const cleanup = registerLiveSpeed(server);
   const abort = new AbortController();
   const pushed: Array<ReturnType<typeof sharedMod.LiveSpeedSnapshotSchema.parse>> = [];
+  let resolveInitialPush!: () => void;
+  const initialPush = new Promise<void>((resolve) => {
+    resolveInitialPush = resolve;
+  });
 
   const drain = async () => {
     for (let i = 0; i < 6; i += 1) await setImmediate();
@@ -3315,9 +3319,11 @@ test("collector backs off native polling and suppresses duplicate broadcasts whe
         signal: abort.signal,
         push: async (snap) => {
           pushed.push(sharedMod.LiveSpeedSnapshotSchema.parse(snap));
+          resolveInitialPush();
         },
       },
     );
+    await initialPush;
     await drain();
     assert.equal(pushed.length, 1, "initial subscribe pushes initial snapshot once");
     pollCalls.length = 0;
@@ -3475,6 +3481,10 @@ test("collector wakes immediately on agent status running snapshot update and su
   const cleanup = registerLiveSpeed(server);
   const abort = new AbortController();
   const pushed: Array<ReturnType<typeof sharedMod.LiveSpeedSnapshotSchema.parse>> = [];
+  let resolveInitialPush!: () => void;
+  const initialPush = new Promise<void>((resolve) => {
+    resolveInitialPush = resolve;
+  });
 
   const drain = async () => {
     for (let i = 0; i < 6; i += 1) await setImmediate();
@@ -3488,9 +3498,11 @@ test("collector wakes immediately on agent status running snapshot update and su
         signal: abort.signal,
         push: async (snap) => {
           pushed.push(sharedMod.LiveSpeedSnapshotSchema.parse(snap));
+          resolveInitialPush();
         },
       },
     );
+    await initialPush;
     await drain();
     assert.equal(agentSubscribed, true, "agent snapshot listener must be attached");
     assert.equal(pushed.length, 1);
