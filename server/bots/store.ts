@@ -1,5 +1,5 @@
-import { lstat, mkdir, open, readFile } from "node:fs/promises";
-import { constants } from "node:fs";
+import { lstat, mkdir, open, stat } from "node:fs/promises";
+import { constants, type BigIntStats } from "node:fs";
 import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { botIdSchema, botRecordSchema, botMemoryListSchema, type BotMemoryItem, type BotRecord } from "../../shared/bots";
@@ -20,6 +20,29 @@ const fileSchema = z.object({ version: z.literal(1), bots: z.array(botRecordSche
   return true;
 });
 
+type FileStamp = {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+};
+
+function toFileStamp(info: BigIntStats): FileStamp {
+  return {
+    dev: info.dev,
+    ino: info.ino,
+    size: info.size,
+    mtimeNs: info.mtimeNs,
+    ctimeNs: info.ctimeNs,
+  };
+}
+
+function sameStamp(a: FileStamp, b: FileStamp): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
+    a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
 function missing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
@@ -27,6 +50,7 @@ function missing(error: unknown): boolean {
 export class BotStore {
   private tail: Promise<void> = Promise.resolve();
   private listeners = new Set<(bots: BotRecord[]) => void>();
+  private cached?: { stamp: FileStamp; bots: BotRecord[] };
 
   private readonly file: string;
   private readonly root: string;
@@ -37,16 +61,41 @@ export class BotStore {
   }
 
   async read(): Promise<BotRecord[]> {
-    let source: string;
+    let info: BigIntStats;
     try {
-      source = await readFile(this.file, "utf8");
+      info = await stat(this.file, { bigint: true });
     } catch (error) {
+      this.cached = undefined;
+      if (missing(error)) return [];
+      throw new Error("无法读取 Bot 数据", { cause: error });
+    }
+    const currentStamp = toFileStamp(info);
+    if (this.cached && sameStamp(this.cached.stamp, currentStamp)) {
+      return structuredClone(this.cached.bots);
+    }
+    let source: string;
+    let stamp: FileStamp | undefined;
+    try {
+      const handle = await open(this.file, "r");
+      try {
+        const before = toFileStamp(await handle.stat({ bigint: true }));
+        source = await handle.readFile("utf8");
+        const after = toFileStamp(await handle.stat({ bigint: true }));
+        stamp = sameStamp(before, after) ? after : undefined;
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      this.cached = undefined;
       if (missing(error)) return [];
       throw new Error("无法读取 Bot 数据", { cause: error });
     }
     try {
-      return fileSchema.parse(JSON.parse(source)).bots;
+      const bots = fileSchema.parse(JSON.parse(source)).bots;
+      this.cached = stamp ? { stamp, bots } : undefined;
+      return structuredClone(bots);
     } catch (error) {
+      this.cached = undefined;
       throw new Error("Bot 数据损坏或版本不受支持，已暂停写入", { cause: error });
     }
   }
@@ -64,13 +113,14 @@ export class BotStore {
         result = await edit(bots);
         if (JSON.stringify(bots) !== previous) {
           next = fileSchema.parse({ version: 1, bots });
+          this.cached = undefined;
           await writeJsonAtomic(this.file, next);
+          this.cached = undefined;
         }
       } catch (error) {
         try {
           await rollback?.();
         } catch {
-          // Preserve the error that caused the transaction to fail.
         }
         throw error;
       }
@@ -96,6 +146,7 @@ export class BotStore {
 
   async close(): Promise<void> {
     this.listeners.clear();
+    this.cached = undefined;
     await this.tail;
   }
 

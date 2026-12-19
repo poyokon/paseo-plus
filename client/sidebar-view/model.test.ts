@@ -1697,3 +1697,103 @@ test("pending alone is visible in search and the collapse flag participates in s
     ...DEFAULT_SIDEBAR_VIEW_SETTINGS, pendingSectionCollapsed: true,
   }), false);
 });
+
+test("collectSurfacedBotTargets collects open bot threads or fallback active thread only when Bots section is visible", () => {
+  const bots = [
+    {
+      activeAgentId: "agent-fallback-ignored",
+      activeWorkspaceId: "ws-fallback-ignored",
+      threads: [
+        { agentId: " agent-open-1 ", workspaceId: " ws-bot-1 ", endedAt: null },
+        { agentId: "agent-closed", workspaceId: "ws-bot-closed", endedAt: "2026-12-19T00:00:00Z" },
+      ],
+    },
+    {
+      activeAgentId: "agent-active-only",
+      activeWorkspaceId: "ws-bot-active",
+      threads: [
+        { agentId: "agent-ended", workspaceId: "ws-bot-ended", endedAt: "2026-12-19T00:00:00Z" },
+      ],
+    },
+    {
+      activeAgentId: "   ",
+      activeWorkspaceId: "   ",
+      threads: [],
+    },
+  ];
+
+  const visible = model.collectSurfacedBotTargets({
+    bots,
+    hostId: "host-a",
+    collapsed: false,
+    hasError: false,
+  });
+  assert.deepEqual([...visible.agentIds], ["agent-open-1", "agent-active-only"]);
+  assert.deepEqual(
+    [...visible.workspaceKeys],
+    [JSON.stringify(["host-a", "ws-bot-1"]), JSON.stringify(["host-a", "ws-bot-active"])],
+  );
+
+  for (const hiddenCase of [
+    { bots, hostId: "host-a", collapsed: true, hasError: false },
+    { bots, hostId: "host-a", collapsed: false, hasError: true },
+    { bots, hostId: null, collapsed: false, hasError: false },
+  ]) {
+    const empty = model.collectSurfacedBotTargets(hiddenCase);
+    assert.equal(empty.agentIds.size, 0);
+    assert.equal(empty.workspaceKeys.size, 0);
+  }
+});
+
+test("countHiddenUnreadWorkspaces counts masked unreads without double-counting visible unread, pending, or surfaced Bot chips", () => {
+  const wsVisible = JSON.stringify(["host-a", "ws-visible"]);
+  const wsOtherHost = JSON.stringify(["host-b", "ws-other"]);
+  const wsPending = JSON.stringify(["host-b", "ws-pending"]);
+  const wsBotOnly = JSON.stringify(["host-b", "ws-bot"]);
+  const wsBotMixed = JSON.stringify(["host-b", "ws-bot-mixed"]);
+
+  const allUnreadWorkspaceKeys = new Set([
+    wsVisible,
+    wsOtherHost,
+    wsPending,
+    wsBotOnly,
+    wsBotMixed,
+  ]);
+  const visibleUnreadWorkspaceKeys = new Set([wsVisible]);
+  const surfacedPendingWorkspaceKeys = new Set([wsPending]);
+  const surfacedBotWorkspaceKeys = new Set([wsBotOnly, wsBotMixed]);
+
+  // All visible => 0 hidden
+  assert.equal(
+    model.countHiddenUnreadWorkspaces({
+      allUnreadWorkspaceKeys: new Set([wsVisible]),
+      visibleUnreadWorkspaceKeys,
+    }),
+    0,
+  );
+
+  // wsOtherHost is hidden; wsPending is surfaced in 待处理; wsBotOnly is surfaced in Bots chips;
+  // wsBotMixed has a non-bot unread agent so Bots chip does not cover it -> 2 hidden total
+  assert.equal(
+    model.countHiddenUnreadWorkspaces({
+      allUnreadWorkspaceKeys,
+      visibleUnreadWorkspaceKeys,
+      surfacedPendingWorkspaceKeys,
+      surfacedBotWorkspaceKeys,
+      unreadNonBotAgentWorkspaceKeys: new Set([wsBotMixed]),
+    }),
+    2,
+  );
+
+  // When Bots section is collapsed (no surfacedBotWorkspaceKeys), wsBotOnly is also counted -> 3 hidden
+  assert.equal(
+    model.countHiddenUnreadWorkspaces({
+      allUnreadWorkspaceKeys,
+      visibleUnreadWorkspaceKeys,
+      surfacedPendingWorkspaceKeys,
+      surfacedBotWorkspaceKeys: new Set(),
+      unreadNonBotAgentWorkspaceKeys: new Set([wsBotMixed]),
+    }),
+    3,
+  );
+});
