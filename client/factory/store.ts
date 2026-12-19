@@ -339,6 +339,7 @@ export function createFactoryStore(
 
   function publish(patch: Partial<FactoryFeed>): void {
     const nextSnapshot = patch.snapshot !== undefined ? patch.snapshot : feed.snapshot;
+    const previousSnapshot = feed.snapshot;
     feed = {
       ...feed,
       ...patch,
@@ -348,6 +349,11 @@ export function createFactoryStore(
       slotBindings: nextSnapshot?.slotBindings ?? EMPTY_SLOT_BINDINGS,
       settings: nextSnapshot?.settings ?? DEFAULT_FACTORY_SETTINGS,
     };
+    if (nextSnapshot && nextSnapshot !== previousSnapshot && sessionChannelsByStore.get(storeApi)?.size) {
+      const liveIds = new Set(nextSnapshot.runs.map(({ id }) => id));
+      const missing = new Set(previousSnapshot?.runs.filter(({ id }) => !liveIds.has(id)).map(({ id }) => id));
+      releaseSessionChannels(storeApi, missing);
+    }
     for (const listener of listeners) {
       listener();
     }
@@ -399,6 +405,7 @@ export function createFactoryStore(
   function removeRuns(runIds: readonly string[]): void {
     const ids = new Set(runIds.map((id) => id.trim()).filter(Boolean));
     if (ids.size === 0) return;
+    releaseSessionChannels(storeApi, ids);
     const removedAt = new Date().toISOString();
     for (const id of ids) {
       removed.set(id, removedAt);
@@ -427,6 +434,7 @@ export function createFactoryStore(
 
   function receive(snapshot: FactorySnapshot, live: boolean): void {
     if (initialized && confirmedSnapshot && confirmedSnapshot.hostId !== snapshot.hostId) {
+      releaseSessionChannels(storeApi);
       confirmedSnapshot = null;
       known.clear();
       unconfirmed.clear();
@@ -953,18 +961,7 @@ export function createFactoryStore(
     subscribe,
     dispose() {
       dispose();
-      const channels = sessionChannelsByStore.get(storeApi);
-      if (channels) {
-        for (const ch of channels.values()) {
-          if (ch.timer) {
-            clearInterval(ch.timer);
-            ch.timer = undefined;
-          }
-          ch.listeners.clear();
-          ch.pollingRefs = 0;
-        }
-        channels.clear();
-      }
+      releaseSessionChannels(storeApi);
     },
     applyRun,
     removeRuns,
@@ -1088,6 +1085,8 @@ const EMPTY_SESSION_DETAIL_STATE: FactorySessionDetailState = {
 };
 
 type SessionDetailChannel = {
+  runId: string;
+  idleTimer?: ReturnType<typeof setTimeout>;
   state: FactorySessionDetailState;
   listeners: Set<() => void>;
   timer?: ReturnType<typeof setInterval>;
@@ -1099,6 +1098,38 @@ type SessionDetailChannel = {
 
 const sessionChannelsByStore = new WeakMap<FactoryStore, Map<string, SessionDetailChannel>>();
 const SESSION_POLL_MS = 4_000;
+
+const SESSION_CHANNEL_LIMIT = 32;
+const SESSION_IDLE_MS = 60_000;
+
+function releaseSessionChannel(map: Map<string, SessionDetailChannel>, key: string, channel: SessionDetailChannel) {
+  if (map.get(key) !== channel) return;
+  map.delete(key);
+  clearTimeout(channel.idleTimer);
+  clearInterval(channel.timer);
+  channel.timer = undefined;
+  channel.pollingRefs = 0;
+  channel.requestSeq++;
+  channel.state = EMPTY_SESSION_DETAIL_STATE;
+  const listeners = [...channel.listeners];
+  channel.listeners.clear();
+  for (const listener of listeners) listener();
+}
+
+function releaseSessionChannels(store: FactoryStore, runIds?: ReadonlySet<string>) {
+  const map = sessionChannelsByStore.get(store);
+  if (!map) return;
+  for (const [key, channel] of map) {
+    if (!runIds || runIds.has(channel.runId)) releaseSessionChannel(map, key, channel);
+  }
+}
+
+function trimSessionChannels(map: Map<string, SessionDetailChannel>) {
+  for (const [key, channel] of map) {
+    if (map.size <= SESSION_CHANNEL_LIMIT) break;
+    if (channel.listeners.size === 0) releaseSessionChannel(map, key, channel);
+  }
+}
 
 function getSessionChannel(
   store: FactoryStore,
@@ -1114,11 +1145,13 @@ function getSessionChannel(
   let channel = map.get(key);
   if (!channel) {
     const created: SessionDetailChannel = {
+      runId,
       state: EMPTY_SESSION_DETAIL_STATE,
       listeners: new Set<() => void>(),
       requestSeq: 0,
       pollingRefs: 0,
       async refresh(silent = false) {
+        if (map.get(key) !== created) return;
         const seq = ++created.requestSeq;
         if (!silent) {
           created.state = {
@@ -1153,6 +1186,10 @@ function getSessionChannel(
       subscribe(listener: () => void, poll: boolean) {
         const notify = () => listener();
         created.listeners.add(notify);
+        clearTimeout(created.idleTimer);
+        map.delete(key);
+        map.set(key, created);
+        trimSessionChannels(map);
         if (poll) {
           created.pollingRefs += 1;
           if (!created.timer) {
@@ -1165,13 +1202,17 @@ function getSessionChannel(
           void created.refresh(Boolean(created.state.detail));
         }
         return () => {
-          created.listeners.delete(notify);
+          if (!created.listeners.delete(notify)) return;
           if (poll) {
             created.pollingRefs = Math.max(0, created.pollingRefs - 1);
             if (created.pollingRefs === 0 && created.timer) {
               clearInterval(created.timer);
               created.timer = undefined;
             }
+          }
+          if (created.listeners.size === 0) {
+            created.idleTimer = setTimeout(() => releaseSessionChannel(map, key, created), SESSION_IDLE_MS);
+            trimSessionChannels(map);
           }
         };
       },
@@ -1190,21 +1231,18 @@ export function useFactorySessionDetail(
   const store = useContext(StoreContext);
   const enabled = options.enabled ?? true;
   const poll = options.poll ?? false;
-  const channel = useMemo(
-    () => (store && enabled ? getSessionChannel(store, runId, agentId) : null),
-    [store, enabled, runId, agentId],
-  );
+  const key = `${runId}:${agentId}`;
+  const getChannel = () => store && enabled ? sessionChannelsByStore.get(store)?.get(key) : undefined;
   const subscribe = useMemo(
-    () => (channel ? (listener: () => void) => channel.subscribe(listener, poll) : subscribeEmpty),
-    [channel, poll],
+    () => store && enabled
+      ? (listener: () => void) => getSessionChannel(store, runId, agentId).subscribe(listener, poll)
+      : subscribeEmpty,
+    [store, enabled, runId, agentId, poll],
   );
-  const read = useMemo(
-    () => (channel ? () => channel.state : () => EMPTY_SESSION_DETAIL_STATE),
-    [channel],
-  );
+  const read = () => getChannel()?.state ?? EMPTY_SESSION_DETAIL_STATE;
   const state = useSyncExternalStore(subscribe, read, () => EMPTY_SESSION_DETAIL_STATE);
   return {
     ...state,
-    refresh: () => (channel ? channel.refresh(false) : Promise.resolve()),
+    refresh: () => getChannel()?.refresh(false) ?? Promise.resolve(),
   };
 }

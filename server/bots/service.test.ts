@@ -1437,3 +1437,93 @@ test("createTopicWorkspace and per_bot ensureHomeInSource fail when refresh cann
   );
   assert.equal(calls.workspaces, workspaceCallsBeforeRetry);
 });
+
+test("provider probes share positive cache and in-flight work, expire, and retry misses and errors", async (t) => {
+  const { ensureProviderConfigured } = await import("./provider");
+  const first = mockHost();
+  const second = mockHost();
+  let time = 1000;
+  t.mock.method(Date, "now", () => time);
+  let probes = 0;
+  first.setProvidersSnapshot(async () => {
+    probes++;
+    if (probes === 3) throw new Error("offline");
+    return { entries: [{ provider: "codex", status: "ready" }, ...(probes === 1 ? [] : [
+      { provider: "claude", status: "ready" as const },
+    ])] };
+  });
+  await Promise.all([
+    ensureProviderConfigured(first.paseo, "codex/gpt-5"),
+    ensureProviderConfigured(first.paseo, "codex"),
+  ]);
+  await ensureProviderConfigured(first.paseo, "codex");
+  assert.equal(probes, 1);
+  await assert.rejects(ensureProviderConfigured(second.paseo, "claude"), /尚未配置/);
+  await ensureProviderConfigured(first.paseo, "claude");
+  assert.equal(probes, 2);
+  time += 60_001;
+  await ensureProviderConfigured(first.paseo, "claude");
+  await ensureProviderConfigured(first.paseo, "claude");
+  assert.equal(probes, 4);
+});
+
+test("createThread reuses default and dedicated workspace snapshots", async (t) => {
+  const { service, paseo } = await fixture(t);
+  const ref = paseo.workspaces.ref.bind(paseo.workspaces);
+  const refreshes = new Map<string, number>();
+  paseo.workspaces.ref = (id) => {
+    const handle = ref(id);
+    const refresh = handle.refresh.bind(handle);
+    handle.refresh = async () => {
+      const key = typeof id === "string" ? id : id.id;
+      refreshes.set(key, (refreshes.get(key) ?? 0) + 1);
+      return refresh();
+    };
+    return handle;
+  };
+  const defaultBot = await service.create(draft);
+  const defaultThread = await service.createThread({ id: defaultBot.id }, paseo);
+  assert.equal(refreshes.get(defaultThread.workspaceId), 1);
+  const dedicatedBot = await service.create(botDraftSchema.parse(homeDraft));
+  const dedicatedThread = await service.createThread({ id: dedicatedBot.id }, paseo);
+  assert.equal(refreshes.get(dedicatedThread.workspaceId), 1);
+});
+
+test("adopt leaves other Bots free during metadata RPC and rolls back on conflict", { timeout: 5000 }, async (t) => {
+  const { service, paseo, agents, store } = await fixture(t);
+  const bot = await service.create(draft);
+  const other = await service.create(draft);
+  const agentId = "adopt-concurrent";
+  agents.set(agentId, { id: agentId, workspaceId: "project-workspace", status: "idle", metadata: {}, timeline: [] });
+  let enter!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const ref = paseo.agents.ref.bind(paseo.agents);
+  paseo.agents.ref = (id) => {
+    const handle = ref(id);
+    const setMetadata = handle.setMetadata.bind(handle);
+    handle.setMetadata = async (patch) => {
+      await setMetadata(patch);
+      if (id === agentId && patch[BOT_ID_METADATA_KEY] === bot.id) {
+        enter();
+        await released;
+      }
+    };
+    return handle;
+  };
+  const adopted = service.adopt({ id: bot.id, agentId, reloadNow: false }, paseo);
+  const rejected = assert.rejects(adopted, /Bot 状态已变更/);
+  await entered;
+  try {
+    const thread = await service.createThread({ id: other.id }, paseo);
+    await service.selectThread({ id: other.id, agentId: thread.agentId }, paseo);
+    assert.equal((await service.list()).bots.length, 2);
+    await service.update({ id: bot.id, patch: { name: "Changed" } });
+  } finally {
+    release();
+  }
+  await rejected;
+  assert.equal(agents.get(agentId)?.metadata[BOT_ID_METADATA_KEY], undefined);
+  assert.equal((await store.read()).find(({ id }) => id === bot.id)?.name, "Changed");
+});
