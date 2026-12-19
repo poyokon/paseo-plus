@@ -1670,7 +1670,7 @@ test("active factory origins are deduplicated and fall back when runs end or the
 });
 
 test("factory pending follows the origin workspace and clears on running, archived or terminal states", () => {
-  const run = { id: "r", workspaceId: "worker", originWorkspaceId: "origin", phase: "build",
+  const run = { id: "r", workspaceId: "worker", originWorkspaceId: "origin", originAgentId: null, phase: "build",
     createdAt: "", updatedAt: "", archivedAt: null } as const;
   for (const [status, label] of [
     ["needs_input", "待确认"], ["ready", "待验收"], ["interrupted", "待介入"], ["failed", "待介入"],
@@ -1686,6 +1686,25 @@ test("factory pending follows the origin workspace and clears on running, archiv
   assert.equal(model.factoryPendingByWorkspace([{ ...run, status: "ready", phase: "done" }]).size, 0);
   assert.equal(model.factoryPendingByWorkspace([{ ...run, status: "interrupted", archivedAt: "now" }]).size, 0);
   assert.ok(model.factoryPendingByWorkspace([{ ...run, status: "ready", originWorkspaceId: null }]).has("worker"));
+});
+
+test("running work suppresses only earlier failures from the same workspace and conversation", () => {
+  const old = { id: "old", workspaceId: "worker", originWorkspaceId: "origin", originAgentId: "chat",
+    phase: "build", status: "interrupted", archivedAt: null,
+    createdAt: "2026-12-19T06:30:00Z", updatedAt: "2026-12-19T06:55:00Z" } as const;
+  const active = { ...old, id: "new", workspaceId: "other-worker", status: "running",
+    createdAt: "2026-12-19T06:59:00Z", updatedAt: "2026-12-19T07:09:00Z" } as const;
+  const pending = model.factoryPendingByWorkspace;
+  assert.equal(pending([old, active]).size, 0);
+  assert.equal(pending([active, { ...old, status: "failed" }]).size, 0);
+  for (const other of [
+    { ...active, originAgentId: "another" }, { ...active, originWorkspaceId: "elsewhere" },
+    { ...active, archivedAt: "now" }, { ...active, phase: "done" },
+  ] as const) assert.equal(pending([other, old]).get("origin")?.label, "待介入");
+  assert.equal(pending([active, { ...old, updatedAt: "2026-12-19T07:01:00Z" }]).get("origin")?.label, "待介入");
+  for (const [status, label] of [["needs_input", "待确认"], ["ready", "待验收"]] as const) {
+    assert.equal(pending([active, { ...old, status }]).get("origin")?.label, label);
+  }
 });
 
 test("pending alone is visible in search and the collapse flag participates in settings equality", () => {

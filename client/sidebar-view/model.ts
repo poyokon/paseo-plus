@@ -432,20 +432,30 @@ export function pendingLabel(signal: SidebarPendingSignal): string {
 }
 
 type FactoryPendingInput = Pick<FactoryRun,
-  "id" | "workspaceId" | "originWorkspaceId" | "archivedAt" | "phase" | "status" | "createdAt" | "updatedAt"
+  "id" | "workspaceId" | "originWorkspaceId" | "originAgentId" | "archivedAt" | "phase" | "status" | "createdAt" | "updatedAt"
 >;
 
 export function factoryPendingByWorkspace(runs: readonly FactoryPendingInput[]) {
   const result = new Map<string, Extract<SidebarPendingSignal, { kind: "factory" }>>();
+  const runningSince = new Map<string, number>();
   for (const run of [...runs].sort(newestRunsFirst)) {
     if (isArchivedRun(run) || isTerminalRun(run)) continue;
     const workspaceId = run.originWorkspaceId ?? run.workspaceId;
     if (!workspaceId || result.has(workspaceId)) continue;
+    const key = run.originAgentId && JSON.stringify([workspaceId, run.originAgentId]);
     switch (run.status) {
+      case "running": {
+        const start = Date.parse(run.createdAt);
+        if (key && start > (runningSince.get(key) ?? 0)) runningSince.set(key, start);
+        break;
+      }
       case "needs_input": result.set(workspaceId, { kind: "factory", label: "待确认" }); break;
       case "ready": result.set(workspaceId, { kind: "factory", label: "待验收" }); break;
       case "interrupted":
-      case "failed": result.set(workspaceId, { kind: "factory", label: "待介入" }); break;
+      case "failed":
+        if (key && (runningSince.get(key) ?? 0) > Date.parse(run.updatedAt)) break;
+        result.set(workspaceId, { kind: "factory", label: "待介入" });
+        break;
     }
   }
   return result;
