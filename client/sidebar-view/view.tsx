@@ -264,6 +264,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     emptySectionExpanded,
     unreadSectionCollapsed,
     pendingSectionCollapsed,
+    botsSectionCollapsed,
     runningSectionCollapsed,
     factoryTaskSectionCollapsed,
     factoryRunningSectionCollapsed,
@@ -1009,6 +1010,12 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     }
   }, [ignore]);
 
+  const toggleBotsSection = useCallback(() => {
+    device.update((current) => ({
+      ...current,
+      botsSectionCollapsed: !current.botsSectionCollapsed,
+    }));
+  }, [device]);
   const toggleRunningSection = useCallback(() => {
     device.update((current) => ({
       ...current,
@@ -1513,6 +1520,9 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
       >
         <SectionErrorBoundary label="Bots" theme={theme}>
           <BotsSection theme={theme} store={bots} compact={compact} searchQuery={query}
+            collapsed={botsSectionCollapsed}
+            onToggleCollapsed={toggleBotsSection}
+            activeAgentId={active.agent && active.agent.hostId === bots.hostId ? active.agent.id : null}
             showDivider={unreadWorkspaces.length > 0 || hasSectionsBelowUnread}
             openScreen={view.openScreen}
             open={(id, hostId) => navigation.openAgent(

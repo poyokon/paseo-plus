@@ -382,3 +382,48 @@ export function botProjectDisplayName(
     botsHostId,
   );
 }
+
+export function chunkBotGridRows<T>(items: readonly T[], columns = 2): readonly (readonly T[])[] {
+  const safeColumns = Math.max(1, Math.floor(columns));
+  const rows: T[][] = [];
+  for (let index = 0; index < items.length; index += safeColumns) {
+    rows.push(items.slice(index, index + safeColumns));
+  }
+  return rows;
+}
+
+export function toggleExpandedBotId(current: string | null, botId: string): string | null {
+  return current === botId ? null : botId;
+}
+
+export function resolveExpandedBotId(
+  current: string | null,
+  visibleBots: readonly Pick<BotRecord, "id">[],
+): string | null {
+  if (!current) return null;
+  return visibleBots.some((bot) => bot.id === current) ? current : null;
+}
+
+export function findActiveBotId(
+  bots: readonly (Pick<BotRecord, "id" | "activeAgentId"> & { readonly threads: readonly Pick<BotThreadRef, "agentId">[] })[],
+  activeAgentId: string | null | undefined,
+): string | null {
+  const target = activeAgentId?.trim();
+  if (!target) return null;
+  for (const bot of bots) {
+    if (bot.activeAgentId === target || bot.threads.some((thread) => thread.agentId === target)) {
+      return bot.id;
+    }
+  }
+  return null;
+}
+
+export function isBotTopicActive(
+  bot: Pick<BotRecord, "activeAgentId">,
+  threadAgentId: string,
+  activeAgentId: string | null | undefined,
+  botIsActive: boolean,
+): boolean {
+  if (botIsActive && activeAgentId) return threadAgentId === activeAgentId;
+  return threadAgentId === bot.activeAgentId;
+}

@@ -1154,7 +1154,9 @@ test("device settings schema defaults and collapse helpers work cleanly", () => 
   const legacy = sidebarViewSettingsSchema.parse({ factoryRunningSectionCollapsed: true });
   assert.equal(legacy.factoryRunningSectionCollapsed, true);
   assert.equal(legacy.factoryTaskSectionCollapsed, false);
+  assert.equal(legacy.botsSectionCollapsed, false);
   assert.equal(areSidebarSettingsEqual(legacy, { ...legacy, factoryTaskSectionCollapsed: true }), false);
+  assert.equal(areSidebarSettingsEqual(legacy, { ...legacy, botsSectionCollapsed: true }), false);
 
   assert.deepEqual(toggleCollapsedKey([], "prefix:acme"), ["prefix:acme"]);
   assert.deepEqual(toggleCollapsedKey(["prefix:acme", "prefix:运维"], "prefix:acme"), [
@@ -1235,6 +1237,7 @@ test("sidebarViewSettings v2 migration defaults hideBotThreads to true while pre
   assert.deepEqual(sidebarViewSettingsSchema.parse(migratedV1), {
     ...v1Settings,
     pendingSectionCollapsed: false,
+    botsSectionCollapsed: false,
     factoryTaskSectionCollapsed: false,
     hideBotThreads: true,
   });
@@ -1261,6 +1264,7 @@ test("sidebarViewSettings v2 migration defaults hideBotThreads to true while pre
   assert.deepEqual(sidebarViewSettingsSchema.parse(keptV2), {
     ...v2Settings,
     pendingSectionCollapsed: false,
+    botsSectionCollapsed: false,
     factoryTaskSectionCollapsed: false,
   });
   assert.equal(sidebarViewSettingsSchema.parse(keptV2).hideBotThreads, false);
