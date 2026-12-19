@@ -5,6 +5,7 @@ import {
   AUTO_TITLE_EXPLICIT_METADATA_KEY,
   autoTitleSettings,
   isDefaultDerivedAgentTitle,
+  readPaseoTitlePromptRpc,
   renameAgentTitleRpc,
   sanitizeAutoTitleText,
   type AutoTitleSettingsValues,
@@ -12,7 +13,13 @@ import {
 import { BOT_ID_METADATA_KEY, BOT_TOPIC_WORKSPACE_METADATA_KEY } from "../../shared/bots";
 import { DEFAULT_NEXT_PROMPT_SETTINGS, type NextPromptSettingsValues } from "../../shared/next-prompt";
 import { PredictionError, readRecentConversation, redactSecrets, withAbort } from "../next-prompt/predictor";
-import { applyAgentTitleViaCli, applyWorkspaceTitleViaCli, generateAutoAgentTitle, type AutoTitleMessage } from "./namer";
+import {
+  applyAgentTitleViaCli,
+  applyWorkspaceTitleViaCli,
+  generateAutoAgentTitle,
+  readPaseoMetadataInstructions,
+  type AutoTitleMessage,
+} from "./namer";
 
 type RenameResult = RpcOutput<typeof renameAgentTitleRpc>;
 
@@ -30,12 +37,14 @@ const MANUAL_TITLE_MAX_LENGTH = 60;
 
 export type RegisterAutoTitleOptions = {
   readBackendSettings?: () => Promise<NextPromptSettingsValues>;
+  readPaseoInstructions?: (signal: AbortSignal) => Promise<string | null>;
   generateTitle?: (
     messages: readonly AutoTitleMessage[],
     titleSettings: AutoTitleSettingsValues,
     backendSettings: NextPromptSettingsValues,
     signal: AbortSignal,
     now: Date,
+    paseoInstructions?: string | null,
   ) => Promise<string>;
   applyTitle?: (agentId: string, title: string, signal: AbortSignal) => Promise<void>;
   applyWorkspaceTitle?: (workspaceId: string, title: string, signal: AbortSignal) => Promise<void>;
@@ -111,6 +120,7 @@ export function registerAutoTitle(
 ) {
   const settings = server.registerSettings(autoTitleSettings);
   const readBackendSettings = options.readBackendSettings ?? (async () => DEFAULT_NEXT_PROMPT_SETTINGS);
+  const readPaseoInstructionsImpl = options.readPaseoInstructions ?? readPaseoMetadataInstructions;
   const generateTitleImpl = options.generateTitle ?? generateAutoAgentTitle;
   const applyTitleImpl = options.applyTitle ?? applyAgentTitleViaCli;
   const applyWorkspaceTitleImpl = options.applyWorkspaceTitle ?? applyWorkspaceTitleViaCli;
@@ -176,6 +186,22 @@ export function registerAutoTitle(
     }
   }
 
+  async function resolvePaseoInstructions(
+    titleSettings: AutoTitleSettingsValues,
+    signal: AbortSignal,
+  ): Promise<string | null> {
+    if (titleSettings.namingMode !== "paseo") return null;
+    try {
+      const instructions = await withAbort(readPaseoInstructionsImpl(signal), signal);
+      signal.throwIfAborted();
+      const trimmed = instructions?.trim() ?? "";
+      return trimmed.length > 0 ? trimmed : null;
+    } catch {
+      signal.throwIfAborted();
+      return null;
+    }
+  }
+
   async function runAutomatic(
     agentId: string,
     turnId: string | null,
@@ -234,7 +260,16 @@ export function registerAutoTitle(
 
       const backendSettings = await withAbort(readBackendSettings(), signal);
       signal.throwIfAborted();
-      const generated = await generateTitleImpl(recent.messages, state.values, backendSettings, signal, now());
+      const paseoInstructions = await resolvePaseoInstructions(state.values, signal);
+      signal.throwIfAborted();
+      const generated = await generateTitleImpl(
+        recent.messages,
+        state.values,
+        backendSettings,
+        signal,
+        now(),
+        paseoInstructions,
+      );
       signal.throwIfAborted();
 
       const refreshed = await withAbort(paseo.agents.ref(agentId).refresh(), signal).catch(() => null);
@@ -293,7 +328,15 @@ export function registerAutoTitle(
           throw new PredictionError("当前会话暂无对话内容，请先发送一条消息或直接传入自定义标题。");
         }
         const backendSettings = await withAbort(readBackendSettings(), signal);
-        const generated = await generateTitleImpl(recent.messages, state.values, backendSettings, signal, now());
+        const paseoInstructions = await resolvePaseoInstructions(state.values, signal);
+        const generated = await generateTitleImpl(
+          recent.messages,
+          state.values,
+          backendSettings,
+          signal,
+          now(),
+          paseoInstructions,
+        );
         await applyTitleImpl(agentId, generated, signal);
         await markTitledMetadata(paseo, agentId, generated);
         if (recent.agent) await syncBotWorkspaceTitle(paseo, recent.agent, generated, signal);
@@ -317,6 +360,19 @@ export function registerAutoTitle(
   }
 
   server.handle(renameAgentTitleRpc, ({ agentId, title }, context) => runManualRename(agentId, title, context));
+  server.handle(readPaseoTitlePromptRpc, async () => {
+    const signal = new AbortController().signal;
+    try {
+      const instructions = await withAbort(readPaseoInstructionsImpl(signal), signal);
+      const trimmed = instructions?.trim() ?? "";
+      return {
+        available: trimmed.length > 0,
+        instructions: trimmed.length > 0 ? trimmed : null,
+      };
+    } catch {
+      return { available: false, instructions: null };
+    }
+  });
 
   const removeHooks = [
     server.addHook("agent.create.before", async ({ request }) => {

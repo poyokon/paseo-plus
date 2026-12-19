@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import { after, test } from "node:test";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
@@ -25,10 +26,18 @@ const {
   AUTO_TITLE_DONE_METADATA_KEY,
   AUTO_TITLE_EXPLICIT_METADATA_KEY,
   DEFAULT_AUTO_TITLE_SETTINGS,
+  readPaseoTitlePromptRpc,
   renameAgentTitleRpc,
 } = await import("../../shared/auto-title");
 const { BOT_ID_METADATA_KEY, BOT_TOPIC_WORKSPACE_METADATA_KEY } = await import("../../shared/bots");
-const { parseAutoTitleResponse } = await import("./namer");
+const { DEFAULT_NEXT_PROMPT_SETTINGS } = await import("../../shared/next-prompt");
+const {
+  buildPaseoAutoTitleInstruction,
+  generateAutoAgentTitle,
+  parseAutoTitleResponse,
+  parseFreeAutoTitleResponse,
+  parsePaseoMetadataInstructionsJson,
+} = await import("./namer");
 const { registerAutoTitle } = await import("./feature");
 
 type HookMap = Map<string, (payload: unknown, ctx: PluginHandlerContext) => Promise<unknown>>;
@@ -214,6 +223,7 @@ test("agent.turn.after auto-names unformatted first-turn sessions once and marks
 
   const cleanup = registerAutoTitle(harness.server, {
     debounceMs: 5,
+    readPaseoInstructions: async () => null,
     async generateTitle() {
       generateCount += 1;
       return "开发｜会话自动命名";
@@ -276,6 +286,7 @@ test("agent.turn.after skips factory/subagent/manual titles and aborts if rename
 
   const cleanup = registerAutoTitle(harness.server, {
     debounceMs: 5,
+    readPaseoInstructions: async () => null,
     async generateTitle() {
       return "排查｜不应该覆盖";
     },
@@ -340,6 +351,7 @@ test("renameAgentTitleRpc supports direct custom rename and model-generated rena
 
   const cleanup = registerAutoTitle(harness.server, {
     debounceMs: 5,
+    readPaseoInstructions: async () => null,
     async generateTitle() {
       return "重构｜清理侧边栏状态";
     },
@@ -384,6 +396,7 @@ test("auto-title syncs dedicated or sole-agent Bot workspace titles without touc
 
   const cleanup = registerAutoTitle(harness.server, {
     debounceMs: 5,
+    readPaseoInstructions: async () => null,
     async generateTitle() {
       return "排查｜Bot 分组问题";
     },
@@ -441,5 +454,206 @@ test("auto-title syncs dedicated or sole-agent Bot workspace titles without touc
     ]);
   } finally {
     await cleanup();
+  }
+});
+
+test("parsePaseoMetadataInstructionsJson and parseFreeAutoTitleResponse handle valid, empty, and redacted payloads", () => {
+  assert.equal(
+    parsePaseoMetadataInstructionsJson(JSON.stringify({
+      source: "configured",
+      path: "agents.metadataGeneration",
+      set: true,
+      value: {
+        providers: [{ provider: "antigravity", model: "gemini-4-hydrogen" }],
+        instructions: "使用简体中文编写，最前面加上MM-DD日期",
+      },
+    })),
+    "使用简体中文编写，最前面加上MM-DD日期",
+  );
+  assert.equal(parsePaseoMetadataInstructionsJson(JSON.stringify({ set: false })), null);
+  assert.equal(parsePaseoMetadataInstructionsJson(JSON.stringify({ set: true, value: { instructions: "   " } })), null);
+  assert.equal(parsePaseoMetadataInstructionsJson("not-json"), null);
+
+  const instruction = buildPaseoAutoTitleInstruction({ maxLength: 24 });
+  assert.equal(instruction.includes("paseoInstructions"), true);
+  assert.equal(instruction.includes("currentMonthDay"), true);
+  assert.equal(instruction.includes("24"), true);
+
+  const formatted = parseFreeAutoTitleResponse(
+    '```json\n{"title":"12-19 修复 sk-secret1234567890abcd 鉴权问题。"}\n```',
+    24,
+    "my-api-secret",
+  );
+  assert.ok(formatted);
+  assert.equal(formatted.startsWith("12-19 修复"), true);
+  assert.equal(formatted.includes("sk-secret1234567890abcd"), false);
+});
+
+test("registerAutoTitle passes Paseo instructions in paseo mode, exposes prompt RPC, and skips lookup in template mode", async () => {
+  const harness = createHarness({ ...DEFAULT_AUTO_TITLE_SETTINGS, namingMode: "paseo" });
+  const seenInstructions: Array<string | null | undefined> = [];
+  let readCalls = 0;
+
+  const cleanup = registerAutoTitle(harness.server, {
+    debounceMs: 5,
+    async readPaseoInstructions() {
+      readCalls += 1;
+      return "使用简体中文编写，最前面加上MM-DD日期";
+    },
+    async generateTitle(_messages, _settings, _backend, _signal, _now, paseoInstructions) {
+      seenInstructions.push(paseoInstructions);
+      return paseoInstructions ? "12-19 Bot 会话命名统一" : "开发｜Bot 会话命名统一";
+    },
+    async applyTitle() {},
+  });
+
+  try {
+    const promptRpc = harness.rpcs.get(readPaseoTitlePromptRpc.name)!;
+    const promptResult = await promptRpc({}, createFakePaseo({
+      agent: { id: "ag-prompt", title: null },
+      userText: "测试",
+      assistantText: "好的",
+    }));
+    assert.deepEqual(promptResult, {
+      available: true,
+      instructions: "使用简体中文编写，最前面加上MM-DD日期",
+    });
+
+    const turnAfter = harness.hooks.get("agent.turn.after")!;
+    const ctx = createFakePaseo({
+      agent: { id: "ag-paseo-mode", title: null },
+      userText: "帮我统一 Bot 会话命名",
+      assistantText: "好的，已分析完成。",
+    });
+    await turnAfter(
+      { agent: { id: "ag-paseo-mode", metadata: {} }, turnId: "turn-1", outcome: { kind: "completed" } },
+      ctx,
+    );
+    await waitTick();
+    assert.deepEqual(seenInstructions, ["使用简体中文编写，最前面加上MM-DD日期"]);
+
+    const callsBeforeTemplate = readCalls;
+    harness.setSettings({ ...DEFAULT_AUTO_TITLE_SETTINGS, namingMode: "template" });
+    const renameRpc = harness.rpcs.get(renameAgentTitleRpc.name)!;
+    const renamed = await renameRpc({ agentId: "ag-paseo-mode" }, ctx);
+    assert.deepEqual(renamed, { ok: true, title: "开发｜Bot 会话命名统一", error: null });
+    assert.equal(readCalls, callsBeforeTemplate);
+    assert.deepEqual(seenInstructions, ["使用简体中文编写，最前面加上MM-DD日期", null]);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("registerAutoTitle falls back cleanly when reading Paseo prompt fails", async () => {
+  const harness = createHarness({ ...DEFAULT_AUTO_TITLE_SETTINGS, namingMode: "paseo" });
+  const seenInstructions: Array<string | null | undefined> = [];
+  const applied: Array<{ agentId: string; title: string }> = [];
+
+  const cleanup = registerAutoTitle(harness.server, {
+    debounceMs: 5,
+    async readPaseoInstructions() {
+      throw new Error("cli unavailable");
+    },
+    async generateTitle(_messages, _settings, _backend, _signal, _now, paseoInstructions) {
+      seenInstructions.push(paseoInstructions);
+      return "开发｜回退模板标题";
+    },
+    async applyTitle(agentId, title) {
+      applied.push({ agentId, title });
+    },
+  });
+
+  try {
+    const promptRpc = harness.rpcs.get(readPaseoTitlePromptRpc.name)!;
+    const ctx = createFakePaseo({
+      agent: { id: "ag-fallback", title: null },
+      userText: "帮我测试回退",
+      assistantText: "好的",
+    });
+    assert.deepEqual(await promptRpc({}, ctx), { available: false, instructions: null });
+
+    const turnAfter = harness.hooks.get("agent.turn.after")!;
+    await turnAfter(
+      { agent: { id: "ag-fallback", metadata: {} }, turnId: "turn-1", outcome: { kind: "completed" } },
+      ctx,
+    );
+    await waitTick();
+    assert.deepEqual(seenInstructions, [null]);
+    assert.deepEqual(applied, [{ agentId: "ag-fallback", title: "开发｜回退模板标题" }]);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("generateAutoAgentTitle uses Paseo prompt when available and falls back to template when absent", async () => {
+  const requests: Array<{ messages: Array<{ role: string; content: string }> }> = [];
+  let nextResponse = '{"title":"12-19 统一 Bot 会话命名"}';
+
+  const httpServer = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        messages: Array<{ role: string; content: string }>;
+      };
+      requests.push(body);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        choices: [{ message: { content: nextResponse } }],
+      }));
+    });
+  });
+
+  await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    const address = httpServer.address();
+    assert.ok(address && typeof address === "object");
+    const backend = {
+      ...DEFAULT_NEXT_PROMPT_SETTINGS,
+      backend: "openai-compatible" as const,
+      apiBaseUrl: `http://127.0.0.1:${address.port}/v1`,
+      model: "test-model",
+      apiKey: "",
+    };
+    const fixedNow = new Date(2026, 11, 19, 12, 50, 0);
+    const messages = [
+      { role: "user" as const, text: "帮我把 Bot 会话命名改成默认取 Paseo 提示词" },
+      { role: "assistant" as const, text: "好的，我来统一命名逻辑。" },
+    ];
+
+    const paseoTitle = await generateAutoAgentTitle(
+      messages,
+      DEFAULT_AUTO_TITLE_SETTINGS,
+      backend,
+      new AbortController().signal,
+      fixedNow,
+      "使用简体中文编写，最前面加上MM-DD日期",
+    );
+    assert.equal(paseoTitle, "12-19 统一 Bot 会话命名");
+    assert.equal(requests.length, 1);
+    const paseoPayload = JSON.parse(requests[0].messages[1].content) as {
+      currentDate: string;
+      currentMonthDay: string;
+      paseoInstructions: string;
+    };
+    assert.equal(paseoPayload.currentDate, "2026-12-19");
+    assert.equal(paseoPayload.currentMonthDay, "12-19");
+    assert.equal(paseoPayload.paseoInstructions, "使用简体中文编写，最前面加上MM-DD日期");
+
+    nextResponse = '{"type":"开发","topic":"统一 Bot 会话命名"}';
+    const fallbackTitle = await generateAutoAgentTitle(
+      messages,
+      DEFAULT_AUTO_TITLE_SETTINGS,
+      backend,
+      new AbortController().signal,
+      fixedNow,
+      null,
+    );
+    assert.equal(fallbackTitle, "开发｜统一 Bot 会话命名");
+    assert.equal(requests.length, 2);
+    const fallbackPayload = JSON.parse(requests[1].messages[1].content) as Record<string, unknown>;
+    assert.equal("paseoInstructions" in fallbackPayload, false);
+  } finally {
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
   }
 });

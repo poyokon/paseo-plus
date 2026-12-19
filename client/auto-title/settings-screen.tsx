@@ -1,4 +1,4 @@
-import { type PluginSurfaceProps, useSettings } from "@getpaseo/plugin/client";
+import { type PluginSurfaceProps, useRpc, useSettings } from "@getpaseo/plugin/client";
 import {
   SettingsCard,
   SettingsRow,
@@ -8,6 +8,7 @@ import {
   TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
+import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Text, View } from "react-native";
 import {
@@ -16,15 +17,22 @@ import {
   DEFAULT_AUTO_TITLE_MAX_LENGTH,
   DEFAULT_AUTO_TITLE_SETTINGS,
   DEFAULT_AUTO_TITLE_TEMPLATE,
+  autoTitleNamingModeSchema,
   autoTitleSettings,
   autoTitleSettingsSchema,
   formatAutoAgentTitle,
   parseAutoTitleCategories,
+  readPaseoTitlePromptRpc,
   type AutoTitleSettingsValues,
 } from "../../shared/auto-title";
 import { Button, Notice, row } from "../ui/primitives";
 import { SettingsFeedback, SettingsPage } from "../ui/settings-page";
 import { createUiTokens, fieldStyle, font, space } from "../ui/tokens";
+
+const NAMING_MODE_OPTIONS = [
+  { value: "paseo", label: "跟随 Paseo 命名提示词（默认）" },
+  { value: "template", label: "使用插件模板（{type}｜{topic}）" },
+] as const;
 
 const TEMPLATE_PRESETS = [
   { value: "{type}｜{topic}", label: "类型｜简短主题（默认）" },
@@ -47,6 +55,7 @@ function isPresetTemplate(template: string): boolean {
 function areEqual(left: AutoTitleSettingsValues, right: AutoTitleSettingsValues): boolean {
   return (
     left.enabled === right.enabled &&
+    left.namingMode === right.namingMode &&
     left.categories === right.categories &&
     left.formatTemplate === right.formatTemplate &&
     left.maxLength === right.maxLength &&
@@ -54,9 +63,16 @@ function areEqual(left: AutoTitleSettingsValues, right: AutoTitleSettingsValues)
   );
 }
 
-export function AutoTitleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
+export function AutoTitleSettingsScreen({ host, theme, layout }: PluginSurfaceProps) {
   const t = createUiTokens(theme);
   const settings = useSettings(autoTitleSettings);
+  const readPaseoPrompt = useRpc(readPaseoTitlePromptRpc);
+  const paseoPrompt = useQuery({
+    queryKey: ["paseo-plus", "auto-title", "paseo-prompt", host.id],
+    queryFn: () => readPaseoPrompt({}),
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
   const toast = useToast();
 
   const [draft, setDraft] = useState<AutoTitleSettingsValues>(DEFAULT_AUTO_TITLE_SETTINGS);
@@ -110,6 +126,16 @@ export function AutoTitleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       { type: parseAutoTitleCategories(draft.categories)[0] ?? "开发", topic: "工作区自动标签" },
       draft,
     ) ?? "开发｜工作区自动标签";
+  const paseoInstructions = paseoPrompt.data?.instructions ?? null;
+  const showTemplateControls = draft.namingMode === "template" || !paseoInstructions;
+  const previewHint =
+    draft.namingMode === "paseo"
+      ? paseoPrompt.isPending
+        ? "正在读取 Paseo 命名提示词…"
+        : paseoInstructions
+          ? `跟随 Paseo 提示词：「${paseoInstructions}」`
+          : `未检测到 Paseo 命名提示词，将自动回退插件模板：${previewTitle}`
+      : `示例输出：${previewTitle}`;
 
   return (
     <SettingsPage theme={theme} layout={layout}>
@@ -122,63 +148,103 @@ export function AutoTitleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       <SettingsSection title="会话自动命名" testID={`${AUTO_TITLE_SETTINGS_ID}-general`}>
         <SettingsCard>
           <SettingsSwitch
-            label="首轮结束后自动格式化普通会话标题"
-            hint="自动把首轮原话总结为简短规范标题；自动跳过软件工厂、派工子代理、后台任务及已手工命名的会话。"
+            label="首轮结束后自动命名会话标题"
+            hint="自动把首轮对话总结为简洁标题并同步 Bot 专属工作区；自动跳过软件工厂、派工子代理、后台任务及已手工命名的会话。"
             value={draft.enabled}
             disabled={saving}
             onValueChange={(enabled) => void commit({ ...draft, enabled })}
           />
           <SettingsRow
-            label="当前效果预览"
-            hint={`示例输出：${previewTitle}`}
+            label="当前生效方式"
+            hint={previewHint}
           />
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="命名格式与词表">
+      <SettingsSection title="命名规则与格式">
         <SettingsCard>
           <SettingsSelect
-            label="常用格式预设"
-            hint="支持占位符：{type}（类型）、{topic}（简短主题）、{date}（MM-DD 日期）。"
-            value={presetValue}
-            options={TEMPLATE_PRESETS}
+            label="命名来源"
+            hint="默认直接沿用 Paseo 的 agents.metadataGeneration.instructions，使 Bot 会话与标准会话命名风格一致。"
+            value={draft.namingMode}
+            options={NAMING_MODE_OPTIONS}
             disabled={saving}
             onValueChange={(value) => {
-              if (value !== "__custom__") {
-                setDraft((current) => ({ ...current, formatTemplate: value }));
+              const parsed = autoTitleNamingModeSchema.safeParse(value);
+              if (parsed.success) {
+                setDraft((current) => ({ ...current, namingMode: parsed.data }));
               }
             }}
           />
-          <SettingsRow
-            label="标题格式模板"
-            hint={`留空将使用默认模板「${DEFAULT_AUTO_TITLE_TEMPLATE}」。`}
-          >
-            <TextInput
-              accessibilityLabel="标题格式模板"
-              value={draft.formatTemplate}
-              onChangeText={(formatTemplate) => setDraft((current) => ({ ...current, formatTemplate }))}
-              placeholder={DEFAULT_AUTO_TITLE_TEMPLATE}
-              placeholderTextColor={t.muted}
-              editable={!saving}
-              maxLength={60}
-              style={{ ...fieldStyle(theme), width: "100%", opacity: saving ? 0.6 : 1 }}
-            />
-          </SettingsRow>
-          <SettingsRow
-            label="类型词表"
-            hint={`用逗号分隔，模型会优先从中选择 {type}。默认：${DEFAULT_AUTO_TITLE_CATEGORIES}`}
-          >
-            <TextInput
-              accessibilityLabel="类型词表"
-              value={draft.categories}
-              onChangeText={(categories) => setDraft((current) => ({ ...current, categories }))}
-              placeholder={DEFAULT_AUTO_TITLE_CATEGORIES}
-              placeholderTextColor={t.muted}
-              editable={!saving}
-              maxLength={120}
-              style={{ ...fieldStyle(theme), width: "100%", opacity: saving ? 0.6 : 1 }}
-            />
-          </SettingsRow>
+          {draft.namingMode === "paseo" ? (
+            <SettingsRow
+              label="Paseo 命名提示词"
+              hint={
+                paseoPrompt.isPending
+                  ? "正在从本机 Paseo 配置读取…"
+                  : paseoPrompt.isError
+                    ? "读取 Paseo 配置失败，将自动回退到插件模板。"
+                    : paseoInstructions
+                      ? paseoInstructions
+                      : "当前主机未配置 agents.metadataGeneration.instructions，将自动回退到下方插件模板。"
+              }
+            >
+              <Button
+                theme={theme}
+                size="sm"
+                variant="ghost"
+                label={paseoPrompt.isFetching ? "刷新中…" : "刷新"}
+                disabled={paseoPrompt.isFetching}
+                onPress={() => void paseoPrompt.refetch()}
+              />
+            </SettingsRow>
+          ) : null}
+          {showTemplateControls ? (
+            <>
+              <SettingsSelect
+                label="常用格式预设"
+                hint="支持占位符：{type}（类型）、{topic}（简短主题）、{date}（MM-DD 日期）。"
+                value={presetValue}
+                options={TEMPLATE_PRESETS}
+                disabled={saving}
+                onValueChange={(value) => {
+                  if (value !== "__custom__") {
+                    setDraft((current) => ({ ...current, formatTemplate: value }));
+                  }
+                }}
+              />
+              <SettingsRow
+                label="标题格式模板"
+                hint={`留空将使用默认模板「${DEFAULT_AUTO_TITLE_TEMPLATE}」。`}
+              >
+                <TextInput
+                  accessibilityLabel="标题格式模板"
+                  value={draft.formatTemplate}
+                  onChangeText={(formatTemplate) => setDraft((current) => ({ ...current, formatTemplate }))}
+                  placeholder={DEFAULT_AUTO_TITLE_TEMPLATE}
+                  placeholderTextColor={t.muted}
+                  editable={!saving}
+                  maxLength={60}
+                  style={{ ...fieldStyle(theme), width: "100%", opacity: saving ? 0.6 : 1 }}
+                />
+              </SettingsRow>
+              <SettingsRow
+                label="类型词表"
+                hint={`用逗号分隔，模型会优先从中选择 {type}。默认：${DEFAULT_AUTO_TITLE_CATEGORIES}`}
+              >
+                <TextInput
+                  accessibilityLabel="类型词表"
+                  value={draft.categories}
+                  onChangeText={(categories) => setDraft((current) => ({ ...current, categories }))}
+                  placeholder={DEFAULT_AUTO_TITLE_CATEGORIES}
+                  placeholderTextColor={t.muted}
+                  editable={!saving}
+                  maxLength={120}
+                  style={{ ...fieldStyle(theme), width: "100%", opacity: saving ? 0.6 : 1 }}
+                />
+              </SettingsRow>
+            </>
+          ) : null}
           <SettingsSelect
             label="标题最大长度"
             value={String(draft.maxLength || DEFAULT_AUTO_TITLE_MAX_LENGTH)}
