@@ -87,6 +87,7 @@ export type ConversationAction = {
   originWorkspaceId: string;
   action: "pause" | "resume" | "retry" | "stop" | "approve" | "change" | "accept";
   acceptMode?: FactoryDeliveryMode;
+  keepWorktree?: boolean;
   crossSessionSupervisor?: boolean;
   preserveChanges?: boolean;
   feedback?: string;
@@ -107,7 +108,7 @@ export const FACTORY_AUTOPILOT_SYSTEM_PROMPT = [
   '{"runId":"<runId>"}',
   "```",
   `In a normal human supervisor session (non-Bot, manual user turn), when the user explicitly instructs inspecting, accepting, approving, resuming, changing, archiving, or discarding runs across other sessions, the board, or Bots, query ${FACTORY_TOOL_NAMES.autopilotStatus} with scope: "waiting" (or "terminal") to get runId and revision, then execute directly via ${FACTORY_TOOL_NAMES.control} with crossSession: true (optional acceptMode for "accept"), ${FACTORY_TOOL_NAMES.discardRuns}, or ${FACTORY_TOOL_NAMES.archiveRuns}. You may also output a standalone triple-backtick \`\`\`factory-panel fenced block containing ONLY strict JSON (either {"view":"waiting"|"review"|"terminal","title"?:string} or {"runIds":["<runId>"],"title"?:string}) when the user wants an interactive panel in chat.`,
-  `The user can control active factory runs from this conversation in natural language (pause, resume, retry, stop/cancel, approve plan or answer questions, request changes with feedback, or accept and continue). Check the current run state and revision with ${FACTORY_TOOL_NAMES.autopilotStatus}, then call ${FACTORY_TOOL_NAMES.control} with runId, expectedRevision, action ("pause" | "resume" | "retry" | "stop" | "approve" | "change" | "accept"), and optional acceptMode, crossSession, feedback, or answers. If the user explicitly chooses to preserve an interrupted worktree, send action "resume" with preserveChanges: true.`,
+  `The user can control active factory runs from this conversation in natural language (pause, resume, retry, stop/cancel, approve plan or answer questions, request changes with feedback, or accept and continue). Check the current run state and revision with ${FACTORY_TOOL_NAMES.autopilotStatus}, then call ${FACTORY_TOOL_NAMES.control} with runId, expectedRevision, action ("pause" | "resume" | "retry" | "stop" | "approve" | "change" | "accept"), and optional acceptMode, crossSession, feedback, or answers. When accepting while retaining the working directory, set keepWorktree: true. Keeping the branch alone does not retain its worktree. If the user explicitly chooses to preserve an interrupted worktree, send action "resume" with preserveChanges: true.`,
   `Use ${FACTORY_TOOL_NAMES.listDockerEnvs} to inspect configured Preview/Staging Docker environments and project groups, and call ${FACTORY_TOOL_NAMES.deployStaging} ONLY when the user explicitly requests releasing a verified version to Staging.`,
   `Use ${FACTORY_TOOL_NAMES.archiveRuns} with runIds (1–50) and optional archived (default true; false to restore) to archive or restore terminal runs (done/canceled) across all sessions and board history. Query ${FACTORY_TOOL_NAMES.autopilotStatus} with scope: "terminal" and optional archived (true/false) to inspect terminal runs before archiving or restoring.`,
   `Use ${FACTORY_TOOL_NAMES.autopilotStatus} with scope: "waiting" to inspect pending runs across sessions. Use ${FACTORY_TOOL_NAMES.discardRuns} only on explicit user request to soft-discard selected runs and archive them by default while keeping all worktrees. Set allowDirtyWorktree only when the user explicitly authorizes discarding runs with dirty or unverifiable worktrees. Never invoke this tool in an automated turn.`,
@@ -292,6 +293,7 @@ export const FactoryControlInputSchema = z.object({
   expectedRevision: z.number().int().nonnegative(),
   action: FactoryConversationActionTypeSchema,
   acceptMode: FactoryDeliveryModeSchema.optional(),
+  keepWorktree: z.boolean().optional().describe("验收时明确保留工作树请传 true。省略或 false 沿用清理设置。"),
   crossSession: z.boolean().optional(),
   preserveChanges: z.boolean().optional(),
   feedback: z.string().trim().min(1).optional(),
@@ -1350,6 +1352,9 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                 '无效的 action 参数：仅支持 "pause"、"resume"、"retry"、"stop"、"approve"、"change"、"accept"',
               );
             }
+            if (input.keepWorktree !== undefined && (actionParsed.data !== "accept" || typeof input.keepWorktree !== "boolean")) {
+              return toolError('keepWorktree 必须是布尔值且仅适用于 accept');
+            }
             let acceptMode: FactoryDeliveryMode | undefined;
             if (input.acceptMode !== undefined) {
               if (actionParsed.data !== "accept") {
@@ -1372,6 +1377,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
               originWorkspaceId: caller.originWorkspaceId,
               action: actionParsed.data,
               ...(acceptMode !== undefined ? { acceptMode } : {}),
+              ...(input.keepWorktree ? { keepWorktree: true } : {}),
               ...(crossSession ? { crossSessionSupervisor: true } : {}),
               ...(feedback !== undefined ? { feedback } : {}),
               ...(answers !== undefined ? { answers } : {}),

@@ -67,6 +67,7 @@ async function createOfflineHarness(t: TestContext, initialRun: FactoryRun, clea
   await store.save([initialRun]);
 
   const deliverCalls: Array<{ runId: string; mode: DeliverRunInput["mode"]; cleanupWorktree: boolean | undefined; note: string | null | undefined; branch: string | null }> = [];
+  const discarded: string[] = [];
   const notifications: Array<{ agentId: string; message: string }> = [];
 
   let busy = false;
@@ -121,6 +122,7 @@ async function createOfflineHarness(t: TestContext, initialRun: FactoryRun, clea
       return "owned";
     },
     discard: async input => {
+      discarded.push(input.workspaceId);
       const persisted = (await store.load()).find(item => item.workspaceId === input.workspaceId);
       assert.equal(persisted?.phase, "done");
       assert.equal(input.ownershipToken, "owner-from-workspace");
@@ -151,7 +153,7 @@ async function createOfflineHarness(t: TestContext, initialRun: FactoryRun, clea
   const controlTool = injected.tools.find((tool) => tool.name === FACTORY_TOOL_NAMES.control);
   assert.ok(statusTool && controlTool, "factory_autopilot_status and factory_control must be injected");
 
-  return { setBusy, listeners, runner, store, paseo, statusTool, controlTool, deliverCalls, notifications };
+  return { discarded, setBusy, listeners, runner, store, paseo, statusTool, controlTool, deliverCalls, notifications };
 }
 
 describe("supervisor conversation accept closed loop (offline)", () => {
@@ -190,6 +192,27 @@ describe("supervisor conversation accept closed loop (offline)", () => {
     await runner.peerTurnEnded(busy.id, paseo, run.workspaceId);
     assert.deepEqual(archived, ["linked", "ok", "busy"]);
   });
+
+  for (const request of [
+    { keepWorktree: true, feedback: "接受交付" },
+    { feedback: "保存本地基线，保留工作树，不合并或推送。" },
+    { feedback: "Keep the worktree for follow-up testing" },
+  ]) {
+    test("factory_control respects retention on acceptance: " + request.feedback, async t => {
+      const run = makeReadyRun();
+      const { discarded, store, paseo, controlTool } = await createOfflineHarness(t, run, true);
+      const result = await controlTool.execute({
+        runId: run.id, expectedRevision: run.revision, action: "accept", ...request,
+      }, makeToolContext(paseo));
+      assert.notEqual(result.isError, true, result.text);
+      const saved = (await store.load()).find(item => item.id === run.id);
+      assert.equal(saved?.phase, "done");
+      assert.equal(saved?.delivery?.worktreeCleaned, false);
+      assert.deepEqual(discarded, []);
+      assert.notEqual(saved?.delivery?.workspaceArchived, true);
+      assert.equal(saved?.delivery?.cleanup, undefined);
+    });
+  }
 
   for (const enabled of [true, false]) {
     test(`preserves worktree with ${enabled ? "explicit opt-out" : "cleanup disabled"}`, async t => {
