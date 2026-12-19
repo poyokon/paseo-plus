@@ -716,6 +716,8 @@ export function validateReviewSubmission(
   return null;
 }
 
+const BOT_ONLY_TOOL_ERROR = "软件工厂工具仅向 Bot 活跃会话开放。";
+
 export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSet {
   async function guard(agentId: string, name: string, input: Parameters<typeof evaluateBotToolAction>[2]) {
     const bots = handlers.bots;
@@ -727,6 +729,34 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
     } catch {
       return "无法确认自动化轮次的 Bot 授权。";
     }
+  }
+
+  async function resolveBotCaller(
+    context: AgentToolContext,
+    caller: CallerOrigin,
+  ): Promise<{ bot?: BotRecord; scopedBot?: BotRecord; error?: string }> {
+    const bots = handlers.bots;
+    if (!bots) return {};
+    if (isExcludedBotSession(context.agent)) {
+      return { error: BOT_ONLY_TOOL_ERROR };
+    }
+    const bot = await bots.resolveBotForAgent(caller.originAgentId);
+    if (bot) {
+      return { bot, scopedBot: bot };
+    }
+    const boundId = boundBotId(context.agent);
+    if (!boundId) {
+      return { error: BOT_ONLY_TOOL_ERROR };
+    }
+    const resolved = await bots.resolveActiveAgentForBot(boundId);
+    if (
+      !resolved ||
+      !resolved.activeAgentId ||
+      !resolved.threads?.some((thread) => thread.agentId === caller.originAgentId && !thread.endedAt)
+    ) {
+      return { error: "该话题已结束或无法确认归属，请通过该 Bot 的活跃话题重试。" };
+    }
+    return { scopedBot: resolved };
   }
 
   const submitPlan = defineAgentTool({
@@ -897,18 +927,11 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                 affectedAreas: [],
                 questions: [],
               };
-              const bot = await handlers.bots?.resolveBotForAgent(caller.originAgentId);
-              let scopedBot = bot;
-              if (!bot && handlers.bots && !isExcludedBotSession(context.agent)) {
-                const boundId = boundBotId(context.agent);
-                if (boundId) {
-                  const resolved = await handlers.bots.resolveActiveAgentForBot(boundId);
-                  if (!resolved || !resolved.activeAgentId || !resolved.threads?.some((thread) => thread.agentId === caller.originAgentId && !thread.endedAt)) {
-                    return toolError("该话题已结束或无法确认归属，请通过该 Bot 的活跃话题重试。");
-                  }
-                  scopedBot = resolved;
-                }
+              const resolvedCaller = await resolveBotCaller(context, caller);
+              if (resolvedCaller.error) {
+                return toolError(resolvedCaller.error);
               }
+              const { bot, scopedBot } = resolvedCaller;
               const projectGroupId = cleanOptionalText(input.projectGroupId);
               const projectIds = input.projectIds ? cleanStringList(input.projectIds) : [];
               if (scopedBot) {
@@ -1003,6 +1026,10 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
             }
             const offset = input.offset ?? 0;
             try {
+              const resolvedCaller = await resolveBotCaller(context, caller);
+              if (resolvedCaller.error) {
+                return toolError(resolvedCaller.error);
+              }
               const requestedRunId = cleanOptionalText(input.runId);
               const runs = await autopilotHandlers.onGetStatus(requestedRunId);
               const owned = new Set((await Promise.all(runs.map(async (run) =>
@@ -1119,6 +1146,10 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
               return toolError("无效的 runId：不能为空");
             }
             try {
+              const resolvedCaller = await resolveBotCaller(context, caller);
+              if (resolvedCaller.error) {
+                return toolError(resolvedCaller.error);
+              }
               const runs = await autopilotHandlers.onGetStatus(runId);
               const target = runs.find((run) => run.id === runId);
               if (!target) {
@@ -1150,8 +1181,18 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
           title: "查看已配置的 Docker 环境与项目组合",
           description: "列出软件工厂中已配置的 Preview（实时预览）、Staging（稳定测试）Docker 环境以及多项目组合预设。",
           input: z.object({}),
-          execute: async () => {
+          execute: async (_input, context) => {
             try {
+              if (handlers.bots) {
+                const caller = requireCallerOrigin(context);
+                if (!caller) {
+                  return toolError(BOT_ONLY_TOOL_ERROR);
+                }
+                const resolvedCaller = await resolveBotCaller(context, caller);
+                if (resolvedCaller.error) {
+                  return toolError(resolvedCaller.error);
+                }
+              }
               const envs = await autopilotHandlers.onListDockerEnvs();
               const projectGroups = autopilotHandlers.onListProjectGroups
                 ? await autopilotHandlers.onListProjectGroups()
@@ -1209,6 +1250,10 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
               ...(answers !== undefined ? { answers } : {}),
             };
             try {
+              const resolvedCaller = await resolveBotCaller(context, caller);
+              if (resolvedCaller.error) {
+                return toolError(resolvedCaller.error);
+              }
               if (handlers.bots) {
                 const target = (await autopilotHandlers.onGetStatus(runId)).find((run) => run.id === runId);
                 if (target?.originBotId && !(await matchesCallerOrigin(target, caller, handlers.bots))) {
@@ -1281,6 +1326,10 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
             }
             const archived = input.archived ?? true;
             try {
+              const resolvedCaller = await resolveBotCaller(context, caller);
+              if (resolvedCaller.error) {
+                return toolError(resolvedCaller.error);
+              }
               if (handlers.bots) {
                 for (const id of runIds) {
                   const run = (await autopilotHandlers.onGetStatus(id)).find((entry) => entry.id === id);
@@ -1378,8 +1427,18 @@ export function createFactoryOpenHook(handlers: FactoryToolHandlers): FactoryOpe
     }
     const runId = request.labels[FACTORY_RUN_LABEL];
     if (!runId) {
-      if (tools.autopilotTools.length === 0 || isExcludedAutopilotSession(request)) {
+      if (tools.autopilotTools.length === 0 || isExcludedAutopilotSession(request) || isExcludedBotSession(request)) {
         return;
+      }
+      const botId = boundBotId(request);
+      if (!botId) {
+        return;
+      }
+      if (handlers.bots?.resolveBotById) {
+        const bot = await handlers.bots.resolveBotById(botId).catch(() => undefined);
+        if (!bot || bot.threads.some((entry) => entry.agentId === request.agentId && Boolean(entry.endedAt))) {
+          return;
+        }
       }
       const existingNames = new Set(request.tools.map((tool) => tool.name));
       const missingTools = tools.autopilotTools.filter((tool) => !existingNames.has(tool.name));
@@ -1388,7 +1447,7 @@ export function createFactoryOpenHook(handlers: FactoryToolHandlers): FactoryOpe
       if (missingTools.length === 0 && hasPrompt) {
         return;
       }
-      const prompt = handlers.bots && boundBotId(request)
+      const prompt = handlers.bots
         ? FACTORY_AUTOPILOT_SYSTEM_PROMPT.replace(REPORT_ONLY_NOTIFICATION_INSTRUCTION,
           "For automated factory notifications, follow the Bot-specific internal authorization in the footer within server-enforced limits. If the footer is report-only, query status and report to the user.")
         : FACTORY_AUTOPILOT_SYSTEM_PROMPT;
