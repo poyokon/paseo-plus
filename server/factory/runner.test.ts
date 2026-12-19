@@ -8,7 +8,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import type { PluginNotifications, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type {
   FactoryRun,
   FactoryCheckRun,
@@ -681,12 +681,6 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
   const dir = await makeTempDir(t);
   const store = new FactoryStore(join(dir, "factory-runs.json"));
   const hostChecks = createFakeHostChecks();
-  const notificationsSent: Array<{ title: string; body: string }> = [];
-  const notifications = {
-    send: async (payload: { title: string; body: string }) => {
-      notificationsSent.push(payload);
-    },
-  } as unknown as PluginNotifications;
 
   const deliverCalls: string[] = [];
   let runner!: InstanceType<typeof FactoryRunner>;
@@ -747,7 +741,6 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
 
   runner = new FactoryRunner({
     settings: async () => DEFAULT_FACTORY_SETTINGS,
-    notifications,
     store,
     hostChecks: hostChecks.manager,
     prepareInvestigation: makeFakePrepareInvestigation(dir),
@@ -849,7 +842,6 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
   assert.deepEqual((await runner.archiveRuns({ runIds: [started.id], archived: true })).archivedIds, [started.id]);
   assert.equal(archivedIds.length, 3);
   assert.deepEqual(new Set(archivedIds), new Set(createdAgents.map(({ agentId }) => agentId)));
-  assert.equal(notificationsSent.length >= 2, true);
   assert.equal(snapshots.length > 1, true);
 
   abortController.abort();
@@ -902,6 +894,63 @@ test("archiveRuns finds historical worker sessions and checks their fresh owners
   assert.deepEqual(result.archivedIds, [original.id]);
   assert.deepEqual(archived.sort(), ["old-planner", "older-builder"]);
   assert.ok((await new FactoryStore(store.filePath).load())[0]?.archivedAt);
+});
+
+test("registerFactory never calls server.notifications.send and restricts open hook to Bot sessions", async () => {
+  const sent: unknown[] = [];
+  const hooks = new Map<string, (input: unknown, context: unknown) => Promise<unknown>>();
+  const server = {
+    notifications: {
+      send: async (payload: unknown) => {
+        sent.push(payload);
+      },
+    },
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", values: DEFAULT_FACTORY_SETTINGS }),
+      subscribe: () => () => {},
+    }),
+    addHook: (name: string, hook: (input: unknown, context: unknown) => Promise<unknown>) => {
+      hooks.set(name, hook);
+      return () => hooks.delete(name);
+    },
+    handle: () => {},
+    addWorktreeManager: () => () => {},
+  } as unknown as PluginServerContext;
+  const botRecord = { id: "bot-1", threads: [] };
+  const registration = registerFactory(server, {
+    bots: {
+      autonomy: { getAutomatedTurn: () => undefined } as never,
+      resolveBotById: async (id: string) => (id === "bot-1" ? (botRecord as never) : undefined),
+      resolveBotForAgent: async () => undefined,
+      resolveActiveAgentForBot: async () => undefined,
+    },
+  });
+  const openBefore = hooks.get("agent.open.before");
+  assert.ok(openBefore);
+  const baseRequest = {
+    agentId: "ag-1",
+    workspaceId: "ws-1",
+    provider: "codex",
+    cwd: "/tmp/ws",
+    reason: "create",
+    purpose: "interactive",
+    title: "Chat",
+    background: false,
+    labels: {},
+    metadata: {},
+    tools: [],
+    env: {},
+    mcpServers: {},
+  };
+  const fakeCtx = { paseo: {} };
+  assert.equal(await openBefore({ request: baseRequest }, fakeCtx), undefined);
+  const botInjected = await openBefore(
+    { request: { ...baseRequest, metadata: { "paseo-plus.bot-id": "bot-1" } } },
+    fakeCtx,
+  ) as { tools?: unknown[] } | undefined;
+  assert.equal(botInjected?.tools?.length, 6);
+  await registration();
+  assert.deepEqual(sent, []);
 });
 
 test("reminder rechecks the Git ownership token and blocks a replacement workspace", async (t) => {
