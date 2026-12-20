@@ -1271,3 +1271,41 @@ test("eligible controller skips polling and watchers when disabled and bounds ba
     controller.dispose();
   }
 });
+
+test("focused automatic predictions respect drafts, focus changes and invalidation during the delay", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const composer = createMockComposer("draft");
+  let focused = true;
+  let calls = 0;
+  const controller = createEligiblePredictionController({
+    composers: selector => "focused" in selector && !focused ? [] : [composer],
+    async rpc() { calls++; return { ok: true }; },
+  }, { focusDelayMs: 1500 });
+  t.after(controller.dispose);
+  const request = (turnId: string) => controller.handleEligible({
+    kind: "eligible", turnId, agentId: "a", workspaceId: "ws",
+  });
+  request("draft");
+  composer.setPrompt("");
+  t.mock.timers.tick(1500);
+  request("typed");
+  composer.setPrompt("user input");
+  t.mock.timers.tick(1500);
+  composer.setPrompt("");
+  request("blur");
+  focused = false;
+  t.mock.timers.tick(1500);
+  focused = true;
+  request("invalidated");
+  controller.clearPending("a");
+  t.mock.timers.tick(1500);
+  request("disabled");
+  controller.setEnabled(false);
+  controller.setEnabled(true);
+  t.mock.timers.tick(1500);
+  request("ready");
+  t.mock.timers.tick(1499);
+  assert.equal(calls, 0);
+  t.mock.timers.tick(1);
+  assert.equal(calls, 1);
+});

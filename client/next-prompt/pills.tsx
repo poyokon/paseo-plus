@@ -355,6 +355,7 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
     DEFAULT_NEXT_PROMPT_SETTINGS.enabled && DEFAULT_NEXT_PROMPT_SETTINGS.autoPredictOnTurnEnd;
   const eligibleController = createEligiblePredictionController(client, {
     enabled: autoPredictEnabled,
+    focusDelayMs: 1_500,
   });
   let focusFlushScheduled = false;
   const scheduleFocusFlush = () => {
