@@ -32,7 +32,7 @@ const EXCLUDED_LABELS = [
 ];
 const AUTO_DEBOUNCE_MS = 1_500;
 const CANCELED = { ok: false, error: null } satisfies RefreshResult;
-type SkipReason = "has-choices" | "bot-schedule" | "factory-notification" | "settings-invalid" | "settings-disabled" | "no-recent" | "agent-ineligible" | "agent-busy"
+type SkipReason = "low-adoption" | "has-choices" | "bot-schedule" | "factory-notification" | "settings-invalid" | "settings-disabled" | "no-recent" | "agent-ineligible" | "agent-busy"
   | "excluded-label" | "background-work" | "active-child" | "no-assistant-reply" | "canceled" | "preflight-error";
 
 function trace(fields: Record<string, string | number | boolean | null | undefined>): void {
@@ -83,6 +83,8 @@ export function registerNextPrompt(
   const stopSubscriptions = new Set<() => void>();
   const tickets = new Map<string, { turnId: string | null; expiresAt: number }>();
   const adoptionSamples = new Map<string, { turnId: string; prompts: string[] }>();
+  const predictionHistory = new Map<string, { misses: number; resumeAt: number }>();
+  const coolingDown = (id: string) => (predictionHistory.get(id)?.resumeAt ?? 0) > Date.now();
   let resolved = 0;
   let accepted = 0;
   let cachedAutoPredict: boolean | null = null;
@@ -92,6 +94,7 @@ export function registerNextPrompt(
       if (state.status !== "ready" || !state.values.enabled || !state.values.autoPredictOnTurnEnd) {
         tickets.clear();
         adoptionSamples.clear();
+        predictionHistory.clear();
         for (const id of automaticTimers.keys()) cancelAutomaticTimer(id);
         for (const [id, job] of pending) if (job.automatic) store.remove(id);
       }
@@ -145,6 +148,7 @@ export function registerNextPrompt(
       }
       if (automatic && (!state.values.enabled || !state.values.autoPredictOnTurnEnd)) return skip("settings-disabled");
 
+      if (automatic && coolingDown(agentId)) return skip("low-adoption");
       if (automatic?.source === "hook" && state.values.onlyPredictFocusedAgent) {
         tickets.delete(agentId);
         tickets.set(agentId, { turnId: automatic.turnId, expiresAt: Date.now() + PENDING_ELIGIBLE_TTL_MS });
@@ -160,7 +164,17 @@ export function registerNextPrompt(
         adoptionSamples.delete(agentId);
         if (!text || /^(?:\[软件工厂｜|\[paseo-plus:bot-schedule\])/.test(text)) return;
         resolved++;
-        if (sample.prompts.includes(text)) accepted++;
+        const prior = predictionHistory.get(agentId);
+        predictionHistory.delete(agentId);
+        if (sample.prompts.includes(text)) {
+          accepted++;
+        } else if (automatic) {
+          const misses = (prior?.misses ?? 0) + 1;
+          predictionHistory.set(agentId, misses >= 3
+            ? { misses: 0, resumeAt: Date.now() + 10 * 60_000 }
+            : { misses, resumeAt: 0 });
+          if (predictionHistory.size > 100) predictionHistory.delete(predictionHistory.keys().next().value!);
+        }
         trace({ event: "adoption", accepted, resolved, percent: Math.round(100 * accepted / resolved) });
       });
       signal.throwIfAborted();
@@ -169,6 +183,7 @@ export function registerNextPrompt(
       const snapshot = recent.agent;
       if (automatic) {
         const latest = recent.messages.findLast(message => message.role === "user");
+        if (coolingDown(agentId)) return skip("low-adoption");
         if (recent.hasChoices) return skip("has-choices");
         if (latest?.text.startsWith("[paseo-plus:bot-schedule]")) return skip("bot-schedule");
         if (latest?.text.startsWith("[软件工厂｜")) return skip("factory-notification");
@@ -206,6 +221,7 @@ export function registerNextPrompt(
   function refresh(target: PredictionTarget, context: PluginHandlerContext): Promise<RefreshResult> {
     if (disposed) return Promise.resolve(CANCELED);
     if (!target.automatic) {
+      predictionHistory.delete(target.agentId);
       tickets.delete(target.agentId);
       cancelAutomaticTimer(target.agentId);
     }
@@ -290,6 +306,7 @@ export function registerNextPrompt(
       else if (outcome.kind !== "completed") skipped = "outcome-not-completed";
       else if (agent.background || isHookAgentInternal(agent) || agent.parentAgentId) skipped = "agent-ineligible";
       else if (hasExcludedLabel(readHookAgentLabels(agent))) skipped = "excluded-label";
+      else if (coolingDown(agent.id)) skipped = "low-adoption";
       else if (cachedAutoPredict === false) skipped = "settings-disabled";
       trace({ event: "turn.after", agent: shortId(agent.id), outcome: outcome.kind, turnId: shortId(turnId), skipped });
       if (skipped) return;
@@ -302,8 +319,8 @@ export function registerNextPrompt(
         }, context).catch(() => {});
       }, AUTO_DEBOUNCE_MS));
     }),
-    server.addHook("agent.archive.after", async ({ agent }) => { store.remove(agent.id); }),
-    server.addHook("agent.close.after", async ({ agent }) => { store.remove(agent.id); }),
+    server.addHook("agent.archive.after", async ({ agent }) => { predictionHistory.delete(agent.id); store.remove(agent.id); }),
+    server.addHook("agent.close.after", async ({ agent }) => { predictionHistory.delete(agent.id); store.remove(agent.id); }),
   ];
 
   return async () => {
@@ -314,6 +331,7 @@ export function registerNextPrompt(
     automaticTimers.clear();
     tickets.clear();
     adoptionSamples.clear();
+    predictionHistory.clear();
     const jobs = [...pending.values()];
     pending.clear();
     for (const stop of stopSubscriptions) stop();

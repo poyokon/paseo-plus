@@ -1034,3 +1034,34 @@ test("late focus cannot start expired work and fresh enqueue delivers ready via 
   }
   assert.deepEqual(events.flatMap(e => e.kind === "upsert" ? [e.item.status] : []), ["loading", "ready"]);
 });
+
+test("three misses throttle automatic predictions until expiry or manual refresh", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const fetch = t.mock.method(globalThis, "fetch", async () => chatResponse());
+  let timeline = page(conversation);
+  let reads = 0;
+  const plugin = startPlugin(fakePaseo(async () => { reads++; return timeline; }), directAutomaticSettings);
+  t.after(plugin.cleanup);
+  const next = async (turnId: string, text: string) => {
+    await plugin.hook("agent.turn.before", { turnId });
+    timeline = page([entry(turnId, "user_message", text), entry(turnId, "assistant_message", "reply")]);
+    return plugin.refresh({ auto: true, turnId });
+  };
+  await plugin.refresh({ auto: true, turnId: "current" });
+  await next("1", "unrelated");
+  await next("2", suggestion.prompt);
+  await next("3", "other");
+  await next("4", "other");
+  assert.equal(fetch.mock.callCount(), 5);
+  assert.deepEqual(await next("5", "other"), { ok: false, error: null });
+  const before = reads;
+  t.mock.timers.tick(599999);
+  await next("6", "other");
+  assert.equal(reads, before);
+  t.mock.timers.tick(1);
+  assert.deepEqual(await next("7", "other"), { ok: true, error: null });
+  await next("8", "other");
+  await next("9", "other");
+  assert.deepEqual(await next("10", "other"), { ok: false, error: null });
+  assert.deepEqual(await plugin.refresh(), { ok: true, error: null });
+});
