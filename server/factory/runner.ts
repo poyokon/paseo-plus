@@ -2663,7 +2663,7 @@ export class FactoryRunner {
             runId: input.runId,
             expectedRevision: input.expectedRevision,
             mode,
-            cleanupWorktree: mode === "keep-branch" ? undefined : false,
+            cleanupWorktree: mode === "keep-branch" && !input.keepWorktree ? undefined : false,
             note: input.feedback,
           },
           paseo,
@@ -2784,11 +2784,15 @@ export class FactoryRunner {
       }
 
       const settings = await this.readSettings();
+      const note = input.note ?? "";
+      const retainDirectory = /(?:保留|(?:不要|不|勿|禁止)(?:清理|删除|回收))\s*(?:当前|原|本地|该|此)?\s*(?:工作树|工作区|工作目录|worktree)/i.test(note)
+        || /\b(?:keep|retain|preserve|do not (?:remove|delete|clean up)) (?:the |this )?(?:worktree|working directory|workspace)\b/i.test(note);
+      const cleanupEnabled = !retainDirectory && (input.cleanupWorktree ?? settings.cleanupWorktreeOnFinish);
       const shouldCleanup =
         current.worktreeIsolated &&
         !current.legacyRemoteRecovery &&
         input.mode !== "complete-report" &&
-        (input.cleanupWorktree ?? settings.cleanupWorktreeOnFinish);
+        cleanupEnabled;
 
       const cleanupDuringDelivery = shouldCleanup && input.mode !== "keep-branch";
       this.bindPaseo(paseo);
@@ -2877,7 +2881,7 @@ export class FactoryRunner {
             ? await this.cleanupRetainedBranches(next, paseo, meta) : next;
           const finalRun = input.mode === "complete-report" || latestForComplete.legacyRemoteRecovery || delivery.merged && isRemotePush
             ? next
-            : await this.cleanupInvestigationWorkspaces(settled, paseo, input.cleanupWorktree ?? settings.cleanupWorktreeOnFinish);
+            : await this.cleanupInvestigationWorkspaces(settled, paseo, cleanupEnabled);
           return this.publishRunChange(latestForComplete, finalRun);
         });
       } catch (error) {

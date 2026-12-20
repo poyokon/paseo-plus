@@ -1,4 +1,4 @@
-import type { ComposerInput, PrefillComposerTarget } from "./next-prompt/prefill";
+import type { ComposerInput, AgentId } from "./next-prompt/prefill";
 
 interface WorkspaceElement {
   parentElement: WorkspaceElement | null;
@@ -142,10 +142,10 @@ interface Anchor {
 export function createComposerInputs(Platform: { OS: string }) {
   if (Platform.OS !== "web") return undefined;
 
-  const bindings = new WeakMap<PrefillComposerTarget, Map<Anchor, InputRoot>>();
+  const bindings = new Map<AgentId, Map<Anchor, InputRoot>>();
   const composing = new WeakSet<TextField>();
 
-  function bind(composer: PrefillComposerTarget, node: unknown) {
+  function bind(agentId: AgentId, node: unknown) {
     const anchor = node as Anchor;
     const root = anchor.closest?.('[data-testid="message-input-root"]');
     if (!root) return;
@@ -153,19 +153,19 @@ export function createComposerInputs(Platform: { OS: string }) {
     const end: CompositionListener = ({ target }) => composing.delete(target);
     root.addEventListener("compositionstart", start, true);
     root.addEventListener("compositionend", end, true);
-    const anchors = bindings.get(composer) ?? new Map<Anchor, InputRoot>();
+    const anchors = bindings.get(agentId) ?? new Map<Anchor, InputRoot>();
     anchors.set(anchor, root);
-    bindings.set(composer, anchors);
+    bindings.set(agentId, anchors);
     return () => {
       root.removeEventListener("compositionstart", start, true);
       root.removeEventListener("compositionend", end, true);
       anchors.delete(anchor);
-      if (!anchors.size) bindings.delete(composer);
+      if (!anchors.size) bindings.delete(agentId);
     };
   }
 
-  function get(composer: PrefillComposerTarget): ComposerInput | undefined {
-    const anchors = bindings.get(composer);
+  function get(agentId: AgentId): ComposerInput | undefined {
+    const anchors = bindings.get(agentId);
     if (!anchors) return;
     const fields = new Set<TextField>();
     for (const root of anchors.values()) {

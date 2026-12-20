@@ -44,6 +44,7 @@ export interface EligiblePredictionClient {
 export interface EligiblePredictionControllerOptions {
   now?: () => number;
   pollIntervalMs?: number;
+  focusDelayMs?: number;
   maxPollAttempts?: number;
   enabled?: boolean;
 }
@@ -347,7 +348,7 @@ export function createEligiblePredictionController(
     });
   };
 
-  const triggerRefresh = (event: EligibleNextPromptEvent): boolean => {
+  const sendRefresh = (event: EligibleNextPromptEvent): boolean => {
     const normalizedTurnId =
       typeof event.turnId === "string" && event.turnId.length > 0 ? event.turnId : null;
 
@@ -400,6 +401,31 @@ export function createEligiblePredictionController(
       .finally(() => {
         inFlightNullTurnAgents.delete(event.agentId);
       });
+    return true;
+  };
+
+  const delayed = new Map<AgentId, ReturnType<typeof setTimeout>>();
+  const cancelDelayed = (agentId: AgentId) => {
+    const timer = delayed.get(agentId);
+    if (timer !== undefined) clearTimeout(timer);
+    return delayed.delete(agentId);
+  };
+
+  const draftPresent = (agentId: AgentId) => {
+    const composer = client.composers({ agentId })[0] as { prompt?: unknown } | undefined;
+    return typeof composer?.prompt === "string" && composer.prompt.trim().length > 0;
+  };
+
+  const triggerRefresh = (event: EligibleNextPromptEvent): boolean => {
+    const { agentId } = event;
+    cancelDelayed(agentId);
+    if (draftPresent(agentId)) return false;
+    if (!options?.focusDelayMs) return sendRefresh(event);
+    delayed.set(agentId, setTimeout(() => {
+      delayed.delete(agentId);
+      if (disposed || !enabled || !inspectAgentFocus(client, agentId).focused || draftPresent(agentId)) return;
+      sendRefresh(event);
+    }, options.focusDelayMs));
     return true;
   };
 
@@ -469,8 +495,9 @@ export function createEligiblePredictionController(
   };
 
   const clearPending = (agentId: AgentId): boolean => {
+    const canceled = cancelDelayed(agentId);
     if (!pendingEligible.delete(agentId)) {
-      return false;
+      return canceled;
     }
     syncWatchers();
     return true;
@@ -512,6 +539,7 @@ export function createEligiblePredictionController(
       return false;
     }
 
+    cancelDelayed(event.agentId);
     rememberPending(event);
     logNextPromptClient({
       event: "eligible",
@@ -530,6 +558,7 @@ export function createEligiblePredictionController(
     }
     enabled = nextEnabled;
     if (!enabled) {
+      for (const id of delayed.keys()) cancelDelayed(id);
       pendingEligible.clear();
       pollAttempts = 0;
       syncWatchers();
@@ -542,6 +571,7 @@ export function createEligiblePredictionController(
 
   const dispose = (): void => {
     disposed = true;
+    for (const id of delayed.keys()) cancelDelayed(id);
     pendingEligible.clear();
     pollAttempts = 0;
     syncWatchers();

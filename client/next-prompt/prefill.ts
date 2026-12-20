@@ -27,7 +27,7 @@ type WriteResult = "written" | "detached" | "failed";
 
 export function createPrefillController(
   getComposer: (agentId: AgentId) => PrefillComposerTarget | undefined,
-  getInput?: (composer: PrefillComposerTarget) => ComposerInput | undefined,
+  getInput?: (agentId: AgentId) => ComposerInput | undefined,
 ) {
   const states = new Map<AgentId, AgentPrefillState>();
   const get = (agentId: AgentId) => states.get(agentId);
@@ -61,7 +61,7 @@ export function createPrefillController(
       const composer = getComposer(agentId);
       if (!composer) return "failed";
       const previous = composer.prompt;
-      input = getInput?.(composer);
+      input = getInput?.(agentId);
       if (getInput && input?.read() !== previous) return "failed";
 
       const allowEmpty = action === "auto" || action === "select";

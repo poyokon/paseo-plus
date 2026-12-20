@@ -362,7 +362,7 @@ function desktopFixture() {
   const fields = [field];
   type Listener = (event: { target: typeof field }) => void;
   const listeners = new Map<string, Listener>();
-  const release = inputs.bind(composer, {
+  const release = inputs.bind(batch.agentId, {
     closest: (selector: string) => selector === '[data-testid="message-input-root"]' ? {
       querySelectorAll: (selector: string) => selector === "textarea[data-composer-input]" ? fields : [],
       addEventListener: (name: string, fn: Listener) => listeners.set(name, fn),
@@ -372,6 +372,24 @@ function desktopFixture() {
   const controller = createPrefillController(() => composer, inputs.get);
   return { inputs, controller, composer, field, fields, events, release, listeners };
 }
+
+test("desktop binds by agent even when runtime composer snapshots differ from UI and change on every read", () => {
+  const { inputs, composer, field } = desktopFixture();
+  const controller = createPrefillController(() => ({
+    prompt: composer.prompt,
+    setPrompt: (text) => composer.setPrompt(text),
+  }), inputs.get);
+  controller.handleState({ ...batch, agentId: "another-agent" }, true);
+  assert.equal(field.value, "");
+  assert.equal(controller.select("another-agent", "拒绝跨会话"), false);
+  controller.handleState(batch, true);
+  assert.equal(field.value, "继续检查");
+  assert.equal(controller.cycle(batch.agentId, batch.suggestions), "cycled");
+  assert.equal(field.value, "补充测试");
+  assert.equal(controller.clearAndReset(batch.agentId), true);
+  assert.equal(controller.select(batch.agentId, "手动选择"), true);
+  assert.equal(field.value, "手动选择");
+});
 
 test("desktop synchronizes a stale visible field after SDK-only prefill, cycle and clear", () => {
   const { controller, composer, field, events } = desktopFixture();
@@ -389,13 +407,13 @@ test("desktop synchronizes a stale visible field after SDK-only prefill, cycle a
 test("a live desktop field needs no duplicate input event and is scoped to its own composer", () => {
   const { inputs, controller, composer, field, events, release } = desktopFixture();
   assert.equal(createComposerInputs({ OS: "ios" }), undefined);
-  assert.equal(inputs.get(createMockComposer()), undefined);
+  assert.equal(inputs.get("another-agent"), undefined);
   composer.setPrompt = (text) => { composer.prompt = field.value = text; };
   controller.handleState(batch, true);
   assert.equal(controller.cycle(batch.agentId, batch.suggestions), "cycled");
   assert.deepEqual(events, ["focus"]);
   release();
-  assert.equal(inputs.get(composer), undefined);
+  assert.equal(inputs.get(batch.agentId), undefined);
   assert.equal(controller.clearAndReset(batch.agentId), false);
   assert.equal(field.value, "补充测试");
 });
@@ -1252,4 +1270,42 @@ test("eligible controller skips polling and watchers when disabled and bounds ba
   } finally {
     controller.dispose();
   }
+});
+
+test("focused automatic predictions respect drafts, focus changes and invalidation during the delay", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const composer = createMockComposer("draft");
+  let focused = true;
+  let calls = 0;
+  const controller = createEligiblePredictionController({
+    composers: selector => "focused" in selector && !focused ? [] : [composer],
+    async rpc() { calls++; return { ok: true }; },
+  }, { focusDelayMs: 1500 });
+  t.after(controller.dispose);
+  const request = (turnId: string) => controller.handleEligible({
+    kind: "eligible", turnId, agentId: "a", workspaceId: "ws",
+  });
+  request("draft");
+  composer.setPrompt("");
+  t.mock.timers.tick(1500);
+  request("typed");
+  composer.setPrompt("user input");
+  t.mock.timers.tick(1500);
+  composer.setPrompt("");
+  request("blur");
+  focused = false;
+  t.mock.timers.tick(1500);
+  focused = true;
+  request("invalidated");
+  controller.clearPending("a");
+  t.mock.timers.tick(1500);
+  request("disabled");
+  controller.setEnabled(false);
+  controller.setEnabled(true);
+  t.mock.timers.tick(1500);
+  request("ready");
+  t.mock.timers.tick(1499);
+  assert.equal(calls, 0);
+  t.mock.timers.tick(1);
+  assert.equal(calls, 1);
 });

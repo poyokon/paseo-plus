@@ -7,7 +7,7 @@ import { createComposerInputs } from "../web";
 import { Badge, Button, Notice, SectionHeader, row } from "../ui/primitives";
 import { font, popoverSize, space } from "../ui/tokens";
 import { settingsRpc } from "@getpaseo/plugin";
-import { useComposer } from "@getpaseo/plugin/client";
+import { useComposer, useComposers } from "@getpaseo/plugin/client";
 import type {
   PluginButton,
   PluginButtonContentProps,
@@ -355,6 +355,7 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
     DEFAULT_NEXT_PROMPT_SETTINGS.enabled && DEFAULT_NEXT_PROMPT_SETTINGS.autoPredictOnTurnEnd;
   const eligibleController = createEligiblePredictionController(client, {
     enabled: autoPredictEnabled,
+    focusDelayMs: 1_500,
   });
   let focusFlushScheduled = false;
   const scheduleFocusFlush = () => {
@@ -976,28 +977,38 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
     });
   }
 
-  function ComposerAnchor() {
+  function AgentAnchor({ agentId }: { agentId: AgentId }) {
     const composer = useComposer();
+    const [target] = useComposers({ agentId });
+    const matches = composer.context === "agent" && composer === target;
     const ref = useRef<View>(null);
     useLayoutEffect(() => {
-      if (!inputs || !ref.current || composer.context !== "agent") return;
-      const release = inputs.bind(composer, ref.current);
-      if (release) {
-        void Promise.resolve().then(() => {
-          if (disposed) return;
-          for (const state of getAllStates()) {
-            if (state.status !== "ready" || !state.suggestions.length ||
-                prefillController.get(state.agentId)?.appliedUpdatedAt === state.updatedAt) continue;
-            if (client.composers({ agentId: state.agentId })[0] !== composer) continue;
-            syncAgentState(state);
-            if (declarative) notifyPrefill();
-          }
-        });
-      }
-      return release;
-    }, [composer]);
-    if (composer.context !== "agent") return null;
+      if (!inputs || !matches || !ref.current) return;
+      const release = inputs.bind(agentId, ref.current);
+      if (!release) return;
+      let active = true;
+      void Promise.resolve().then(() => {
+        if (!active || disposed) return;
+        const state = getAgentState(agentId);
+        if (state?.status !== "ready" || !state.suggestions.length ||
+            prefillController.get(agentId)?.appliedUpdatedAt === state.updatedAt) return;
+        syncAgentState(state);
+        if (declarative) notifyPrefill();
+      });
+      return () => {
+        active = false;
+        release();
+      };
+    }, [agentId, matches]);
+    if (!matches) return null;
     return <View ref={ref} collapsable={false} pointerEvents="none" style={{ position: "absolute", width: 0, height: 0 }} />;
+  }
+
+  function ComposerAnchor() {
+    const composer = useComposer();
+    const states = useSyncExternalStore(subscribeStore, getAllStates, getAllStates);
+    if (composer.context !== "agent") return null;
+    return <>{states.map(({ agentId }) => <AgentAnchor key={agentId} agentId={agentId} />)}</>;
   }
 
   const removeAnchor = inputs && client.addComposerItem({
