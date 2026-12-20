@@ -4,7 +4,8 @@ import { aria, gradient, hue, isDarkTheme, radius, withAlpha, type Hue } from ".
 import { trackFor } from "../observatory/stats-common";
 import { currentReading, type QuotaTone } from "../../shared/quota";
 
-import { Button, SectionHeader } from "../ui/primitives";
+import { Card } from "../observatory/charts";
+import { Button } from "../ui/primitives";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { ProviderIcon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState } from "react";
@@ -183,12 +184,18 @@ export function QuotaCard({ theme, compact, snapshot, loading, onRefresh }: Quot
   const error = snapshot?.error;
   const now = Math.max(clock, Date.now());
 
+  const readings = accounts.flatMap(account => account.windows
+    .filter(reading => reading.usedPct !== null)
+    .map(reading => ({ reading, current: !error && currentReading(account, reading, now) })));
+  const color = readings.some(({ reading, current }) => current && (reading.alarm || reading.tone === "danger")) ? "red"
+    : readings.some(({ reading, current }) => !current || reading.tone === "warning") ? "amber"
+    : readings.some(({ reading }) => reading.tone === "ok") ? "green" : "blue";
+
   return (
-    <View style={{ gap: 8 }}>
-      <SectionHeader theme={theme} title="服务商额度">
-        <Button theme={theme} size="sm" variant="ghost" label={refreshing ? "刷新中…" : "刷新"}
-          icon="RefreshCw" accessibilityLabel="刷新服务商额度" onPress={onRefresh} busy={refreshing} disabled={refreshing} />
-      </SectionHeader>
+    <Card theme={theme} title="服务商额度" icon="Gauge" color={color} trailing={
+      <Button theme={theme} size="sm" variant="ghost" label={refreshing ? "刷新中…" : "刷新"}
+        icon="RefreshCw" accessibilityLabel="刷新服务商额度" onPress={onRefresh} busy={refreshing} disabled={refreshing} />
+    }>
       {accounts.length === 0 && !error && (
         <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
           {refreshing ? "正在读取额度…" : "暂无 Provider 额度数据"}
@@ -201,6 +208,6 @@ export function QuotaCard({ theme, compact, snapshot, loading, onRefresh }: Quot
           ))}
         </View>
       )}
-    </View>
+    </Card>
   );
 }

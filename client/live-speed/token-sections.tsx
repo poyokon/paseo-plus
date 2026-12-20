@@ -1,9 +1,10 @@
 import { GlassPill } from "../observatory/stats-common";
-import { gradient } from "../observatory/kit";
+import { gradient, type Hue } from "../observatory/kit";
 import { Ping } from "./live-rate";
-import { Card, Badge } from "../ui/primitives";
+import { Card } from "../observatory/charts";
+import { Card as TileCard, Badge } from "../ui/primitives";
 import { createUiTokens, font, space } from "../ui/tokens";
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
@@ -119,18 +120,6 @@ function IconDisk({
   );
 }
 
-function SectionCard({ theme, title, icon, accent, children }: {
-  theme: PluginTheme; title: string; icon: string; accent?: string; children: ReactNode;
-}) {
-  return <Card theme={theme}>
-    <View style={styles.heading}>
-      <Icon name={icon} size={16} color={accent ?? theme.colors.accent} />
-      <Text accessibilityRole="header" style={[figure(theme), styles.headingText]}>{title}</Text>
-    </View>
-    {children}
-  </Card>;
-}
-
 export function HeroSummaryCard({ theme, tokenStats, live, compact }: StatsProps & {
   live?: LiveSpeedSnapshot | null;
   compact: boolean;
@@ -158,13 +147,14 @@ export function HeroSummaryCard({ theme, tokenStats, live, compact }: StatsProps
   const todaySub = todayTotal > 0
     ? `输出 ${formatTokens(todayOutput)} · 调用 ${todayCalls.toLocaleString()} 次${hitText !== "—" ? ` · 缓存命中 ${hitText}` : ""}`
     : "今日暂无 Token 消耗";
-  const caption = { color: "#fff", fontSize: 13, lineHeight: 19 };
+  const heroText = { color: "#ffffff", textShadowColor: "#381C4566", textShadowRadius: 3, textShadowOffset: { width: 0, height: 1 } };
+  const caption = { ...heroText, fontSize: 13, lineHeight: 19 };
   return <View style={[{ padding: compact ? 16 : 24, gap: 18, borderRadius: 20 },
-    gradient(theme, ["#B45309", "#C24138", "#96276D"], { angle: 115 })]}>
+    gradient(theme, ["#F59E0B", "#EC4899", "#8B5CF6"], { angle: 125 })]}>
     <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
       <View style={{ flexGrow: 1, flexBasis: compact ? 125 : 240, gap: 5 }}>
         <Text style={[caption, { fontWeight: "700" }]}>今日消耗 Token</Text>
-        <Text adjustsFontSizeToFit numberOfLines={1} style={{ color: "#ffffff", fontSize: compact ? 34 : 46, fontWeight: "900" }}>{formatTokens(todayTotal)}</Text>
+        <Text adjustsFontSizeToFit numberOfLines={1} style={{ ...heroText, fontSize: compact ? 34 : 46, fontWeight: "900" }}>{formatTokens(todayTotal)}</Text>
       </View>
       <View style={{ alignItems: "flex-end", gap: 4 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -173,7 +163,7 @@ export function HeroSummaryCard({ theme, tokenStats, live, compact }: StatsProps
           </View>
           <Text style={[caption, { fontWeight: "700" }]}>{streaming ? "实时输出" : "输出速率"}</Text>
         </View>
-        <Text style={{ color: "#ffffff", fontSize: compact ? 22 : 28, fontWeight: "800" }}>{formatRate(headline.rate)} <Text style={caption}>tok/s</Text></Text>
+        <Text style={{ ...heroText, fontSize: compact ? 22 : 28, fontWeight: "800" }}>{formatRate(headline.rate)} <Text style={caption}>tok/s</Text></Text>
         <Text style={caption}>{rateStatus}</Text>
       </View>
     </View>
@@ -242,7 +232,7 @@ export function KpiTileGrid({ theme, tokenStats, width }: StatsProps & { width: 
             const current = kpi.pick(totals);
             const main = hueColor(theme, kpi.hues[0]);
             return (
-              <Card theme={theme} key={kpi.label} compact style={[{ flex: 1, minWidth: 0, padding: width < 450 ? 10 : 14, gap: space.sm, borderWidth: 1, borderColor: withAlpha(main, 0.32) },
+              <TileCard theme={theme} key={kpi.label} compact style={[{ flex: 1, minWidth: 0, padding: width < 450 ? 10 : 14, gap: space.sm, borderWidth: 1, borderColor: withAlpha(main, 0.32) },
                 gradient(theme, [withAlpha(main, p.dark ? 0.22 : 0.12), withAlpha(hueColor(theme, kpi.hues[1]), 0.04)])]}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                   <IconDisk theme={theme} icon={kpi.icon} hues={kpi.hues} size={width < 450 ? 20 : 24} />
@@ -271,7 +261,7 @@ export function KpiTileGrid({ theme, tokenStats, width }: StatsProps & { width: 
                   muted={p.track}
                   height={24}
                 />
-              </Card>
+              </TileCard>
             );
           })}
           {Array.from({ length: Math.max(0, (row + 1) * columns - kpis.length) }, (_, index) => (
@@ -316,7 +306,7 @@ export function DailyTrendCard({ theme, tokenStats }: StatsProps) {
   }));
 
   return (
-    <SectionCard theme={theme} title="每日用量趋势" icon="BarChart3" accent={hueColor(theme, "amber")}>
+    <Card theme={theme} title="每日用量趋势" icon="BarChart3" color="amber">
       <View style={[styles.wrap, { gap: 4 }]}>
         {TREND_MODES.map(({ key, label }) => (
           <Pressable
@@ -347,7 +337,7 @@ export function DailyTrendCard({ theme, tokenStats }: StatsProps) {
       {mode === "speed" && !points.some(({ value }) => value !== null) && (
         <Text style={minor(theme)}>此区间暂无可计算速率的调用。</Text>
       )}
-    </SectionCard>
+    </Card>
   );
 }
 
@@ -357,7 +347,7 @@ export function TokenCompositionCard({ theme, counts }: { theme: PluginTheme; co
   const hit = cacheHitRate(counts);
   const total = tokenTotal(counts);
   return (
-    <SectionCard theme={theme} title="Token 构成" icon="PieChart" accent={hueColor(theme, "green")}>
+    <Card theme={theme} title="Token 构成" icon="PieChart" color="green">
       <View style={[styles.wrap, { alignItems: "center", justifyContent: "center", gap: 18 }]}>
         <Donut
           size={130} stroke={15} gap={3} track={p.track}
@@ -382,7 +372,7 @@ export function TokenCompositionCard({ theme, counts }: { theme: PluginTheme; co
       <Text style={minor(theme)}>
         {hit === null ? "该范围暂无输入 Token。" : `每 100 个输入 Token 中约 ${Math.round(hit * 100)} 个命中缓存。`}
       </Text>
-    </SectionCard>
+    </Card>
   );
 }
 
@@ -400,16 +390,17 @@ function rankTitle(row: TokenRow, kind: BreakdownKind) {
   return row.label || row.key;
 }
 
-export function BreakdownCard({ theme, title, icon, accentColor, rows, kind, total, defaultLimit = 6 }: {
+export function BreakdownCard({ theme, title, icon, color: accentHue, rows, kind, total, defaultLimit = 6 }: {
   theme: PluginTheme;
   title: string;
   icon: string;
-  accentColor: string;
+  color: Hue;
   rows: readonly TokenRow[];
   kind: BreakdownKind;
   total: number;
   defaultLimit?: number;
 }) {
+  const accentColor = hueColor(theme, accentHue);
   const [expanded, setExpanded] = useState(false);
   const ordered = useMemo(() => [...rows].sort((a, b) => tokenTotal(b) - tokenTotal(a)), [rows]);
   const maxRow = Math.max(1, ...ordered.map(tokenTotal));
@@ -419,7 +410,7 @@ export function BreakdownCard({ theme, title, icon, accentColor, rows, kind, tot
   const visible = expanded ? ordered : ordered.slice(0, defaultLimit);
 
   return (
-    <SectionCard theme={theme} title={title} icon={icon} accent={accentColor}>
+    <Card theme={theme} title={title} icon={icon} color={accentHue}>
       {kind === "sources" && (
         <Text style={minor(theme)}>
           按 {Object.values(TOKEN_SOURCE_LABELS).join("、")} 原生日志归类。
@@ -477,7 +468,7 @@ export function BreakdownCard({ theme, title, icon, accentColor, rows, kind, tot
           <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={14} color={accentColor} />
         </Pressable>
       )}
-    </SectionCard>
+    </Card>
   );
 }
 
@@ -492,7 +483,7 @@ export function TopSessionsCard({ theme, tokenStats, onOpenAgent }: StatsProps &
   const p = createLiveSpeedPalette(theme);
   const accent = hueColor(theme, "red");
   return (
-    <SectionCard theme={theme} title="用量最高的 20 个会话" icon="Flame" accent={accent}>
+    <Card theme={theme} title="用量最高的 20 个会话" icon="Flame" color="red">
       {!ordered.length && <Text style={minor(theme)}>该范围暂无会话。</Text>}
       {ordered.map((session, index) => {
         const { agentId } = session;
@@ -529,7 +520,7 @@ export function TopSessionsCard({ theme, tokenStats, onOpenAgent }: StatsProps &
           </Pressable>
         ) : <View key={key} style={style}>{content}</View>;
       })}
-    </SectionCard>
+    </Card>
   );
 }
 
@@ -567,7 +558,7 @@ export function HoursAndRecordsCard({ theme, tokenStats }: StatsProps) {
   }));
 
   return (
-    <SectionCard theme={theme} title="24 小时分布与纪录" icon="Clock" accent={accent}>
+    <Card theme={theme} title="24 小时分布与纪录" icon="Clock" color="violet">
       <Text style={minor(theme)}>
         所选范围 · 本地小时{tokenStats.timeZone ? `（${tokenStats.timeZone}）` : ""}
         {peakIndex !== undefined ? ` · 峰值 ${hour(peakIndex)}–${hour(peakIndex + 1)} · ${formatTokens(peak)} Token` : ""}
@@ -588,7 +579,7 @@ export function HoursAndRecordsCard({ theme, tokenStats }: StatsProps) {
           </View>
         ))}
       </View>
-    </SectionCard>
+    </Card>
   );
 }
 
@@ -664,7 +655,6 @@ export function CoverageFooter({ theme, tokenStats }: StatsProps) {
 
 const styles = StyleSheet.create({
   heading: { flexDirection: "row", alignItems: "center", gap: 8 },
-  headingText: { fontSize: 16, fontWeight: "700", flexShrink: 1 },
   minor: { fontSize: 12, fontVariant: ["tabular-nums"] },
   figure: { fontSize: 14, fontWeight: "700", fontVariant: ["tabular-nums"] },
   wrap: { flexDirection: "row", flexWrap: "wrap", gap: 8 },

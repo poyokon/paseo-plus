@@ -1,7 +1,6 @@
 import { gradient } from "../observatory/kit";
-import { Card } from "../ui/primitives";
+import { Card } from "../observatory/charts";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon } from "@getpaseo/plugin/client/ui";
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   AccessibilityInfo,
@@ -431,7 +430,6 @@ export function LiveRateCard({
   windowMinutes,
   onWindow,
   onOpenAgent,
-  compact = false,
 }: {
   theme: PluginTheme;
   snapshot: LiveSpeedSnapshot | null;
@@ -439,12 +437,10 @@ export function LiveRateCard({
   windowMinutes: LiveSpeedWindow;
   onWindow: (minutes: LiveSpeedWindow) => void;
   onOpenAgent?: (agentId: string) => void;
-  compact?: boolean;
 }) {
   const { colors } = theme;
   const palette = createLiveSpeedPalette(theme);
   const { dark } = palette;
-  const orange = hueColor(theme, "orange");
   const orangeText = hueColor(theme, "orange", "text");
   const visibleAgents = useMemo(
     () => (snapshot?.agents ?? []).slice(0, MAX_VISIBLE_AGENTS),
@@ -473,48 +469,41 @@ export function LiveRateCard({
     : [];
 
   return (
-    <Card theme={theme} compact={compact}>
-        <View style={styles.headerRow}>
-          <View style={[styles.iconBox, { backgroundColor: hueColor(theme, "orange", "soft") }]}>
-            <Icon name="Zap" size={14} color={orange} />
-          </View>
-          <Text numberOfLines={1} style={[styles.title, { color: colors.foreground }]}>
-            实时流速
-          </Text>
-          <View
-            accessibilityLabel="流速时间窗"
-            style={[styles.windowSwitch, { backgroundColor: colors.surface2, borderColor: colors.border }]}
-          >
-            {LIVE_SPEED_WINDOWS.map((minutes) => {
-              const selected = minutes === windowMinutes;
-              return (
-                <Pressable
-                  key={minutes}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected }}
-                  onPress={() => onWindow(minutes)}
-                  style={({ pressed }) => [
-                    styles.windowOption,
-                    {
-                      backgroundColor: selected ? colors.surface0 : "transparent",
-                      opacity: pressed ? 0.72 : 1,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.windowText,
-                      selected ? styles.windowTextSelected : styles.windowTextIdle,
-                      { color: selected ? colors.foreground : colors.foregroundMuted },
-                    ]}
-                  >
-                    {minutes} 分钟
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
+    <Card theme={theme} title="实时流速" color="orange" icon="Zap" trailing={
+      <View
+        accessibilityLabel="流速时间窗"
+        style={[styles.windowSwitch, { backgroundColor: colors.surface2, borderColor: colors.border }]}
+      >
+        {LIVE_SPEED_WINDOWS.map((minutes) => {
+          const selected = minutes === windowMinutes;
+          return (
+            <Pressable
+              key={minutes}
+              accessibilityRole="button"
+              accessibilityState={{ selected }}
+              onPress={() => onWindow(minutes)}
+              style={({ pressed }) => [
+                styles.windowOption,
+                {
+                  backgroundColor: selected ? colors.surface0 : "transparent",
+                  opacity: pressed ? 0.72 : 1,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.windowText,
+                  selected ? styles.windowTextSelected : styles.windowTextIdle,
+                  { color: selected ? colors.foreground : colors.foregroundMuted },
+                ]}
+              >
+                {minutes} 分钟
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    }>
 
         {!snapshot ? (
           <Text style={[styles.statusText, { color: error ? hueColor(theme, "red", "text") : colors.foregroundMuted }]}>
@@ -574,27 +563,6 @@ export function LiveRateCard({
 }
 
 const styles = StyleSheet.create({
-  headerRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: 8,
-    minHeight: 28,
-  },
-  iconBox: {
-    width: 24,
-    height: 24,
-    borderRadius: 8,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  title: {
-    flexGrow: 1,
-    flexShrink: 1,
-    flexBasis: "auto",
-    fontSize: 15,
-    fontWeight: "700",
-  },
   windowSwitch: {
     flexDirection: "row",
     padding: 2,

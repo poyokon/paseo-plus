@@ -1,7 +1,7 @@
 import { InsightsPanel } from "../insights/panel";
 import { previewThemes, sampleQuota, sampleStats, sampleTokens } from "../observatory/preview";
 import { BOTS_PREVIEW_SERVER_ID } from "../../shared/bots";
-import { Button, Card, Notice } from "../ui/primitives";
+import { Button, Notice } from "../ui/primitives";
 import { useQuery } from "@tanstack/react-query";
 import { getStats, mergeStats } from "../../shared/observatory-stats";
 import { currentReading } from "../../shared/quota";
@@ -9,7 +9,7 @@ import { StatsBoard, type SessionScopeTarget } from "../observatory/stats-board"
 import { StatsBreakdown, type BreakdownDimension } from "../observatory/stats-breakdown";
 import { StatsCompare } from "../observatory/stats-compare";
 import { GlassPill, StatsHeader } from "../observatory/stats-common";
-import { gradient, IconButton, Sheet } from "../observatory/kit";
+import { glow, gradient, hue, IconButton, isDarkTheme, Sheet, type Hue } from "../observatory/kit";
 import { dashboardLayout, dashboardTabs, dashboardTab, type DashboardTab } from "./layout";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { type PluginScreenProps, useRpc, useSubscription } from "@getpaseo/plugin/client";
@@ -25,7 +25,6 @@ import { readTokenStatsRpc, tokenTotal, type TokenStatsRange, type TokenStatsSna
 import { FingerprintOverviewTab } from "../fingerprint/overview-tab";
 
 import { LiveRateCard } from "./live-rate";
-import { hueColor, type HueName } from "./palette";
 import { QuotaCard } from "./quota-card";
 import {
   BackfillProgress, BreakdownCard, CoverageFooter, DailyTrendCard, HeroSummaryCard, HoursAndRecordsCard,
@@ -316,9 +315,9 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
   const tokenRangeTotal = tokenStats ? tokenTotal(tokenStats.totals) : 0;
 
   type BreakdownKind = "models" | "sources" | "providers" | "projects";
-  const breakdown = (kind: BreakdownKind, title: string, icon: IconName, hue: HueName, defaultLimit?: number) => tokenStats && (
+  const breakdown = (kind: BreakdownKind, title: string, icon: IconName, color: Hue, defaultLimit?: number) => tokenStats && (
     <SectionErrorBoundary sectionName={title} theme={theme}>
-      <BreakdownCard theme={theme} title={title} icon={icon} accentColor={hueColor(theme, hue)}
+      <BreakdownCard theme={theme} title={title} icon={icon} color={color}
         rows={tokenStats[kind]} kind={kind} total={tokenRangeTotal} defaultLimit={defaultLimit} />
     </SectionErrorBoundary>
   );
@@ -359,15 +358,16 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
       contentContainerStyle={[styles.scrollContent, styles.gap14, { padding, paddingBottom: padding + 20 }]}>
       <View onLayout={({ nativeEvent }) => setContentWidth(Math.round(nativeEvent.layout.width))} style={styles.screenContent}>
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}
-          contentContainerStyle={{ gap: 4, alignItems: "center" }} accessibilityRole="tablist">
-          {dashboardTabs.map(({ key, label, icon, stops }) => {
+          contentContainerStyle={{ gap: 4, alignItems: "center", padding: 12 }} accessibilityRole="tablist">
+          {dashboardTabs.map(({ key, label, icon, colors: tabColors }) => {
             const selected = activeTab === key;
             return <Pressable key={key} accessibilityRole="tab" accessibilityState={{ selected }} aria-selected={selected}
               accessibilityLabel={label} onPress={() => showTab(key)}
-              style={({ pressed }) => [styles.rowCenter, { gap: compactStats ? 3 : 6 },
-                { borderRadius: 24, paddingHorizontal: compactStats ? 5 : 16, minHeight: 38, opacity: pressed ? 0.75 : 1 },
-                selected && gradient(theme, stops), key === "insights" && (selected ? { boxShadow: "0 2px 10px #10b98166" } : { backgroundColor: "#10b98119" })]}>
-              <Icon name={icon} size={compactStats ? 14 : 16} color={selected ? "#ffffff" : stops[0]} />
+              style={(state) => [styles.rowCenter, { gap: compactStats ? 3 : 6 },
+                { borderRadius: 24, paddingHorizontal: compactStats ? 5 : 16, minHeight: 38, opacity: state.pressed ? 0.75 : 1 },
+                selected ? [gradient(theme, tabColors, { angle: 120 }), glow(theme, hue(theme, tabColors[1]), 12)]
+                  : (state as { hovered?: boolean }).hovered && { backgroundColor: hue(theme, tabColors[0], "soft") }]}>
+              <Icon name={icon} size={compactStats ? 14 : 16} color={selected ? "#ffffff" : hue(theme, tabColors[0], isDarkTheme(theme) ? "solid" : "text")} />
               <Text numberOfLines={1} style={{ fontWeight: "700", fontSize: compactStats ? 13 : 14, color: selected ? "#ffffff" : colors.foreground }}>{label}</Text>
             </Pressable>;
           })}
@@ -430,10 +430,8 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
         )}
 
         <SectionErrorBoundary sectionName="Provider 额度" theme={theme}>
-          <Card theme={theme} compact={compactStats}>
-            <QuotaCard theme={theme} compact={compactStats} snapshot={quota}
-              loading={quotaLoading || refreshing} onRefresh={() => void fetchQuota(true)} />
-          </Card>
+          <QuotaCard theme={theme} compact={compactStats} snapshot={quota}
+            loading={quotaLoading || refreshing} onRefresh={() => void fetchQuota(true)} />
         </SectionErrorBoundary>
 
         {tokenStats && (
@@ -450,7 +448,6 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
             windowMinutes={windowMinutes}
             onWindow={setWindowMinutes}
             onOpenAgent={navigation ? openAgent : undefined}
-            compact={compactStats}
           />
         </SectionErrorBoundary>
 

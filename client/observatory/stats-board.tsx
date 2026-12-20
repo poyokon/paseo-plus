@@ -59,7 +59,7 @@ export interface LiveCounts { running: number; approvals: number; unread: number
 function Hero({ theme, stats, badges, narrow, onOpenScope, tokens, live: counted, quota }: { theme: PluginTheme; stats: StatsSnapshot; badges: Achievement[]; narrow: boolean; onOpenScope?: (scope: SessionScopeTarget) => void; tokens?: TokenShortcut; live?: LiveCounts; quota?: ReactNode }) {
   const today = stats.daily.at(-1), { streak } = stats, live = counted ?? stats.live, lv = level(badges);
   const hour = new Date().getHours();
-  return <View style={[{ borderRadius: 20, padding: space.lg, gap: space.md, overflow: "hidden" }, gradient(theme, ["#C52B87", "#8040CF", "#2C60CE"], { angle: 125 })]}>
+  return <View style={[{ borderRadius: 20, padding: space.lg, gap: space.md, overflow: "hidden" }, gradient(theme, ["#FF4FB8", "#8B5CF6", "#3B82F6"], { angle: 125 })]}>
     <View style={{ flexDirection: "row", alignItems: "flex-start", gap: space.md }}>
       <View style={{ flex: 1, gap: 4 }}>
         <Text style={{ color: withAlpha("#ffffff", 0.85), fontSize: fontSize.small, fontWeight: "600" }}>{t("{value1}，今天已派出 {value2} 个 Agent", { value1: greeting(hour), value2: today?.sessions ?? 0 })}</Text>

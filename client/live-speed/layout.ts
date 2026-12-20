@@ -3,12 +3,12 @@ export function dashboardLayout(width: number, compact: boolean) {
 }
 
 export const dashboardTabs = [
-  { key: "board", label: "看板", icon: "LayoutDashboard", stops: ["#D72A89", "#8547D9"] },
-  { key: "tokens", label: "Token", icon: "Gauge", stops: ["#C57706", "#D64913"] },
-  { key: "breakdown", label: "明细", icon: "ChartColumn", stops: ["#9943CC", "#7041D6"] },
-  { key: "compare", label: "横评", icon: "Swords", stops: ["#078A97", "#087890"] },
-  { key: "insights", label: "智能分析", icon: "Sparkles", stops: ["#059669", "#047857"] },
-  { key: "fingerprint", label: "会话指纹", icon: "Fingerprint", stops: ["#5650D3", "#355ABF"] },
+  { key: "board", label: "看板", icon: "LayoutDashboard", colors: ["pink", "fuchsia"] },
+  { key: "tokens", label: "Token", icon: "Coins", colors: ["amber", "orange"] },
+  { key: "breakdown", label: "明细", icon: "ChartColumn", colors: ["violet", "indigo"] },
+  { key: "compare", label: "横评", icon: "Swords", colors: ["cyan", "blue"] },
+  { key: "insights", label: "智能分析", icon: "Sparkles", colors: ["teal", "green"] },
+  { key: "fingerprint", label: "会话指纹", icon: "Fingerprint", colors: ["indigo", "blue"] },
 ] as const;
 
 export type DashboardTab = typeof dashboardTabs[number]["key"];
