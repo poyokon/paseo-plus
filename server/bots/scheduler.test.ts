@@ -72,7 +72,7 @@ async function fixture(t: TestContext) {
     return scheduler;
   }
   return {
-    bot, store, file, root, scheduler, paseo, sent, notices, activeTimers, unref: () => unref,
+    bot, store, file, root, scheduler, paseo, autonomy, sent, notices, activeTimers, unref: () => unref,
     setBusy: () => { status = "running"; }, advance: (ms: number) => { now += ms; },
     setWorkspace: (next: typeof workspace) => { workspace = next; },
   };
@@ -131,6 +131,31 @@ test("schedules use one unref timer; dispatch, results and disabled state persis
   assert.equal(f.activeTimers.size, 0);
   await scheduler.tick();
   assert.equal(f.sent.length, 1);
+});
+
+test("observe retries a failed first read and restores pending inspection and one timer", async (t) => {
+  const f = await fixture(t);
+  const first = f.scheduler(f.store);
+  const rule = await first.upsert(f.bot.id, draft);
+  await first.runNow(f.bot.id, rule.id, f.paseo);
+  first.close();
+  f.autonomy.clearAutomatedTurn("agent");
+
+  const store = new BotStore(f.file, f.root);
+  const read = t.mock.method(store, "read");
+  read.mock.mockImplementationOnce(async () => { throw new Error("transient read failure"); });
+  const scheduler = f.scheduler(store);
+  await scheduler.observe(f.paseo); // Join the fixture's in-flight first observation.
+  assert.equal(f.autonomy.getAutomatedTurn("agent"), undefined);
+  assert.equal(f.activeTimers.size, 0);
+  const retry = scheduler.observe(f.paseo);
+  await retry;
+  assert.equal(scheduler.observe(f.paseo), retry);
+  assert.equal(read.mock.callCount(), 2);
+  const mark = f.autonomy.getAutomatedTurn("agent");
+  assert.equal(mark?.kind, "schedule");
+  assert.equal(mark?.messageId, f.sent[0].messageId);
+  assert.equal(f.activeTimers.size, 1);
 });
 
 test("reloaded schedules skip or make up once, with quiet hours and busy checks", async (t) => {
