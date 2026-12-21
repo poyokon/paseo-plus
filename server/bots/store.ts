@@ -121,6 +121,7 @@ export class BotStore {
     const operation = this.tail.then(async () => {
       const bots = await this.read();
       const previous = JSON.stringify(bots);
+      const publicBefore = this.listeners.size ? JSON.stringify(bots.map(({ draftReceipts, ...bot }) => bot)) : null;
       let result: T;
       let next: ReturnType<typeof fileSchema.parse> | undefined;
       try {
@@ -138,10 +139,12 @@ export class BotStore {
         }
         throw error;
       }
-      if (next) {
+      if (next && this.listeners.size) {
+        const snapshot = next.bots.map(bot => botRecordSchema.parse(bot));
+        if (JSON.stringify(snapshot) === publicBefore) return result;
         for (const listener of this.listeners) {
           try {
-            listener(next.bots.map((bot) => botRecordSchema.parse(bot)));
+            listener(structuredClone(snapshot));
           } catch {
             console.warn("[bots] 无法通知 Bot 数据订阅者");
           }

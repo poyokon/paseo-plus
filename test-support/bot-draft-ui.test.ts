@@ -156,8 +156,11 @@ async function setup(t: TestContext, theme = light, width = 375) {
     composerSnapshot = value ? [value] : [];
   }
   const host = { id: "test-host" };
+  const allBots = [bot];
+  const liveAgents: { id: string; hostId: string; title: string; status: string; workspaceId: string }[] = [];
+  const probes = { lists: 0, individual: 0 };
   const store = {
-    hostId: host.id, get bots() { return [bot]; }, loading: false, error: null,
+    hostId: host.id, get bots() { return allBots; }, loading: false, error: null,
     async update({ id, patch }: { id: string; patch: { avatar: typeof bot.avatar } }) {
       assert.equal(id, bot.id);
       assert.deepEqual(Object.keys(patch), ["avatar"]);
@@ -214,6 +217,10 @@ async function setup(t: TestContext, theme = light, width = 375) {
       useToast: () => ({ show() {} }),
     },
     "@getpaseo/plugin/client": {
+      useAgents: (query: { where(agent: typeof liveAgents[number]): boolean; groupBy(agent: typeof liveAgents[number]): unknown }) => {
+        probes.lists++;
+        return liveAgents.filter(a => query.where(a)).map(a => query.groupBy(a));
+      },
       useRpc: (contract: { name: string }) => async () => {
         if (contract.name === "bots.avatar.generate") return { id: "b".repeat(32) };
         if (contract.name === "bots.avatar.preview") return { state: "ready", image: "fixture" };
@@ -243,7 +250,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
     "./store": { useBots: () => store }, "./model": model,
     "./layout-preview": { useBotsPreviewHost: () => false },
     "../factory/model": { formatCompactTime: () => "" },
-    "./identity": { BotAvatar: widget("Avatar"), useBotAgent: () => null },
+    "./identity": { BotAvatar: widget("Avatar"), useBotAgent: () => { probes.individual++; return null; } },
     "./adopt-modal": { AdoptModal: widget("AdoptModal") },
   };
   function load(name: string, path: string) {
@@ -309,7 +316,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
     await unregister();
   };
   return {
-    launcher, provider, host, bot, service, requests, opened, verified,
+    launcher, provider, host, bot, service, requests, opened, verified, probes, allBots, liveAgents,
     gate, attach, navigate, render, button, press, input, change, select, draft,
     openDraft() {
       webDocument.activeElement = otherButton;
@@ -417,6 +424,29 @@ test("panel avatar preview only updates the avatar after explicit confirmation",
   h.press("使用并保存");
   await until(() => h.bot.avatar.kind === "generated" ? true : undefined);
   assert.deepEqual(h.bot.avatar, { ...before, kind: "generated", value: "b".repeat(32) });
+});
+
+test("Bots panel projects 100 topics in one host-scoped query and drops stale signals", async t => {
+  const h = await setup(t, dark, 1024);
+  for (let i = 0; i < 10; i++) {
+    const bot = i ? { ...h.bot, id: "bot-" + i, name: "Other " + i, threads: [] } : h.bot;
+    if (i) h.allBots.push(bot);
+    for (let j = 0; j < 10; j++) {
+      const id = i + "-" + j;
+      bot.threads.push({ agentId: id, workspaceId: "ws", createdAt: new Date().toISOString() });
+      h.liveAgents.push({ id, hostId: h.host.id, workspaceId: "ws", title: "Live " + id, status: "idle" });
+    }
+  }
+  h.liveAgents.push({ ...h.liveAgents[0], hostId: "foreign", title: "Wrong host" });
+  h.probes.lists = h.probes.individual = 0;
+  const body = collectText(h.render());
+  assert.deepEqual(h.probes, { lists: 1, individual: 0 });
+  assert.match(body, /Live /);
+  assert.doesNotMatch(body, /Wrong host/);
+  for (const agent of h.liveAgents) agent.workspaceId = "other";
+  assert.match(collectText(h.render()), /工作区不匹配/);
+  h.liveAgents.length = 0;
+  assert.doesNotMatch(collectText(h.render()), /Live |工作区不匹配/);
 });
 
 test("Bots panel searches topics, changes layout and opens only the requested thread", async t => {

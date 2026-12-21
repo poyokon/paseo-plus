@@ -9,7 +9,7 @@ export function GeneratedAvatar({ id, size, accent }: { id: string; size: number
   const read = useRpc(readAvatarRpc);
   const [failed, setFailed] = useState("");
   const { data } = useQuery({
-    queryKey: ["bot-avatar", id], queryFn: () => read({ id }), staleTime: Infinity, retry: 1,
+    queryKey: ["bot-avatar", id], queryFn: () => read({ id }), staleTime: Infinity, gcTime: 60_000, retry: 1,
   });
   return data && failed !== id
     ? <Image source={{ uri: "data:image/webp;base64," + data.image }} style={{ width: size, height: size }}

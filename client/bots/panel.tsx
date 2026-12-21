@@ -1,6 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
-import { useCallback, useLayoutEffect, useState, type ReactNode } from "react";
+import { useAgents } from "@getpaseo/plugin/client";
+import { useMemo, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { botBindingIssue, BOT_MAX_OPEN_THREADS, botDraftSchema, getOpenBotThreads, type BotRecord } from "../../shared/bots";
 import { Button, Notice, SearchField, StatusDot, row } from "../ui/primitives";
@@ -8,7 +9,7 @@ import { createUiTokens } from "../ui/tokens";
 import { formatCompactTime } from "../factory/model";
 import { AdoptModal } from "./adopt-modal";
 import { BotEditorModal, CompanionPicker } from "./bot-editor-modal";
-import { BotAvatar, useBotAgent } from "./identity";
+import { BotAvatar } from "./identity";
 import { aggregateBotSignals, botAgentIndicator, formatBotRpcError, isBotAgentUnread, newBotDraft,
   sidebarBotTopics, sortBots, threadDisplayTitle, type BotThreadSignal } from "./model";
 import type { Bots } from "./store";
@@ -17,20 +18,31 @@ type Signal = BotThreadSignal & { title: string; time?: string; issue?: string }
 type Topic = ReturnType<typeof sidebarBotTopics>[number];
 type Editor = { kind: "create" | "adopt" } | { kind: "avatar" | "edit"; id: string };
 
-function TopicSignal({ topic, bot, index, hostId, report }: {
-  topic: Topic; bot: BotRecord; index: number; hostId: string; report(id: string, signal?: Signal): void;
-}) {
-  const agent = useBotAgent(topic.agentId, hostId);
-  const title = threadDisplayTitle(topic, index, agent?.title, bot.name, agent?.metadata);
-  const time = agent?.lastActivityAt || topic.createdAt;
-  const tone = botAgentIndicator(agent).tone;
-  const unread = isBotAgentUnread(agent);
-  const issue = agent?.status === "closed" ? "会话已关闭" : agent ? botBindingIssue(bot, agent) ?? undefined : undefined;
-  useLayoutEffect(() => {
-    report(topic.agentId, { title, time, tone, unread, issue });
-    return () => report(topic.agentId);
-  }, [topic.agentId, title, time, tone, unread, issue, report]);
-  return null;
+function useTopicSignals(hostId: string | null, bots: BotRecord[]) {
+  const byAgent = useMemo(() => {
+    const result = new Map<string, { bot: BotRecord; topic: Topic; index: number }>();
+    for (const bot of bots) {
+      sidebarBotTopics(bot).forEach((topic, index) => result.set(topic.agentId, { bot, topic, index }));
+    }
+    return result;
+  }, [bots]);
+  const groups = useAgents({
+    hosts: hostId ? [hostId] : [],
+    where: agent => agent.hostId === hostId && byAgent.has(agent.id),
+    groupBy: agent => {
+      const { bot, topic, index } = byAgent.get(agent.id)!;
+      const signal: Signal = {
+        title: threadDisplayTitle(topic, index, agent.title, bot.name, agent.metadata),
+        time: agent.lastActivityAt || topic.createdAt,
+        tone: botAgentIndicator(agent).tone,
+        unread: isBotAgentUnread(agent),
+        issue: agent.status === "closed" ? "会话已关闭" : botBindingIssue(bot, agent) ?? undefined,
+      };
+      return { key: agent.id, title: JSON.stringify(signal) };
+    },
+  });
+  return useMemo(() => new Map(groups.map(group =>
+    [group.key, JSON.parse(group.title!) as Signal] as const)), [groups]);
 }
 
 export function BotsPanel({ theme, store, initialId, action, agentId, open, createTopic, settings, children }: {
@@ -45,16 +57,8 @@ export function BotsPanel({ theme, store, initialId, action, agentId, open, crea
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [editor, edit] = useState<Editor | null>(action === "create" || action === "adopt" ? { kind: action } : null);
-  const [signals, setSignals] = useState(new Map<string, Signal>());
-  const report = useCallback((id: string, signal?: Signal) => {
-    setSignals(previous => {
-      const next = new Map(previous);
-      if (signal) next.set(id, signal);
-      else next.delete(id);
-      return next;
-    });
-  }, []);
   const { hostId, bots } = store;
+  const signals = useTopicSignals(hostId, bots);
   const compact = width > 0 && width < 670;
   const narrow = width > 0 && width < 400;
   const entries = sortBots(bots).map(bot => {
@@ -89,8 +93,6 @@ export function BotsPanel({ theme, store, initialId, action, agentId, open, crea
   const limit = bot && getOpenBotThreads(bot).length >= BOT_MAX_OPEN_THREADS;
   return <View onLayout={event => setWidth(event.nativeEvent.layout.width)}
     style={{ flex: 1, minHeight: 0, backgroundColor: t.surface0 }}>
-    {hostId && entries.map(entry => entry.topics.map((topic, index) =>
-      <TopicSignal key={topic.agentId} topic={topic} index={index} hostId={hostId} bot={entry.bot} report={report} />))}
     {store.error && <Notice theme={theme} tone="danger" message={formatBotRpcError(store.error)} />}
     {!!error && <Notice theme={theme} tone="danger" message={error}>
       <Button theme={theme} label="关闭" onPress={() => setError("")} />
