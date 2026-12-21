@@ -3,11 +3,7 @@ export function dashboardLayout(width: number, compact: boolean) {
 }
 
 export const dashboardTabs = [
-  { key: "board", label: "看板", icon: "LayoutDashboard", colors: ["pink", "fuchsia"] },
   { key: "tokens", label: "Token", icon: "Coins", colors: ["amber", "orange"] },
-  { key: "breakdown", label: "明细", icon: "ChartColumn", colors: ["violet", "indigo"] },
-  { key: "compare", label: "横评", icon: "Swords", colors: ["cyan", "blue"] },
-  { key: "insights", label: "智能分析", icon: "Sparkles", colors: ["teal", "green"] },
   { key: "fingerprint", label: "会话指纹", icon: "Fingerprint", colors: ["indigo", "blue"] },
 ] as const;
 
