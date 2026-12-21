@@ -1,3 +1,4 @@
+import { pendingBotTitle } from "../../shared/auto-title";
 import { BOT_ID_METADATA_KEY, boundBotId, getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, normalizeProviderId, type BotDraft, type BotRecord, type BotThreadRef } from "../../shared/bots";
 
 export function newBotDraft(): BotDraft {
@@ -219,10 +220,11 @@ export function threadDisplayTitle(
   index: number,
   agentTitle?: string | null,
   botName?: string,
+  metadata?: Readonly<Record<string, unknown>> | null,
 ): string {
   const explicit = thread.title?.trim();
   if (explicit) return explicit;
-  let derived = agentTitle?.trim() ?? "";
+  let derived = pendingBotTitle(agentTitle, metadata) ?? agentTitle?.trim() ?? "";
   const trimmedBot = botName?.trim() ?? "";
   if (trimmedBot) {
     const prefix = `${trimmedBot} · `;

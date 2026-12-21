@@ -2,6 +2,8 @@ import type { RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
   AUTO_TITLE_DONE_METADATA_KEY,
+  AUTO_TITLE_PENDING_KEY,
+  pendingBotTitle,
   AUTO_TITLE_EXPLICIT_METADATA_KEY,
   autoTitleSettings,
   isDefaultDerivedAgentTitle,
@@ -49,6 +51,7 @@ export type RegisterAutoTitleOptions = {
   applyTitle?: (agentId: string, title: string, signal: AbortSignal) => Promise<void>;
   applyWorkspaceTitle?: (workspaceId: string, title: string, signal: AbortSignal) => Promise<void>;
   debounceMs?: number;
+  retryDelays?: readonly number[];
   now?: () => Date;
 };
 
@@ -138,12 +141,15 @@ export function registerAutoTitle(
   const debounceMs = options.debounceMs ?? DEFAULT_DEBOUNCE_MS;
   const now = options.now ?? (() => new Date());
 
+  const retryDelays = options.retryDelays ?? [5_000, 30_000, 120_000];
+  const pending = new Map<string, { generated: string; original: string | null; attempts: number }>();
   const completedAgents = new Set<string>();
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
   const inflight = new Map<string, { controller: AbortController; promise: Promise<void> }>();
   let disposed = false;
 
   function cancelAgent(agentId: string): void {
+    pending.delete(agentId);
     const timer = timers.get(agentId);
     if (timer !== undefined) {
       clearTimeout(timer);
@@ -168,16 +174,23 @@ export function registerAutoTitle(
     try {
       const workspace = await withAbort(paseo.workspaces.ref(workspaceId).refresh(), signal).catch(() => null);
       if (!workspace || readMetadataString(workspace.metadata, BOT_ID_METADATA_KEY) !== botId) return;
-      const isDedicatedTopic = Boolean(readMetadataString(workspace.metadata, BOT_TOPIC_WORKSPACE_METADATA_KEY));
+      const topic = readMetadataString(workspace.metadata, BOT_TOPIC_WORKSPACE_METADATA_KEY);
+      if (topic && topic !== agent.id && !topic.startsWith(agent.id + ":")) return;
+      const isDedicatedTopic = Boolean(topic);
       if (!isDedicatedTopic) {
         const sole = await isSoleUnarchivedAgentInWorkspace(paseo, workspaceId, agent.id, signal);
         if (!sole) return;
       }
-      await applyWorkspaceTitleImpl(workspaceId, title, signal);
+      signal.throwIfAborted();
+      const ref = paseo.workspaces.ref(workspaceId);
+      if (!options.applyWorkspaceTitle && typeof ref.setTitle === "function") {
+        await withAbort(ref.setTitle(title), signal);
+      } else {
+        await applyWorkspaceTitleImpl(workspaceId, title, signal);
+      }
     } catch (error) {
       if (signal.aborted) return;
-      const message = error instanceof Error ? error.message : String(error);
-      console.warn("[auto-title] workspace rename failed", JSON.stringify({ agent: shortId(agent.id), workspace: workspaceId, error: message }));
+      trace({ event: "workspace-write-failed", agent: shortId(agent.id) });
     }
   }
 
@@ -213,12 +226,28 @@ export function registerAutoTitle(
     }
   }
 
+  function schedule(agentId: string, turnId: string | null, context: PluginHandlerContext, delay: number) {
+    clearTimeout(timers.get(agentId));
+    timers.set(agentId, setTimeout(() => {
+      timers.delete(agentId);
+      if (disposed || completedAgents.has(agentId) || inflight.has(agentId)) return;
+      const controller = new AbortController();
+      const promise = Promise.resolve()
+        .then(() => runAutomatic(agentId, turnId, context, controller.signal))
+        .finally(() => {
+          if (inflight.get(agentId)?.controller === controller) inflight.delete(agentId);
+        });
+      inflight.set(agentId, { controller, promise });
+    }, delay));
+  }
+
   async function runAutomatic(
     agentId: string,
     turnId: string | null,
-    { paseo }: PluginHandlerContext,
+    context: PluginHandlerContext,
     signal: AbortSignal,
   ): Promise<void> {
+    const { paseo } = context;
     const tag = shortId(agentId);
     try {
       signal.throwIfAborted();
@@ -263,50 +292,81 @@ export function registerAutoTitle(
       const firstUserText = recent.messages.find((message) => message.role === "user")?.text ?? null;
       if (!firstUserText) return;
 
-      if (!isDefaultDerivedAgentTitle(snapshot.title, firstUserText)) {
+      const bot = readMetadataString(snapshot.metadata, BOT_ID_METADATA_KEY);
+      const previous = pending.get(agentId);
+      const original = snapshot.title ?? null;
+      const saved = bot ? pendingBotTitle(original, snapshot.metadata) : undefined;
+      const cached = previous?.original === original ? previous.generated : saved;
+      if ((previous && previous.original !== original) || (!cached && !isDefaultDerivedAgentTitle(snapshot.title, firstUserText))) {
+        pending.delete(agentId);
         completedAgents.add(agentId);
         trace({ event: "skip", agent: tag, reason: "custom-or-formatted" });
         return;
       }
 
-      const backendSettings = await withAbort(readBackendSettings(), signal);
-      signal.throwIfAborted();
-      const paseoInstructions = await resolvePaseoInstructions(state.values, signal);
-      signal.throwIfAborted();
-      const generated = await generateTitleImpl(
-        recent.messages,
-        state.values,
-        backendSettings,
-        signal,
-        now(),
-        paseoInstructions,
-      );
-      signal.throwIfAborted();
-
+      let generated = cached;
+      if (!generated) {
+        const backendSettings = await withAbort(readBackendSettings(), signal);
+        signal.throwIfAborted();
+        const paseoInstructions = await resolvePaseoInstructions(state.values, signal);
+        signal.throwIfAborted();
+        generated = await generateTitleImpl(
+          recent.messages,
+          state.values,
+          backendSettings,
+          signal,
+          now(),
+          paseoInstructions,
+        );
+        signal.throwIfAborted();
+      }
       const refreshed = await withAbort(paseo.agents.ref(agentId).refresh(), signal).catch(() => null);
       signal.throwIfAborted();
-      const latestAgent = refreshed?.agent ?? snapshot;
+      const latestAgent = refreshed?.agent;
+      if (!latestAgent) return;
       if (
         latestAgent.archivedAt ||
         latestAgent.status === "closed" ||
         readMetadataFlag(latestAgent.metadata, AUTO_TITLE_EXPLICIT_METADATA_KEY) ||
         readMetadataFlag(latestAgent.metadata, AUTO_TITLE_DONE_METADATA_KEY) ||
-        !isDefaultDerivedAgentTitle(latestAgent.title, firstUserText)
+        (latestAgent.title ?? null) !== original || latestAgent.background || latestAgent.internal ||
+        hasExcludedLabel(latestAgent.labels) || readMetadataString(latestAgent.metadata, BOT_ID_METADATA_KEY) !== bot
       ) {
         completedAgents.add(agentId);
         trace({ event: "skip", agent: tag, reason: "changed-during-inference" });
         return;
       }
 
-      await applyTitleImpl(agentId, generated, signal);
+      try {
+        await applyTitleImpl(agentId, generated, signal);
+      } catch (error) {
+        if (signal.aborted || !bot || !(error instanceof Error) ||
+            !/DAEMON_UNREACHABLE|ECONNREFUSED|ENOENT|ETIMEDOUT/.test(error.message)) throw error;
+        const attempts = previous?.attempts ?? 0;
+        pending.set(agentId, { generated, original, attempts: attempts + 1 });
+        if (pending.size > 100) pending.delete(pending.keys().next().value!);
+        if (!saved && !previous) {
+          const ref = paseo.agents.ref(agentId);
+          if (typeof ref.setMetadata === "function" && (!original || (original.length <= 512 && redactSecrets(original) === original))) {
+            await ref.setMetadata({ [AUTO_TITLE_PENDING_KEY]: { original, generated } }).catch(() => {});
+          }
+          await syncBotWorkspaceTitle(paseo, latestAgent, generated, signal);
+        }
+        if (!disposed && !signal.aborted && attempts < retryDelays.length) {
+          schedule(agentId, null, context, retryDelays[attempts]);
+        }
+        trace({ event: "write-deferred", agent: tag, attempt: attempts + 1 });
+        return;
+      }
       signal.throwIfAborted();
+      pending.delete(agentId);
+      if (saved || previous) await paseo.agents.ref(agentId).setMetadata?.({ [AUTO_TITLE_PENDING_KEY]: null }).catch(() => {});
       await markTitledMetadata(paseo, agentId, generated);
-      await syncBotWorkspaceTitle(paseo, latestAgent, generated, signal);
+      if (!saved && !previous) await syncBotWorkspaceTitle(paseo, latestAgent, generated, signal);
       trace({ event: "applied", agent: tag, length: generated.length });
     } catch (error) {
       if (signal.aborted) return;
-      const message = error instanceof Error ? error.message : String(error);
-      console.warn("[auto-title] failed", JSON.stringify({ agent: tag, error: message }));
+      trace({ event: "failed", agent: tag });
     }
   }
 
@@ -414,24 +474,7 @@ export function registerAutoTitle(
       }
       if (inflight.has(agent.id)) return;
 
-      const existingTimer = timers.get(agent.id);
-      if (existingTimer !== undefined) clearTimeout(existingTimer);
-      timers.set(
-        agent.id,
-        setTimeout(() => {
-          timers.delete(agent.id);
-          if (disposed || completedAgents.has(agent.id) || inflight.has(agent.id)) return;
-          const controller = new AbortController();
-          const promise = Promise.resolve()
-            .then(() => runAutomatic(agent.id, turnId, context, controller.signal))
-            .finally(() => {
-              if (inflight.get(agent.id)?.controller === controller) {
-                inflight.delete(agent.id);
-              }
-            });
-          inflight.set(agent.id, { controller, promise });
-        }, debounceMs),
-      );
+      schedule(agent.id, turnId, context, debounceMs);
     }),
     server.addHook("agent.archive.after", async ({ agent }) => {
       cancelAgent(agent.id);
@@ -451,6 +494,7 @@ export function registerAutoTitle(
     inflight.clear();
     for (const { controller } of jobs) controller.abort();
     await Promise.allSettled(jobs.map(({ promise }) => promise));
+    pending.clear();
     completedAgents.clear();
   };
 }

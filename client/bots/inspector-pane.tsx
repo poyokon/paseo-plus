@@ -151,7 +151,7 @@ function OpenThreadCard({ thread, index, botName, hostId, theme, current, openAg
   const [draftTitle, setDraftTitle] = useState("");
   const [savingRename, setSavingRename] = useState(false);
   const renameLock = useRef(false);
-  const title = threadDisplayTitle(thread, index, agent?.title, botName);
+  const title = threadDisplayTitle(thread, index, agent?.title, botName, agent?.metadata);
   const status = agent?.attentionReason === "permission"
     ? { label: "待审批", tone: "warning" as const }
     : botStatus(agent?.status);
