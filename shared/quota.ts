@@ -61,7 +61,16 @@ export const readQuotaRpc = defineRpc({
 export const QUOTA_FRESH_MS = 15 * 60_000;
 export type QuotaTone = QuotaWindow["tone"];
 
+export function windowReset(quota: Pick<QuotaWindow, "resetsAt">, now: number) {
+  return quota.resetsAt !== null && quota.resetsAt <= now;
+}
+
+export function quotaTone(used: number | null, reset: boolean): QuotaTone {
+  if (reset || used === null) return "neutral";
+  return used > 90 ? "danger" : used >= 70 ? "warning" : "ok";
+}
+
 export function currentReading(account: QuotaAccount, quota: QuotaWindow, now: number) {
   return account.status === "available" && now - quota.readingAt <= QUOTA_FRESH_MS
-    && (quota.resetsAt === null || quota.resetsAt > now);
+    && !windowReset(quota, now);
 }

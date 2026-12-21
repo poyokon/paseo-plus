@@ -4,12 +4,14 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { active, changeInsights, getDirectory, readInsights, inRange, type Command, type Directory, type Job } from "../../shared/insights";
 import { readProfiles, type PaseoApi } from "../factory/profiles";
 import { mature, reportFor, suggest } from "./analysis";
-import { marker } from "./engine";
+import { blockPermission, marker } from "./engine";
 import { clean, explain, InsightError } from "./privacy";
 import { InsightStore } from "./store";
 
 type Start = Extract<Command, { op: "start" | "suggest" }>;
-const cooldown = 3600000;
+function cooling({jobs,settings}: import("../../shared/insights").Insights, source: string, now: number) {
+  return jobs.some(j => j.source === source && now - j.at < settings.cooldownHours * 3600000);
+}
 async function directory(paseo: PaseoApi): Promise<Directory> {
   const agents: Directory["agents"] = [];
   const cursors = new Set<string>();
@@ -102,12 +104,13 @@ export class InsightService {
     return {};
   }
 
-  private async start(paseo: PaseoApi, input: Start, auto = false) {
+  private async start(paseo: PaseoApi, input: Start, auto?: Parameters<typeof mature>[0]) {
     const job: Job = { id: randomUUID(), at: Date.now(), stage: "排队", ...(input.op === "start" ?
       { source: input.source, title: "会话分析" } : { days: input.days, title: "跨 Agent 建议 · " + input.days + " 天" }) };
     await this.store.transaction(state => {
-      if (this.closed || (auto && (!state.settings.auto || state.jobs.some(j => j.source === job.source && job.at - j.at < cooldown))))
+      if (this.closed || (auto && (!state.settings.auto || cooling(state, job.source!, job.at) || !mature(auto, state.settings))))
         throw new InsightError("自动分析未满足条件");
+      if (auto && input.op === "start") input.engine = state.settings.engine;
       if (job.days && state.reports.filter(inRange(job.days, job.at)).length < 2) throw new InsightError("至少需要 2 份报告才能写建议");
       const pending = state.jobs.filter(active);
       if (pending.length >= 8 || pending.some(j => j.source === job.source)) throw new InsightError("队列已满或任务正在进行");
@@ -144,10 +147,11 @@ export class InsightService {
         const current = next.jobs.find(j => j.id === job.id);
         if (!current || !active(current)) return;
         current.stage = "完成";
+        current.at = report?.at ?? advice?.at ?? current.at;
         if (report) next.reports.unshift(report);
         if (advice) {
           const previous = next.advice.find(a => a.days === advice.days);
-          const items = advice.items.map(item => ({ ...item, state: previous?.items.find(old => old.rule === item.rule)?.state }));
+          const items = advice.items.map(item => ({ ...item, state: previous?.items.find(old => (old.instruction || old.rule) === (item.instruction || item.rule))?.state }));
           next.advice = [{ ...advice, items }, ...next.advice.filter(a => a.days !== advice.days)];
         }
       });
@@ -162,9 +166,9 @@ export class InsightService {
     this.observing.add(source);
     try {
       const state = await this.store.read();
-      if (!state.settings.auto || state.jobs.some(j => j.source === source && Date.now() - j.at < cooldown)) return;
+      if (!state.settings.auto || cooling(state, source, Date.now())) return;
       const page = await paseo.agents.ref(source).timeline.refetch({ direction: "tail", limit: 100 });
-      if (!page.error && mature(page.entries)) await this.start(paseo, { op: "start", source, incremental: true, engine: state.settings.engine }, true);
+      if (!page.error && mature(page.entries, state.settings)) await this.start(paseo, { op: "start", source, incremental: true, engine: state.settings.engine }, page.entries);
     } finally { this.observing.delete(source); }
   }
 
@@ -185,7 +189,7 @@ export function registerInsights(server: PluginServerContext) {
       void service.observe(paseo, agent.id).catch(() => {});
   });
   const deny = server.addHook("agent.permission.before", async ({agent, request}, {paseo}) => {
-    if (agent.metadata?.[marker] !== "1") return;
+    if (!blockPermission(agent.id) && agent.metadata?.[marker] !== "1") return;
     await paseo.agents.ref(agent.id).respondToPermission({ requestId: request.id, response: {
       behavior: "deny", message: "分析会话禁止工具审批", selectedActionId: request.actions?.find(a => a.behavior === "deny")?.id,
     } }).catch(() => {});
