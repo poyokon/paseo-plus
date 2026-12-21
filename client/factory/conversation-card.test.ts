@@ -1001,10 +1001,8 @@ test("missing evidence offers one versioned repair request without typing, even 
 });
 
 test("ready preview keeps save and cleanup separate from viewing effects", () => {
-  const run = makeReviewRun({ worktreeIsolated: true,
-    preview: { status: "ready", source: "local-host", url: "https://example.test/demo", note: null, updatedAt: "2026-12-20" } });
-  const h = createHarness({ runs: [run] });
-  const card = h.renderCard("agent-main");
+  const h = readyPreviewCard();
+  const card = h.rerender();
   assert.match(collectText(card), /打开预览.*反馈返工/s);
   assert.doesNotMatch(collectText(card), /丢弃/);
   pressCardButton(card, "打开预览");
@@ -1016,4 +1014,44 @@ test("ready preview keeps save and cleanup separate from viewing effects", () =>
   pressCardButton(h.rerender(), "取消保存");
   assert.deepEqual(h.calls.acceptRun, []);
   assert.match(collectText(card), /改动只保存在本地.*当前预览会关闭.*验收（仅保留分支）/s);
+});
+
+function readyPreviewCard() {
+  const run = makeReviewRun({
+    worktreeIsolated: true,
+    preview: { status: "ready", source: "local-host", url: "https://example.test/demo", note: null, updatedAt: checkedAt },
+  });
+  const h = createHarness({ runs: [run] });
+  h.renderCard("agent-main");
+  return h;
+}
+
+test("验收确认切到返工时退出确认，再次验收仍须确认", () => {
+  const h = readyPreviewCard();
+  pressCardButton(h.rerender(), "验收（仅保留分支）");
+  assert.match(collectText(h.rerender()), /确认保存并关闭预览/);
+  pressCardButton(h.rerender(), "反馈返工");
+  const editing = h.rerender();
+  assert.match(collectText(editing), /提交返工反馈/);
+  assert.doesNotMatch(collectText(editing), /确认保存并关闭预览|取消保存/);
+  pressCardButton(editing, "收起返工");
+  pressCardButton(h.rerender(), "验收（仅保留分支）");
+  assert.match(collectText(h.rerender()), /确认保存并关闭预览/);
+  assert.deepEqual(h.calls.acceptRun, []);
+});
+
+test("返工切到验收确认时隐藏表单，取消验收后可重新打开原草稿", () => {
+  const h = readyPreviewCard();
+  const input = () => findAll(h.rerender(), node => node.type === "TextInput")[0];
+  pressCardButton(h.rerender(), "反馈返工");
+  (input()!.props.onChangeText as (text: string) => void)("保留这份反馈");
+  pressCardButton(h.rerender(), "验收（仅保留分支）");
+  const confirming = h.rerender();
+  assert.match(collectText(confirming), /确认保存并关闭预览/);
+  assert.doesNotMatch(collectText(confirming), /提交返工|收起返工/);
+  assert.equal(input(), undefined);
+  pressCardButton(confirming, "取消保存");
+  pressCardButton(h.rerender(), "反馈返工");
+  assert.equal(input()?.props.value, "保留这份反馈");
+  assert.deepEqual(h.calls.acceptRun, []);
 });

@@ -380,11 +380,12 @@ function ConversationCardContent({
   const [planNote, setPlanNote] = useState<string>(activeRun.planNote ?? "");
   const [reviseOpen, setReviseOpen] = useState(false);
   const [reviseFeedback, setReviseFeedback] = useState("");
-  const [changesOpen, setChangesOpen] = useState(false);
+  const [actionPanel, setActionPanel] = useState<"changes" | "confirmSave" | null>(null);
+  const changesOpen = actionPanel === "changes";
+  const confirmSave = actionPanel === "confirmSave";
   const [changesFeedback, setChangesFeedback] = useState("");
   const [selectedAdvisories, setSelectedAdvisories] = useState<string[]>([]);
   const [clearedDraft, setClearedDraft] = useState<{ feedback: string; advisories: string[] } | null>(null);
-  const [confirmSave, setConfirmSave] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [evidenceOpen, setEvidenceOpen] = useState(false);
   const [allChecksOpen, setAllChecksOpen] = useState(false);
@@ -425,7 +426,7 @@ function ConversationCardContent({
   const lifecycleDisabled = actionsDisabled || Boolean(activeRun.remoteActivity);
 
   useLayoutEffect(() => {
-    setConfirmSave(false);
+    setActionPanel(panel => panel === "confirmSave" ? null : panel);
     setMoreOpen(false);
     setPendingDestructive(null);
     return () => {
@@ -773,7 +774,7 @@ function ConversationCardContent({
       return;
     }
     if (hasPreviewForRun && !confirmSave) {
-      setConfirmSave(true);
+      setActionPanel("confirmSave");
       return;
     }
     const acceptedBox: { run: FactoryRun | null } = { run: null };
@@ -785,7 +786,7 @@ function ConversationCardContent({
       });
     });
     if (ok) {
-      setChangesOpen(false);
+      setActionPanel(null);
       setActionNotice(
         buildSafeAcceptReceipt(
           acceptedBox.run?.delivery,
@@ -825,7 +826,7 @@ function ConversationCardContent({
       setChangesFeedback("");
       setSelectedAdvisories([]);
       setClearedDraft(null);
-      setChangesOpen(false);
+      setActionPanel(null);
     }
   }
 
@@ -1706,7 +1707,7 @@ function ConversationCardContent({
               variant="ghost"
               label="取消"
               disabled={busy}
-              onPress={() => setChangesOpen(false)}
+              onPress={() => setActionPanel(null)}
             />
           </View>
         </CompactSection>
@@ -1767,7 +1768,7 @@ function ConversationCardContent({
                         ? "反馈返工"
                         : "变更需求"
                   }
-                  onPress={() => setChangesOpen((prev) => !prev)}
+                  onPress={() => setActionPanel(panel => panel === "changes" ? null : "changes")}
                 />
               </View>
             ) : null}
@@ -1826,7 +1827,7 @@ function ConversationCardContent({
             ) : null}
             <View style={{ ...row, maxWidth: "100%", justifyContent: "flex-end" }}>
               {confirmSave && canAcceptSafe ? (
-                <Button theme={theme} size="sm" variant="ghost" label="取消保存" onPress={() => setConfirmSave(false)} />
+                <Button theme={theme} size="sm" variant="ghost" label="取消保存" onPress={() => setActionPanel(null)} />
               ) : null}
               {canAcceptSafe ? (
                 <Button
