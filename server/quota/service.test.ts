@@ -310,9 +310,15 @@ test("weekly pace forecasts and failed or stale reads cannot raise alarms", asyn
   assert.equal(failed.readingAt, START);
   advance(15 * MINUTE);
   const stale = (await service.read(paseo, true)).accounts[0].windows[0];
-  assert.equal(stale.tone, "neutral");
-  assert.equal(stale.projectedDepleteAt, null);
+  assert.equal(failed.tone, "ok");
+  assert.equal(stale.tone, "ok");
+  assert.equal(stale.projectedDepleteAt, initial.projectedDepleteAt);
   assert.equal(stale.alarm, false);
+  advance(84 * HOUR);
+  const expired = (await service.read(paseo, true)).accounts[0].windows[0];
+  assert.equal(expired.tone, "neutral");
+  assert.equal(expired.projectedDepleteAt, null);
+  assert.equal(expired.alarm, false);
 });
 
 test("pace below budget projects to reset without an alarm", async t => {

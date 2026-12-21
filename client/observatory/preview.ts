@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { addStatsMetrics, emptyStatsMetrics, type StatsSnapshot } from "../../shared/observatory-stats";
-import type { QuotaSnapshot, QuotaWindow } from "../../shared/quota";
+import { quotaTone, type QuotaSnapshot, type QuotaWindow } from "../../shared/quota";
 import { addTokenCounts, emptyTokenCounts, tokenTotal, type TokenStatsSnapshot } from "../../shared/token-stats";
 
 export const previewThemes: Record<"light" | "dark", PluginTheme> = {
@@ -25,15 +25,23 @@ function sampleWindow(now: number, hours: number, used: number, summary = true):
   const projectedDepleteAt = used > 50 ? Math.round(start + durationMs * 50 / used) : null;
   return { id: String(hours) + "-" + used, label: summary ? hours === 5 ? "5 小时" : "7 天" : "模型 Beta",
     summary, durationMs, usedPct: used, remainingPct: 100 - used, resetsAt, span: [start, resetsAt], pace: 0.5,
-    readingAt: now, ahead: used > 51, alarm: projectedDepleteAt !== null, tone: used > 70 ? "warning" : "ok",
+    readingAt: now, ahead: used > 51, alarm: projectedDepleteAt !== null, tone: quotaTone(used, false),
     history: Array.from({ length: 21 }, (_, i) => ({ at: start + i * durationMs / 40, pct: Math.round(used * (i / 20) ** 1.4) })),
     pacePctPerHour: null, projectedDepleteAt, projectedPct: projectedDepleteAt ? null : used * 2 };
 }
 
 export function sampleQuota(now: number): QuotaSnapshot {
+  const previous = now - hour;
   return { generatedAt: now, refreshing: false, error: null, accounts: [{
     key: "demo", source: "Codex · 示例", providerId: "codex", maskedAccount: null, plan: "Pro", status: "available",
     fetchedAt: now, windows: [sampleWindow(now, 5, 71), sampleWindow(now, 168, 36), sampleWindow(now, 168, 21, false)],
+  }, {
+    key: "previous", source: "Antigravity", providerId: "antigravity", maskedAccount: "a***@example.com",
+    plan: "Pro", status: "available", fetchedAt: previous,
+    windows: [36, 76, 95].map((used, i) => ({
+      ...sampleWindow(previous, 168, used), label: ["Gemini Pro", "Gemini Flash", "Claude"][i],
+      alarm: false, ahead: false,
+    })),
   }] };
 }
 

@@ -13,11 +13,13 @@ export const engineSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("grok") }),
 ]);
 export type Engine = z.infer<typeof engineSchema>;
-export const settingsSchema = z.object({ auto: z.boolean(), engine: engineSchema });
+export const settingsSchema = z.object({ auto: z.boolean(), engine: engineSchema,
+  minTurns: count.min(1).max(100).default(3), minTools: count.max(100).default(5), cooldownHours: z.number().nonnegative().max(8760).default(1),
+});
 export type Settings = z.infer<typeof settingsSchema>;
-export const defaults: Settings = { auto: false, engine: { kind: "auto" } };
+export const defaults: Settings = settingsSchema.parse({ auto: false, engine: { kind: "auto" } });
 export const feedback = ["仍存在", "已解决", "误判"] as const;
-export const decisions = ["已采纳", "已完成", "忽略"] as const;
+export const decisions = ["待处理", "已采纳", "已完成", "忽略"] as const;
 export const health = ["健康", "需关注", "受阻"] as const;
 export const severity = ["高", "中", "低"] as const;
 const issue = z.object({ priority: z.enum(severity), category: brief, detail: prose, fix: prose, evidence: count });
@@ -27,15 +29,23 @@ export const analysisSchema = z.object({
 });
 const meta = z.object({ id, at: count, engine: brief, tokens: count, child: id.optional() });
 export const reportSchema = analysisSchema.extend({
+  coverage: z.object({rows:count, turns:count, tools:count, limited:z.boolean()}).optional(),
   ...meta.shape, source: id, title: brief, project: brief, cursor: count, incremental: z.boolean(),
   issues: z.array(issue.extend({ quote: prose, context: z.array(z.object({ seq: count, text: prose })).max(3).optional(), turn: z.string().max(256), state: z.enum(feedback) })).max(12),
 });
 export type Report = z.infer<typeof reportSchema>;
 const suggestion = z.object({
   theme: brief, trend: z.enum(["新增","反复","改善"]), benefit: brief, cost: brief, type: brief, action: prose, rule: prose,
+  why: prose.optional(), steps: z.array(prose).max(12).optional(), projects: z.array(brief).max(64).optional(),
+  instruction: prose.optional(), task: prose.optional(), detail: prose.optional(),
 });
-export const synthesisSchema = z.object({ summary: brief, items: z.array(suggestion.extend({ refs: z.array(count).min(1).max(8) })).max(8) });
-export const adviceSchema = meta.extend({ days: range, summary: brief, items: z.array(suggestion.extend({
+const overview = {
+  summary: brief, detail: prose.optional(), themes: z.array(z.union([prose, z.object({
+    theme: brief, detail: prose.optional(), projects: z.array(brief).max(64).optional(), count: count.optional(),
+  })])).max(12).optional(), wins: z.array(prose).max(12).optional(), watch: z.array(prose).max(12).optional(),
+};
+export const synthesisSchema = z.object({ ...overview, items: z.array(suggestion.extend({ refs: z.array(count).min(1).max(8) })).max(8) });
+export const adviceSchema = meta.extend({ days: range, reportCount: count.optional(), ...overview, items: z.array(suggestion.extend({
   refs: z.array(id).min(1).max(8), state: z.enum(decisions).optional(),
 })).max(8) });
 export type Advice = z.infer<typeof adviceSchema>;
@@ -45,7 +55,12 @@ export const jobSchema = z.object({
 });
 export type Job = z.infer<typeof jobSchema>;
 export const active = (job: Job) => phases.indexOf(job.stage) < 3;
-export const inRange = (days: number, now: number) => (item: { at: number }) => item.at >= now - days * 86400000;
+export function inRange(days: number, now: number) {
+  const first = new Date(now);
+  first.setHours(0, 0, 0, 0);
+  first.setDate(first.getDate() - days + 1);
+  return (item: { at: number }) => item.at >= first.getTime() && item.at <= now;
+}
 const option = z.object({ id, name: brief });
 const directory = z.object({
   agents: z.array(option.extend({ project: brief, updated: count })), profiles: z.array(option), workspaces: z.array(option),

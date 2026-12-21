@@ -1,18 +1,18 @@
 import { t } from "../../shared/stats-text";
 import { Ping } from "./live-rate";
-import { aria, gradient, hue, isDarkTheme, radius, withAlpha, type Hue } from "../observatory/kit";
-import { trackFor } from "../observatory/stats-common";
-import { currentReading, type QuotaTone } from "../../shared/quota";
+import { Badge, IconButton, aria, gradient, hue, isDarkTheme, relativeTime, radius, withAlpha, type Hue } from "../observatory/kit";
+import { vendorOf } from "../../shared/observatory-stats";
+import { vendorHue, trackFor } from "../observatory/stats-common";
+import { currentReading, windowReset, type QuotaTone } from "../../shared/quota";
 
 import { Card } from "../observatory/charts";
 import { Button } from "../ui/primitives";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { ProviderIcon } from "@getpaseo/plugin/client/ui";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
 import type { QuotaAccount, QuotaSnapshot, QuotaWindow } from "../../shared/quota";
-import { formatClock, formatRate, providerColor } from "./format";
-import { createLiveSpeedPalette, type LiveSpeedPalette } from "./palette";
+import { formatClock } from "./format";
 
 type QuotaCardProps = {
   theme: PluginTheme;
@@ -22,17 +22,29 @@ type QuotaCardProps = {
   onRefresh: () => void;
 };
 
-const statusLabels: Record<QuotaAccount["status"], string> = {
-  available: "可用",
-  unavailable: "不可用",
-  error: "读取失败",
-};
+function timeLeft(ms: number) {
+  const minutes = Math.max(1, Math.ceil(ms / 60000));
+  const hours = Math.floor(minutes / 60);
+  if (!hours) return minutes + " 分钟";
+  if (hours < 24) return hours + " 小时" + (minutes % 60 ? " " + minutes % 60 + " 分" : "");
+  return Math.floor(hours / 24) + " 天" + (hours % 24 ? " " + hours % 24 + " 小时" : "");
+}
 
-function timeLeft(ms: number): string {
-  const minutes = Math.max(1, Math.ceil(ms / 60_000));
-  if (minutes < 60) return `${minutes} 分钟`;
-  if (minutes < 1440) return `${formatRate(minutes / 60)} 小时`;
-  return `${formatRate(minutes / 1440)} 天`;
+function when(at: number, now: number) {
+  const d = new Date(at);
+  if (d.toDateString() === new Date(now).toDateString()) return formatClock(at);
+  const tomorrow = new Date(now);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  return (d.toDateString() === tomorrow.toDateString() ? "明天" : (d.getMonth()+1)+"月"+d.getDate()+"日") + " " + formatClock(at);
+}
+
+function prediction(q: QuotaWindow, now: number) {
+  if ((q.usedPct ?? 0) >= 100) return "已用完";
+  const method = (q.durationMs ?? 0) > 86400000 ? "按本周节奏" : "按当前速度";
+  if (q.projectedDepleteAt !== null) return method + (q.projectedDepleteAt <= now ?
+    "推算可能已经用完" : " " + when(q.projectedDepleteAt, now) + " 用完");
+  if (q.projectedPct !== null) return method + "，重置时约 " + Math.round(q.projectedPct) + "%";
+  return null;
 }
 
 function windowLabel(quota: QuotaWindow): string {
@@ -50,7 +62,7 @@ function windowLabel(quota: QuotaWindow): string {
 const toneHues: Record<QuotaTone, Hue> = { ok: "green", warning: "amber", danger: "red", neutral: "gray" };
 const toneStops: Record<QuotaTone, readonly [Hue, Hue]> = { ok: ["teal", "green"], warning: ["amber", "orange"], danger: ["orange", "red"], neutral: ["gray", "gray"] };
 function QuotaBar({ theme, quota, reset, stale }: { theme: PluginTheme; quota: QuotaWindow; reset: boolean; stale: boolean }) {
-  const used = Math.min(100, Math.max(0, quota.usedPct ?? 0)), tone: QuotaTone = reset || stale ? "neutral" : quota.tone;
+  const used = Math.min(100, Math.max(0, quota.usedPct ?? 0)), tone: QuotaTone = reset ? "neutral" : quota.tone;
   const pace = reset ? null : quota.pace, ahead = pace !== null && quota.ahead && !stale;
   const marker = <View style={{ width: 4, height: 18, alignItems: "center" }}>
     {ahead ? <View style={{ position: "absolute", top: -2, width: 10, height: 22 }}><Ping size={14} color={hue(theme, "red")} /></View> : null}
@@ -73,12 +85,12 @@ function Dots({ from, to, color, size = 2.5, spacing = 6 }: { from: [number, num
 
 function QuotaSpark({ theme, quota, now, width, live, stale, height = 54 }: { theme: PluginTheme; quota: QuotaWindow; now: number; width: number; live: boolean; stale: boolean; height?: number }) {
   const [from, to] = quota.span, range = Math.max(1, to - from), plot = height - 4;
-  const tone: QuotaTone = live && !stale ? quota.tone : "neutral", color = hue(theme, toneHues[tone]), alarm = live && !stale && quota.alarm, red = hue(theme, "red");
+  const tone: QuotaTone = live ? quota.tone : "neutral", color = hue(theme, toneHues[tone]), alarm = live && !stale && quota.alarm, red = hue(theme, "red");
   const x = (at: number) => Math.min(width, Math.max(0, (at - from) / range * width)), y = (pct: number) => Math.min(1, Math.max(0, pct / 100)) * plot;
   const points = quota.history.map(({ at, pct }, i, series) => [at, pct, i > 0 && at - series[i-1].at > Math.max(900_000, range / 30)] as const), last = points.at(-1);
-  const ends = points.map(([at], index) => { const next = points[index + 1]; return next && !next[2] ? x(next[0]) : index === points.length - 1 && live ? Math.max(x(at) + 2, x(Math.min(now, to))) : x(at) + 2; });
+  const ends = points.map(([at], index) => { const next = points[index + 1]; return next && !next[2] ? x(next[0]) : index === points.length - 1 && live && !stale ? Math.max(x(at) + 2, x(Math.min(now, to))) : x(at) + 2; });
   const tip: [number, number] | null = last ? [ends.at(-1)!, y(last[1])] : null;
-  const target: [number, number] | null = !live || stale ? null : quota.projectedDepleteAt !== null
+  const target: [number, number] | null = !live ? null : quota.projectedDepleteAt !== null
     ? [x(quota.projectedDepleteAt), y(100)] : quota.projectedPct !== null ? [width, y(quota.projectedPct)] : null;
   return <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{ width, height }}>
     <View style={{ position: "absolute", left: 0, top: 0, width, height, borderRadius: radius.md, backgroundColor: withAlpha(color, isDarkTheme(theme) ? 0.1 : 0.06), overflow: "hidden" }}>
@@ -97,72 +109,75 @@ function QuotaSpark({ theme, quota, now, width, live, stale, height = 54 }: { th
 function QuotaWindowRow({ quota, theme, now, compact, current }: {
   quota: QuotaWindow; theme: PluginTheme; now: number; compact: boolean; current: boolean;
 }) {
-  const reset = quota.resetsAt !== null && quota.resetsAt <= now;
-  const color = current ? toneHues[quota.tone] : "gray";
-  const until = quota.resetsAt === null ? "重置时间未知" : reset ? "重置后等待读数" : timeLeft(quota.resetsAt - now) + "后重置";
-  const method = (quota.durationMs ?? 0) > 86_400_000 ? "按本期节奏" : "按近期速度";
-  const forecast = !current ? null : (quota.usedPct ?? 0) >= 100 ? "额度已用完"
-    : quota.projectedDepleteAt !== null ? method + "，预计" + (quota.projectedDepleteAt > now ? timeLeft(quota.projectedDepleteAt - now) + "后用完" : "已用完")
-    : quota.projectedPct !== null ? method + "，重置时约 " + Math.round(quota.projectedPct) + "%" : null;
+  const reset = windowReset(quota, now);
+  const color = reset ? "gray" : toneHues[quota.tone];
+  const main = hue(theme, color), dark = isDarkTheme(theme);
+  const until = quota.resetsAt === null ? "重置时间未知" : reset ? "已过重置时刻 " + when(quota.resetsAt, now)
+    : when(quota.resetsAt, now) + " 重置 · 还有 " + timeLeft(quota.resetsAt - now);
+  const forecast = reset ? null : prediction(quota, now);
+  const alarm = current && quota.alarm;
+  const ink = current ? hue(theme, alarm ? "red" : color, "text") : theme.colors.foregroundMuted;
   return <View style={[{ flexGrow: 1, flexBasis: compact ? "100%" : 330, minWidth: 0, padding: 12, gap: 6,
-    borderRadius: 14, borderWidth: 1, borderColor: hue(theme, current && quota.alarm ? "red" : color, "line") },
-    gradient(theme, [withAlpha(hue(theme, color), 0.12), withAlpha(hue(theme, color), 0.02)])]}>
+    borderRadius: 14, borderWidth: 1, borderColor: alarm ? hue(theme,"red","line") : withAlpha(main,dark ? 0.32 : 0.24) },
+    gradient(theme, [withAlpha(main,dark ? 0.18 : 0.09), withAlpha(main,dark ? 0.04 : 0.02)], {angle:150})]}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
       <View style={{ flex: 1, minWidth: 0, gap: 5 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <Text style={{ flexGrow: 1, flexShrink: 1, color: theme.colors.foreground, fontWeight: "700" }}>{windowLabel(quota)}</Text>
-          <Text style={{ fontSize: 21, fontWeight: "900", color: hue(theme, color, "text") }}>{quota.usedPct === null ? "—" : Math.round(quota.usedPct) + "%"}</Text>
+          {alarm && <View style={{width:10,height:10}}><Ping size={10} color={hue(theme,"red")}/></View>}
+          <Text numberOfLines={1} style={{ flexGrow: 1, flexShrink: 1, color: theme.colors.foreground, fontWeight: "700" }}>{windowLabel(quota)}</Text>
+          <Text style={{ fontSize: 22, lineHeight:26, fontWeight: "900", color: reset ? theme.colors.foregroundMuted : hue(theme, color, "text") }}>{quota.usedPct === null ? "—" : Math.round(quota.usedPct) + "%"}</Text>
         </View>
         <QuotaBar theme={theme} quota={quota} reset={reset} stale={!current} />
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{until}</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{until}</Text>
+        {forecast && <View style={{flexDirection:"row",gap:6,alignItems:"center"}}>
+          <Icon name={alarm ? "TriangleAlert" : quota.projectedDepleteAt ? "TrendingUp" : "Gauge"} size={13} color={ink}/>
+          <Text style={{flex:1,color:ink,fontSize:12,lineHeight:17,fontWeight:alarm ? "800" : "600"}}>
+            {!current && "据 " + formatClock(quota.readingAt) + " 的读数，"}{forecast}
+            {current && <Text style={{color:theme.colors.foregroundMuted}}> · 据 {formatClock(quota.readingAt)} 的读数</Text>}
+          </Text>
+        </View>}
       </View>
-      <QuotaSpark theme={theme} quota={quota} live={!reset} stale={!current} now={now} width={compact ? 78 : 110} />
+      <QuotaSpark theme={theme} quota={quota} live={!reset} stale={!current} now={now} width={compact ? 92 : 116} />
     </View>
-    <Text style={{ fontSize: 12, color: current && quota.alarm ? hue(theme, "red", "text") : theme.colors.foregroundMuted }}>
-      {forecast ? forecast + " · " : ""}{current ? "读数 " : "旧读数 "}{new Date(quota.readingAt).toLocaleDateString()} {formatClock(quota.readingAt)}
-    </Text>
   </View>;
 }
 
-function AccountCard({ account, theme, compact, now, palette }: {
+function AccountCard({ account, theme, compact, now }: {
   account: QuotaAccount;
   theme: PluginTheme;
   compact: boolean;
   now: number;
-  palette: LiveSpeedPalette;
 }) {
   const colors = theme.colors;
   const [expanded, setExpanded] = useState(false);
-  const statusColor = account.status === "available" ? colors.foregroundMuted : hue(theme, "amber", "text");
-  const summary = account.windows.filter(item => item.summary);
-  const primary = summary.length ? summary : account.windows.slice(0, 1);
-  const fold = compact && primary.length < account.windows.length;
-  const shown = fold && !expanded ? primary : account.windows;
+  const brand = vendorHue(account.providerId==="antigravity" ? "google" : vendorOf(null, account.providerId));
+  const stale = account.windows.filter(q => !currentReading(account,q,now));
+  const summary = account.windows.filter(q => q.summary || (q.alarm && currentReading(account,q,now)));
+  const fold = compact && summary.length > 0 && summary.length < account.windows.length;
+  const shown = fold && !expanded ? summary : account.windows;
   return (
     <View style={{ gap: 8 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-        <ProviderIcon provider={account.providerId} size={16} color={providerColor(account.providerId, palette.dark)} />
+        <View style={[{width:22,height:22,alignItems:"center",justifyContent:"center",borderRadius:7},
+          gradient(theme,[brand,brand==="green"?"teal":brand==="orange"?"amber":"violet"])]}>
+          <Text style={{fontWeight:"800",fontSize:12,color:"#ffffff"}}>{account.source.charAt(0).toUpperCase()}</Text>
+        </View>
         <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700", flexShrink: 1 }}>{account.source}</Text>
         {account.maskedAccount && (
           <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{account.maskedAccount}</Text>
         )}
-        {account.plan && (
-          <Text style={{
-            color: colors.foregroundMuted, fontSize: 12, backgroundColor: colors.surface2,
-            borderRadius: 4, paddingHorizontal: 5, paddingVertical: 2,
-          }}>{account.plan}</Text>
-        )}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 4, marginLeft: "auto" }}>
-          <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: statusColor }} />
-          <Text style={{ color: statusColor, fontSize: 12 }}>{statusLabels[account.status]}</Text>
-        </View>
+        {account.plan && <Badge theme={theme} tone={brand} label={account.plan}/>}
+        {account.status !== "available" && <Badge theme={theme} tone="warning" icon="CircleAlert"
+          label={account.status === "error" ? "读取失败" : "暂不可用"}/>}
+        {!!stale.length && <Badge theme={theme} icon="History" tone="amber"
+          label={"读数 "+formatClock(Math.min(...stale.map(q=>q.readingAt)))}/>}
       </View>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>{shown.map(quota => (
         <QuotaWindowRow key={quota.id} quota={quota} theme={theme} now={now} compact={compact} current={currentReading(account, quota, now)} />
       ))}</View>
-      {fold && <Button theme={theme} size="sm" variant="ghost" expanded={expanded} label={expanded ? "收起" : "更多模型窗口"} onPress={() => setExpanded(!expanded)} />}
+      {fold && <Button theme={theme} size="sm" variant="ghost" expanded={expanded} label={expanded ? "收起" : "还有 "+(account.windows.length-summary.length)+" 个窗口"} onPress={() => setExpanded(!expanded)} />}
       {account.windows.length === 0 && (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>暂无额度窗口</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>还没有读数</Text>
       )}
     </View>
   );
@@ -179,7 +194,6 @@ export function QuotaCard({ theme, compact, snapshot, loading, onRefresh }: Quot
   }, [hasCountdown]);
 
   const colors = theme.colors;
-  const palette = createLiveSpeedPalette(theme);
   const refreshing = loading || snapshot?.refreshing === true;
   const error = snapshot?.error;
   const now = Math.max(clock, Date.now());
@@ -192,19 +206,26 @@ export function QuotaCard({ theme, compact, snapshot, loading, onRefresh }: Quot
     : readings.some(({ reading }) => reading.tone === "ok") ? "green" : "blue";
 
   return (
-    <Card theme={theme} title="服务商额度" icon="Gauge" color={color} trailing={
-      <Button theme={theme} size="sm" variant="ghost" label={refreshing ? "刷新中…" : "刷新"}
-        icon="RefreshCw" accessibilityLabel="刷新服务商额度" onPress={onRefresh} busy={refreshing} disabled={refreshing} />
+    <Card theme={theme} title="额度" icon="Gauge" color={color} trailing={
+      <View style={{flexDirection:"row",alignItems:"center",gap:6}}>
+        <Text style={{color:colors.foregroundMuted,fontSize:12}}>
+          {refreshing ? "读取中" : snapshot?.generatedAt ? relativeTime(snapshot.generatedAt,now)+"更新" : ""}
+        </Text>
+        <IconButton theme={theme} size="sm" label={error?"重试":"刷新"} icon="RefreshCw" onPress={onRefresh} disabled={refreshing}/>
+      </View>
     }>
+      {!!error && <Text style={{color:colors.statusWarning,fontSize:12}}>
+        {accounts.length ? "额度同步失败，显示的是上次结果：" : "额度暂时读不到："}{error}
+      </Text>}
       {accounts.length === 0 && !error && (
         <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-          {refreshing ? "正在读取额度…" : "暂无 Provider 额度数据"}
+          {refreshing ? "正在读取额度…" : "宿主还没有可读的额度：在这台主机上登录 Claude Code、Codex 等之后会出现在这里。"}
         </Text>
       )}
       {accounts.length > 0 && (
         <View style={{ gap: 14 }}>
           {accounts.map(account => (
-            <AccountCard key={account.key} account={error ? { ...account, status: "error" } : account} theme={theme} compact={compact} palette={palette} now={now} />
+            <AccountCard key={account.key} account={error ? { ...account, status: "error" } : account} theme={theme} compact={compact} now={now} />
           ))}
         </View>
       )}

@@ -24,6 +24,7 @@ import { readQuotaRpc, type QuotaSnapshot } from "../../shared/quota";
 import { readTokenStatsRpc, tokenTotal, type TokenStatsRange, type TokenStatsSnapshot } from "../../shared/token-stats";
 import { FingerprintOverviewTab } from "../fingerprint/overview-tab";
 
+import { formatClock } from "./format";
 import { LiveRateCard } from "./live-rate";
 import { QuotaCard } from "./quota-card";
 import {
@@ -383,7 +384,7 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
             <StatsBoard {...statsProps} onOpenAgent={openAgent} onOpenScope={setScope}
               onOpenBreakdown={() => { setDimension("models"); showTab("breakdown"); }}
               tokens={tokenStats ? { today: tokenStats.daily.at(-1) ? tokenTotal(tokenStats.daily.at(-1)!) : 0, onOpen: toTokens } : undefined}
-              quota={tightest && <GlassPill label={tightest.source + (tightest.current ? " 额度" : " 旧读数")}
+              quota={tightest && <GlassPill label={tightest.current ? "额度 · "+tightest.source : "读数 "+formatClock(tightest.item.readingAt)}
                 value={Math.round(tightest.item.usedPct!) + "%"} icon="Gauge" onPress={toTokens} />} />
             <Sheet title="会话状态 · 最多显示 40 个" open={scope !== null} onClose={() => setScope(null)}>
               {scopes.length === 0 && <Text style={muted}>暂无匹配会话</Text>}

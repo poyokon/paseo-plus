@@ -8,7 +8,7 @@ import { clean, InsightError } from "./privacy";
 const capacity = 64;
 const indexSchema = z.array(jobSchema.extend({ id: z.uuid() })).max(capacity);
 const ledger = z.array(adviceSchema).max(2);
-const limit = 96 * 1024;
+const limit = 256 * 1024;
 
 async function read<T>(path: string, schema: z.ZodType<T>, initial: T): Promise<T> {
   try {

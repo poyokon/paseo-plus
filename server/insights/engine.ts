@@ -53,8 +53,30 @@ export async function grok(prompt: string, schema: string, signal: AbortSignal, 
   } finally { await rm(cwd, { recursive: true, force: true }); }
 }
 
-export function readMode(modes: readonly { id: string; isUnattended?: boolean }[]) {
-  return ["read-only", "readonly", "plan", "ask"].find(id => modes.some(m => m.id === id && !m.isUnattended));
+type Mode = { id: string; isUnattended?: boolean };
+const running = new Map<string, AbortController>();
+
+export function blockPermission(id: string) {
+  const session = running.get(id);
+  session?.abort(new InsightError("分析会话请求工具审批，已停止分析"));
+  return !!session;
+}
+
+export function readMode(modes: readonly Mode[], provider?: string) {
+  const allowed = ["read-only", "readonly", "plan", "ask"];
+  if (provider === "antigravity") allowed.push("default");
+  return allowed.find(id => modes.some(m => m.id === id) && !modes.some(m => m.id === id && m.isUnattended));
+}
+
+async function policy(paseo: PaseoApi, provider: string) {
+  const result = await paseo.providers.listModes(provider).catch(() => null);
+  if (!result || result.error) return;
+  const modes: readonly Mode[] = result.modes ?? [];
+  const modeId = readMode(modes, provider);
+  if (!modeId) return;
+  const alias = provider === "antigravity" && ["plan","default"].includes(modeId) &&
+    !modes.some(mode => mode.id === "auto" && mode.isUnattended);
+  return { modeId, accepts: (mode: string | null) => mode === modeId || (alias && mode === "auto") };
 }
 
 async function resolveEngine(paseo: PaseoApi, engine: Exclude<Engine, {kind:"grok"}>) {
@@ -62,21 +84,19 @@ async function resolveEngine(paseo: PaseoApi, engine: Exclude<Engine, {kind:"gro
     .filter(p => engine.kind === "profile" ? p.id === engine.id : ["claude","codex","antigravity"].includes(p.provider))
     .map(p => ({ provider: p.provider, model: p.model!, effort: p.thinkingOptionId, name: p.name }));
   for (const entry of candidates) {
-    const modes = await paseo.providers.listModes(entry.provider).catch(() => null);
-    const modeId = modes && !modes.error && readMode(modes.modes ?? []);
-    if (modeId) return { ...entry, modeId };
+    const safe = await policy(paseo, entry.provider);
+    if (safe) return { ...entry, ...safe };
   }
   if (engine.kind === "auto") {
     const snapshot = await paseo.providers.snapshot();
     for (const provider of ["claude", "codex", "antigravity"]) {
       if (!snapshot.entries?.some(e => e.provider === provider && e.enabled !== false && e.status === "ready")) continue;
-      const modes = await paseo.providers.listModes(provider).catch(() => null);
-      const modeId = modes && !modes.error && readMode(modes.modes ?? []);
-      if (!modeId) continue;
+      const safe = await policy(paseo, provider);
+      if (!safe) continue;
       const list = await paseo.providers.listModels(provider).catch(() => null);
       const models = list?.models?.filter(m => m.isSelectable !== false);
       const model = models?.find(m => m.isDefault) ?? models?.[0];
-      if (model) return { provider, model: model.id, modeId, effort: undefined };
+      if (model) return { provider, model: model.id, ...safe, effort: undefined };
     }
   }
   throw new InsightError("未找到可验证的只读模式，请指定支持 Plan、Ask 或只读的模型");
@@ -92,30 +112,50 @@ export async function analyze<T>(paseo: PaseoApi, engine: Engine, workspace: str
     if (!workspace) throw new InsightError("会话缺少工作区，请使用本机 Grok CLI");
     const target = await withAbort(resolveEngine(paseo, engine), signal);
     signal.throwIfAborted();
-    const creating = paseo.workspaces.ref(workspace).agents.create({
-      agentId: randomUUID(), title: "智能分析 · 只读", metadata: { [marker]: "1" }, background: true,
-      config: { provider: target.provider + "/" + target.model, modeId: target.modeId,
-        thinkingOptionId: target.effort || undefined, systemPrompt: instruction, toolPolicy: { preapproved: [] }, mcpServers: {} },
-    });
-    const handle = await withAbort(creating, signal).catch(error => {
-      void creating.then(child => child.archive()).catch(() => {});
-      throw error;
-    });
+    const agentId = randomUUID();
+    const guard = new AbortController();
+    signal = AbortSignal.any([signal, guard.signal]);
+    running.set(agentId, guard);
     try {
-      const agent = (await withAbort(handle.refresh(), signal))?.agent;
-      if (!agent || agent.currentModeId !== target.modeId || agent.provider !== target.provider ||
-          agent.metadata?.[marker] !== "1" || !agent.background || agent.pendingPermissions.length)
-        throw new InsightError("只读模式未生效，已停止分析");
-      signal.throwIfAborted();
-      const answer = await withAbort(handle.run(instruction + "\n" + spec + "\n" + prompt, { timeoutMs: 180000 }), signal);
-      if (answer.status !== "idle" || !answer.lastMessage || answer.final?.currentModeId !== target.modeId)
-        throw new InsightError("只读分析未正常完成");
-      const usage = answer.final.lastUsage;
-      result = { raw: answer.lastMessage, engine: mask("name" in target ? target.name : target.model),
-        child: handle.id, tokens: (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0) };
-    } finally {
-      await handle.archive().catch(() => handle.archive());
-    }
+      const creating = paseo.workspaces.ref(workspace).agents.create({
+        agentId, title: "智能分析 · 只读", metadata: { [marker]: "1" }, background: true,
+        config: { provider: target.provider + "/" + target.model, modeId: target.modeId,
+          thinkingOptionId: target.effort || undefined, systemPrompt: instruction, toolPolicy: { preapproved: [] }, mcpServers: {} },
+      });
+      const handle = await withAbort(creating, signal).catch(error => {
+        void creating.then(child => child.archive()).catch(() => {});
+        throw error;
+      });
+      const safe = (snapshot: NonNullable<ReturnType<typeof handle.current>>) =>
+        target.accepts(snapshot.currentModeId) && snapshot.provider === target.provider &&
+        snapshot.metadata?.[marker] === "1" && snapshot.background === true && snapshot.pendingPermissions.length === 0 &&
+        !snapshot.availableModes?.some((mode:Mode) => mode.isUnattended &&
+          (mode.id === target.modeId || mode.id === snapshot.currentModeId));
+      running.set(handle.id, guard);
+      let unsubscribe: (() => void) | undefined;
+      try {
+        signal.throwIfAborted();
+        const agent = (await withAbort(handle.refresh(), signal))?.agent;
+        if (!agent || !safe(agent)) throw new InsightError("只读模式未生效，已停止分析");
+        unsubscribe = handle.subscribe?.(update => {
+          if (update.kind === "upsert" && !safe(update.agent))
+            guard.abort(new InsightError("分析会话已失去只读隔离，已停止分析"));
+        });
+        signal.throwIfAborted();
+        const answer = await withAbort(handle.run(instruction + "\n" + spec + "\n" + prompt, { timeoutMs: 180000 }), signal);
+        if (answer.status !== "idle" || !answer.lastMessage || !answer.final || !safe(answer.final))
+          throw new InsightError("只读分析未正常完成");
+        const usage = answer.final.lastUsage;
+        result = { raw: answer.lastMessage, engine: mask("name" in target ? target.name : target.model),
+          child: handle.id, tokens: (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0) };
+      } finally {
+        try { unsubscribe?.(); }
+        finally {
+          running.delete(handle.id);
+          await handle.archive().catch(() => handle.archive());
+        }
+      }
+    } finally { running.delete(agentId); }
   }
   signal.throwIfAborted();
   const { raw, ...meta } = result;

@@ -4,7 +4,7 @@ import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { registerLocalTs } from "./local-ts.mjs";
 
 const loader = registerLocalTs();
-const { compileTsx, createRenderer, collectText, findPressables } = await import("./tsx-renderer");
+const { compileTsx, createRenderer, collectText, findAll, findPressables } = await import("./tsx-renderer");
 const layout = await import("../client/live-speed/layout");
 const insights = await import("../shared/insights");
 const preview = await import("../client/insights/preview");
@@ -41,7 +41,8 @@ test("navigation keeps the legacy entry and fingerprint deep link", () => {
   assert.deepEqual(layout.dashboardTabs.map(tab => tab.label), ["看板", "Token", "明细", "横评", "智能分析", "会话指纹"]);
 });
 
-for (const compact of [false, true]) test("renders execution and Token panels in " + (compact ? "compact dark" : "wide light"), () => {
+for (const compact of [false,true]) for (const night of [false,true])
+test("renders execution and Token panels in " + (compact ? "compact" : "wide") + (night ? " dark" : " light"), () => {
   const renderer = createRenderer();
   const modules: Record<string, unknown> = {
     react: { ...renderer.react, memo: (component: unknown) => component, useEffect: () => {} },
@@ -75,47 +76,76 @@ for (const compact of [false, true]) test("renders execution and Token panels in
   });
   modules["./views"] = load("insights/views");
   const panel = load("insights/panel").InsightsPanel;
-  let insightsTree = renderer.render(renderer.reactRuntime.jsx(panel,{theme:compact ? dark : light,wide:!compact,preview:true,host:"test",top() {}}));
-  const press = (label:string) => {
+  let insightsTree = renderer.render(renderer.reactRuntime.jsx(panel,{theme:night ? dark : light,wide:!compact,preview:true,host:"test",top() {}}));
+  const press = (label:string|RegExp) => {
     const button = findPressables(insightsTree,label)[0];
-    assert.ok(button,label);
+    assert.ok(button,String(label));
     (button.props.onPress as () => void)();
     insightsTree=renderer.rerender();
   };
-  assert.match(collectText(insightsTree),/智能分析总览.*待处理问题.*跨 Agent 建议.*复制规则指令/);
-  press("已采纳");
+  const overview = collectText(insightsTree);
+  assert.match(overview,/智能分析总览.*建议写于.*196\.8万.*4 个 Agent · 3 个项目.*待处理问题.*高优先级.*解决率 33%.*建议.*高收益.*小改动.*写进说明.*复制指令.*复制任务/s);
+  assert.match(overview,/反复出现的问题.*做得好的.*需要盯住.*报告健康度.*问题类型.*红 高 · 琥珀 中 · 浅色 低.*待处理的问题.*需要关注的 Agent.*项目.*阻塞 1/s);
+  const hero = findPressables(insightsTree,"更新建议 · 1 份新报告")[0];
+  assert.equal(findAll(hero,n=>n.props.name==="Lightbulb" && n.props.color==="#0E7490").length,1);
+  assert.deepEqual(hero.props.style,{flexDirection:"row",alignItems:"center",justifyContent:"center",gap:6,height:38,
+    backgroundColor:"#ffffff",borderRadius:19,paddingHorizontal:14,opacity:1});
+  assert.equal(findAll(insightsTree,n=>n.props.accessibilityRole==="progressbar").length,1);
+  press("可以写进 AGENTS.md / CLAUDE.md");
+  assert.match(collectText(insightsTree),/修改重试逻辑时/);
+  press("异常分支缺少回归证据");
+  assert.doesNotMatch(collectText(insightsTree),/复制任务/);
+  press("异常分支缺少回归证据");
+  press("采纳");
+  assert.match(collectText(insightsTree),/已采纳/);
+  press("已完成");
+  assert.doesNotMatch(collectText(insightsTree),/异常分支缺少回归证据/);
+  press("全部 3");
+  press("异常分支缺少回归证据");
+  press(/^\s*待处理\s*待处理$/);
+  press("待处理 2");
   press("交给 Agent");
-  assert.match(collectText(insightsTree),/Mercury.*主管.*确认创建并发送/);
-  assert.equal(findPressables(insightsTree,"确认创建并发送")[0].props.disabled,true);
+  assert.match(collectText(insightsTree),/Mercury.*主管.*开始/);
+  assert.equal(findPressables(insightsTree,"开始")[0].props.disabled,true);
   press("Mercury · web");
   press("主管");
-  assert.equal(findPressables(insightsTree,"确认创建并发送")[0].props.disabled,false);
-  press("确认创建并发送");
-  press("证据 · 支付");
-  assert.match(collectText(insightsTree),/置信度.*原始轨迹证据.*发给这个 Agent/s);
+  assert.equal(findPressables(insightsTree,"开始")[0].props.disabled,false);
+  press("开始");
+  press("整份报告：支付");
+  assert.match(collectText(insightsTree),/置信度.*执行轨迹.*发给这个 Agent/s);
   press("已解决");
-  assert.match(collectText(insightsTree),/支付重试.*?1\s+个问题 ·\s+0\s+未解决/);
-  press("定位证据");
-  assert.match(collectText(insightsTree),/引用位置.*打开原会话/);
+  assert.match(collectText(insightsTree),/支付重试.*?1\s+项发现 ·\s+0\s+待处理/);
+  press("定位原始证据");
+  assert.match(collectText(insightsTree),/引用位置.*回到会话查看原始证据/);
   renderer.render(renderer.reactRuntime.jsx("View",{}));
-  insightsTree = renderer.render(renderer.reactRuntime.jsx(panel,{theme:compact ? dark : light,wide:!compact,preview:true,host:"test",top() {}}));
-  press("证据 · 支付");
+  insightsTree = renderer.render(renderer.reactRuntime.jsx(panel,{theme:night ? dark : light,wide:!compact,preview:true,host:"test",top() {}}));
+  press("整份报告：支付");
   press("发给这个 Agent");
-  assert.match(collectText(insightsTree),/确认发送/);
+  assert.match(collectText(insightsTree),/发送至/);
   renderer.render(renderer.reactRuntime.jsx("View",{}));
-  insightsTree = renderer.render(renderer.reactRuntime.jsx(panel,{theme:compact ? dark : light,wide:!compact,preview:true,host:"test",top() {}}));
+  insightsTree = renderer.render(renderer.reactRuntime.jsx(panel,{theme:night ? dark : light,wide:!compact,preview:true,host:"test",top() {}}));
   press("空态");
   assert.match(collectText(insightsTree),/还没有分析报告/);
   assert.equal(findPressables(insightsTree,"生成建议")[0].props.disabled,true);
   press("新建分析");
-  assert.match(collectText(insightsTree),/支付重试.*Paseo Profile.*Grok CLI.*开始分析/);
+  assert.match(collectText(insightsTree),/支付重试.*你的 Profile.*Grok CLI.*开始分析/);
   press("支付重试");
   press("开始分析");
   assert.match(collectText(insightsTree),/排队.*取消/);
   press("取消");
   assert.match(collectText(insightsTree),/已取消/);
   press("分析设置");
-  assert.match(collectText(insightsTree),/自动分析.*保存设置/);
+  assert.match(collectText(insightsTree),/自动分析.*最少轮数.*最少工具调用次数.*冷却时间.*保存设置/);
+  const turns = () => findAll(insightsTree,n=>n.props.accessibilityLabel==="最少轮数")[0].props;
+  assert.equal(turns().value,"3");
+  (turns().onChangeText as (s:string)=>void)("0");
+  insightsTree=renderer.rerender();
+  assert.equal(findPressables(insightsTree,"保存设置")[0].props.disabled,true);
+  (turns().onChangeText as (s:string)=>void)("8");
+  insightsTree=renderer.rerender();
+  press("保存设置");
+  press("分析设置");
+  assert.equal(turns().value,"8");
   const now = Date.parse("2026-05-15T12:00Z");
   const stamp = new Date(now).toISOString();
   const metrics = { ...stats.emptyStatsMetrics(), turns: 2, completed: 2, toolCalls: 3, runMs: 1000, runSamples: 2 };
@@ -129,7 +159,7 @@ for (const compact of [false, true]) test("renders execution and Token panels in
     toolHours: [{ hour: stamp, tools: [{ name: "shell", calls: 3, failures: 1, kind: "shell" }] }],
     records: [], directoryTruncated: false, observedSince: stamp, contentSince: stamp });
   let selected = "";
-  const props = { theme: compact ? dark : light, compact, range: "7d", stats: snapshot,
+  const props = { theme: night ? dark : light, compact, range: "7d", stats: snapshot,
     onRange: (value: string) => { selected = value; }, loading: false };
   const render = (component: unknown, extra = {}) => renderer.render(renderer.reactRuntime.jsx(component, { ...props, ...extra }));
   const board = render(load("observatory/stats-board").StatsBoard);
@@ -162,4 +192,28 @@ for (const compact of [false, true]) test("renders execution and Token panels in
   const card = render(load("live-speed/quota-card").QuotaCard, { snapshot: { accounts: [account] } });
   assert.match(collectText(card), /速率窗.*80%/);
   assert.equal(collectText(card).includes("细分"), !compact);
+  const checkReading = (usedPct:number, expired:boolean) => {
+    const readingAt = Date.now()-3600000;
+    const q = {...sample, readingAt, usedPct, tone:quota.quotaTone(usedPct,false), alarm:true, ahead:true,
+      resetsAt: expired ? Date.now()-1 : Date.now()+360000000, history:[{at:readingAt,pct:usedPct}]};
+    return render(load("live-speed/quota-card").QuotaCard, { snapshot: {generatedAt:Date.now(), accounts:[{...account,windows:[q]}]} });
+  };
+  const kit = modules["./kit"] as typeof import("../client/observatory/kit");
+  for(const [used,tone] of [[36,"green"],[76,"amber"],[95,"red"]] as const) {
+    for(const expired of [false,true]){
+      const tree = checkReading(used,expired);
+      const color = expired?"gray":tone;
+      const theme = night?dark:light;
+      assert.equal(findAll(tree,n=>n.props.name==="History").length,1);
+      assert.doesNotMatch(collectText(tree),/旧读数|可用/);
+      assert.match(collectText(tree),expired?/已过重置时刻/:/读数 .*重置 · 还有 .*据 .*的读数/);
+      assert.equal(findAll(tree,n=>n.type==="Ping" && n.props.active!==false).length,0);
+      const styles = findAll(tree,n=>Array.isArray(n.props.style)).flatMap(n=>n.props.style as Record<string,string>[]);
+      const bar = kit.gradient(theme, expired ? ["gray","gray"] : used===95 ? ["orange","red"] : used===76 ? ["amber","orange"] : ["teal","green"],{angle:90});
+      assert.ok(styles.some(v=>JSON.stringify(v)===JSON.stringify(bar)));
+      assert.ok(findAll(tree,n=>(n.props.style as {fontSize?:number})?.fontSize===22 &&
+        (n.props.style as {color:string}).color===(expired?theme.colors.foregroundMuted:kit.hue(theme,color,"text"))).length);
+      assert.ok(findAll(tree,n=>(n.props.style as {borderTopColor?:string})?.borderTopColor===kit.hue(theme,color)).length);
+    }
+  }
 });
