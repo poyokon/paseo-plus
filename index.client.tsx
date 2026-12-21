@@ -1,4 +1,5 @@
 import { createBotLauncher } from "./client/bots/launch";
+import { BotProjectPickerFilter } from "./client/bots/project-picker-filter";
 import { BotComposer, BotShortcuts } from "./client/bots/quick-start";
 import { BotAgentPanel } from "./client/bots/agent-panel";
 import { BotsSettingsScreen } from "./client/bots/settings-screen";
@@ -368,6 +369,9 @@ export default function contribute(client: PluginClientContext) {
   const removeBotShortcuts = client.addNewWorkspaceItem({
     id: "bot-shortcuts", Component: props => <BotShortcuts {...props} launcher={launcher} />,
   });
+  const removeBotProjectPickerFilter = client.addNewWorkspaceItem({
+    id: "bot-project-filter", Component: BotProjectPickerFilter,
+  });
   const removeBotComposer = client.addComposerItem({
     id: "bot-composer", Component: props => <BotComposer {...props} launcher={launcher} />,
   });
@@ -572,6 +576,7 @@ export default function contribute(client: PluginClientContext) {
     removeCreateBotCommand();
     removeBotProfile();
     removeBotComposer();
+    removeBotProjectPickerFilter();
     removeBotShortcuts();
     removeBotsSidebar();
     removeBotsScreen();

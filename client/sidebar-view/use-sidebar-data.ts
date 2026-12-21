@@ -707,24 +707,33 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
   }, [allUnpinnedByProject, pinnedCountByProject]);
 
   const botWorkspaceRoot = botSettings.status === "ready" ? botSettings.values.workspaceRoot : null;
+  const botSharedProjectId = botSettings.status === "ready" ? botSettings.values.projectId : null;
   const botProjectIndex = useMemo(
-    () => buildBotProjectDisplayNameIndex(bots.bots, botWorkspaceRoot),
-    [bots.bots, botWorkspaceRoot],
+    () => buildBotProjectDisplayNameIndex(bots.bots, botWorkspaceRoot, botSharedProjectId),
+    [bots.bots, botWorkspaceRoot, botSharedProjectId],
   );
   const withBotProjectDisplayName = (
-    project: Pick<PluginProjectSnapshot, "hostId" | "displayName" | "rootPath">,
+    project: Pick<PluginProjectSnapshot, "ref" | "hostId" | "displayName" | "rootPath">,
   ) => {
-    const displayName = resolveBotProjectDisplayName(project, botProjectIndex, bots.hostId);
+    const displayName = resolveBotProjectDisplayName(
+      { id: project.ref.id, hostId: project.hostId, displayName: project.displayName, rootPath: project.rootPath },
+      botProjectIndex,
+      bots.hostId,
+    );
     return displayName === project.displayName ? project : { ...project, displayName };
   };
   const isHiddenBotProject = (
     project: Pick<PluginProjectSnapshot, "ref" | "hostId" | "displayName" | "rootPath">,
   ) =>
     hideBotThreads &&
-    isDedicatedBotProject(project, botProjectIndex, bots.hostId) &&
+    isDedicatedBotProject(
+      { id: project.ref.id, hostId: project.hostId, displayName: project.displayName, rootPath: project.rootPath },
+      botProjectIndex,
+      bots.hostId,
+    ) &&
     !projectsWithVisibleWorkspaces.has(project.ref.key);
 
-  const hasBotProjectLabels = Boolean(bots.hostId && botProjectIndex.labelsById.size > 0);
+  const hasBotProjectLabels = Boolean(bots.hostId);
   const consolidatedProjectGroups = useProjects({
     where: (project) => {
       const matchesHost = !hostFilter || hostFilter.includes(project.hostId);
@@ -734,7 +743,11 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
       return (
         hasBotProjectLabels &&
         project.hostId === bots.hostId &&
-        resolveBotProjectDisplayName(project, botProjectIndex, bots.hostId) !== project.displayName
+        resolveBotProjectDisplayName(
+          { id: project.ref.id, hostId: project.hostId, displayName: project.displayName, rootPath: project.rootPath },
+          botProjectIndex,
+          bots.hostId,
+        ) !== project.displayName
       );
     },
     orderBy: (left, right) =>

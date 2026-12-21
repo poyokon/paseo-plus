@@ -483,3 +483,99 @@ test("sending locks cancellation, reselection and action switching", async () =>
     await settle();
   }
 });
+
+test("hideNewWorkspaceBotProjects hides matched Bot projects by placement viewKey or rootPath, observes late popovers, and restores on cleanup", () => {
+  type FakeNode = {
+    childElementCount: number;
+    textContent: string | null;
+    style: { display: string };
+    attrs: Map<string, string>;
+    children: FakeNode[];
+    getAttribute(name: string): string | null;
+    setAttribute(name: string, value: string): void;
+    removeAttribute(name: string): void;
+    querySelectorAll(selector: string): FakeNode[];
+  };
+  const makeNode = (text: string | null, attrs: Record<string, string> = {}, children: FakeNode[] = [], display = "flex"): FakeNode => {
+    const attrMap = new Map(Object.entries(attrs));
+    const node: FakeNode = {
+      get childElementCount() { return this.children.length; },
+      textContent: text,
+      style: { display },
+      attrs: attrMap,
+      children,
+      getAttribute: (name) => attrMap.get(name) ?? null,
+      setAttribute: (name, value) => { attrMap.set(name, value); },
+      removeAttribute: (name) => { attrMap.delete(name); },
+      querySelectorAll(selector: string) {
+        const out: FakeNode[] = [];
+        const walk = (list: FakeNode[]) => {
+          for (const child of list) {
+            if (selector === "*") out.push(child);
+            else if (
+              selector === '[data-testid^="new-workspace-project-picker-option-"]' &&
+              (child.getAttribute("data-testid") ?? "").startsWith("new-workspace-project-picker-option-")
+            ) {
+              out.push(child);
+            }
+            walk(child.children);
+          }
+        };
+        walk(this.children);
+        return out;
+      },
+    };
+    return node;
+  };
+
+  const makeOption = (viewKey: string, label: string, description: string, display = "flex") =>
+    makeNode(null, { "data-testid": `new-workspace-project-picker-option-${viewKey}` }, [
+      makeNode(label),
+      makeNode(description),
+    ], display);
+
+  const botPlacement = makeOption(JSON.stringify(["host-1", "prj_bot_a"]), "bots/阿明", "/srv/data/bot-workspaces/bot-aming");
+  const botPlacementIndexed = makeOption(JSON.stringify(["placement", "host-1", "prj_bot_b", 0]), "bots/小源", "/srv/data/bot-workspaces/bot-xiaoyuan");
+  const botEquivalence = makeOption("non_git:shared-key", "bots", "/srv/data/bot-workspaces/");
+  const foreignHostSameId = makeOption(JSON.stringify(["host-2", "prj_bot_a"]), "remote-proj", "/srv/remote/app");
+  const normalTelegramBot = makeOption("git:telegram-bot", "petauron/dev/telegram-bot", "/srv/repos/petauron/dev/telegram-bot");
+  const normalMyBotWorkspaces = makeOption("non_git:my-bot-ws", "my-bot-workspaces", "/srv/data/my-bot-workspaces/bot-aming");
+
+  const body = makeNode(null, {}, [botPlacement, foreignHostSameId, normalTelegramBot, normalMyBotWorkspaces]);
+  let notifyMutation: (() => void) | undefined;
+  let disconnected = false;
+  class FakeMutationObserver {
+    constructor(callback: () => void) { notifyMutation = callback; }
+    observe() {}
+    disconnect() { disconnected = true; }
+  }
+  const anchor = { ownerDocument: { body, defaultView: { MutationObserver: FakeMutationObserver } } };
+  const target = {
+    hostId: "host-1",
+    projectIds: new Set(["prj_bot_a", "prj_bot_b"]),
+    rootPaths: new Set(["/srv/data/bot-workspaces", "/srv/data/bot-workspaces/bot-aming"]),
+  };
+
+  assert.equal(web.hideNewWorkspaceBotProjects("ios", anchor, target), undefined);
+  assert.equal(botPlacement.style.display, "flex");
+
+  const cleanup = web.hideNewWorkspaceBotProjects("web", anchor, target);
+  assert.equal(typeof cleanup, "function");
+  assert.equal(botPlacement.style.display, "none");
+  assert.equal(botPlacement.getAttribute("data-paseo-plus-hidden-bot-project"), "1");
+  assert.equal(foreignHostSameId.style.display, "flex");
+  assert.equal(normalTelegramBot.style.display, "flex");
+  assert.equal(normalMyBotWorkspaces.style.display, "flex");
+
+  body.children.push(botPlacementIndexed, botEquivalence);
+  notifyMutation?.();
+  assert.equal(botPlacementIndexed.style.display, "none");
+  assert.equal(botEquivalence.style.display, "none");
+
+  cleanup?.();
+  assert.equal(disconnected, true);
+  assert.equal(botPlacement.style.display, "flex");
+  assert.equal(botPlacement.getAttribute("data-paseo-plus-hidden-bot-project"), null);
+  assert.equal(botPlacementIndexed.style.display, "flex");
+  assert.equal(botEquivalence.style.display, "flex");
+});

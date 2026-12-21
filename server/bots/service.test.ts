@@ -1219,7 +1219,10 @@ test("rollback archive runs outside store.transaction without deadlocking", asyn
 });
 
 test("per_bot mode creates separate projects at each Bot directory without occupying the root", async (t) => {
-  const { service, paseo, workspaces, projects, root } = await fixture(t);
+  const { store, paseo, workspaces, projects, root } = await fixture(t);
+  const service = new BotService(store, {
+    readSettings: async () => botsSettings.schema.parse({ projectMode: "per_bot" }),
+  });
   const botA = await service.create(botDraftSchema.parse({ ...homeDraft, name: "Bot A" }));
   const botB = await service.create(botDraftSchema.parse({ ...homeDraft, name: "Bot B" }));
   const [a, b] = await Promise.all([service.ensure(botA.id, paseo), service.ensure(botB.id, paseo)]);
@@ -1232,11 +1235,50 @@ test("per_bot mode creates separate projects at each Bot directory without occup
   assert.equal(projects.length, 3);
 });
 
+test("shared mode createThread creates per-topic workspaces across Bots under a single shared project", async (t) => {
+  const { service, paseo, workspaces, projects, root } = await fixture(t);
+  const botA = await service.create(botDraftSchema.parse({ ...homeDraft, name: "Bot A" }));
+  const botB = await service.create(botDraftSchema.parse({ ...homeDraft, name: "Bot B" }));
+
+  const [tA1, tB1] = await Promise.all([
+    service.createThread({ id: botA.id, title: "话题 A1" }, paseo),
+    service.createThread({ id: botB.id, title: "话题 B1" }, paseo),
+  ]);
+  const tA2 = await service.createThread({ id: botA.id }, paseo);
+
+  assert.equal(projects.length, 2);
+  const sharedProject = projects.find((entry) => entry.projectRootPath === join(root, "bot-workspaces"));
+  assert.ok(sharedProject);
+
+  const wsA1 = workspaces.get(tA1.workspaceId)!;
+  const wsB1 = workspaces.get(tB1.workspaceId)!;
+  const wsA2 = workspaces.get(tA2.workspaceId)!;
+  assert.notEqual(wsA1.id, wsB1.id);
+  assert.notEqual(wsA1.id, wsA2.id);
+  assert.equal(wsA1.projectId, sharedProject.projectId);
+  assert.equal(wsB1.projectId, sharedProject.projectId);
+  assert.equal(wsA2.projectId, sharedProject.projectId);
+  assert.equal(wsA1.title, "话题 A1");
+  assert.equal(wsB1.title, "话题 B1");
+  assert.equal(wsA2.title, "话题 2");
+  assert.equal(typeof wsA1.metadata?.[BOT_TOPIC_WORKSPACE_METADATA_KEY], "string");
+  assert.equal(typeof wsB1.metadata?.[BOT_TOPIC_WORKSPACE_METADATA_KEY], "string");
+  assert.equal(typeof wsA2.metadata?.[BOT_TOPIC_WORKSPACE_METADATA_KEY], "string");
+  assert.deepEqual(wsA2.source, {
+    kind: "directory",
+    path: join(root, "bot-workspaces", botA.id),
+    projectId: sharedProject.projectId,
+  });
+});
+
 test("per_bot createThread creates separate topic workspaces under the Bot project and rolls back outside store.transaction", async (t) => {
   const {
-    service, store, paseo, workspaces, projects, root, archivedWorkspaces,
+    store, paseo, workspaces, projects, root, archivedWorkspaces,
     onBeforeAgentCreate, onAgentCreate, onAgentArchive, onWorkspaceArchive,
   } = await fixture(t);
+  const service = new BotService(store, {
+    readSettings: async () => botsSettings.schema.parse({ projectMode: "per_bot" }),
+  });
   const bot = await service.create(botDraftSchema.parse(homeDraft));
   const botDir = join(root, "bot-workspaces", bot.id);
 
@@ -1407,8 +1449,10 @@ test("closeThread with archive preserves non-topic, cross-bot referenced, agent-
   });
   const sharedBot = await sharedService.create(botDraftSchema.parse({ ...homeDraft, name: "Shared" }));
   const sharedThread = await sharedService.createThread({ id: sharedBot.id, title: "S1" }, paseo);
+  assert.equal(typeof workspaces.get(sharedThread.workspaceId)?.metadata?.[BOT_TOPIC_WORKSPACE_METADATA_KEY], "string");
   await sharedService.closeThread({ id: sharedBot.id, agentId: sharedThread.agentId, archive: true }, paseo);
-  assert.deepEqual(archivedWorkspaces, []);
+  assert.deepEqual(archivedWorkspaces, [sharedThread.workspaceId]);
+  archivedWorkspaces.length = 0;
 
   const topicForDefault = await service.createThread({ id: botA.id, title: "Default Ref" }, paseo);
   await service.update({ id: botB.id, patch: { scope: { mode: "all_projects", projectIds: [], defaultWorkspaceId: topicForDefault.workspaceId } } });
@@ -1503,13 +1547,15 @@ test("project path matching normalizes trailing slashes, rejects mismatched acti
   assert.equal(workspaces.get(t1.workspaceId)?.projectId, "proj-with-slash");
 
   projectMode = "shared";
-  const t2 = await service.createThread({ id: bot.id, title: "Shared Reuses Active" }, paseo);
-  assert.equal(t2.workspaceId, t1.workspaceId);
+  const t2 = await service.createThread({ id: bot.id, title: "Shared Dedicated Topic" }, paseo);
+  assert.notEqual(t2.workspaceId, t1.workspaceId);
+  const sharedProjectId = workspaces.get(t2.workspaceId)!.projectId;
+  assert.equal(projects.find((entry) => entry.projectId === sharedProjectId)?.projectRootPath, join(root, "bot-workspaces"));
 
   const bot2 = await service.create(botDraftSchema.parse({ ...homeDraft, name: "Switcher" }));
   const sharedFirst = await service.ensure(bot2.id, paseo);
-  const sharedProjectId = workspaces.get(sharedFirst.workspaceId)!.projectId;
-  assert.equal(projects.find((entry) => entry.projectId === sharedProjectId)?.projectRootPath, join(root, "bot-workspaces"));
+  assert.equal(workspaces.get(sharedFirst.workspaceId)!.projectId, sharedProjectId);
+  assert.equal(workspaces.get(sharedFirst.workspaceId)!.workspaceDirectory, join(root, "bot-workspaces", bot2.id));
 
   projectMode = "per_bot";
   const perBotTopic = await service.createThread({ id: bot2.id, title: "Dedicated After Shared" }, paseo);
@@ -1519,12 +1565,10 @@ test("project path matching normalizes trailing slashes, rejects mismatched acti
   assert.equal(perBotWs.projectRootPath, join(root, "bot-workspaces", bot2.id));
 
   projectMode = "shared";
-  await store.transaction((bots) => {
-    const entry = bots.find((item) => item.id === bot2.id)!;
-    entry.activeWorkspaceId = null;
-  });
   const backToShared = await service.createThread({ id: bot2.id, title: "Back Shared" }, paseo);
+  assert.notEqual(backToShared.workspaceId, perBotTopic.workspaceId);
   assert.equal(workspaces.get(backToShared.workspaceId)?.projectId, sharedProjectId);
+  assert.equal(workspaces.get(backToShared.workspaceId)?.workspaceDirectory, join(root, "bot-workspaces", bot2.id));
 });
 
 test("rollback archive preserves workspace if another Bot claims defaultWorkspaceId during agents.list or store.read fails", async (t) => {
@@ -1575,7 +1619,10 @@ test("rollback archive preserves workspace if another Bot claims defaultWorkspac
 });
 
 test("createTopicWorkspace and per_bot ensureHomeInSource fail when refresh cannot confirm projectRootPath after retry", async (t) => {
-  const { service, paseo, workspaces, projects, calls, archivedWorkspaces, onWorkspaceCreate } = await fixture(t);
+  const { store, paseo, workspaces, projects, calls, archivedWorkspaces, onWorkspaceCreate } = await fixture(t);
+  const service = new BotService(store, {
+    readSettings: async () => botsSettings.schema.parse({ projectMode: "per_bot" }),
+  });
   const bot = await service.create(botDraftSchema.parse(homeDraft));
 
   let vanishId = "";

@@ -52,6 +52,7 @@ import {
   type FactorySettings,
   type FactorySlot,
 } from "../../shared/factory";
+import { isBotWorkspaceProjectPath } from "../bots/model";
 import { Button, Notice, SearchField, StatusDot, row } from "../ui/primitives";
 import { SettingsFeedback, SettingsPage } from "../ui/settings-page";
 import { createUiTokens, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
@@ -1007,7 +1008,8 @@ function ProjectGroupEditor({
   const filteredProjectsQuery = useMemo(
     () => ({
       ...(hostId ? { hosts: [hostId] } : {}),
-      where: (project: PluginProjectSnapshot) => projectMatchesQuery(project, projectSearch),
+      where: (project: PluginProjectSnapshot) =>
+        !isBotWorkspaceProjectPath(project.rootPath) && projectMatchesQuery(project, projectSearch),
       orderBy: (left: PluginProjectSnapshot, right: PluginProjectSnapshot) =>
         left.displayName.localeCompare(right.displayName),
     }),

@@ -9,7 +9,7 @@ export const botsSettings = defineSettings({
   version: 1,
   schema: z.object({
     openMode: z.enum(["native", "chatroom"]).default("native"),
-    projectMode: z.enum(["per_bot", "shared"]).default("per_bot"),
+    projectMode: z.enum(["per_bot", "shared"]).default("shared"),
     workspaceRoot: z.string().trim().default(""),
     projectId: z.string().trim().nullable().default(null),
   }),

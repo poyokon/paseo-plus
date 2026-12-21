@@ -602,6 +602,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     "@getpaseo/plugin/client/ui": clientUi,
     "../../shared/factory": sharedFactory,
     "../../shared/factory-evidence": factoryEvidence,
+    "../bots/model": botModel,
     "../ui/tokens": uiTokens,
     "./tokens": uiTokens,
     "./model": factoryModel,
@@ -1827,7 +1828,7 @@ test("Workbench surfaces the conversation action and /factory slash command star
   }
   assert.equal(openedSidecars.length, 4);
   assert.deepEqual(lifecycle, ["timeline", "pill"]);
-  assert.deepEqual([...botEntries].sort(), ["bot-composer", "bot-shortcuts"]);
+  assert.deepEqual([...botEntries].sort(), ["bot-composer", "bot-project-filter", "bot-shortcuts"]);
   dispose();
   assert.equal(botEntries.size, 0);
   assert.deepEqual(lifecycle, ["timeline", "pill", "remove pill", "remove timeline", "stop store"]);
@@ -3524,4 +3525,46 @@ test("workbench shows the review-ready outcome before the build summary and in t
     (findPressableByText(initial, "技术详情").props.onPress as () => void)();
     assert.match(collectText(render()), new RegExp("自动化流水线\\s*" + expected));
   }
+});
+
+test("FactoryStartModal hides Bot workspace projects while keeping normal repos visible", () => {
+  const h = createWorkbenchHarness();
+  h.setProjects([
+    {
+      id: "prj-normal",
+      hostId: "local-host",
+      displayName: "petauron/dev/telegram-bot",
+      rootPath: "/srv/repos/petauron/dev/telegram-bot",
+      kind: "git",
+    },
+    {
+      id: "prj-bot-shared",
+      hostId: "local-host",
+      displayName: "bots",
+      rootPath: "/srv/data/bot-workspaces",
+      kind: "directory",
+    },
+    {
+      id: "prj-bot-aming",
+      hostId: "local-host",
+      displayName: "bots/阿明",
+      rootPath: "/srv/data/bot-workspaces/bot-aming-poyokon",
+      kind: "directory",
+    },
+  ]);
+  const tree = h.renderer.render({
+    type: h.startModalMod.FactoryStartModal,
+    key: "start-modal-bot-filter",
+    props: {
+      open: true,
+      hostId: "local-host",
+      theme: baseTheme,
+      onClose() {},
+      onStarted() {},
+    },
+  });
+  const text = collectText(tree);
+  assert.match(text, /petauron\/dev\/telegram-bot/);
+  assert.doesNotMatch(text, /bots\/阿明/);
+  assert.doesNotMatch(text, /bot-workspaces/);
 });

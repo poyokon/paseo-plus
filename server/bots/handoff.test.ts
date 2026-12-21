@@ -342,6 +342,40 @@ test("per_bot handoff creates a fresh topic workspace when the source workspace 
   assert.equal(archiveInTx, false);
 });
 
+test("shared handoff creates a fresh topic workspace under the shared Bot project when the source workspace is unavailable", async (t) => {
+  const f = await fixture(t, { projectMode: "shared" });
+  const now = new Date().toISOString();
+  const sharedRoot = join(f.root, "bot-workspaces");
+  const botDir = join(sharedRoot, f.bot.id);
+  f.projects.push({ projectId: "shared-bot-proj", projectRootPath: sharedRoot });
+  f.workspaces.set("ws-a", {
+    id: "ws-a", projectId: "shared-bot-proj", projectRootPath: sharedRoot, workspaceDirectory: botDir,
+    archivingAt: now, metadata: { [BOT_ID_METADATA_KEY]: f.bot.id },
+  });
+  f.workspaces.set("ws-b", {
+    id: "ws-b", projectId: "shared-bot-proj", projectRootPath: sharedRoot, workspaceDirectory: botDir,
+    metadata: { [BOT_ID_METADATA_KEY]: f.bot.id },
+  });
+  f.agents.set("topic-a", { ...f.old, id: "topic-a", workspaceId: "ws-a" });
+  f.agents.set("topic-b", { ...f.old, id: "topic-b", workspaceId: "ws-b" });
+  await f.store.transaction(([record]) => {
+    record.activeAgentId = "topic-b";
+    record.activeWorkspaceId = "ws-b";
+    record.threads = [
+      { agentId: "topic-a", workspaceId: "ws-a", title: "话题 A", createdAt: now, endedAt: null },
+      { agentId: "topic-b", workspaceId: "ws-b", title: "话题 B", createdAt: now, endedAt: null },
+    ];
+  });
+
+  const result = await f.service.handoff({ id: f.bot.id, agentId: "topic-a" }, f.paseo);
+  assert.notEqual(result.workspaceId, "ws-a");
+  assert.notEqual(result.workspaceId, "ws-b");
+  const createdWs = f.workspaces.get(result.workspaceId);
+  assert.equal(createdWs?.projectId, "shared-bot-proj");
+  assert.equal(createdWs?.workspaceDirectory, botDir);
+  assert.equal(typeof createdWs?.metadata?.[BOT_TOPIC_WORKSPACE_METADATA_KEY], "string");
+});
+
 test("handoff releases the store during timeline reads and cleans up after a concurrent edit", { timeout: 5000 }, async (t) => {
   const f = await fixture(t, { projectMode: "per_bot" });
   const other = await f.service.create(f.bot);
