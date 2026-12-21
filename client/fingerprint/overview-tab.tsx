@@ -1,16 +1,19 @@
 import { type PluginSurfaceProps, useRpc } from "@getpaseo/plugin/client";
-import { useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
-import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
+import { Pressable, Text, View, type ViewStyle } from "react-native";
 import {
-  FINGERPRINT_HISTORY_LIMIT,
+  type FingerprintOverview,
   runFingerprintRpc,
   targetKey,
   type FingerprintTargetSummary,
   type ProbeResult,
 } from "../../shared/fingerprint";
-import { Button, Card, StatusDot } from "../ui/primitives";
-import { createUiTokens, font, radius, space, type Tone } from "../ui/tokens";
+import { Card } from "../observatory/charts";
+import { Badge, gradient, hue, isDarkTheme, relativeTime, toneHues, type Hue } from "../observatory/kit";
+import { GlassPill, IconDisk } from "../observatory/stats-common";
+import { localTime, localTimeZone } from "../observatory/local-time";
+import { createUiTokens, font, radius, space } from "../ui/tokens";
 import { useFingerprintOverview } from "./store";
 import {
   buildUptimeSlots,
@@ -19,34 +22,25 @@ import {
   formatUptimeRate,
   statusTone,
   summarizeOverview,
+  OVERVIEW_SLOT_COUNT,
+  type OverviewSummary,
 } from "./uptime";
 
 type Theme = PluginSurfaceProps["theme"];
 
-const COMPACT_SLOT_COUNT = 24;
-const BAR_TRACK_HEIGHT = 22;
-const BAR_HEIGHT = 18;
-const INFO_ROW_HEIGHT = 18;
 const ACTION_HEIGHT = 24;
-const TOOLTIP_MAX_WIDTH = 280;
+const COMPACT_SLOT_COUNT = 24;
 
 export const fingerprintStatusLabels = {
   normal: "正常", warn: "单次偏离", drift: "确认偏离",
   uncalibrated: "未录基准", error: "探测失败", running: "探测中",
 };
 
-const LEGEND_ITEMS: ReadonlyArray<{ label: string; tone: Tone | "empty" }> = [
-  { label: "正常", tone: "success" },
-  { label: "单次偏离", tone: "warning" },
-  { label: "确认偏离", tone: "danger" },
-  { label: "探测失败", tone: "muted" },
-  { label: "未记录", tone: "empty" },
-];
-
-export function useRunFingerprint() {
+export function useRunFingerprint(preview = false) {
   const call = useRpc(runFingerprintRpc);
   const toast = useToast();
   return async (input: Parameters<typeof call>[0]) => {
+    if (preview) return;
     try {
       const { started } = await call(input);
       if (!started) toast.error("没有可执行的目标，请检查目标状态");
@@ -58,44 +52,6 @@ export function useRunFingerprint() {
 
 function errorDescription(error: NonNullable<ProbeResult["error"]>) {
   return error === "insufficient" ? "有效整数不足 150 个" : "后端请求失败或超时";
-}
-
-function uptimeBadgeTone(rate: number | null, fallback: Tone): Tone {
-  if (rate === null) return "muted";
-  if (fallback === "danger" || rate < 80) return "danger";
-  if (fallback === "warning" || rate < 99) return "warning";
-  return "success";
-}
-
-function formatDetailTime(at: number): string {
-  return new Date(at).toLocaleString(undefined, {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  });
-}
-
-function CompactPill({ theme, label, tone }: { theme: Theme; label: string; tone: Tone }) {
-  const t = createUiTokens(theme);
-  const color = t.tones[tone];
-  return (
-    <View
-      style={{
-        height: ACTION_HEIGHT,
-        justifyContent: "center",
-        paddingHorizontal: 7,
-        borderRadius: radius.small,
-        backgroundColor: tone === "muted" ? t.surface2 : t.tint(color),
-      }}
-    >
-      <Text numberOfLines={1} style={{ color, fontSize: 11, fontWeight: "600" }}>
-        {label}
-      </Text>
-    </View>
-  );
 }
 
 function InlineAction({
@@ -138,432 +94,223 @@ function InlineAction({
   );
 }
 
-function HeartbeatTooltip({
-  theme,
-  result,
-  threshold,
-  targetId,
-  slotIndex,
-  slotCount,
-  trackWidth,
-  placement,
-}: {
-  theme: Theme;
-  result: ProbeResult;
-  threshold: number | null;
-  targetId: string;
-  slotIndex: number;
-  slotCount: number;
-  trackWidth: number;
-  placement: "top" | "bottom";
+function HeartbeatTooltip({ theme, result, threshold, targetId, index, count, width, dismiss }: {
+  theme: Theme; result: ProbeResult; threshold: number | null; targetId: string;
+  index: number; count: number; width: number; dismiss(): void;
 }) {
-  const t = createUiTokens(theme);
-  const tipWidth = trackWidth > 0 ? Math.min(TOOLTIP_MAX_WIDTH, trackWidth) : TOOLTIP_MAX_WIDTH;
-  const horizontalStyle: ViewStyle = trackWidth > 0 && slotCount > 0
-    ? {
-      width: tipWidth,
-      left: Math.max(
-        0,
-        Math.min(
-          ((slotIndex + 0.5) / slotCount) * trackWidth - tipWidth / 2,
-          Math.max(0, trackWidth - tipWidth),
-        ),
-      ),
-    }
-    : slotIndex <= Math.floor(slotCount * 0.25)
-      ? { width: tipWidth, left: 0 }
-      : { width: tipWidth, right: 0 };
-  const verticalStyle: ViewStyle = placement === "top"
-    ? { bottom: BAR_TRACK_HEIGHT + 4 }
-    : { top: BAR_TRACK_HEIGHT + 4 };
+  const dark = isDarkTheme(theme);
+  const ink = dark ? "#F8FAFC" : "#0F172A";
+  const tipWidth = Math.min(280, width);
+  const left = Math.max(0, Math.min(width - tipWidth, (index + 0.5) * width / count - tipWidth / 2));
+  const closest = result.closestTarget;
   const metrics = [
     result.distance === null ? null : `距离 ${result.distance.toFixed(4)}`,
     threshold === null ? null : `阈值 ${threshold.toFixed(4)}`,
   ].filter(Boolean);
-  const closestDiffers = Boolean(result.closestTarget && targetKey(result.closestTarget.target) !== targetId);
-  const showClosest = Boolean(
-    result.closestTarget && (closestDiffers || result.status === "warn" || result.status === "drift"),
-  );
-  return (
-    <View
-      pointerEvents="none"
-      style={[
-        {
-          position: "absolute",
-          zIndex: 50,
-          maxWidth: "100%",
-          backgroundColor: t.surface0,
-          borderColor: t.border,
-          borderWidth: t.stroke.thin,
-          borderRadius: radius.medium,
-          paddingHorizontal: 8,
-          paddingVertical: 5,
-          gap: 2,
-          shadowColor: "#000000",
-          shadowOpacity: t.dark ? 0.45 : 0.16,
-          shadowRadius: 10,
-          shadowOffset: { width: 0, height: 4 },
-          elevation: 6,
-        },
-        horizontalStyle,
-        verticalStyle,
-      ]}
-    >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <StatusDot theme={theme} tone={statusTone(result.status)} size={6} />
-        <Text numberOfLines={1} style={{ color: t.foreground, fontSize: font.small, lineHeight: 16, fontWeight: "600" }}>
-          {fingerprintStatusLabels[result.status]}
-        </Text>
-        <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, lineHeight: 16 }}>
-          {formatDetailTime(result.at)}
-        </Text>
-      </View>
-      {metrics.length > 0 && (
-        <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, lineHeight: 16 }}>
-          {metrics.join(" · ")}
-        </Text>
-      )}
-      {result.error && (
-        <Text numberOfLines={1} style={{ color: t.tones.danger, fontSize: font.small, lineHeight: 16 }}>
-          {errorDescription(result.error)}
-        </Text>
-      )}
-      {showClosest && result.closestTarget && (
-        <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, lineHeight: 16 }}>
-          最接近 {result.closestTarget.target.model} ({result.closestTarget.distance.toFixed(4)})
-        </Text>
-      )}
+  const detail = { color: dark ? "#E2E8F0" : "#334155", fontSize: 11, lineHeight: 15 };
+  return <Pressable accessibilityRole="button" accessibilityLabel="关闭探测详情" onPress={dismiss} style={{
+    position: "absolute", zIndex: 5, bottom: 26, width: tipWidth || "100%", left, maxWidth: "100%",
+    backgroundColor: dark ? "#0F172A" : "#FFFFFF", borderWidth: 1, borderColor: dark ? "#64748B" : "#94A3B8",
+    borderRadius: 9, paddingHorizontal: 9, paddingVertical: 5, boxShadow: "0px 3px 10px #00000029",
+  }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+      <Dot theme={theme} color={statusHue(result.status)} />
+      <Text numberOfLines={1} style={{ ...detail, color: ink, fontWeight: "700", flexShrink: 1 }}>
+        {fingerprintStatusLabels[result.status]} · {localTime(result.at, "detail")}
+      </Text>
     </View>
-  );
+    {result.error ? <Text numberOfLines={1} style={detail}>{errorDescription(result.error)}</Text>
+      : metrics.length > 0 && <Text numberOfLines={1} style={detail}>{metrics.join(" · ")}</Text>}
+    {closest && (targetKey(closest.target) !== targetId || result.status === "warn" || result.status === "drift") &&
+      <Text numberOfLines={1} style={detail}>最接近 {closest.target.model} ({closest.distance.toFixed(4)})</Text>}
+  </Pressable>;
 }
 
-export function FingerprintTargetCard({
-  theme,
-  item,
-  allowRecord = false,
-  slots: slotCount = COMPACT_SLOT_COUNT,
-  style,
-}: {
-  theme: Theme;
-  item: FingerprintTargetSummary;
-  allowRecord?: boolean;
-  slots?: number;
-  style?: StyleProp<ViewStyle>;
+function statusHue(status: FingerprintTargetSummary["status"]): Hue {
+  const tone = statusTone(status);
+  return tone === "muted" ? "gray" : toneHues[tone];
+}
+
+function Dot({ theme, color }: { theme: Theme; color: Hue }) {
+  return <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: hue(theme, color) }} />;
+}
+
+export function FingerprintTargetCard({ theme, item, allowRecord = false, slots = COMPACT_SLOT_COUNT, style, preview = false }: {
+  theme: Theme; item: FingerprintTargetSummary; allowRecord?: boolean; slots?: number; style?: ViewStyle; preview?: boolean;
 }) {
-  const t = createUiTokens(theme);
-  const run = useRunFingerprint();
-  const [hoveredId, setHoveredId] = useState<string | null>(null);
-  const [trackWidth, setTrackWidth] = useState(0);
+  const run = useRunFingerprint(preview);
+  const [hovered, setHovered] = useState<string | null>(null);
+  const [pinned, setPinned] = useState<string | null>(null);
+  const [width, setWidth] = useState(0);
   const key = targetKey(item.target);
-  const latest = item.history[0] ?? null;
-  const inactive = !item.target.enabled || item.status === "running";
-  const tone = item.target.enabled ? statusTone(item.status) : "muted";
-  const slots = buildUptimeSlots(item.history, slotCount);
+  const latest = item.history[0];
+  const inactive = preview || !item.target.enabled || item.status === "running";
+  const color = item.target.enabled ? statusHue(item.status) : "gray";
+  const zone = localTimeZone();
   const seen = new Map<number, number>();
-  const keyedSlots = slots.map((slot, index) => {
-    if (!slot) return { id: `empty-${index}`, slot: null as ProbeResult | null };
+  const bars = buildUptimeSlots(item.history, slots).map((slot, index) => {
+    if (!slot) return { id: "empty-" + index, slot };
     const seq = seen.get(slot.at) ?? 0;
     seen.set(slot.at, seq + 1);
     return { id: `${slot.at}:${seq}`, slot };
   });
-  const activeIndex = hoveredId ? keyedSlots.findIndex((entry) => entry.id === hoveredId) : -1;
-  const activeSlot = activeIndex >= 0 ? keyedSlots[activeIndex]?.slot ?? null : null;
-  const oldestRecorded = keyedSlots.find((entry) => entry.slot !== null)?.slot ?? null;
-  const rate = computeUptimeRate(item.history, slotCount);
-  const isTightCard = trackWidth > 0 && trackWidth < 520;
-  const slotInset = slotCount > 30 && isTightCard ? 1 : 1.5;
-
-  const latestClosestDiffers = Boolean(
-    latest?.closestTarget && targetKey(latest.closestTarget.target) !== key,
-  );
-  const latestDistance = latest?.distance;
-  const metricParts = [
-    latestDistance !== null && latestDistance !== undefined ? `距离 ${latestDistance.toFixed(4)}` : null,
+  const index = bars.findIndex(bar => bar.id === (hovered ?? pinned));
+  const active = bars[index]?.slot;
+  const oldest = bars.find(bar => bar.slot)?.slot;
+  const rate = computeUptimeRate(item.history, slots);
+  const tight = !allowRecord || width < 430;
+  const meta = { color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 16 };
+  const metrics = [
+    latest?.distance == null ? null : `距离 ${latest.distance.toFixed(4)}`,
     item.threshold === null ? null : `阈值 ${item.threshold.toFixed(4)}`,
-  ].filter(Boolean);
-  const fallbackSummary = [
     `基准 ${item.baselineCount} 轮`,
-    item.threshold === null ? null : `阈值 ${item.threshold.toFixed(4)}`,
   ].filter(Boolean).join(" · ");
-  const centerText = latest?.error
-    ? `失败：${errorDescription(latest.error)}`
-    : latest?.closestTarget && (item.status === "drift" || item.status === "warn") && latestClosestDiffers
-      ? `最接近 ${latest.closestTarget.target.model} (${latest.closestTarget.distance.toFixed(4)})`
-      : metricParts.length > 0
-        ? isTightCard
-          ? metricParts.join(" · ")
-          : `${metricParts.join(" · ")} · 基准 ${item.baselineCount} 轮`
-        : fallbackSummary;
-  const centerColor = latest?.error ? t.tones.danger : t.muted;
+  const barStyle: ViewStyle = { flex: 1, height: 22, paddingHorizontal: width < 420 ? 1 : 1.5, justifyContent: "center" };
 
-  return (
-    <Card
-      theme={theme}
-      tone={tone}
-      compact
-      style={[
-        {
-          paddingHorizontal: space.md,
-          paddingVertical: 10,
-          gap: space.sm,
-          position: "relative",
-          zIndex: activeSlot ? 30 : 0,
-          overflow: "visible",
-        },
-        style,
-      ]}
-    >
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          flexWrap: "wrap",
-          gap: space.sm,
-        }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 140 }}>
-          <StatusDot theme={theme} tone={tone} size={8} />
+  return <Card theme={theme} color={color} padded={false} style={style}>
+    <View style={{ paddingHorizontal: 12, paddingVertical: 10, gap: 7, minWidth: 0 }}>
+      <View pointerEvents={active && pinned ? "none" : "auto"} style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, minHeight: 46 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flexGrow: 1, flexBasis: item.target.backend === "openai-compatible" ? 175 : 137, minWidth: 0 }}>
+          <Dot theme={theme} color={color} />
           <View style={{ flex: 1, minWidth: 0 }}>
-            <Text selectable numberOfLines={1} style={{ color: t.foreground, fontSize: font.body, lineHeight: 18, fontWeight: "600" }}>
+            <Text selectable numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 14, lineHeight: 19, fontWeight: "700" }}>
               {item.target.model}
             </Text>
-            <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, lineHeight: 16 }}>
-              {item.target.backend} · {item.target.effort}{item.target.enabled ? "" : " · 已停用"}
-            </Text>
+            <Text numberOfLines={1} style={meta}>{item.target.backend} · {item.target.effort}</Text>
           </View>
         </View>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
-          {rate !== null && (
-            <CompactPill theme={theme} label={formatUptimeRate(rate)} tone={uptimeBadgeTone(rate, tone)} />
-          )}
-          <CompactPill theme={theme} label={fingerprintStatusLabels[item.status]} tone={tone} />
-          {allowRecord && (
-            <InlineAction
-              theme={theme}
-              label="录制"
-              accessibilityLabel="录制基准"
-              variant="ghost"
-              disabled={inactive}
-              onPress={() => void run({ action: "record", key })}
-            />
-          )}
-          <InlineAction
-            theme={theme}
-            label="探测"
-            accessibilityLabel="立即探测"
-            variant="secondary"
-            disabled={inactive || !item.baselineCount}
-            onPress={() => void run({ action: "probe", key })}
-          />
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 4, maxWidth: "100%" }}>
+          {rate !== null && <Badge theme={theme} label={formatUptimeRate(rate)} tone={rate < 80 ? "red" : rate < 99 ? "amber" : "green"} />}
+          <Badge theme={theme} label={item.target.enabled ? fingerprintStatusLabels[item.status] : "已停用"} tone={color} />
+          {allowRecord && <InlineAction theme={theme} label="录制" accessibilityLabel="录制基准" variant="ghost"
+            disabled={inactive} onPress={() => void run({ action: "record", key })} />}
+          <InlineAction theme={theme} label="探测" accessibilityLabel="立即探测" variant="secondary"
+            disabled={inactive || !item.baselineCount} onPress={() => void run({ action: "probe", key })} />
         </View>
       </View>
-
-      <View
-        onLayout={({ nativeEvent }) => setTrackWidth(Math.round(nativeEvent.layout.width))}
-        style={{ position: "relative", overflow: "visible" }}
-      >
-        {activeSlot && (
-          <HeartbeatTooltip
-            theme={theme}
-            result={activeSlot}
-            threshold={item.threshold}
-            targetId={key}
-            slotIndex={activeIndex}
-            slotCount={slotCount}
-            trackWidth={trackWidth}
-            placement={allowRecord ? "top" : "bottom"}
-          />
-        )}
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            height: BAR_TRACK_HEIGHT,
-            marginHorizontal: -slotInset,
-          }}
-        >
-          {keyedSlots.map(({ id, slot }) => {
-            if (!slot) {
-              return (
-                <View
-                  key={id}
-                  style={{
-                    flex: 1,
-                    height: BAR_TRACK_HEIGHT,
-                    paddingHorizontal: slotInset,
-                    justifyContent: "center",
-                  }}
-                >
-                  <View
-                    style={{
-                      width: "100%",
-                      height: BAR_HEIGHT,
-                      borderRadius: 3,
-                      backgroundColor: t.surface2,
-                      opacity: 0.9,
-                    }}
-                  />
-                </View>
-              );
-            }
-            const isSelected = hoveredId === id;
-            const barColor = t.statusTones[statusTone(slot.status)];
-            return (
-              <Pressable
-                key={id}
-                accessibilityLabel={`${formatProbeTime(slot.at)} ${fingerprintStatusLabels[slot.status]}`}
-                onHoverIn={() => setHoveredId(id)}
-                onHoverOut={() => setHoveredId((current) => (current === id ? null : current))}
-                style={{
-                  flex: 1,
-                  height: BAR_TRACK_HEIGHT,
-                  paddingHorizontal: slotInset,
-                  justifyContent: "center",
-                }}
-              >
-                <View
-                  style={{
-                    width: "100%",
-                    height: BAR_HEIGHT,
-                    borderRadius: 3,
-                    backgroundColor: barColor,
-                    opacity: activeSlot && !isSelected ? 0.45 : slot.status === "error" ? 0.72 : 1,
-                    borderWidth: isSelected ? t.stroke.thin : t.stroke.none,
-                    borderColor: t.foreground,
-                    transform: isSelected ? [{ scaleY: 1.15 }] : undefined,
-                  }}
-                />
-              </Pressable>
-            );
+      <View onLayout={({ nativeEvent }) => setWidth(Math.floor(nativeEvent.layout.width))} style={{ position: "relative" }}>
+        {active && <HeartbeatTooltip theme={theme} result={active} threshold={item.threshold} targetId={key}
+          index={index} count={bars.length} width={width} dismiss={() => { setHovered(null); setPinned(null); }} />}
+        <View style={{ flexDirection: "row", height: 22 }}>
+          {bars.map(({ slot, id }) => {
+            const selected = id === bars[index]?.id;
+            const bar = <View style={{ height: selected ? 22 : 18, borderRadius: 3,
+              backgroundColor: slot ? hue(theme, statusHue(slot.status)) : theme.colors.surface2,
+              opacity: active && !selected ? 0.45 : 1 }} />;
+            return slot ? <Pressable key={id} style={barStyle} accessibilityRole="button"
+              accessibilityLabel={`${localTime(slot.at, "detail", zone)} ${fingerprintStatusLabels[slot.status]}`}
+              onHoverIn={() => setHovered(id)}
+              onHoverOut={() => setHovered(current => current === id ? null : current)}
+              onPress={() => { setHovered(null); setPinned(current => current === id ? null : id); }}>
+              {bar}
+            </Pressable> : <View key={id} style={barStyle}>{bar}</View>;
           })}
         </View>
       </View>
+      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 5 }}>
+        <Text style={meta}>{oldest ? formatProbeTime(oldest.at) : `最近 ${slots} 次`}</Text>
+        {!tight && <Text numberOfLines={1} style={{ ...meta, flexShrink: 1 }}>{metrics}</Text>}
+        <Text style={meta}>{latest ? formatProbeTime(latest.at) : "暂无记录"}</Text>
+      </View>
+      {tight && <Text style={{ ...meta, textAlign: "center" }}>{metrics}</Text>}
+    </View>
+  </Card>;
+}
 
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 6,
-          height: INFO_ROW_HEIGHT,
-          overflow: "hidden",
-        }}
-      >
-        <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11, flexShrink: 0 }}>
-          {oldestRecorded && oldestRecorded !== latest ? formatProbeTime(oldestRecorded.at) : `最近 ${slotCount} 次`}
-        </Text>
-        <Text numberOfLines={1} style={{ color: centerColor, fontSize: 11, flex: 1, minWidth: 0, textAlign: "center" }}>
-          {centerText}
-        </Text>
-        <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11, flexShrink: 0 }}>
-          {latest ? formatProbeTime(latest.at) : "暂无记录"}
+function SummaryTiles({ theme, data, wide }: { theme: Theme; data: OverviewSummary; wide: boolean }) {
+  const { activeCount, calibratedCount, totalCount, normalCount, driftCount, warnCount, errorCount, uncalibratedCount, uptimeRate } = data;
+  const deviation = driftCount + warnCount;
+  const tiles: { title: string; icon: string; value: number; detail: string; colors: [Hue, Hue]; progress?: number }[] = [
+    { title: "监控目标", icon: "Target", value: activeCount, colors: ["indigo", "violet"],
+      detail: `共 ${totalCount} 个 · 已校准 ${calibratedCount} 个` },
+    { title: "正常", icon: "CircleCheck", value: normalCount, colors: ["green", "lime"],
+      detail: `近期正常率 ${formatUptimeRate(uptimeRate)}`, progress: uptimeRate ?? 0 },
+    { title: "偏离预警", icon: "TriangleAlert", value: deviation, colors: deviation ? ["red", "pink"] : ["amber", "orange"],
+      detail: `确认偏离 ${driftCount} · 单次偏离 ${warnCount}` },
+    { title: "探测异常 / 待校准", icon: "Activity", value: errorCount + uncalibratedCount,
+      colors: errorCount ? ["red", "orange"] : ["gray", "blue"], detail: `失败 ${errorCount} · 未录基准 ${uncalibratedCount}` },
+  ];
+  return <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
+    {tiles.map(({ title, icon, value, colors, detail, progress }) =>
+      <View key={title} style={[{ flexBasis: wide ? "23%" : "45%", flexGrow: 1, minWidth: 0, borderRadius: 16,
+        padding: wide ? 15 : 10, gap: 7, borderWidth: 1, borderColor: hue(theme, colors[0], "line") },
+        gradient(theme, colors, { alpha: isDarkTheme(theme) ? 0.19 : 0.11 })]}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <IconDisk theme={theme} icon={icon} colors={colors} size={wide ? 28 : 23} />
+          <Text style={{ flexShrink: 1, color: theme.colors.foreground, fontSize: wide ? 14 : 12, fontWeight: "700" }}>{title}</Text>
+        </View>
+        <Text style={{ color: hue(theme, colors[0], "text"), fontSize: 30, fontWeight: "800", fontVariant: ["tabular-nums"] }}>{value}</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: wide ? 12 : 11 }}>{detail}</Text>
+        {progress !== undefined && <View accessibilityRole="progressbar" accessibilityLabel="近期正常率"
+          style={{ height: 6, borderRadius: 3, backgroundColor: hue(theme, "green", "soft") }}>
+          <View style={[{ height: 6, borderRadius: 3, width: `${progress}%` }, gradient(theme, colors, { angle: 90 })]} />
+        </View>}
+      </View>)}
+  </View>;
+}
+
+export function FingerprintOverviewTab({ theme, twoColumns = false, preview }: {
+  theme: Theme; twoColumns?: boolean; preview?: FingerprintOverview;
+}) {
+  const live = useFingerprintOverview();
+  const run = useRunFingerprint(!!preview);
+  const overview = preview ?? live;
+  const muted = { color: theme.colors.foregroundMuted, fontSize: 12 };
+  if (!overview) return <Text style={muted}>正在连接指纹监控…</Text>;
+  const { items } = overview;
+  const summary = summarizeOverview(items);
+  const canRunAll = !preview && items.some(item => item.target.enabled && item.baselineCount && item.status !== "running");
+  const layout: ViewStyle = { flexBasis: twoColumns ? "48%" : "100%", flexGrow: 1, minWidth: 0 };
+  const row: ViewStyle = { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 };
+  const zone = localTimeZone();
+  const { latestAt } = summary;
+  return <View style={{ gap: space.md }}>
+    <View style={[{ padding: twoColumns ? 22 : 16, gap: 14, borderRadius: 20 },
+      gradient(theme, ["#4F46E5", "#7C3AED", "#0789A8"], { angle: 115 })]}>
+      <View style={[row, { justifyContent: "space-between" }]}>
+        <View style={row}>
+          <Icon name="Fingerprint" size={20} color="#FFFFFF" />
+          <Text style={{ color: "#FFFFFF", fontSize: 15, fontWeight: "700" }}>会话指纹监控</Text>
+        </View>
+        <Text style={{ color: "#FFFFFF", fontSize: 12 }}>
+          {latestAt === null ? "暂无探测" : localTime(latestAt, "detail")} · {zone ?? "本地时间"}
         </Text>
       </View>
-    </Card>
-  );
-}
-
-function HeartbeatLegend({ theme }: { theme: Theme }) {
-  const t = createUiTokens(theme);
-  return (
-    <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.sm }}>
-      {LEGEND_ITEMS.map(({ label, tone }) => (
-        <View key={label} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-          <View
-            style={{
-              width: 5,
-              height: 11,
-              borderRadius: 2,
-              backgroundColor: tone === "empty" ? t.surface2 : t.statusTones[tone],
-              opacity: tone === "empty" ? 0.9 : tone === "muted" ? 0.72 : 1,
-            }}
-          />
-          <Text style={{ color: t.muted, fontSize: 11 }}>{label}</Text>
-        </View>
-      ))}
+      <View style={[row, { justifyContent: "space-between" }]}>
+        <Text style={{ color: "#FFFFFF", fontSize: twoColumns ? 30 : 24, fontWeight: "800" }}>{summary.title}</Text>
+        <Pressable accessibilityRole="button" accessibilityLabel="全部探测" disabled={!canRunAll}
+          accessibilityState={{ disabled: !canRunAll }} onPress={() => void run({ action: "all" })}
+          style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", height: 38, borderRadius: 999,
+            paddingHorizontal: 16, gap: 6, backgroundColor: "#FFFFFF", opacity: canRunAll || preview ? 1 : 0.65 }}>
+          <Icon name="Radar" color="#4338CA" size={16} />
+          <Text numberOfLines={1} style={{ color: "#4338CA", fontSize: 14, fontWeight: "700", lineHeight: 20 }}>全部探测</Text>
+        </Pressable>
+      </View>
+      <View style={row}>
+        <GlassPill icon="Target" label="启用目标" value={summary.activeCount} />
+        <GlassPill icon="CircleCheck" label="近期正常率" value={formatUptimeRate(summary.uptimeRate)} />
+        <GlassPill icon="Layers" label="探测样本" value={summary.sampleCount} />
+        <GlassPill icon="Clock" label="最近探测" value={latestAt === null ? "—" : relativeTime(latestAt)} />
+      </View>
     </View>
-  );
-}
-
-export function FingerprintOverviewTab({ theme, twoColumns = false }: { theme: Theme; twoColumns?: boolean }) {
-  const t = createUiTokens(theme);
-  const overview = useFingerprintOverview();
-  const run = useRunFingerprint();
-  const summary = overview ? summarizeOverview(overview.items) : null;
-  const canRunAll = Boolean(
-    overview?.items.some((item) => item.target.enabled && item.baselineCount && item.status !== "running"),
-  );
-  const cardLayoutStyle: ViewStyle = twoColumns
-    ? { flexBasis: "48%", flexGrow: 1, minWidth: 0 }
-    : { flexBasis: "100%", minWidth: 0 };
-  const needsSpacer = twoColumns && Boolean(overview && overview.items.length % 2 === 1);
-
-  return (
-    <View style={{ gap: space.md, overflow: "visible" }}>
-      {!overview && (
-        <Text style={{ color: t.muted, fontSize: font.body }}>正在连接指纹监控…</Text>
-      )}
-
-      {overview && summary && (
-        <Card
-          theme={theme}
-          tone={summary.tone}
-          compact
-          style={{ paddingHorizontal: space.md, paddingVertical: space.sm, gap: space.xs }}
-        >
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              flexWrap: "wrap",
-              gap: space.sm,
-            }}
-          >
-            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.sm, flexShrink: 1 }}>
-              <StatusDot theme={theme} tone={summary.tone} size={9} />
-              <Text style={{ color: t.foreground, fontSize: font.body, fontWeight: "700" }}>
-                {summary.title}
-              </Text>
-              <Text style={{ color: t.muted, fontSize: font.small }}>
-                {summary.detail}
-              </Text>
-              <HeartbeatLegend theme={theme} />
-            </View>
-            <Button
-              theme={theme}
-              label="全部探测"
-              variant="primary"
-              size="sm"
-              disabled={!canRunAll}
-              onPress={() => void run({ action: "all" })}
-            />
-          </View>
-        </Card>
-      )}
-
-      {overview?.items.length === 0 && (
-        <Text style={{ color: t.muted, fontSize: font.body }}>
-          在插件设置的「会话指纹」中添加监控目标，然后录制基准。
-        </Text>
-      )}
-
-      {overview && overview.items.length > 0 && (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.md, overflow: "visible" }}>
-          {overview.items.map((item) => (
-            <FingerprintTargetCard
-              theme={theme}
-              key={targetKey(item.target)}
-              item={item}
-              allowRecord
-              slots={FINGERPRINT_HISTORY_LIMIT}
-              style={cardLayoutStyle}
-            />
-          ))}
-          {needsSpacer && <View pointerEvents="none" style={cardLayoutStyle} />}
-        </View>
-      )}
+    <SummaryTiles theme={theme} data={summary} wide={twoColumns} />
+    <View style={[row, { justifyContent: "space-between" }]}>
+      <Text style={{ color: theme.colors.foreground, fontSize: 16, fontWeight: "700" }}>目标心跳</Text>
+      <View style={row}>
+        {(["normal", "warn", "drift", "error"] as const).map(state =>
+          <View key={state} style={{ flexDirection: "row", gap: 4, alignItems: "center" }}>
+            <Dot theme={theme} color={statusHue(state)} />
+            <Text style={muted}>{fingerprintStatusLabels[state]}</Text>
+          </View>)}
+        <View style={{ height: 12, width: 6, borderRadius: 2, backgroundColor: theme.colors.surface2 }} />
+        <Text style={muted}>未记录</Text>
+      </View>
     </View>
-  );
+    {!items.length && <Text style={muted}>在插件设置的「会话指纹」中添加监控目标，然后录制基准。</Text>}
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.md }}>
+      {items.map(item => <FingerprintTargetCard key={targetKey(item.target)} item={item} theme={theme}
+        preview={!!preview} allowRecord slots={OVERVIEW_SLOT_COUNT} style={layout} />)}
+      {twoColumns && items.length % 2 === 1 && <View pointerEvents="none" style={layout} />}
+    </View>
+  </View>;
 }

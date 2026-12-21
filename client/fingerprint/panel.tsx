@@ -9,7 +9,7 @@ export function FingerprintAgentPanel({ theme, params }: PluginAgentPanelProps) 
   const agent = useAgent(params.agentId);
   const overview = useFingerprintOverview();
   const item = agent && overview && matchFingerprintTarget(overview.items, agent);
-  return <ScrollView contentContainerStyle={{ padding: 12 }}>
+  return <ScrollView contentContainerStyle={{ padding: 8, minWidth: 0 }}>
     {item ? <FingerprintTargetCard theme={theme} item={item} /> :
       <Text style={{ color: theme.colors.foregroundMuted }}>{overview
         ? "请在插件设置的「会话指纹」中添加并启用与当前会话匹配的后端、模型和推理档，然后录制基准。"

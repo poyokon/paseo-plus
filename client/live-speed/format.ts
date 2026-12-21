@@ -1,3 +1,4 @@
+import { localTime } from "../observatory/local-time";
 import { alphaHex, mutedProviderColor } from "./palette";
 
 export function withAlpha(hex: string, alpha: number): string {
@@ -58,8 +59,7 @@ export function formatDuration(ms: number): string {
 }
 
 export function formatClock(at: number): string {
-  const d = new Date(at);
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return localTime(at, "clock");
 }
 
 export function formatRelative(at: number, now: number): string {
