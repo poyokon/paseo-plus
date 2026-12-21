@@ -110,6 +110,19 @@ npm ci --ignore-scripts
 npm run check
 ```
 
+日常开发用 `npm run test:changed -- --list` 预览范围，再用 `npm run test:changed` 运行。默认以当前分支与本地 `origin/main` 的共同祖先为基线，缺少该引用时使用本地 `main`。选测覆盖分支提交、已暂存、未暂存和未跟踪的文件，不会联网更新引用。只看未提交内容用 `npm run test:changed -- --base HEAD`，也可以把 `HEAD` 换成其他基线引用。
+
+| 命令 | 覆盖范围 |
+| --- | --- |
+| `npm run test:ui` | 客户端及仪表盘渲染测试 |
+| `npm run test:factory-ui` | 工厂界面和客户端模型 |
+| `npm run test:sidebar` | 侧边栏视图和状态 |
+| `npm run test:bots` | Bot 客户端、服务端、共享契约、草稿交互和工厂桥接 |
+| `npm run test:shared` | 共享契约与工具函数 |
+| `npm run test:git` | 使用真实 Git 仓库和工作树的测试文件 |
+
+各组最多并行运行两个测试文件，均支持追加 `-- --list`。自动选测结合模块规则和本地导入关系，追踪共享代码的使用方。依赖、测试基础设施或无法识别的路径发生变化，以及缺少默认基线时，运行全量测试。没有差异时不启动测试。新增测试文件仍需登记在 `scripts.test` 中，提交 PR 前运行 `npm run check`，完成类型检查和全量测试。
+
 目录结构：
 
 - `index.client.tsx` 与 `client/`：跨平台 React Native 客户端界面（桌面、Web、iOS、Android），禁止引入 `server/` 或 `node:*` 模块。
