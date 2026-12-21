@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { avatarKeyStatusRpc, saveAvatarKeyRpc, botsSettings, type BotsSettingsValues } from "../../shared/bots";
-import { Button, Notice, row } from "../ui/primitives";
+import { Button, Notice, SegmentedControl, row } from "../ui/primitives";
 import { SettingsFeedback } from "../ui/settings-page";
 import { font, space } from "../ui/tokens";
 import { formatBotRpcError } from "./model";
@@ -79,14 +79,23 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
   const settings = useSettings(botsSettings);
   const toast = useToast();
   const [error, setError] = useState<string | null>(null);
-  const [draft, setDraft] = useState<{ revision: string; workspaceRoot: string }>();
+  const [draft, setDraft] = useState<{
+    revision: string;
+    workspaceRoot: string;
+    projectMode: BotsSettingsValues["projectMode"];
+  }>();
   const workspaceInputRef = useRef<SettingsInputHandle | null>(null);
   const syncedRevisionRef = useRef<string | null>(null);
   const ignoringInputRef = useRef(false);
 
   const readyRevision = settings.status === "ready" ? settings.revision : null;
   const readyWorkspaceRoot = settings.status === "ready" ? settings.values.workspaceRoot : "";
-  const isDirty = Boolean(draft && settings.status === "ready" && draft.workspaceRoot !== readyWorkspaceRoot);
+  const readyProjectMode = settings.status === "ready" ? settings.values.projectMode : "shared";
+  const isDirty = Boolean(
+    draft &&
+    settings.status === "ready" &&
+    (draft.workspaceRoot !== readyWorkspaceRoot || draft.projectMode !== readyProjectMode),
+  );
 
   const syncWorkspaceInput = useCallback((handle: SettingsInputHandle | null, text: string, revision: string | null) => {
     if (!handle || revision === null) return;
@@ -115,16 +124,23 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
 
   const activeDraft = isDirty ? draft : undefined;
   const workspaceRoot = activeDraft ? activeDraft.workspaceRoot : settings.values.workspaceRoot;
+  const projectMode = activeDraft ? activeDraft.projectMode : settings.values.projectMode;
   const hasExternalUpdate = Boolean(activeDraft && activeDraft.revision !== settings.revision);
 
-  const updateWorkspaceRoot = (nextRoot: string) => {
+  const updateDraft = (patch: Partial<{ workspaceRoot: string; projectMode: BotsSettingsValues["projectMode"] }>) => {
     setError(null);
     const baseRevision = activeDraft?.revision ?? settings.revision;
-    if (baseRevision === settings.revision && nextRoot === settings.values.workspaceRoot) {
+    const nextWorkspaceRoot = patch.workspaceRoot ?? workspaceRoot;
+    const nextProjectMode = patch.projectMode ?? projectMode;
+    if (
+      baseRevision === settings.revision &&
+      nextWorkspaceRoot === settings.values.workspaceRoot &&
+      nextProjectMode === settings.values.projectMode
+    ) {
       setDraft(undefined);
       return;
     }
-    setDraft({ revision: baseRevision, workspaceRoot: nextRoot });
+    setDraft({ revision: baseRevision, workspaceRoot: nextWorkspaceRoot, projectMode: nextProjectMode });
   };
 
   function reload() {
@@ -138,9 +154,9 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
     if (settings.status !== "ready" || settings.saving) return;
     const payload: BotsSettingsValues = {
       openMode: "native",
-      projectMode: "per_bot",
+      projectMode,
       workspaceRoot,
-      projectId: null,
+      projectId: settings.values.projectId,
     };
     const parsed = botsSettings.schema.safeParse(payload);
     if (!parsed.success) {
@@ -183,6 +199,22 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
             从侧边栏「Bots」打开面板，选择 Bot 查看话题。点击话题可打开原生会话。
           </Text>
         </View>
+        <View style={{ paddingHorizontal: space.md, paddingVertical: space.sm, gap: space.xs }}>
+          <Text style={{ color: theme.colors.foreground, fontSize: font.body, fontWeight: "500" }}>项目组织方式</Text>
+          <View style={{ alignItems: "flex-start" }}>
+            <SegmentedControl
+              theme={theme}
+              value={projectMode}
+              options={[["shared", "统一共享项目（推荐）"], ["per_bot", "每个 Bot 独立项目"]]}
+              onChange={(nextMode) => updateDraft({ projectMode: nextMode })}
+            />
+          </View>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small, lineHeight: 18 }}>
+            {projectMode === "shared"
+              ? "所有 Bot 共用同一个项目目录，同时保留各自独立子目录与每话题独立工作区。"
+              : "每个 Bot 在各自子目录下注册独立项目，适合按 Bot 区分原生项目。"}
+          </Text>
+        </View>
         <SettingsInput
           ref={bindWorkspaceInput}
           label="默认工作区目录"
@@ -190,7 +222,7 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
           placeholder="例如 /path/to/bots"
           hint="留空时自动存放在插件数据目录的 bot-workspaces/ 下。如需自定义，请填写宿主机上的绝对路径。"
           disabled={settings.saving}
-          onChangeText={(nextRoot) => { if (!ignoringInputRef.current) updateWorkspaceRoot(nextRoot); }}
+          onChangeText={(nextRoot) => { if (!ignoringInputRef.current) updateDraft({ workspaceRoot: nextRoot }); }}
         />
       </SettingsCard>
     </SettingsSection>

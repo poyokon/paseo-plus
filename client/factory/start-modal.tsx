@@ -14,6 +14,7 @@ import {
   type FactoryRun,
   type FactoryStopAt,
 } from "../../shared/factory";
+import { isBotWorkspaceProjectPath } from "../bots/model";
 import { Button, Notice, SearchField, row } from "../ui/primitives";
 import { createUiTokens, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
 import { useFactoryFeed } from "./store";
@@ -546,19 +547,23 @@ function StartModalForm({
   const allProjectsQuery = useMemo(
     () => ({
       hosts: [hostId],
+      where: (project: PluginProjectSnapshot) =>
+        selectedProjectIds.includes(project.ref.id) || !isBotWorkspaceProjectPath(project.rootPath),
       orderBy: (left: PluginProjectSnapshot, right: PluginProjectSnapshot) =>
         left.displayName.localeCompare(right.displayName),
     }),
-    [hostId],
+    [hostId, selectedProjectIds],
   );
   const filteredProjectsQuery = useMemo(
     () => ({
       hosts: [hostId],
-      where: (project: PluginProjectSnapshot) => projectMatchesPickerQuery(project, search),
+      where: (project: PluginProjectSnapshot) =>
+        (selectedProjectIds.includes(project.ref.id) || !isBotWorkspaceProjectPath(project.rootPath)) &&
+        projectMatchesPickerQuery(project, search),
       orderBy: (left: PluginProjectSnapshot, right: PluginProjectSnapshot) =>
         left.displayName.localeCompare(right.displayName),
     }),
-    [hostId, search],
+    [hostId, search, selectedProjectIds],
   );
   const gitProjectsQuery = useMemo(
     () => ({

@@ -193,3 +193,133 @@ export function createComposerInputs(Platform: { OS: string }) {
 
   return { bind, get };
 }
+
+const PROJECT_PICKER_OPTION_PREFIX = "new-workspace-project-picker-option-";
+const PROJECT_PICKER_OPTION_SELECTOR = '[data-testid^="new-workspace-project-picker-option-"]';
+const HIDDEN_BOT_PROJECT_ATTR = "data-paseo-plus-hidden-bot-project";
+
+export interface HiddenBotProjectTarget {
+  readonly hostId: string;
+  readonly projectIds: ReadonlySet<string>;
+  readonly rootPaths: ReadonlySet<string>;
+}
+
+interface PickerOptionElement {
+  readonly childElementCount?: number;
+  readonly textContent: string | null;
+  readonly style: { display: string };
+  getAttribute(name: string): string | null;
+  setAttribute(name: string, value: string): void;
+  removeAttribute(name: string): void;
+  querySelectorAll(selector: string): ArrayLike<PickerOptionElement>;
+}
+
+interface PickerObserver {
+  observe(target: unknown, options: { childList: boolean; subtree: boolean }): void;
+  disconnect(): void;
+}
+
+interface PickerDocument {
+  readonly body?: PickerOptionElement | null;
+  readonly defaultView?: {
+    readonly MutationObserver?: new (listener: () => void) => PickerObserver;
+  } | null;
+}
+
+function normalizePickerPath(rawPath: string): string {
+  return rawPath.trim().replaceAll("\\", "/").replace(/\/+/g, "/").replace(/\/+$/, "");
+}
+
+function matchesHiddenBotProjectOption(element: PickerOptionElement, target: HiddenBotProjectTarget): boolean {
+  const testId = element.getAttribute("data-testid") ?? "";
+  if (!testId.startsWith(PROJECT_PICKER_OPTION_PREFIX)) return false;
+  const viewKey = testId.slice(PROJECT_PICKER_OPTION_PREFIX.length);
+  if (target.projectIds.size > 0 && viewKey.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(viewKey);
+      if (Array.isArray(parsed)) {
+        if (
+          parsed.length === 2 &&
+          parsed[0] === target.hostId &&
+          typeof parsed[1] === "string" &&
+          target.projectIds.has(parsed[1])
+        ) {
+          return true;
+        }
+        if (
+          parsed.length >= 3 &&
+          parsed[0] === "placement" &&
+          parsed[1] === target.hostId &&
+          typeof parsed[2] === "string" &&
+          target.projectIds.has(parsed[2])
+        ) {
+          return true;
+        }
+      }
+    } catch {
+      // Non-JSON equivalence viewKey falls through to rootPath check below.
+    }
+  }
+  if (target.rootPaths.size === 0) return false;
+  const descendants = Array.from(element.querySelectorAll("*"));
+  const leaves = descendants.length > 0
+    ? descendants.filter((node) => (node.childElementCount ?? 0) === 0)
+    : [element];
+  for (const leaf of leaves) {
+    const rawText = leaf.textContent?.trim();
+    if (!rawText) continue;
+    const normalized = normalizePickerPath(rawText);
+    if (normalized && target.rootPaths.has(normalized)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hideNewWorkspaceBotProjects(
+  platform: string,
+  anchor: unknown,
+  target: HiddenBotProjectTarget,
+): (() => void) | undefined {
+  if (platform !== "web" || !anchor) return;
+  if (target.projectIds.size === 0 && target.rootPaths.size === 0) return;
+  const owner = (anchor as { ownerDocument?: PickerDocument }).ownerDocument;
+  const body = owner?.body;
+  if (!body) return;
+  const hidden = new Map<PickerOptionElement, string>();
+
+  const restore = (element: PickerOptionElement, previousDisplay: string) => {
+    element.style.display = previousDisplay;
+    element.removeAttribute(HIDDEN_BOT_PROJECT_ATTR);
+    hidden.delete(element);
+  };
+
+  const apply = () => {
+    const matched = new Set<PickerOptionElement>();
+    for (const option of Array.from(body.querySelectorAll(PROJECT_PICKER_OPTION_SELECTOR))) {
+      if (!matchesHiddenBotProjectOption(option, target)) continue;
+      matched.add(option);
+      if (!hidden.has(option)) {
+        hidden.set(option, option.style.display ?? "");
+        option.style.display = "none";
+        option.setAttribute(HIDDEN_BOT_PROJECT_ATTR, "1");
+      }
+    }
+    for (const [element, previousDisplay] of hidden) {
+      if (!matched.has(element)) {
+        restore(element, previousDisplay);
+      }
+    }
+  };
+
+  apply();
+  const MutationObserverCtor = owner.defaultView?.MutationObserver;
+  const observer = MutationObserverCtor ? new MutationObserverCtor(apply) : null;
+  observer?.observe(body, { childList: true, subtree: true });
+  return () => {
+    observer?.disconnect();
+    for (const [element, previousDisplay] of [...hidden.entries()]) {
+      restore(element, previousDisplay);
+    }
+  };
+}

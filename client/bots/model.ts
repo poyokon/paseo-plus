@@ -248,8 +248,9 @@ export function formatUtcOffsetLabel(offsetMinutes = new Date().getTimezoneOffse
 
 const DEFAULT_BOT_WORKSPACES_SUFFIX = "/bot-workspaces";
 const MIN_BOT_DISAMBIGUATION_LENGTH = 6;
+const BOT_LEAF_ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 
-function normalizeBotProjectPath(rawPath: string): string {
+export function normalizeBotProjectPath(rawPath: string): string {
   return rawPath.trim().replaceAll("\\", "/").replace(/\/+/g, "/").replace(/\/+$/, "");
 }
 
@@ -261,9 +262,11 @@ function sanitizeBotProjectLabel(name: string, id: string): string {
 export interface BotProjectDisplayNameIndex {
   readonly labelsById: ReadonlyMap<string, string>;
   readonly workspaceRoot: string | null;
+  readonly sharedProjectId: string | null;
 }
 
 export type BotProjectNameInput = {
+  readonly id?: string | null;
   readonly hostId: string;
   readonly displayName: string;
   readonly rootPath?: string | null;
@@ -272,9 +275,12 @@ export type BotProjectNameInput = {
 export function buildBotProjectDisplayNameIndex(
   bots: readonly Pick<BotRecord, "id" | "name">[],
   workspaceRoot?: string | null,
+  sharedProjectId?: string | null,
 ): BotProjectDisplayNameIndex {
   const trimmedRoot = workspaceRoot?.trim() ?? "";
   const normalizedWorkspaceRoot = trimmedRoot.length > 0 ? normalizeBotProjectPath(trimmedRoot) : null;
+  const trimmedProjectId = sharedProjectId?.trim() ?? "";
+  const normalizedSharedProjectId = trimmedProjectId.length > 0 ? trimmedProjectId : null;
   const idCounts = new Map<string, number>();
   const labelByUniqueId = new Map<string, string>();
   for (const bot of bots) {
@@ -311,7 +317,42 @@ export function buildBotProjectDisplayNameIndex(
       labelsById.set(id, `bots/${label} (${id.slice(0, prefixLen)})`);
     }
   }
-  return { labelsById, workspaceRoot: normalizedWorkspaceRoot };
+  return {
+    labelsById,
+    workspaceRoot: normalizedWorkspaceRoot,
+    sharedProjectId: normalizedSharedProjectId,
+  };
+}
+
+function isSharedBotProjectRootPath(
+  rawRoot: string,
+  normalizedWorkspaceRoot: string | null,
+): boolean {
+  const normalizedRoot = normalizeBotProjectPath(rawRoot);
+  if (!normalizedRoot) return false;
+  if (normalizedWorkspaceRoot !== null && normalizedRoot === normalizedWorkspaceRoot) {
+    return true;
+  }
+  return normalizedRoot.endsWith(DEFAULT_BOT_WORKSPACES_SUFFIX);
+}
+
+export function isBotWorkspaceProjectPath(
+  rawRoot: string | null | undefined,
+  workspaceRoot?: string | null,
+): boolean {
+  const trimmed = rawRoot?.trim() ?? "";
+  if (!trimmed) return false;
+  const trimmedRoot = workspaceRoot?.trim() ?? "";
+  const normalizedWorkspaceRoot = trimmedRoot.length > 0 ? normalizeBotProjectPath(trimmedRoot) : null;
+  if (isSharedBotProjectRootPath(trimmed, normalizedWorkspaceRoot)) return true;
+  const normalizedRoot = normalizeBotProjectPath(trimmed);
+  const lastSlash = normalizedRoot.lastIndexOf("/");
+  if (lastSlash < 0) return false;
+  const parent = normalizedRoot.slice(0, lastSlash);
+  const leaf = normalizedRoot.slice(lastSlash + 1);
+  if (!BOT_LEAF_ID_PATTERN.test(leaf)) return false;
+  return (normalizedWorkspaceRoot !== null && parent === normalizedWorkspaceRoot) ||
+    parent.endsWith(DEFAULT_BOT_WORKSPACES_SUFFIX);
 }
 
 function matchDedicatedBotIdByRootPath(
@@ -335,18 +376,26 @@ export function isDedicatedBotProject(
   index: BotProjectDisplayNameIndex,
   botsHostId: string | null,
 ): boolean {
-  if (!botsHostId || project.hostId !== botsHostId || index.labelsById.size === 0) {
+  if (!botsHostId || project.hostId !== botsHostId) {
     return false;
+  }
+  if (project.id && index.sharedProjectId && project.id === index.sharedProjectId) {
+    return true;
   }
   const rawRoot = project.rootPath?.trim() ?? "";
-  if (rawRoot.length === 0) {
-    if (index.labelsById.has(project.displayName)) return true;
-    for (const label of index.labelsById.values()) {
-      if (label === project.displayName) return true;
+  if (rawRoot.length > 0) {
+    if (isSharedBotProjectRootPath(rawRoot, index.workspaceRoot)) {
+      return true;
     }
-    return false;
+    if (index.labelsById.size === 0) return false;
+    return matchDedicatedBotIdByRootPath(rawRoot, index) !== null;
   }
-  return matchDedicatedBotIdByRootPath(rawRoot, index) !== null;
+  if (index.labelsById.size === 0) return false;
+  if (index.labelsById.has(project.displayName)) return true;
+  for (const label of index.labelsById.values()) {
+    if (label === project.displayName) return true;
+  }
+  return false;
 }
 
 export function resolveBotProjectDisplayName(
@@ -357,12 +406,17 @@ export function resolveBotProjectDisplayName(
   if (
     !botsHostId ||
     project.hostId !== botsHostId ||
-    project.displayName.includes("/") ||
-    index.labelsById.size === 0
+    project.displayName.includes("/")
   ) {
     return project.displayName;
   }
   const rawRoot = project.rootPath?.trim() ?? "";
+  if (rawRoot.length > 0 && isSharedBotProjectRootPath(rawRoot, index.workspaceRoot)) {
+    return "bots";
+  }
+  if (index.labelsById.size === 0) {
+    return project.displayName;
+  }
   if (rawRoot.length === 0) {
     return index.labelsById.get(project.displayName) ?? project.displayName;
   }
@@ -375,10 +429,11 @@ export function botProjectDisplayName(
   bots: readonly Pick<BotRecord, "id" | "name">[],
   botsHostId: string | null,
   workspaceRoot?: string | null,
+  sharedProjectId?: string | null,
 ): string {
   return resolveBotProjectDisplayName(
     project,
-    buildBotProjectDisplayNameIndex(bots, workspaceRoot),
+    buildBotProjectDisplayNameIndex(bots, workspaceRoot, sharedProjectId),
     botsHostId,
   );
 }

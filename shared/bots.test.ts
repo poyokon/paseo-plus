@@ -50,9 +50,9 @@ test("validates avatar and safe IDs, project scopes, provider selection", () => 
   assert.equal(botProviderModel({ ...runtime, model: "codex/gpt-5" }), "codex/gpt-5");
 });
 
-test("Bot settings default to native conversation and automatic project placement", () => {
+test("Bot settings default to native conversation and shared project placement", () => {
   assert.deepEqual(botsSettings.schema.parse({}), {
-    openMode: "native", projectMode: "per_bot", workspaceRoot: "", projectId: null,
+    openMode: "native", projectMode: "shared", workspaceRoot: "", projectId: null,
   });
 });
 

@@ -11,7 +11,7 @@ import {
 import { Button, ConfirmBar, Notice, SegmentedControl, row } from "../ui/primitives";
 import { fieldStyle, font, radius, space } from "../ui/tokens";
 import { BotAvatar } from "./identity";
-import { BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, formatBotRpcError, normalizeProviderId, transitionBotRuntime } from "./model";
+import { BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, formatBotRpcError, isBotWorkspaceProjectPath, normalizeProviderId, transitionBotRuntime } from "./model";
 
 type Theme = { theme: PluginTheme };
 type PaseoClient = ReturnType<typeof usePaseo>;
@@ -660,7 +660,12 @@ export function BotForm({
   const [customProvider, setCustomProvider] = useState(false);
   const lockedRef = useRef(false);
 
-  const projects = useProjects({ hosts: [hostId] });
+  const projects = useProjects({
+    hosts: [hostId],
+    where: (project) =>
+      draft.scope.projectIds.includes(project.ref.id) ||
+      !isBotWorkspaceProjectPath(project.rootPath),
+  });
   const workspaces = useWorkspaces({
     hosts: [hostId],
     where: (ws) => advancedOpen && workspacesVisible && !ws.background && allowsBotProject(draft.scope, ws.project.id),

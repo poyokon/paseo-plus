@@ -8,7 +8,7 @@ const {
   BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, aggregateBotSignals, botAgentIndicator, botOnlyWorkspaceKeys, botOwnerIds,
   botProjectDisplayName, botStatus, buildBotProjectDisplayNameIndex, buildBotWorkspaceLookup, chunkBotGridRows,
   findActiveBotId, formatBotRpcError, formatUtcOffsetLabel, idleAdoptionBots, isAdoptable, isBotAgentUnread,
-  isBotTopicActive, isDedicatedBotProject, isVisibleUnarchivedAgent, localClockToUtc, newBotDraft,
+  isBotTopicActive, isBotWorkspaceProjectPath, isDedicatedBotProject, isVisibleUnarchivedAgent, localClockToUtc, newBotDraft,
   normalizeProviderId, resolveBotProjectDisplayName, resolveExpandedBotId, resolveWorkspaceBot, sidebarBotTopics, sortBots,
   threadDisplayTitle, toggleExpandedBotId, transitionBotRuntime, utcClockToLocal,
 } = await import("./model");
@@ -503,6 +503,62 @@ test("isDedicatedBotProject matches Bot workspaces even when displayName contain
       buildBotProjectDisplayNameIndex([]),
       hostId,
     ),
+    false,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "bot-workspaces", rootPath: "/srv/data/bot-workspaces" },
+      buildBotProjectDisplayNameIndex([]),
+      hostId,
+    ),
+    true,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "custom-bots", rootPath: "/srv/custom-bots/" },
+      customIndex,
+      hostId,
+    ),
+    true,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { id: "prj_shared", hostId, displayName: "Shared", rootPath: "/srv/other/path" },
+      buildBotProjectDisplayNameIndex(bots, null, "prj_shared"),
+      hostId,
+    ),
+    true,
+  );
+  assert.equal(
+    resolveBotProjectDisplayName(
+      { hostId, displayName: "bot-workspaces", rootPath: "/srv/data/bot-workspaces" },
+      defaultIndex,
+      hostId,
+    ),
+    "bots",
+  );
+  assert.equal(
+    isBotWorkspaceProjectPath("/srv/data/bot-workspaces"),
+    true,
+  );
+  assert.equal(
+    isBotWorkspaceProjectPath("/srv/data/bot-workspaces/bot-aming-poyokon/"),
+    true,
+  );
+  assert.equal(
+    isBotWorkspaceProjectPath("/srv/custom-bots/bot-aming", "/srv/custom-bots/"),
+    true,
+  );
+  assert.equal(
+    isBotWorkspaceProjectPath("/srv/repos/petauron/dev/telegram-bot"),
+    false,
+  );
+  assert.equal(
+    isBotWorkspaceProjectPath("/srv/repos/zhenyuan/dev/ai-review-bot"),
+    false,
+  );
+  assert.equal(
+    isBotWorkspaceProjectPath("/srv/data/my-bot-workspaces/bot-aming-poyokon"),
     false,
   );
 });

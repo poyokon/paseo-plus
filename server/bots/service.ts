@@ -463,44 +463,83 @@ export class BotService {
     registerCleanup: (cleanup: () => Promise<void>) => void,
     stableToken?: string,
   ) {
-    const { botDir } = await this.store.workspaceDir(bot.id, settings.workspaceRoot);
-    const normalizedBotDir = normalizeDirPath(botDir);
-    const targetProjectId = await this.resolveDedicatedBotProjectId(bot, botDir, paseo);
+    const { root, botDir } = await this.store.workspaceDir(bot.id, settings.workspaceRoot);
     const workspaceId = stableWorkspaceId("bot-topic", bot.id, agentId);
     const topicToken = stableToken ?? `${agentId}:${randomUUID()}`;
     registerCleanup(() => archiveTopicWorkspaceIfUnused(this.store, paseo, bot.id, workspaceId, topicToken));
-    const source = targetProjectId
-      ? { kind: "directory" as const, path: botDir, projectId: targetProjectId }
-      : { kind: "directory" as const, path: botDir };
     const existing = stableToken ? await paseo.workspaces.ref(workspaceId).refresh() : null;
-    const workspace = existing ?? await paseo.workspaces.create({
-      workspaceId,
-      idempotencyKey: `bot-topic:${bot.id}:${workspaceId}`,
-      title: topicTitle,
-      source,
-      metadata: {
-        [BOT_ID_METADATA_KEY]: bot.id,
-        [BOT_TOPIC_WORKSPACE_METADATA_KEY]: topicToken,
-      },
+
+    const createAndVerify = async (
+      source: { kind: "directory"; path: string; projectId?: string },
+      expectedProjectRoot: string | null,
+      requireRootMatchWithProjectId = false,
+    ) => {
+      const targetProjectId = source.projectId;
+      const workspace = existing ?? await paseo.workspaces.create({
+        workspaceId,
+        idempotencyKey: `bot-topic:${bot.id}:${workspaceId}`,
+        title: topicTitle,
+        source,
+        metadata: {
+          [BOT_ID_METADATA_KEY]: bot.id,
+          [BOT_TOPIC_WORKSPACE_METADATA_KEY]: topicToken,
+        },
+      });
+      if (workspace.id !== workspaceId || !isDedicatedTopicWorkspace(workspace.metadata, bot.id, topicToken)) {
+        throw new Error("无法确认 Bot 专属工作区");
+      }
+      if (targetProjectId && workspace.projectId !== targetProjectId) {
+        throw new Error("无法确认 Bot 专属项目");
+      }
+      const refreshed = await refreshWorkspaceWithRetry(paseo, workspaceId);
+      if (!refreshed || refreshed.id !== workspaceId || !refreshed.projectId) {
+        throw new Error("无法确认 Bot 专属项目");
+      }
+      if (targetProjectId && refreshed.projectId !== targetProjectId) {
+        throw new Error("无法确认 Bot 专属项目");
+      }
+      if (
+        expectedProjectRoot &&
+        (requireRootMatchWithProjectId || !targetProjectId) &&
+        normalizeDirPath(refreshed.projectRootPath) !== expectedProjectRoot
+      ) {
+        throw new Error("无法确认 Bot 专属项目");
+      }
+      if (workspace.projectId && refreshed.projectId !== workspace.projectId) {
+        throw new Error("无法确认 Bot 专属项目");
+      }
+      return refreshed;
+    };
+
+    if (settings.projectMode === "per_bot") {
+      const normalizedBotDir = normalizeDirPath(botDir);
+      const targetProjectId = await this.resolveDedicatedBotProjectId(bot, botDir, paseo);
+      const source = targetProjectId
+        ? { kind: "directory" as const, path: botDir, projectId: targetProjectId }
+        : { kind: "directory" as const, path: botDir };
+      return createAndVerify(source, normalizedBotDir, true);
+    }
+
+    const normalizedRoot = normalizeDirPath(root);
+    const findSharedTarget = (projects: Awaited<ReturnType<Paseo["projects"]["list"]>>["projects"]) =>
+      projects.find(({ projectId }) => projectId === settings.projectId)
+      ?? projects.find(({ projectRootPath }) => normalizeDirPath(projectRootPath) === normalizedRoot);
+    const { projects } = await paseo.projects.list();
+    const target = findSharedTarget(projects);
+    if (target) {
+      return createAndVerify({ kind: "directory", path: botDir, projectId: target.projectId }, null);
+    }
+    if (existing) {
+      return createAndVerify({ kind: "directory", path: root }, normalizedRoot);
+    }
+    return this.withProjectCreateLock(async () => {
+      const { projects: latestProjects } = await paseo.projects.list();
+      const latestTarget = findSharedTarget(latestProjects);
+      if (latestTarget) {
+        return createAndVerify({ kind: "directory", path: botDir, projectId: latestTarget.projectId }, null);
+      }
+      return createAndVerify({ kind: "directory", path: root }, normalizedRoot);
     });
-    if (workspace.id !== workspaceId || !isDedicatedTopicWorkspace(workspace.metadata, bot.id, topicToken)) {
-      throw new Error("无法确认 Bot 专属工作区");
-    }
-    if (targetProjectId && workspace.projectId !== targetProjectId) {
-      throw new Error("无法确认 Bot 专属项目");
-    }
-    const refreshed = await refreshWorkspaceWithRetry(paseo, workspaceId);
-    if (!refreshed || refreshed.id !== workspaceId || !refreshed.projectId ||
-        normalizeDirPath(refreshed.projectRootPath) !== normalizedBotDir) {
-      throw new Error("无法确认 Bot 专属项目");
-    }
-    if (targetProjectId && refreshed.projectId !== targetProjectId) {
-      throw new Error("无法确认 Bot 专属项目");
-    }
-    if (workspace.projectId && refreshed.projectId !== workspace.projectId) {
-      throw new Error("无法确认 Bot 专属项目");
-    }
-    return refreshed;
   }
 
   private async resolveHandoffWorkspace(
@@ -518,11 +557,8 @@ export class BotService {
     const defaultWorkspace = await resolveDefaultWorkspace(bot, paseo);
     if (defaultWorkspace) return defaultWorkspace.id;
     const settings = await this.options.readSettings?.() ?? DEFAULT_BOTS_SETTINGS;
-    if (settings.projectMode === "per_bot") {
-      const topicTitle = context.topicTitle?.trim() || `话题 ${getOpenBotThreads(bot).length + 1}`;
-      return (await this.createTopicWorkspace(bot, topicTitle, context.agentId, settings, paseo, context.registerCleanup)).id;
-    }
-    return (await this.resolveWorkspace(bot, paseo, null, settings)).id;
+    const topicTitle = context.topicTitle?.trim() || `话题 ${getOpenBotThreads(bot).length + 1}`;
+    return (await this.createTopicWorkspace(bot, topicTitle, context.agentId, settings, paseo, context.registerCleanup)).id;
   }
 
   private async resolveWorkspace(
@@ -712,16 +748,12 @@ export class BotService {
       let placement: { id: string; snapshot?: WorkspaceScopeSnapshot };
       if ("settings" in preflight && preflight.settings) {
         const { settings } = preflight;
-        if (settings.projectMode === "per_bot") {
-          const topicTitle = normalizedTitle || (draft ? "Bot 话题" : `话题 ${getOpenBotThreads(bot).length + 1}`);
-          const snapshot = await this.createTopicWorkspace(
-            bot, topicTitle, agentId, settings, paseo, (cleanup) => { cleanupWorkspace = cleanup; },
-            draft ? agentId : undefined,
-          );
-          placement = { id: snapshot.id, snapshot };
-        } else {
-          placement = await this.resolveWorkspace(bot, paseo, null, settings);
-        }
+        const topicTitle = normalizedTitle || (draft ? "Bot 话题" : `话题 ${getOpenBotThreads(bot).length + 1}`);
+        const snapshot = await this.createTopicWorkspace(
+          bot, topicTitle, agentId, settings, paseo, (cleanup) => { cleanupWorkspace = cleanup; },
+          draft ? agentId : undefined,
+        );
+        placement = { id: snapshot.id, snapshot };
       } else {
         placement = preflight;
       }
