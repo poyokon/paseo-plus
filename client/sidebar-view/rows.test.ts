@@ -47,6 +47,7 @@ function createRow({
   labels = ["软件工厂", "前端"],
   pendingStatus,
   onIgnorePending,
+  onCapture,
   showProjectName = false,
   projectDisplayName = "poyokon/paseo-plus",
   projectKey = "proj-1",
@@ -59,6 +60,7 @@ function createRow({
   labels?: string[];
   pendingStatus?: Parameters<typeof WorkspaceItemRow>[0]["pendingStatus"];
   onIgnorePending?: () => void;
+  onCapture?: Parameters<typeof WorkspaceItemRow>[0]["onCapture"];
   showProjectName?: boolean;
   projectDisplayName?: string;
   projectKey?: string;
@@ -102,7 +104,7 @@ function createRow({
     const root = row({
       active,
       nested,
-      reference: {} as Parameters<typeof row>[0]["reference"],
+      reference: { kind: "workspace", id: "ws-1", hostId: "host-a", key: workspace.ref.key },
       navigation: {} as Parameters<typeof row>[0]["navigation"],
       theme: { colors } as Parameters<typeof row>[0]["theme"],
       compact: true,
@@ -113,6 +115,7 @@ function createRow({
       hostLabel: null,
       pendingStatus,
       onIgnorePending,
+      onCapture,
       botContext,
       onTogglePin() {},
       onRequestArchive() {},
@@ -127,6 +130,14 @@ function createRow({
   };
   return render;
 }
+
+test("capture action forwards the row host, workspace and editable title", () => {
+  const requests: string[][] = [];
+  const { root } = createRow({ onCapture: (ref, text) => requests.push([ref.hostId, ref.id, text]) })();
+  const button = children(root).flatMap(children).find(node => node.props.accessibilityLabel === "转入待办 " + title);
+  button?.props.onPress?.();
+  assert.deepEqual(requests, [["host-a", "ws-1", title]]);
+});
 
 test("workspace title yields space to the right-aligned label group and fixed overflow pill", () => {
   const { titleNode, group, pill, overflow, urgent, open } = createRow()();

@@ -2,6 +2,7 @@ import { registerInsights } from "./server/insights/service";
 import { registerObservatoryStats } from "./server/observatory-stats/service";
 import { botsSettings, DEFAULT_BOTS_SETTINGS } from "./shared/bots";
 import { registerBots } from "./server/bots/service";
+import { registerTodos } from "./server/todos/service";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { registerAutoReview } from "./server/auto-review/feature";
 import { registerAutoTitle } from "./server/auto-title/feature";
@@ -54,6 +55,12 @@ export default function contribute(server: PluginServerContext) {
     },
     claimFactoryRuns: (agentId, botId) => cleanupFactory.claimFactoryRuns(agentId, botId),
     factorySummary: (botId, agentId) => cleanupFactory.botTaskSummary(botId, agentId),
+  });
+  registerTodos(server, {
+    settings: () => readNextPromptSettings(),
+    findBot: async id => cleanupBots.bridge.resolveBotById?.(id),
+    owner: cleanupBots.bridge.resolveBotForAgent,
+    closeTopic: cleanupBots.closeTopic,
   });
   const cleanupAutoReview = registerAutoReview(server, undefined, undefined, undefined, cleanupBots.isInspection);
   const cleanupFactory = registerFactory(server, { bots: cleanupBots.bridge });

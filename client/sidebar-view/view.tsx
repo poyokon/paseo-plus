@@ -9,6 +9,7 @@ import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import type { SidebarDecision } from "../../shared/sidebar-pending";
 import type { SidebarGroupingMode, SidebarViewSettings } from "../../shared/sidebar-view";
 import { Button } from "../ui/primitives";
+import { CaptureDialog, type CaptureTarget } from "../todos/dialogs";
 import { SidebarFilterPanel } from "./filter-panel";
 import { setAllGroupsCollapsed, toggleCollapsedKey } from "./model";
 import {
@@ -193,6 +194,10 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
   } = device.values;
 
   const [query, setQuery] = useState("");
+  const [capture, setCapture] = useState<CaptureTarget>();
+  const onCapture = useCallback((ref: WorkspaceRef, title: string) => {
+    setCapture({ workspaceId: ref.id, hostId: ref.hostId, title });
+  }, []);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [optionsExpanded, setOptionsExpanded] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -416,6 +421,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     onIgnorePendingDecision: ignorePendingDecision,
     onTogglePin: handleTogglePin,
     onRequestArchive: handleRequestArchive,
+    onCapture,
     navigation,
     theme,
     compact,
@@ -461,6 +467,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
         onSelectHostId={setSelectedHostId}
       />
 
+      {capture && <CaptureDialog theme={theme} target={capture} close={() => setCapture(undefined)} />}
       <ArchiveUndoBanner
         entries={data.pendingArchiveList}
         theme={theme}
