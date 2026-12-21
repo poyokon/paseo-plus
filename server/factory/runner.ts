@@ -19,6 +19,7 @@ import {
   interpolateRepoEnvTemplates,
   isFactoryTerminalPhase,
   isFactoryActiveStatus,
+  isFactoryPermissionWaiting,
   isMultiRepoRun,
   normalizeRepoAlias,
   resolveDockerEnvByRole,
@@ -71,7 +72,7 @@ import {
   type FactoryWatchInput,
   type UpstreamRepoPreviewContext,
 } from "../../shared/factory";
-import { EMPTY_TEST_EVIDENCE, getCheckIssue, latestCheckRunsByCommand } from "../../shared/factory-evidence";
+import { missingTestEvidence, getCheckIssue, latestCheckRunsByCommand, UNKNOWN_TEST_EVIDENCE } from "../../shared/factory-evidence";
 import { conversationEvent } from "./conversation-events";
 import { ConversationLaunches, conversationLaunchKey } from "./conversation-launch";
 import {
@@ -1559,7 +1560,8 @@ export class FactoryRunner {
         }
         if (isAgentBusy(refreshed)) {
           const check = this.runs.get(run.id)?.checkRuns.at(-1);
-          const progressed = check && check.id !== previousCheck && !getCheckIssue(check);
+          const issue = check && getCheckIssue(check);
+          const progressed = check && check.id !== previousCheck && (!issue || issue === UNKNOWN_TEST_EVIDENCE);
           if (progressed) consecutiveBusyTimeouts = 0;
           previousCheck = check?.id;
           if (++busyWindows >= 12) {
@@ -1609,6 +1611,13 @@ export class FactoryRunner {
       const reason = await this.waitForPermissionCleared(agent, pending.id, signal, isCurrent, run.id);
       if (!isCurrent() || signal.aborted) return null;
       if (reason) return { status: "error", error: reason };
+      await this.enqueue(run.id, async () => {
+        const latest = this.runs.get(run.id);
+        if (!isCurrent() || signal.aborted || !latest || latest.activeAgentId !== agent.id ||
+            !isFactoryPermissionWaiting(latest) || latest.events.at(-1)?.slot !== slot) return;
+        await this.commitRun(recordProgress(latest, slot, "permission_cleared", "授权等待已结束", this.now()));
+      });
+      if (!isCurrent() || signal.aborted) return null;
       waitResult = await this.raceWaitForFinish(agent, signal, run.id);
     }
     if (!waitResult || !isCurrent()) return null;
@@ -2827,10 +2836,9 @@ export class FactoryRunner {
           }
         }
       } else {
-        if (current.executionKind === "git-code" && latestCheckRunsByCommand(current.checkRuns).some(
-          (check) => getCheckIssue(check) === EMPTY_TEST_EVIDENCE,
-        )) {
-          throw new Error(`${EMPTY_TEST_EVIDENCE}，请重新运行检查后交付`);
+        const missingTest = latestCheckRunsByCommand(current.checkRuns).find(missingTestEvidence);
+        if (current.executionKind === "git-code" && missingTest) {
+          throw new Error(`${getCheckIssue(missingTest)}，请重新运行检查后交付`);
         }
         const blockerCount = current.review?.blockers.length ?? 0;
         if (

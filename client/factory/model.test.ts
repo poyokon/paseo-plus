@@ -533,6 +533,7 @@ test("createFactoryStore manages subscription, busy states, revision merge, reco
   let subscribeCalls = 0;
   let releaseCalls = 0;
   let openedScreen: unknown = null;
+  const openedWorkers: unknown[] = [];
 
   let resolveApprove: ((value: { run: FactoryRun }) => void) | null = null;
   const runRevision1 = makeRun("run-1", { phase: "prepare", status: "needs_input", revision: 1, updatedAt: T1 });
@@ -581,6 +582,11 @@ test("createFactoryStore manages subscription, busy states, revision merge, reco
       });
       return handle;
     },
+    workspaceLayout(workspaceId) {
+      return {
+        open: (panel: unknown) => openedWorkers.push({ workspaceId, panel }),
+      } as unknown as PluginWorkspaceLayout;
+    },
     openScreen(input) {
       openedScreen = input;
     },
@@ -617,6 +623,10 @@ test("createFactoryStore manages subscription, busy states, revision merge, reco
 
   await assert.rejects(
     store.actions.revisePlan({ runId: "run-1", expectedRevision: 1, feedback: "adjust" }),
+    /任务版本已变化/,
+  );
+  await assert.rejects(
+    store.actions.revisePlan({ runId: "run-1", expectedRevision: 2, feedback: "adjust" }),
     /revision mismatch/,
   );
   assert.equal(store.read().actionError, "revision mismatch");
@@ -625,6 +635,20 @@ test("createFactoryStore manages subscription, busy states, revision merge, reco
 
   const diff = await store.actions.getDiff({ runId: "run-1" });
   assert.equal(diff.files[0]?.path, "a.ts");
+
+  const waiting = makeRun("run-1", {
+    phase: "build", status: "running", revision: 3, updatedAt: T3, activeAgentId: "worker", activeSlot: "builder",
+    events: [{ id: "p", slot: "builder", phase: "build", kind: "permission_waiting", detail: "", at: T3 }],
+  });
+  (watchCallback as WatchCallback)(makeSnapshot([waiting], { updatedAt: T3, hostId: "host-a" }));
+  assert.equal(store.actions.openPermission(waiting.id), true);
+  assert.deepEqual(openedWorkers, [{
+    workspaceId: waiting.workspaceId, panel: { panelId: "paseo/agent", params: { agentId: "worker" } },
+  }]);
+  (watchCallback as WatchCallback)(makeSnapshot([{ ...runRevision2, revision: 4, updatedAt: T4 }], { updatedAt: T4, hostId: "host-a" }));
+  assert.equal(store.actions.openPermission(waiting.id), true);
+  assert.equal(openedWorkers.length, 1);
+  assert.deepEqual(openedScreen, { screenId: FACTORY_SCREEN_ID, params: { runId: "run-1" } });
 
   await store.actions.deleteRuns({ runIds: ["run-1"] });
   assert.equal(store.read().runs.length, 0);
@@ -963,9 +987,10 @@ test("buildInboxBuckets and primaryConversationAgentId power hybrid inbox and st
   );
   assert.deepEqual(
     buckets.exceptions.map((run) => run.id),
-    ["ex-fail", "ex-plan", "ex-stall"],
+    ["ex-fail", "ex-plan"],
   );
-  assert.deepEqual(buckets.inProgress.map((run) => run.id), ["prog-1"]);
+  assert.deepEqual(buckets.inProgress.map((run) => run.id), ["prog-1", "ex-stall"]);
+  assert.ok(detectRunStall(stalledRun, nowMs).stalled);
   assert.deepEqual(buckets.completed.map((run) => run.id), ["done-1"]);
   assert.equal(buckets.groups[0].title, "需要你处理");
   assert.equal(buckets.groups[1].title, "后台推进中");
@@ -1024,7 +1049,7 @@ test("liveness helpers translate latest activity and detect stalled runs cleanly
   assert.equal(detectRunStall(waitingHuman, baseMs + 900_000, 180_000).stalled, false);
 });
 
-test("createFactoryStore applies optimistic UI, rolls back on RPC failure, and enforces monotonic linearizability", async () => {
+test("createFactoryStore waits for host confirmation, rejects duplicates and ignores stale updates", async () => {
   type WatchCallback = (snapshot: FactorySnapshot) => void;
   let watchCallback: WatchCallback | null = null;
   let resolveApprove: ((value: { run: FactoryRun }) => void) | null = null;
@@ -1107,12 +1132,13 @@ test("createFactoryStore applies optimistic UI, rolls back on RPC failure, and e
   assert.equal(store.read().runs[0]?.phase, "prepare");
 
   const approvePromise = store.actions.approvePlan({ runId: "run-opt", expectedRevision: 3 });
-  assert.equal(store.read().runs[0]?.phase, "build");
-  assert.equal(store.read().runs[0]?.status, "running");
+  assert.equal(store.read().isRunBusy("run-opt"), true);
+  assert.equal(store.read().runs[0]?.status, "needs_input");
+  await assert.rejects(store.actions.approvePlan({ runId: "run-opt", expectedRevision: 3 }), /等待主机回执/);
 
   (watchCallback as unknown as WatchCallback)(makeSnapshot([runRev3], { updatedAt: T2 }));
-  assert.equal(store.read().runs[0]?.phase, "build");
-  assert.equal(store.read().runs[0]?.status, "running");
+  assert.equal(store.read().runs[0]?.phase, "prepare");
+  assert.equal(store.read().runs[0]?.status, "needs_input");
 
   resolveApprove!({ run: runRev4 });
   await approvePromise;
@@ -1125,8 +1151,8 @@ test("createFactoryStore applies optimistic UI, rolls back on RPC failure, and e
   assert.equal(store.read().runs[0]?.phase, "build");
 
   const discardPromise = store.actions.discardRun({ runId: "run-opt", expectedRevision: 4 });
-  assert.equal(store.read().runs[0]?.phase, "canceled");
-  assert.equal(store.read().runs[0]?.status, "canceled");
+  assert.equal(store.read().isRunBusy("run-opt"), true);
+  assert.equal(store.read().runs[0]?.status, "running");
 
   rejectDiscard!(new Error("cannot discard while locked"));
   await assert.rejects(discardPromise, /cannot discard while locked/);
@@ -1161,6 +1187,9 @@ test("createFactoryStore applies optimistic UI, rolls back on RPC failure, and e
   assert.equal(store.read().isRunBusy("run-opt"), true);
   assert.equal(store.read().runs[0]?.status, "interrupted");
   assert.deepEqual(store.read().runs[0]?.confirmedConstraints, []);
+  await assert.rejects(store.actions.requestChanges({
+    runId: "run-opt", expectedRevision: 6, feedback: "追加要求",
+  }), /等待主机回执/);
   const changed = { ...runRev4, revision: 7, requirementRevision: 2, confirmedConstraints: ["追加要求"] };
   resolveChanges({ run: changed });
   await changesPromise;
@@ -1171,7 +1200,7 @@ test("createFactoryStore applies optimistic UI, rolls back on RPC failure, and e
   unsub();
 });
 
-test("createFactoryStore supports workspace-attached startRun, optimistic planNote/constraints, complete-report, and blocked accept guard", async () => {
+test("createFactoryStore supports workspace-attached startRun, confirmed planNote/constraints, complete-report, and blocked accept guard", async () => {
   type WatchCallback = (snapshot: FactorySnapshot) => void;
   let watchCallback: WatchCallback | null = null;
   const rpcCalls: { name: string; input: unknown }[] = [];
@@ -1281,10 +1310,12 @@ test("createFactoryStore supports workspace-attached startRun, optimistic planNo
     answers: { q1: "仅本机" },
     note: "不重启线上容器",
   });
-  const optimisticOps = store.read().runs.find((item) => item.id === "ops-1");
-  assert.equal(optimisticOps?.planNote, "不重启线上容器");
-  assert.deepEqual(optimisticOps?.confirmedConstraints, ["排查范围？：仅本机", "不重启线上容器"]);
+  assert.equal(store.read().isRunBusy("ops-1"), true);
+  assert.deepEqual(store.read().runs.find((item) => item.id === "ops-1")?.confirmedConstraints, []);
   await approvePromise;
+  const confirmedOps = store.read().runs.find((item) => item.id === "ops-1");
+  assert.equal(confirmedOps?.planNote, "不重启线上容器");
+  assert.deepEqual(confirmedOps?.confirmedConstraints, ["排查范围？：仅本机", "不重启线上容器"]);
 
   const opsAccept = await store.actions.acceptRun({
     runId: "ops-1",
@@ -1437,7 +1468,7 @@ test("buildKanbanColumns organizes runs into active, attention, and done columns
 
 test("buildRunProgress computes accurate 4-stage pipeline progress across lifecycle states", () => {
   const planning = buildRunProgress(makeRun("p-plan", { phase: "prepare", status: "running", activeSlot: "planner" }));
-  assert.equal(planning.percent, 12);
+  assert.equal(planning.percent, 0);
   assert.equal(planning.completedStages, 0);
   assert.equal(planning.stages[0].status, "active");
 
@@ -1454,7 +1485,7 @@ test("buildRunProgress computes accurate 4-stage pipeline progress across lifecy
       questions: [{ id: "q1", prompt: "选哪个？", options: ["A", "B"] }],
     },
   }));
-  assert.equal(waitingPlan.percent, 25);
+  assert.equal(waitingPlan.percent, 0);
   assert.equal(waitingPlan.stages[0].status, "waiting");
 
   const rework = buildRunProgress(makeRun("p-rework", {
@@ -1465,7 +1496,7 @@ test("buildRunProgress computes accurate 4-stage pipeline progress across lifecy
     maxRework: 2,
     slotAgentIds: { planner: "ag-p", builder: "ag-b", reviewer: "ag-r" },
   }));
-  assert.equal(rework.percent, 58);
+  assert.equal(rework.percent, 25);
   assert.equal(rework.completedStages, 1);
   assert.equal(rework.stages[1].detailLabel, "返工 #1");
   assert.equal(rework.stages[1].agentId, "ag-b");
@@ -1491,7 +1522,7 @@ test("buildRunProgress computes accurate 4-stage pipeline progress across lifecy
   assert.equal(failed.stages[2].status, "error");
   assert.equal(failed.stages[3].status, "pending");
   const ready = buildRunProgress({ ...reviewed, checkRuns: [makeCheck("passed")] });
-  assert.equal(ready.percent, 88);
+  assert.equal(ready.percent, 75);
   assert.equal(ready.completedStages, 3);
   assert.equal(ready.stages[2].status, "done");
   assert.equal(ready.stages[3].status, "waiting");
@@ -1702,6 +1733,17 @@ test("multi-repo model helpers format project labels, search across repos/groups
       makeCheck("fe-pass", { command: "npm test", repoId: "proj-fe", repoName: "songjian-web", exitCode: 0, passed: 10, at: T3 }),
     ],
   });
+  const missingBackendCheck = {
+    ...multiChecked,
+    repos: multiChecked.repos.map((repo) => ({
+      ...repo, diffStats: { fileCount: 1, insertions: 1, deletions: 0, files: [] },
+    })),
+    checkRuns: multiChecked.checkRuns.slice(1),
+  };
+  assert.equal(workbenchRunOverview(missingBackendCheck).status, "还有项目没检查");
+  assert.equal(buildAcceptanceSummary(missingBackendCheck).readinessTone, "partial");
+  assert.match(buildAcceptanceProofBrief(missingBackendCheck).proofLine, /还有项目没检查/);
+  assert.equal(buildRunProgress(missingBackendCheck).stages[3].status, "pending");
   const blockedSummary = buildAcceptanceSummary(multiChecked);
   assert.equal(blockedSummary.readinessTone, "blocked", "passing frontend npm test must not mask failing backend npm test");
   assert.equal(blockedSummary.verifiedChecks.length, 1);
@@ -1767,7 +1809,7 @@ test("zero-exit check runs with failed > 0 are classified as failed across summa
     status: "ready",
     review: approvedReview,
     checkRuns: [
-      makeCheck("c-tsc", { command: "npx tsc --noEmit", exitCode: 0, passed: undefined, failed: undefined, at: T2 }),
+      makeCheck("c-tsc", { kind: "check", command: "npx tsc --noEmit", exitCode: 0, passed: undefined, failed: undefined, at: T2 }),
       makeCheck("c-test-fail", { command: "npm test", exitCode: 0, passed: 10, failed: 1, at: T2 }),
     ],
   });
@@ -1946,6 +1988,7 @@ test("review readiness agrees across the overview, badge and pipeline", () => {
     ["复核发现问题 · 自动检查未通过", "danger", { review: { ...approved, verdict: "rework", blockers: ["需复查权限"] }, checkRuns: [fail] }],
     ["待独立复核", "warning", { review: null }],
     ["未跑自动检查", "warning", { checkRuns: [] }],
+    ["未能确认测试数量", "warning", { checkRuns: [{ ...pass, passed: undefined, failed: undefined }] }],
     ["部分未验证", "warning", { review: { ...approved, unverified: ["实机"] } }],
     ["自动检查未通过", "danger", { checkRuns: [fail] }],
     ["可以验收", "success", { checkRuns: [pass, fail] }],
@@ -2018,7 +2061,7 @@ test("active reviewers keep the review stage active across canonical and legacy 
   for (const phase of ["build", "review"] as const) {
     const progress = buildRunProgress(makeRun("reviewing", { phase, status: "running", activeSlot: "reviewer" }));
     assert.equal(progress.label, "2/4 · 独立复核中");
-    assert.equal(progress.percent, 75);
+    assert.equal(progress.percent, 50);
     assert.equal(progress.stages[2].status, "active");
     assert.equal(progress.stages[2].detailLabel, "复核中");
     assert.equal(progress.stages[3].status, "pending");
@@ -2039,4 +2082,23 @@ test("delivery failure and pre-delivery interruption have distinct progress stat
   assert.deepEqual(stageState(progress("ready", 42)), ["waiting", "已有 PR，待核对"]);
   assert.deepEqual(stageState(progress("failed", 42)), ["error", "合并状态未确认"]);
   assert.deepEqual(stageState(progress("interrupted", 42)), ["waiting", "合并状态未确认"]);
+});
+
+test("only live permission requests interrupt work, including while a previous review is being fixed", () => {
+  const event = { id: "p", phase: "build", slot: "builder", at: T1, kind: "permission_waiting", detail: "internal" } as const;
+  const run = makeRun("permission", {
+    phase: "build", status: "running", activeSlot: "builder", activeAgentId: "agent", events: [event],
+    review: { verdict: "rework", summary: "fix", blockers: ["old"], advisories: [], unverified: [], commitSha: null, at: T1 },
+    reworkRound: 1, updatedAt: T1,
+  });
+  const resumed = { ...run, events: [event, { ...event, id: "c", kind: "permission_cleared" }] };
+  assert.equal(buildKanbanColumns([run], "", Date.parse(T1)).columns[1].runs.length, 1);
+  assert.equal(summarizeSidebarIndicators([run]).waiting, 1);
+  assert.equal(summarizeWorkspaceBadge(run)?.label, "需要授权");
+  assert.equal(workbenchRunOverview(run).status, "需要授权");
+  assert.equal(runStatusBadge(run).tone, "warning");
+  assert.equal(buildInboxBuckets([resumed], "", Date.parse(T4)).exceptions.length, 0);
+  assert.equal(summarizeSidebarIndicators([resumed]).running, 1);
+  assert.equal(workbenchRunOverview(resumed).status, "正在修改");
+  assert.equal(summarizeWorkspaceBadge({ ...run, status: "done", phase: "done" }), null);
 });

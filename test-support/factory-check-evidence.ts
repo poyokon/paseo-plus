@@ -13,7 +13,8 @@ export function* checkEvidenceCases(): Generator<EvidenceCase> {
     { counts: { passed: 2, failed: 0 }, valid: true },
     { counts: { passed: 2, failed: 1 }, valid: false },
     { counts: { passed: 0, failed: 0, exitCode: 1 }, valid: false },
-    { counts: { passed: undefined, failed: undefined, skipped: undefined }, valid: true },
+    { counts: { kind: "check" as const, passed: undefined, failed: undefined, skipped: undefined }, valid: true },
+    { counts: { kind: "test" as const, passed: undefined, failed: undefined, skipped: undefined }, valid: false },
   ];
   for (const [firstIndex, first] of outcomes.entries()) {
     for (const [secondIndex, second] of outcomes.entries()) {

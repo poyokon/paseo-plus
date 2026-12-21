@@ -37,6 +37,7 @@ function children(node: VNode): VNode[] {
 const title = "工厂｜多 Bot 长期助理 Phase 1：实体底座、多项目作用域与会话状态";
 const colors = {
   surface0: "#101010", surface1: "#202020", surface2: "#303030",
+  foregroundMuted: "#8e8e93",
   statusDanger: "#ff8888", statusWarning: "#ffcc55",
 };
 
@@ -122,11 +123,14 @@ function createRow({
     });
     const open = children(root).find((node) => node.type === "Pressable");
     assert.ok(open);
-    const [leading, content] = children(open);
+    const openChildren = children(open);
+    const dot = openChildren[0];
+    const botAvatar = openChildren.length === 3 ? openChildren[1] : undefined;
+    const content = openChildren.at(-1)!;
     const [heading, metaRow] = children(content);
     const [titleNode, group, urgent] = children(heading);
     const [pill, overflow] = group ? children(group) : [];
-    return { root, open, leading, titleNode, group, urgent, pill, overflow, metaRow };
+    return { root, open, dot, botAvatar, titleNode, group, urgent, pill, overflow, metaRow };
   };
   return render;
 }
@@ -225,7 +229,7 @@ test("pending rows announce their badge and offer an independent ignore action o
   }
 });
 
-test("status rows render 34px leading Bot avatar with corner indicator and align ordinary rows when Bots are visible", () => {
+test("status rows align status dots on the left rail and render a 30px frameless Bot avatar beside the dot", () => {
   const mingGenerated = {
     name: "阿明",
     avatar: { kind: "generated" as const, value: "be1cb49462984fa49b244fc529410ef3", accent: "#D96854" },
@@ -240,24 +244,25 @@ test("status rows render 34px leading Bot avatar with corner indicator and align
     botContext: {
       resolveBot: () => mingGenerated,
       projectDisplayNameByKey: new Map([["proj-bot-ming", "bots/阿明"]]),
-      hasBots: true,
     },
   })();
   assert.equal(dedicated.open.props.accessibilityLabel, `打开工作区 ${title}，Bot 阿明`);
-  assert.equal(typeof dedicated.leading.type, "function");
-  const leadNode = (dedicated.leading.type as (props: unknown) => VNode)(dedicated.leading.props);
-  assert.equal(leadNode.props.style?.width, 34);
-  assert.equal(leadNode.props.style?.height, 34);
-  const [avatarNode, statusOverlay] = children(leadNode);
-  assert.equal(avatarNode.type, "GeneratedAvatar");
-  assert.equal((avatarNode.props as { size?: number }).size, 34);
-  assert.equal(statusOverlay.props.style?.position, "absolute");
-  assert.equal(statusOverlay.props.style?.backgroundColor, colors.surface0);
+  assert.equal(typeof dedicated.dot.type, "function");
+  assert.ok(dedicated.botAvatar);
+  assert.equal(typeof dedicated.botAvatar.type, "function");
+  const avatarWrap = (dedicated.botAvatar.type as (props: unknown) => VNode)(dedicated.botAvatar.props);
+  assert.equal(avatarWrap.props.style?.width, 30);
+  assert.equal(avatarWrap.props.style?.height, 30);
+  const avatarChildren = children(avatarWrap);
+  assert.equal(avatarChildren.length, 1);
+  assert.equal(avatarChildren[0].type, "GeneratedAvatar");
+  assert.equal((avatarChildren[0].props as { size?: number }).size, 30);
   assert.ok(dedicated.metaRow);
   const dedicatedMetaChildren = children(dedicated.metaRow);
   assert.equal(dedicatedMetaChildren.length, 2);
   assert.equal(dedicatedMetaChildren[0].type, "Text");
   assert.equal(dedicatedMetaChildren[0].props.children, "阿明");
+  assert.equal(dedicatedMetaChildren[0].props.style?.color, colors.foregroundMuted);
   assert.equal(dedicatedMetaChildren[1].props.children, "· 运行中");
 
   const mingIcon = {
@@ -275,43 +280,28 @@ test("status rows render 34px leading Bot avatar with corner indicator and align
     botContext: {
       resolveBot: () => mingIcon,
       projectDisplayNameByKey: new Map(),
-      hasBots: true,
     },
   })();
-  const adoptedLead = (adopted.leading.type as (props: unknown) => VNode)(adopted.leading.props);
-  const [iconBox, adoptedOverlay] = children(adoptedLead);
-  assert.equal(iconBox.props.style?.width, 30);
-  assert.equal(iconBox.props.style?.height, 30);
-  assert.equal(adoptedOverlay.props.style?.backgroundColor, colors.surface2);
+  assert.ok(adopted.botAvatar);
+  const adoptedWrap = (adopted.botAvatar.type as (props: unknown) => VNode)(adopted.botAvatar.props);
+  const [iconBox] = children(adoptedWrap);
+  assert.equal(iconBox.props.style?.width, 26);
+  assert.equal(iconBox.props.style?.height, 26);
   assert.ok(adopted.metaRow);
   const adoptedMetaChildren = children(adopted.metaRow);
   assert.equal(adoptedMetaChildren.length, 2);
   assert.equal(adoptedMetaChildren[0].props.children, "阿明");
   assert.equal(adoptedMetaChildren[1].props.children, "· poyokon/paseo-plus · main");
 
-  const ordinaryWithBots = createRow({
+  const ordinary = createRow({
     nested: false,
     labels: [],
     showProjectName: true,
     botContext: {
       resolveBot: () => null,
       projectDisplayNameByKey: new Map(),
-      hasBots: true,
     },
   })();
-  assert.equal(ordinaryWithBots.leading.type, "View");
-  assert.equal(ordinaryWithBots.leading.props.style?.width, 34);
-  assert.equal(ordinaryWithBots.leading.props.style?.height, 34);
-
-  const ordinaryWithoutBots = createRow({
-    nested: false,
-    labels: [],
-    showProjectName: true,
-    botContext: {
-      resolveBot: () => null,
-      projectDisplayNameByKey: new Map(),
-      hasBots: false,
-    },
-  })();
-  assert.equal(typeof ordinaryWithoutBots.leading.type, "function");
+  assert.equal(typeof ordinary.dot.type, "function");
+  assert.equal(ordinary.botAvatar, undefined);
 });
