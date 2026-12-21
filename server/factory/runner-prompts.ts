@@ -280,7 +280,7 @@ export function buildSlotPrompt(
   const isOpsLocal = run.executionKind === "ops-local";
   const multiRepo = isMultiRepoRun(run);
   const header = [
-    `任务标题：${run.title}`,
+    `任务标题：${run.plan?.history?.length ? run.plan.goal : run.title}`,
     run.projectGroupName
       ? `项目组合：${run.projectGroupName}（主项目：${run.projectName}）`
       : `项目：${run.projectName}`,
@@ -288,15 +288,26 @@ export function buildSlotPrompt(
     ...(run.requirementRevision > 1 ? [`需求修订版本：v${run.requirementRevision}`] : []),
     ...(run.branch ? [`隔离分支：${run.branch}`] : []),
     ...formatMultiRepoSection(run, repoDetectedCommands),
-    `用户需求：\n${run.requirement}`,
+    run.plan?.items && slot !== "planner"
+      ? `原始背景（只保留限制，不据此增项）：\n${run.requirement}`
+      : `用户需求：\n${run.requirement}`,
     ...formatDockerEnvSection(previewEnv, stagingEnv),
     ...formatUserConstraintsSection(run),
+    ...(run.recoveryLimits ?? []).map(limit => `恢复限制（持续有效，不扩大范围）：${limit}`),
+    ...(run.projectMvps ?? []).map(mvp => `用户确认的项目 MVP（按项目隔离，仅作边界）：${JSON.stringify(mvp)}`),
+    ...(run.plan?.items ? [
+      "本次唯一有效执行清单（覆盖旧会话和历史要求），按顺序一次只推进一个当前项。普通反馈只允许在清单内修复。不得自行增项，必要修复归属原编号，可选增强仅列待议，全部通过立即停止扩展。",
+      `目标：${run.plan.goal}；排除：${run.plan.nonGoals?.join("、") || "无"}；停止条件：${run.plan.stopConditions?.join("、")}`,
+      `当前：${run.plan.items.find(i => i.state === "pending")?.id ?? "待复核"}；剩余：${run.plan.items.filter(i => i.state !== "verified").map(i => i.id).join("、") || "无"}`,
+      ...run.plan.items.map(i => `${i.id} [${i.state}] ${i.criterion}${i.detail ? "（进度记录，仅供核对）" + i.detail : ""}`),
+    ] : []),
   ];
 
   if (slot === "planner") {
-    const revisionFeedback = latestUserFeedback(run, "plan_revised");
+    const revisionFeedback = run.plan?.history?.length ? null : latestUserFeedback(run, "plan_revised");
     const lines = [
       ...header,
+      "填写 goal、nonGoals、stopConditions。acceptance 每条列一个必做结果及其可验证条件，steps 仅拆技术步骤。配置 MVP 时原文引用对应闭环或里程碑，说明实际使用缺口，遵守预算，排除推迟和无依据扩展，调整范围须用户明确授权。",
       detectedCommands.length > 0
         ? `自动探测到的候选校验命令：${detectedCommands.join(" , ")}`
         : "未自动探测到校验命令，请根据目录结构补充合理校验命令（如无可留空）。",
@@ -322,9 +333,10 @@ export function buildSlotPrompt(
 
   if (slot === "builder") {
     const lines = [...header];
+    if (run.plan?.items) lines.push("可单独调用 factory_run_checks 的 progress={id,detail,ready} 报告当前项技术子项或必要修复，ready=true 转下一项。进度不代表验收，全部实现后验证并提交。");
     lines.push("外部验证请通过构建回执 proofs 提供脱敏证据摘录（命令、版本、结果），勿只给临时目录路径。禁止包含凭据、私密数据。");
     if (run.events.some((event) => event.kind === "execution_preserved")) {
-      lines.push("用户已选择保留原工作区改动。先核对并保留已有修改，沿用原需求完成剩余工作，重新运行受影响的检查。");
+      lines.push("用户已选择保留原工作区改动。先核对并保留已有修改，按当前有效清单完成剩余工作，重新运行受影响的检查。");
     }
     if (run.plan) {
       lines.push(
@@ -341,7 +353,7 @@ export function buildSlotPrompt(
         `独立复核返工要求（第 ${run.reworkRound}/${run.maxRework} 轮，请逐项修复以下 P0/P1 阻断项）：\n${run.review.blockers.map((item, index) => `${index + 1}. ${item}`).join("\n")}`,
       );
     } else {
-      const userChanges = latestUserFeedback(run, "changes_requested");
+      const userChanges = run.plan?.history?.length ? null : latestUserFeedback(run, "changes_requested");
       if (userChanges && !run.confirmedConstraints.includes(userChanges)) {
         lines.push(`用户验收阶段新增修改要求：\n${userChanges}`);
       }
@@ -359,6 +371,9 @@ export function buildSlotPrompt(
 
   const lines = [
     ...header,
+    ...(run.plan?.items ? [
+      "独立核对完整实际差异、目标、有效限制和每项验收证据。提交 coverage={items:[{id,evidence,files,passed}],outsideScope:[]}。逐项列实测依据和归属文件（多仓加别名/前缀，含必要修复），未覆盖、无依据或越界不可批准，越界逐条列入 outsideScope 并要求返工。全部满足后收口。",
+    ] : []),
     `本轮复核边界（stopAt=${run.stopAt ?? "未指定"}）`,
   ];
   if (run.plan) {

@@ -372,6 +372,8 @@ export async function recoverExecution(
       control?.preserveChanges ? "保留原工作区改动并继续执行" : "已核实原岗位停写，继续当前阶段",
       host.now(),
     );
+    if (control?.note?.trim()) (next.recoveryLimits ??= []).push(control.note.trim());
+    if (control?.preserveChanges) (next.recoveryLimits ??= []).push("核对并保留原工作区改动，仅完成剩余项，重跑受影响检查");
     next.lastError = null;
     next.status = recoveredStatus(run, receipt);
     next.activeAgentId = null;

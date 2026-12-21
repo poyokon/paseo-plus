@@ -36,6 +36,7 @@ import {
   FACTORY_WORKSPACE_TITLE_PREFIX,
   FactoryDockerEnvSchema,
   FactoryProjectGroupSchema,
+  FactoryProjectMvpSchema, type FactoryProjectMvp,
   FactorySettingsSchema,
   factorySettings,
   normalizeFactoryWorkspaceLabel,
@@ -1911,6 +1912,69 @@ function ProjectGroupsCard({
   );
 }
 
+function ProjectMvpEditor({ theme, projectRefs, entries, readOnly, save }: {
+  theme: PluginTheme;
+  projectRefs: readonly ProjectRef[];
+  entries: FactoryProjectMvp[];
+  readOnly: boolean;
+  save: (id: string, previous: FactoryProjectMvp | undefined, next: FactoryProjectMvp | undefined, onSaved: () => void) => void;
+}) {
+  const t = createUiTokens(theme);
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState<{
+    id: string; name: string; previous?: FactoryProjectMvp;
+    loop: string; milestones: string; deferred: string; budget: string;
+  } | null>(null);
+  function select(id: string, name: string) {
+    const previous = entries.find(entry => entry.projectId === id);
+    setDraft({ id, name, previous, loop: previous?.loop ?? "", budget: previous?.budget ?? "",
+      milestones: previous?.milestones.join("\n") ?? "", deferred: previous?.deferred.join("\n") ?? "" });
+  }
+  function submit(remove = false) {
+    if (!draft) return;
+    const lines = (text: string) => text.split("\n").map(line => line.trim()).filter(Boolean);
+    save(draft.id, draft.previous, remove ? undefined : FactoryProjectMvpSchema.parse({
+      projectId: draft.id, loop: draft.loop, milestones: lines(draft.milestones),
+      deferred: lines(draft.deferred), budget: draft.budget.trim() || undefined,
+    }), () => {
+      setDraft(current => current === draft ? null : current);
+      setOpen(false);
+    });
+  }
+  return (
+    <View style={{ gap: space.sm }}>
+      <Text style={{ color: t.muted }}>确认后供该项目后续任务与 Bot 使用。需求和方案须引用闭环或一条里程碑。请勿填写凭据。</Text>
+      {!draft ? (
+        <>
+          <Button theme={theme} label={open ? "收起项目" : "选择项目 · 已配置 " + entries.length}
+            disabled={readOnly} onPress={() => setOpen(!open)} />
+          {open && projectRefs.map(ref => (
+            <GroupProjectPickerRow key={ref.id} theme={theme} projectRef={ref} disabled={readOnly} added={false} onAdd={select} />
+          ))}
+        </>
+      ) : (
+        <>
+          <Text style={{ color: t.foreground, fontWeight: "600" }}>{draft.name}</Text>
+          {([["loop", "真实使用闭环（必填）"], ["milestones", "里程碑（按优先级，每行一项）"],
+            ["deferred", "推迟事项（每行一项）"], ["budget", "已有预算约束"]] as const).map(([key, label]) => (
+            <View key={key} style={{ gap: space.xs }}>
+              <Text style={{ color: t.muted }}>{label}</Text>
+              <TextInput accessibilityLabel={label} value={draft[key]} maxLength={4000}
+                multiline editable={!readOnly} style={fieldStyle(theme)}
+                onChangeText={value => setDraft({ ...draft, [key]: value })} />
+            </View>
+          ))}
+          <View style={row}>
+            <Button theme={theme} label="确认项目 MVP" disabled={readOnly || !draft.loop.trim()} onPress={() => submit()} />
+            {draft.previous && <Button theme={theme} label="移除项目 MVP" variant="ghost" disabled={readOnly} onPress={() => submit(true)} />}
+            <Button theme={theme} label="取消" variant="ghost" onPress={() => setDraft(null)} />
+          </View>
+        </>
+      )}
+    </View>
+  );
+}
+
 export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProps) {
   const t = createUiTokens(theme);
   const toast = useToast();
@@ -1933,6 +1997,7 @@ export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProp
   const hostId = host?.id ?? null;
   const allProjectsQuery = useMemo(
     () => ({
+      where: (project: PluginProjectSnapshot) => !isBotWorkspaceProjectPath(project.rootPath),
       ...(hostId ? { hosts: [hostId] } : {}),
       orderBy: (left: PluginProjectSnapshot, right: PluginProjectSnapshot) =>
         left.displayName.localeCompare(right.displayName),
@@ -1947,18 +2012,27 @@ export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProp
       : DEFAULT_FACTORY_SETTINGS;
   const readOnly = feed.connectionState !== "connected" || Boolean(feed.error);
 
-  function update(patch: Partial<FactorySettings>) {
+  function update(patch: Partial<FactorySettings>, projectEdit?: { id: string; previous?: FactoryProjectMvp; onSaved: () => void }) {
     if (settings.status !== "ready" || readOnly) return;
     void enqueue(patch, async (nextPatch) => {
       const latest = await readRpc({});
       if (latest.status !== "ready") {
         throw new Error(latest.error);
       }
-      const next = patchFactorySettings(FactorySettingsSchema.parse(latest.values), nextPatch);
+      const current = FactorySettingsSchema.parse(latest.values);
+      if (projectEdit) {
+        const entries = current.projectMvps ?? [];
+        if (JSON.stringify(entries.find(entry => entry.projectId === projectEdit.id)) !== JSON.stringify(projectEdit.previous))
+          throw new Error("项目 MVP 已由其他会话变更，请重新打开核对");
+        nextPatch = { projectMvps: [...entries.filter(entry => entry.projectId !== projectEdit.id),
+          ...(nextPatch.projectMvps ?? []).filter(entry => entry.projectId === projectEdit.id)] };
+      }
+      const next = patchFactorySettings(current, nextPatch);
       const saved = await settings.save(next, latest.revision);
       if (!saved) {
         throw new Error("保存软件工厂设置失败，请重试");
       }
+      projectEdit?.onSaved();
       return true;
     });
   }
@@ -2175,6 +2249,13 @@ export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProp
               onDelete={removeDockerEnv}
               onProbe={(env) => void probeEnvByRow(env)}
             />
+          </SettingsSection>
+
+          <SettingsSection title="项目 MVP">
+            <ProjectMvpEditor theme={theme} projectRefs={projectRefs} entries={values.projectMvps ?? []} readOnly={readOnly}
+              save={(id, previous, next, onSaved) => update({ projectMvps: [
+                ...(values.projectMvps ?? []).filter(entry => entry.projectId !== id), ...(next ? [next] : []),
+              ] }, { id, previous, onSaved })} />
           </SettingsSection>
 
           <SettingsSection title="项目组合预设">

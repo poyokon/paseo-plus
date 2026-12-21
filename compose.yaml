@@ -13,6 +13,7 @@ services:
       PASEO_LOG_FORMAT: "json"
       PASEO_LOG_LEVEL: "info"
       PREVIEW_MODE: "true"
+      PASEO_FACTORY_PREVIEW_SAMPLE: "library-with-card"
     volumes:
       - .:/workspace
       - paseo-home:/home/paseo

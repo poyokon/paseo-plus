@@ -252,7 +252,12 @@ test("factory_launch_autopilot enforces Bot project scope across manual, automat
       agent: { id: "lead", workspaceId: "ws-lead", ...(options.agentMetadata ? { metadata: options.agentMetadata } : {}) },
       ...(paseo ? { paseo } : {}),
     } as unknown as AgentToolContext;
-    return { run: (input: Record<string, unknown>) => tool.execute({ ...baseLaunch, ...input }, context), launches };
+    handlers.autopilot!.onProjectMvp = async projectId => ({
+      projectId, loop: "借阅", milestones: ["检索", "预约"], deferred: ["预约"], budget: "1 day",
+    });
+    const lookup = createFactoryTools(handlers).autopilotTools.find(({ name }) => name === "factory_list_docker_envs")!;
+    return { lookup: (projectId: string) => lookup.execute({ projectId }, context),
+      run: (input: Record<string, unknown>) => tool.execute({ ...baseLaunch, ...input }, context), launches };
   }
 
   const selectedBot: BotRecord = {
@@ -261,6 +266,8 @@ test("factory_launch_autopilot enforces Bot project scope across manual, automat
   };
   for (const automated of [false, true]) {
     const h = setup({ bot: selectedBot, automated, workspace: "omit" });
+    assert.equal((await h.lookup("proj-b")).isError, true);
+    assert.deepEqual(JSON.parse((await h.lookup("proj-a")).text!).candidates, ["检索", "借阅"]);
     assert.equal((await h.run({ stopAt: "preview", projectIds: ["proj-a"] })).isError, undefined);
     assert.equal((await h.run({ stopAt: "preview", projectId: "proj-b" })).text, denied);
     const badSingle = await h.run({ stopAt: "preview", projectIds: ["proj-b"] });

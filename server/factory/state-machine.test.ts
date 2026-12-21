@@ -42,7 +42,7 @@ const {
   recordPlan,
   recordPrOpened,
   recordPreview,
-  recordProgress,
+  recordProgress, recordItemProgress,
   recordReconcileHold,
   recordReview,
   recordStagingDeployment,
@@ -52,6 +52,7 @@ const {
   revisePlan,
 } = await import("./state-machine");
 const { FactoryStore, retainRuns } = await import("./store");
+const { buildSlotPrompt } = await import("./runner-prompts");
 const { latestCheckRunsByCommand, getVerificationBlockReason } = await import("../../shared/factory-evidence");
 const { LocalReportServer } = await import("./local-preview");
 loader.deregister();
@@ -136,10 +137,18 @@ function makeBuild(overrides: Partial<FactoryBuildReport> = {}): FactoryBuildRep
   };
 }
 
+function makeCoverage(count = 2, extra: string[] = []) {
+  return { outsideScope: [] as string[], items: Array.from({ length: count }, (_, index) => ({
+    id: "M" + (index + 1), passed: true, evidence: "fixture check " + (index + 1),
+    files: index ? ["src/export.test.ts"] : ["src/export.ts", ...extra],
+  })) };
+}
+
 function makeReview(overrides: Partial<FactoryReviewReport> = {}): FactoryReviewReport {
   return {
     verdict: "approved",
     summary: "All requirements satisfied and verified",
+    ...(overrides.verdict === "rework" ? {} : { coverage: makeCoverage() }),
     blockers: [],
     advisories: [],
     unverified: [],
@@ -1266,7 +1275,7 @@ test("multi-repo state transitions: createRun, attachRepoWorktrees, recordDiffSt
     T3,
   );
   const built = recordBuild(checked, makeBuild(), T4);
-  const reviewed = recordReview(built, makeReview(), T5);
+  const reviewed = recordReview(built, makeReview({ coverage: makeCoverage(2, ["backend/src/export.ts", "frontend/src/ExportBtn.tsx", "frontend/src/App.tsx"]) }), T5);
 
   const prBeOpened = assertValid(
     recordPrOpened(
@@ -1481,7 +1490,7 @@ test("changeConversationRequirement transitions from build (builder/reviewer/int
 
   const reworkedSnap = structuredClone(reworked);
   const changedInBuild = assertValid(
-    changeConversationRequirement(reworked, reworked.revision, "  新增 JSON 导出格式支持  ", T4),
+    changeConversationRequirement(reworked, reworked.revision, "  新增：JSON 导出格式支持  ", T4),
     reworked.revision + 1,
   );
   assert.deepEqual(reworked, reworkedSnap, "changeConversationRequirement must not mutate input run");
@@ -1492,7 +1501,7 @@ test("changeConversationRequirement transitions from build (builder/reviewer/int
   assert.equal(changedInBuild.reworkRound, 0);
   assert.equal(changedInBuild.lastError, null);
   assert.equal(changedInBuild.requirementRevision, 2);
-  assert.deepEqual(changedInBuild.confirmedConstraints, ["新增 JSON 导出格式支持"]);
+  assert.equal(changedInBuild.plan?.items?.at(-1)?.criterion, "JSON 导出格式支持");
   assert.equal(changedInBuild.build, null);
   assert.deepEqual(changedInBuild.checkRuns, []);
   assert.equal(changedInBuild.preview, null);
@@ -1505,7 +1514,7 @@ test("changeConversationRequirement transitions from build (builder/reviewer/int
   assert.equal(changedInBuild.events.at(-1)?.kind, "requirement_changed");
   assert.equal(changedInBuild.events.at(-1)?.slot, "user");
   assert.match(changedInBuild.events.at(-1)?.detail ?? "", /v2/);
-  assert.match(changedInBuild.events.at(-1)?.detail ?? "", /新增 JSON 导出格式支持/);
+  assert.match(changedInBuild.events.at(-1)?.detail ?? "", /新增：JSON 导出格式支持/);
 
   // 2. From build/reviewer (in review slot)
   const rebuilt = recordBuild(
@@ -1525,7 +1534,6 @@ test("changeConversationRequirement transitions from build (builder/reviewer/int
   assert.equal(changedInReviewer.activeAgentId, null);
   assert.equal(changedInReviewer.requirementRevision, 3);
   assert.deepEqual(changedInReviewer.confirmedConstraints, [
-    "新增 JSON 导出格式支持",
     "导出字段需按创建时间倒序",
   ]);
   assert.equal(changedInReviewer.build, null);
@@ -1565,7 +1573,7 @@ test("changeConversationRequirement transitions from build (builder/reviewer/int
       makeBuild({ summary: "Streaming export ready" }),
       T5,
     ),
-    makeReview(),
+    makeReview({ coverage: makeCoverage(3) }),
     T5,
   );
   const withOpenPr = recordPrOpened(
@@ -1601,7 +1609,7 @@ test("changeConversationRequirement transitions from build (builder/reviewer/int
 
   // After invalidating checkRuns, reviewing without new checks must record NO_CHECK_RUNS_UNVERIFIED_NOTE
   const rebuiltNoChecks = recordBuild(changedInReview, makeBuild({ summary: "Chinese headers" }), T6);
-  const reviewedNoChecks = recordReview(rebuiltNoChecks, makeReview({ unverified: [] }), T6);
+  const reviewedNoChecks = recordReview(rebuiltNoChecks, makeReview({ coverage: makeCoverage(3), unverified: [] }), T6);
   assert.deepEqual(reviewedNoChecks.review?.unverified, [NO_CHECK_RUNS_UNVERIFIED_NOTE]);
 
   // Also works from review/failed
@@ -1861,7 +1869,7 @@ test("requestChangesFromReview invalidates stale build, checkRuns, preview (incl
 
   // Re-submitting without new check runs must trigger Vacuously True unverified warning
   const rebuiltNoChecks = recordBuild(changedAgain, makeBuild({ summary: "Fixed column order" }), T6);
-  const reviewedNoChecks = recordReview(rebuiltNoChecks, makeReview({ unverified: [] }), T6);
+  const reviewedNoChecks = recordReview(rebuiltNoChecks, makeReview({ coverage: makeCoverage(3), unverified: [] }), T6);
   assert.deepEqual(reviewedNoChecks.review?.unverified, [NO_CHECK_RUNS_UNVERIFIED_NOTE]);
   assert.equal(reviewedNoChecks.requirementRevision, 3);
 });
@@ -2171,4 +2179,134 @@ test("advisor rework must hand over to independent review even at zero or exhaus
     assert.deepEqual(both.review?.blockers, ["P1: stale state", "P1: another issue"]);
     assert.equal(both.review?.failureKind, "implementation");
   }
+});
+
+test("MVP isolation, both launch paths and host-owned numbering", () => {
+  const projectMvps = [
+    { projectId: "proj-1", loop: "CSV export", milestones: ["serializer"], deferred: ["dashboard"], budget: "2 hours" },
+    { projectId: "other", loop: "other-project", milestones: [], deferred: ["CSV"] },
+  ];
+  const plan = makePlan({ questions: [], items: [{ id: "M9", criterion: "extra", state: "verified" }] });
+  const direct = makeRun({ projectMvps, approvedPlan: plan });
+  const planned = recordPlan(makeRun({ projectMvps, skipPlanConfirm: true }), plan, T1);
+  assert.deepEqual(planned.plan, direct.plan);
+  assert.equal(direct.projectMvps?.length, 1);
+  assert.deepEqual(direct.plan?.items?.map(item => item.id), ["M1", "M2"]);
+  assert.deepEqual(direct.plan?.nonGoals, ["dashboard"]);
+  const prompt = buildSlotPrompt(planned, "builder", [], null, null);
+  assert.match(prompt, /2 hours/);
+  assert.doesNotMatch(prompt, /other-project/);
+  assert.throws(() => makeRun({ projectMvps, requirement: "CSV export Dashboard" }), /推迟/);
+  assert.throws(() => makeRun({ projectMvps, requirement: "new design" }), /闭环/);
+  assert.throws(() => recordPlan(makeRun({ projectMvps }), makePlan({ steps: ["add dashboard"] }), T1), /推迟/);
+  assert.throws(() => changeConversationRequirement(direct, 0, "新增：CSV export dashboard", T1), /推迟/);
+  assert.equal(makeRun({ requirement: "new design" }).projectMvps, undefined);
+});
+
+test("MVP changes validate the goal independently from criteria, constraints and selected advisories", () => {
+  const goal = "读者能完成借阅";
+  const requirement = "借阅闭环，支持按书名查找";
+  const plan = makePlan({ goal, summary: "借阅登记", acceptance: ["库存减少", "记录可查"], questions: [] });
+  const input = {
+    projectMvps: [{ projectId: "proj-1", loop: "借阅", milestones: ["检索"], deferred: ["预约"] }],
+    requirement, confirmedConstraints: ["旧限制", "保留限制"], skipPlanConfirm: true,
+  };
+  for (const start of [makeRun({ ...input, approvedPlan: plan }), recordPlan(makeRun(input), plan, T1)]) {
+    const changed = changeConversationRequirement(start, start.revision,
+      "新增：空值显示提示\n替代 M1 库存只减一次\n替代 C1 新限制", T2);
+    const canceled = changeConversationRequirement(changed, changed.revision, "取消 M2\n取消 C1", T3);
+    assert.deepEqual(canceled.confirmedConstraints, ["保留限制"]);
+    assert.deepEqual(canceled.plan?.acceptance, ["库存只减一次", "空值显示提示"]);
+    assert.deepEqual(canceled.plan?.items?.map(item => item.id), ["M1", "M3"]);
+    const review = recordReview(recordBuild(recordCheckRun(start, makeCheck(), undefined, T2), makeBuild(), T3),
+      makeReview({ advisories: ["检查重复提交", "允许预约"] }), T4);
+    const selected = requestChangesFromReview(review, review.revision, "", ["检查重复提交"], T5);
+    assert.equal(selected.plan?.items?.at(-1)?.criterion, "检查重复提交");
+    for (const run of [changed, canceled, selected]) {
+      assert.equal(run.requirement, requirement);
+      assert.equal(run.plan?.goal, goal);
+      assert.match(buildSlotPrompt(run, "builder", [], null, null), /读者能完成借阅/);
+    }
+    for (const feedback of ["新增：开放预约", "替代 M1 新增预约", "替代 C1 允许预约"]) {
+      assert.throws(() => changeConversationRequirement(start, start.revision, feedback, T2), /推迟/);
+    }
+    assert.throws(() => requestChangesFromReview(review, review.revision, "", ["允许预约"], T5), /推迟/);
+    assert.throws(() => changeConversationRequirement(start, start.revision, "替代 目标 统计分析", T2), /闭环/);
+    const replaced = changeConversationRequirement(canceled, canceled.revision, "替代 目标 读者能检索图书", T6);
+    assert.equal(replaced.plan?.goal, "读者能检索图书");
+    assert.equal(replaced.requirement, replaced.plan?.goal);
+    assert.ok(replaced.plan?.history?.at(-1)?.previous.includes(goal));
+    assert.doesNotMatch(buildSlotPrompt(replaced, "reviewer", [], null, null), /读者能完成借阅|旧限制|记录可查/);
+  }
+});
+
+test("scope changes retire instructions, retain IDs, progress and recovery limits across retries", () => {
+  const started = makeRun({ requirement: "legacy-format", approvedPlan: makePlan({ summary: "legacy-format" }) });
+  started.confirmedConstraints = ["old-rule", "keep-this"];
+  started.planNote = "old-rule";
+  assert.throws(() => recordItemProgress(started, { id: "M3", ready: true, detail: "extra" }, T1), /当前/);
+  const progress = recordItemProgress(started, { id: "M1", ready: true, detail: "serializer repair" }, T1);
+  const changed = changeConversationRequirement(progress, progress.revision,
+    "替代 目标 导出新格式\n替代 M2 验证转义\n替代 C1 最新限制\n新增：校验换行符", T2);
+  const canceled = changeConversationRequirement(changed, changed.revision, "取消 M3\n新增：空值检查", T3);
+  assert.deepEqual(canceled.plan?.items?.map(item => item.id), ["M1", "M2", "M4"]);
+  assert.equal(canceled.plan?.items?.[0]?.state, "ready");
+  assert.match(JSON.stringify(canceled.plan?.history), /legacy-format/);
+  const paused = pauseRun(canceled, canceled.revision, "wait", T3);
+  const resumed = resumeRun(paused, paused.revision, "不要联网", T4);
+  const failed = failRun(resumed, "timeout", T5);
+  const retry = retryRun(failed, failed.revision, "保留改动", T6);
+  for (const slot of ["builder", "reviewer"] as const) {
+    const prompt = buildSlotPrompt(FactoryRunSchema.parse(retry), slot, [], null, null);
+    assert.doesNotMatch(prompt, /legacy-format|old-rule|All tests pass|校验换行符/);
+    for (const text of ["最新限制", "keep-this", "不要联网", "保留改动", "空值检查", "当前：M2"]) assert.ok(prompt.includes(text));
+  }
+});
+
+test("review rejects missing items, unknown work and unassigned diff, then closes the checklist", () => {
+  const built = toBuildReadyForReview();
+  assert.throws(() => recordReview(built, makeReview({ coverage: undefined }), T5), /逐项/);
+  assert.throws(() => recordReview(built, makeReview({ coverage: makeCoverage(1) }), T5), /逐项/);
+  assert.throws(() => recordReview(built, makeReview({ coverage: makeCoverage(3) }), T5), /编号/);
+  assert.throws(() => recordReview(built, makeReview(), T5, ["extra.ts"]), /归属/);
+  const outside = { ...makeCoverage(), outsideScope: ["optional feature"] };
+  assert.throws(() => recordReview(built, makeReview({ coverage: outside }), T5), /越界/);
+  const partial = makeCoverage();
+  partial.items[1]!.passed = false;
+  const rework = recordReview(built, makeReview({ verdict: "rework", blockers: ["M2 failure"], coverage: partial }), T5);
+  assert.deepEqual(rework.plan?.items?.map(i => i.state), ["ready", "pending"]);
+  const approved = recordReview(recordBuild(rework, makeBuild(), T5), makeReview(), T6);
+  assert.ok(approved.plan?.items?.every(i => i.state === "verified"));
+  assert.equal(approved.activeSlot, null);
+  const legacy = FactoryRunSchema.parse({ ...built, plan: makePlan() });
+  assert.equal(recordReview(legacy, makeReview({ coverage: undefined }), T6).status, "ready");
+});
+
+test("plain feedback stays unstructured and partial edits preserve approved checks", () => {
+  const start = makeRun({ approvedPlan: makePlan() });
+  start.confirmedConstraints = ["keep"];
+  start.planNote = "unrelated";
+  for (const feedback of ["取消 弹窗自动关闭", "替代 浅色背景", "新增 提示"]) {
+    const next = changeConversationRequirement(start, start.revision, feedback, T2);
+    assert.deepEqual(next.plan?.acceptance, start.plan?.acceptance);
+    assert.ok(next.confirmedConstraints.includes(feedback));
+  }
+  const next = changeConversationRequirement(start, start.revision, "取消 C1\n替代 M1 新条件", T2);
+  assert.deepEqual(next.plan?.commands, ["npm run check"]);
+  assert.deepEqual(next.plan?.steps, start.plan?.steps);
+  assert.deepEqual(next.plan?.affectedAreas, start.plan?.affectedAreas);
+  assert.equal(next.planNote, "unrelated");
+});
+
+test("evidence review attributes only current host paths and preserves repo identity", () => {
+  const run = toBuildReadyForReview();
+  run.evidenceOnly = true;
+  run.build!.changedFiles = ["src/a.ts", "reverted.ts"];
+  const coverage = makeCoverage();
+  coverage.items[0]!.files = ["./backend/src/a.ts"];
+  coverage.items[1]!.files = ["frontend/src/a.ts"];
+  const files = ["backend/src/a.ts", "./frontend/src/a.ts"];
+  assert.equal(recordReview(run, makeReview({ coverage }), T5, files).status, "ready");
+  coverage.items[1]!.files = ["src/a.ts"];
+  assert.throws(() => recordReview(run, makeReview({ coverage }), T5, files), /归属/);
 });

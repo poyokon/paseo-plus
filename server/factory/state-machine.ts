@@ -1,3 +1,4 @@
+import { applyUserChange, checkCoverage, checkMvp, effectivePlan, projectScope } from "./scope";
 import { EMPTY_TEST_EVIDENCE, getCheckIssue, getVerificationBlockReason, canSupplementEvidence, latestCheckRunsByCommand } from "../../shared/factory-evidence";
 import {
   FACTORY_MAX_REWORK,
@@ -6,7 +7,7 @@ import {
   FactoryCheckRunSchema,
   FactoryDeliverySchema,
   FactoryInvestigationWorkspaceSchema,
-  FactoryPlanSchema,
+  FactoryItemProgressSchema,
   FactoryPreviewSchema,
   FactoryRepoTargetSchema,
   FactoryReviewReportSchema,
@@ -55,6 +56,7 @@ export type CreateRunInput = {
   autopilot?: boolean;
   autoMergePr?: boolean;
   stopAt?: FactoryStopAt | null;
+  projectMvps?: FactoryRun["projectMvps"];
   approvedPlan?: FactoryPlan | null;
   previewEnvId?: string | null;
   previewEnvName?: string | null;
@@ -226,7 +228,9 @@ export function createRun(input: CreateRunInput, nowIso: string): FactoryRun {
   }
   const title = deriveTitle(input.title, requirement);
   const maxRework = input.maxRework ?? FACTORY_MAX_REWORK;
-  const parsedApprovedPlan = input.approvedPlan ? FactoryPlanSchema.parse(input.approvedPlan) : null;
+  const projectMvps = projectScope(input.projectMvps, [input.projectId, ...(input.repos ?? []).map(r => r.projectId)]);
+  checkMvp(projectMvps, [requirement]);
+  const parsedApprovedPlan = input.approvedPlan ? effectivePlan(input.approvedPlan, projectMvps) : null;
   const startsInBuild = Boolean(parsedApprovedPlan);
   const parsedRepos = (input.repos ?? [])
     .map((repo) => FactoryRepoTargetSchema.parse(repo))
@@ -267,6 +271,7 @@ export function createRun(input: CreateRunInput, nowIso: string): FactoryRun {
     requirementRevision: 1,
     phase: startsInBuild ? "build" : "prepare",
     status: "running",
+    ...(projectMvps.length ? { projectMvps } : {}),
     plan: parsedApprovedPlan,
     planAnswers: {},
     planNote: input.planNote ?? null,
@@ -429,7 +434,7 @@ export function recordPlan(
   if (run.phase !== "prepare" || run.status !== "running" || run.activeSlot !== "planner") {
     throw new Error(`当前阶段（${run.phase}/${run.status}/${run.activeSlot ?? "none"}）不能提交规划方案`);
   }
-  const parsed = FactoryPlanSchema.parse(plan);
+  const parsed = effectivePlan(plan, run.projectMvps, run.plan);
   const next = cloneNext(run, nowIso);
   next.plan = parsed;
   next.executionKind =
@@ -481,6 +486,7 @@ export function approvePlan(
     next.planNote = note;
     addedConstraints.push(note);
   }
+  checkMvp(run.projectMvps, addedConstraints, false);
   next.confirmedConstraints = appendConfirmedConstraints(next.confirmedConstraints, addedConstraints);
   next.phase = "build";
   next.status = "running";
@@ -513,7 +519,7 @@ export function revisePlan(
     throw new Error("请提供方案修改意见");
   }
   const next = cloneNext(run, nowIso);
-  next.confirmedConstraints = appendConfirmedConstraints(next.confirmedConstraints, [trimmed]);
+  applyUserChange(next, trimmed);
   next.phase = "prepare";
   next.status = "running";
   next.activeSlot = "planner";
@@ -775,6 +781,18 @@ export function recordStagingDeployment(
   return next;
 }
 
+export function recordItemProgress(run: FactoryRun, input: unknown, nowIso: string): FactoryRun {
+  const progress = FactoryItemProgressSchema.parse(input);
+  const next = cloneNext(run, nowIso);
+  const item = next.plan?.items?.find(entry => entry.state === "pending");
+  if (run.phase !== "build" || run.status !== "running" || run.activeSlot !== "builder" || !item || item.id !== progress.id)
+    throw new Error("只能报告当前必做项进度，禁止增项或跳项");
+  item.detail = progress.detail;
+  if (progress.ready) item.state = "ready";
+  appendEvent(next, "builder", "item_progress", item.id + " " + progress.detail, nowIso);
+  return next;
+}
+
 export function recordBuild(
   run: FactoryRun,
   buildReport: FactoryBuildReport,
@@ -787,6 +805,7 @@ export function recordBuild(
   const parsed = FactoryBuildReportSchema.parse(buildReport);
   const next = cloneNext(run, nowIso);
   next.build = parsed;
+  for (const item of next.plan?.items ?? []) item.state = "ready";
   delete next.advisorReport;
   next.phase = "build";
   next.status = "running";
@@ -817,6 +836,7 @@ export function recordReview(
   run: FactoryRun,
   reviewReport: FactoryReviewReport,
   nowIso: string,
+  observedFiles = run.diffStats?.files.map(file => file.path) ?? [],
 ): FactoryRun {
   assertNotTerminal(run);
   if (run.phase !== "build" || run.status !== "running" || run.activeSlot !== "reviewer") {
@@ -846,6 +866,7 @@ export function recordReview(
   }
   next.lastError = null;
   const result = next.review;
+  checkCoverage(next, result, observedFiles);
   if (result.verdict === "rework" && result.blockers.length > 0 && !run.evidenceOnly && run.reworkRound < run.maxRework) {
     next.reworkRound = run.reworkRound + 1;
     next.phase = "build";
@@ -876,6 +897,7 @@ export function recordReview(
     };
   }
   const gap = getVerificationBlockReason(next);
+  if (gap) for (const item of next.plan?.items ?? []) if (item.state === "verified") item.state = "ready";
   const hitCap = result.verdict === "rework" && result.blockers.length > 0;
   appendEvent(
     next,
@@ -910,10 +932,7 @@ export function requestChangesFromReview(
   }
   const next = cloneNext(run, nowIso);
   next.requirementRevision = (run.requirementRevision ?? 1) + 1;
-  next.confirmedConstraints = appendConfirmedConstraints(next.confirmedConstraints, [
-    ...(trimmedFeedback ? [trimmedFeedback] : []),
-    ...advisories,
-  ]);
+  applyUserChange(next, trimmedFeedback, advisories);
   invalidateStaleEvidence(next);
   next.phase = "build";
   next.status = "running";
@@ -950,7 +969,7 @@ export function changeConversationRequirement(
   }
   const next = cloneNext(run, nowIso);
   next.requirementRevision = (run.requirementRevision ?? 1) + 1;
-  next.confirmedConstraints = appendConfirmedConstraints(next.confirmedConstraints, [trimmed]);
+  applyUserChange(next, trimmed);
   invalidateStaleEvidence(next);
   next.phase = "build";
   next.status = "running";
@@ -1252,6 +1271,7 @@ export function resumeRun(
     next.activeSlot = run.activeSlot ?? defaultSlotForPhase(run);
   }
   const trimmed = note?.trim();
+  if (trimmed) next.recoveryLimits = appendConfirmedConstraints(next.recoveryLimits ?? [], [trimmed]);
   appendEvent(next, "user", "run_resumed", trimmed ? `续跑任务：${trimmed}` : "一键续跑任务", nowIso);
   return next;
 }
@@ -1500,6 +1520,7 @@ export function retryRun(
     next.activeSlot = run.activeSlot ?? defaultSlotForPhase(run);
   }
   const trimmed = note?.trim();
+  if (trimmed) next.recoveryLimits = appendConfirmedConstraints(next.recoveryLimits ?? [], [trimmed]);
   appendEvent(next, "user", "run_retried", trimmed ? `重试当前阶段：${trimmed}` : "重试当前阶段", nowIso);
   return next;
 }

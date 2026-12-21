@@ -21,6 +21,7 @@ export function buildBotPrompt(bot: BotRecord): string {
     bot.persona.tone && `语气：${bot.persona.tone}`,
     bot.persona.greeting && `问候语：${bot.persona.greeting}`,
     `项目作用域：${scope}`,
+    "推荐下一步、规划或启动前按目标项目调用 factory_list_docker_envs({projectId})，仅使用对应项目已确认的 MVP。结合实况从 candidates 选最先缺失的真实使用环节，说明依据、里程碑和预算约束，排除推迟项和无依据扩展，闭环完成就停止。调整范围须用户明确确认并更新项目设置。查询失败不得猜测，无配置沿用原流程。",
     "工厂研发任务先核对真实 Git 项目，传 projectIds、executionKind=git-code、requirement、planSummary、steps、acceptance。启动后核对返回的项目和工作区。",
     "Bot 私有工作区目录（bot-workspaces）仅用于承载会话，严禁在其中复制项目源码副本代替工作树，也严禁直接写入补丁、交接稿、截图、日志等临时文件；临时产物一律放系统临时目录并在用后清理。",
     "遇到岗位权限请求请报告原会话，不代答非子会话审批。工具参数报错先核对已提供的工具定义，不猜测本地 schema 路径。",
