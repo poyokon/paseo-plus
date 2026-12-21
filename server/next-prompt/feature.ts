@@ -1,3 +1,6 @@
+import { execFile } from "node:child_process";
+import { isAbsolute } from "node:path";
+import { promisify } from "node:util";
 import type { RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
@@ -10,7 +13,7 @@ import {
   type NextPromptSettingsValues,
 } from "../../shared/next-prompt";
 import type { AgentSuggestionState, NextPromptEvent } from "../../shared/next-prompt";
-import { hasActiveChildAgent, PredictionError, predictNextPrompts, readRecentConversation, redactSecrets, withAbort } from "./predictor";
+import { type GitRemote, hasActiveChildAgent, PredictionError, predictNextPrompts, readRecentConversation, redactSecrets, withAbort } from "./predictor";
 import { SuggestionStore } from "./store";
 
 type RefreshResult = RpcOutput<typeof refreshNextPromptRpc>;
@@ -31,6 +34,8 @@ const EXCLUDED_LABELS = [
   "observatory.role",
 ];
 const AUTO_DEBOUNCE_MS = 1_500;
+const GIT_PROBE_TIMEOUT_MS = 750;
+const execFileAsync = promisify(execFile);
 const CANCELED = { ok: false, error: null } satisfies RefreshResult;
 type SkipReason = "low-adoption" | "has-choices" | "bot-schedule" | "factory-notification" | "settings-invalid" | "settings-disabled" | "no-recent" | "agent-ineligible" | "agent-busy"
   | "excluded-label" | "background-work" | "active-child" | "no-assistant-reply" | "canceled" | "preflight-error";
@@ -63,6 +68,30 @@ function readHookAgentLabels(agent: unknown): Readonly<Record<string, string>> |
 
 function isHookAgentInternal(agent: unknown): boolean {
   return typeof agent === "object" && agent !== null && "internal" in agent && Boolean((agent as { internal?: unknown }).internal);
+}
+
+async function probeGitRemote(
+  paseo: PluginHandlerContext["paseo"], workspaceId: string | null, signal: AbortSignal,
+): Promise<GitRemote> {
+  if (!workspaceId || !paseo.workspaces) return "unknown";
+  const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(GIT_PROBE_TIMEOUT_MS)]);
+  try {
+    const workspace = await withAbort(paseo.workspaces.ref(workspaceId).refresh(), probeSignal);
+    const cwd = workspace?.workspaceDirectory;
+    if (!cwd || !isAbsolute(cwd)) return "unknown";
+    probeSignal.throwIfAborted();
+    const { stdout } = await execFileAsync("git", ["remote"], {
+      cwd, signal: probeSignal, killSignal: "SIGKILL", maxBuffer: 16 * 1024, windowsHide: true,
+      env: {
+        PATH: process.env.PATH, HOME: process.env.HOME, SystemRoot: process.env.SystemRoot,
+        GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0",
+      },
+    });
+    return stdout.trim() ? "configured" : "none";
+  } catch {
+    signal.throwIfAborted();
+    return "unknown";
+  }
 }
 
 export function registerNextPrompt(
@@ -203,7 +232,8 @@ export function registerNextPrompt(
       publish("loading");
       trace({ event: "predict.start", agent, backend: state.values.backend, model: modelForLog(state.values.model, state.values.apiKey) });
       const started = performance.now();
-      const suggestions = await predictNextPrompts(recent.messages, state.values, signal);
+      const gitRemote = await probeGitRemote(paseo, workspaceId, signal);
+      const suggestions = await predictNextPrompts(recent.messages, state.values, signal, { gitRemote });
       signal.throwIfAborted();
       trace({ event: "predict.ready", agent, count: suggestions.length, ms: Math.round(performance.now() - started) });
       publish("ready", suggestions);
