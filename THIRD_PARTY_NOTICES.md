@@ -1,6 +1,6 @@
 # Agent Observatory v2.21.0
 
-Adapted statistics panels, charts, quota presentation, aggregation and view helpers.
+The Token dashboard retains adapted quota presentation and shared visual components.
 
 MIT License
 

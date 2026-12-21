@@ -1,14 +1,7 @@
-import { InsightsPanel } from "../insights/panel";
-import { previewThemes, sampleQuota, sampleStats, sampleTokens } from "../observatory/preview";
+import { previewThemes, sampleQuota, sampleTokens } from "../observatory/preview";
 import { BOTS_PREVIEW_SERVER_ID } from "../../shared/bots";
 import { Button, Notice } from "../ui/primitives";
-import { useQuery } from "@tanstack/react-query";
-import { getStats, mergeStats } from "../../shared/observatory-stats";
-import { currentReading } from "../../shared/quota";
-import { StatsBoard, type SessionScopeTarget } from "../observatory/stats-board";
-import { StatsBreakdown, type BreakdownDimension } from "../observatory/stats-breakdown";
-import { StatsCompare } from "../observatory/stats-compare";
-import { GlassPill, StatsHeader } from "../observatory/stats-common";
+import { StatsHeader } from "../observatory/stats-common";
 import { glow, gradient, hue, IconButton, isDarkTheme, Sheet, type Hue } from "../observatory/kit";
 import { dashboardLayout, dashboardTabs, dashboardTab, type DashboardTab } from "./layout";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -107,26 +100,10 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
   const requestedTab = dashboardTab(params?.tab, search);
   const [activeTab, setActiveTab] = useState<DashboardTab>(requestedTab);
   const [example, setExample] = useState<keyof typeof previewThemes | null>(null);
-  const canPreview = host.id === BOTS_PREVIEW_SERVER_ID && activeTab !== "fingerprint";
+  const canPreview = host.id === BOTS_PREVIEW_SERVER_ID && activeTab === "tokens";
   const demo = canPreview && example;
   const theme = demo ? previewThemes[demo] : hostTheme;
   const [range, setRange] = useState<TokenStatsRange>("7d");
-  const [dimension, setDimension] = useState<BreakdownDimension>("models");
-  const [scope, setScope] = useState<SessionScopeTarget | null>(null);
-  const getExecutionStats = useRpc(getStats);
-  const timeZone = localTimeZone();
-  const utcOffsetMinutes = -new Date().getTimezoneOffset();
-  const forceWalk = useRef(false);
-  const execution = useQuery({
-    queryKey: ["paseo-plus", "execution-stats", host.id, range, timeZone, utcOffsetMinutes],
-    enabled: activeTab !== "insights" && activeTab !== "fingerprint" && activeTab !== "tokens",
-    queryFn: async () => {
-      const forceRefresh = forceWalk.current;
-      forceWalk.current = false;
-      return mergeStats(undefined, await getExecutionStats({ range, timeZone, utcOffsetMinutes, forceRefresh }));
-    },
-    refetchInterval: 30_000, retry: false,
-  });
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [windowMinutes, setWindowMinutes] = useState<LiveSpeedWindow>(30);
   const [snapshot, setSnapshot] = useState<LiveSpeedSnapshot | null>(null);
@@ -135,7 +112,6 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
   const tokenEntry = tokenCache[range];
   const tokenStats = useMemo(() => tokenEntry?.snapshot && demo ? sampleTokens(tokenEntry.snapshot)
     : tokenEntry?.snapshot ?? null, [tokenEntry?.snapshot, demo]);
-  const stats = useMemo(() => execution.data && demo ? sampleStats(execution.data) : execution.data, [demo, execution.data]);
   const [reading, setQuota] = useState<QuotaSnapshot | null>(null);
   const quota = useMemo(() => demo ? sampleQuota(Date.now()) : reading, [demo, reading]);
   const [quotaLoading, setQuotaLoading] = useState(false);
@@ -256,8 +232,6 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
   const subInput = useMemo(() => ({ windowMinutes }), [windowMinutes]);
   const subState = useSubscription(watchLiveSpeedSubscription, subInput, setSnapshot);
 
-
-
   const padding = layout.compact ? 16 : 24;
   const { wide, compact: compactStats } = dashboardLayout(contentWidth, layout.compact);
 
@@ -334,25 +308,10 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
   const refreshing = refreshPhase !== "idle";
   const confirmingReset = resetDeadline > 0;
 
-  const statsProps = {
-    theme, compact: layout.compact || contentWidth < 850, stats, loading: execution.isFetching,
-    error: execution.error?.message, range, onRange: setRange,
-    onRefresh: () => {
-      forceWalk.current = true;
-      void execution.refetch();
-      if (activeTab === "board") void handleRefreshAll();
-    },
-  };
   const showTab = (next: DashboardTab) => {
     setActiveTab(next);
     scrollRef.current?.scrollTo({ y: 0, animated: false });
   };
-  const toTokens = () => showTab("tokens");
-  const tightest = quota?.accounts.flatMap(account => account.windows.map(item => ({
-    item, source: account.source, current: !quota.error && currentReading(account, item, Date.now()),
-  }))).filter(entry => entry.item.usedPct !== null).sort((a, b) => Number(b.current) - Number(a.current)
-    || Number(b.item.alarm) - Number(a.item.alarm) || b.item.usedPct! - a.item.usedPct!)[0];
-  const scopes = execution.data?.scopes.filter(entry => entry.scope === scope) ?? [];
   return (
     <ScrollView ref={scrollRef} style={[styles.flex, { backgroundColor: colors.surface0 }]}
       contentContainerStyle={[styles.scrollContent, styles.gap14, { padding, paddingBottom: padding + 20 }]}>
@@ -378,33 +337,7 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
             label={mode === "light" ? "浅色示例" : "深色示例"} onPress={() => setExample(mode)} />)}
           {demo && <Button theme={theme} size="sm" variant="ghost" label="退出" onPress={() => setExample(null)} />}
         </View>}
-        {activeTab === "board" ? (
-          <SectionErrorBoundary theme={theme} sectionName="看板">
-            <StatsBoard {...statsProps} onOpenAgent={openAgent} onOpenScope={setScope}
-              onOpenBreakdown={() => { setDimension("models"); showTab("breakdown"); }}
-              tokens={tokenStats ? { today: tokenStats.daily.at(-1) ? tokenTotal(tokenStats.daily.at(-1)!) : 0, onOpen: toTokens } : undefined}
-              quota={tightest && <GlassPill label={tightest.source + (tightest.current ? " 额度" : " 旧读数")}
-                value={Math.round(tightest.item.usedPct!) + "%"} icon="Gauge" onPress={toTokens} />} />
-            <Sheet title="会话状态 · 最多显示 40 个" open={scope !== null} onClose={() => setScope(null)}>
-              {scopes.length === 0 && <Text style={muted}>暂无匹配会话</Text>}
-              {scopes.map(entry => <Pressable key={entry.id} accessibilityRole="button"
-                onPress={() => { setScope(null); openAgent(entry.id); }}>
-                <Text style={[foreground, { paddingVertical: 10 }]}>{entry.title}</Text>
-              </Pressable>)}
-            </Sheet>
-          </SectionErrorBoundary>
-        ) : activeTab === "breakdown" ? (
-          <SectionErrorBoundary theme={theme} sectionName="明细">
-            <StatsBreakdown {...statsProps} dimension={dimension} onDimension={setDimension} />
-          </SectionErrorBoundary>
-        ) : activeTab === "compare" ? (
-          <SectionErrorBoundary theme={theme} sectionName="横评"><StatsCompare {...statsProps} /></SectionErrorBoundary>
-        ) : activeTab === "insights" ? (
-          <SectionErrorBoundary theme={theme} sectionName="智能分析">
-            <InsightsPanel host={host.id} theme={theme} wide={wide} preview={canPreview} openAgent={openAgent}
-              top={() => scrollRef.current?.scrollTo({ y: 0, animated: false })} />
-          </SectionErrorBoundary>
-        ) : activeTab === "fingerprint" ? (
+        {activeTab === "fingerprint" ? (
           <SectionErrorBoundary sectionName="会话指纹总览" theme={theme}>
             <FingerprintOverviewTab theme={theme} twoColumns={contentWidth >= 960} />
           </SectionErrorBoundary>
