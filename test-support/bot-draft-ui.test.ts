@@ -107,6 +107,9 @@ async function setup(t: TestContext, theme = light, width = 375) {
   const managementButton = {};
   const otherButton = {};
   let includeSidebar = false;
+  let companions = false;
+  const prefs = { status: "ready", values: shared.botsSettings.schema.parse({}), revision: "test",
+    async save(values: typeof shared.DEFAULT_BOTS_SETTINGS) { this.values = values; return true; } };
   let inputReady = true;
   const keyboard = new Set<KeyListener>();
   const elements = new Map<string, { querySelector(): unknown; closest(): { setAttribute(name: string, value: string): void } }>();
@@ -157,10 +160,10 @@ async function setup(t: TestContext, theme = light, width = 375) {
   }
   const host = { id: "test-host" };
   const allBots = [bot];
-  const liveAgents: { id: string; hostId: string; title: string; status: string; workspaceId: string }[] = [];
+  const liveAgents: { id: string; hostId: string; title: string; status: string; workspaceId: string; attentionReason?: string; requiresAttention?: boolean; currentModeId?: string }[] = [];
   const probes = { lists: 0, individual: 0 };
   const store = {
-    hostId: host.id, get bots() { return allBots; }, loading: false, error: null,
+    hostId: host.id as string | null, get bots() { return allBots; }, loading: false, error: null,
     async update({ id, patch }: { id: string; patch: { avatar: typeof bot.avatar } }) {
       assert.equal(id, bot.id);
       assert.deepEqual(Object.keys(patch), ["avatar"]);
@@ -217,9 +220,20 @@ async function setup(t: TestContext, theme = light, width = 375) {
       useToast: () => ({ show() {} }),
     },
     "@getpaseo/plugin/client": {
-      useAgents: (query: { where(agent: typeof liveAgents[number]): boolean; groupBy(agent: typeof liveAgents[number]): unknown }) => {
+      useSettings: () => prefs,
+      useAgents: (query: { orderBy?: unknown; hosts: string[]; where(agent: typeof liveAgents[number]): boolean; groupBy(agent: typeof liveAgents[number]): unknown }) => {
         probes.lists++;
-        return liveAgents.filter(a => query.where(a)).map(a => query.groupBy(a));
+        assert.deepEqual(query.hosts, query.orderBy ? [host.id] : store.hostId ? [store.hostId] : []);
+        const buckets = new Map<string, { key: string; items: { id: string }[] }>();
+        const rows = liveAgents.filter(a => query.where(a)).map(agent => {
+          const result = query.groupBy(agent);
+          if (Array.isArray(result)) for (const key of result) {
+            if (!buckets.has(key)) buckets.set(key, { key, items: [] });
+            buckets.get(key)!.items.push(agent);
+          }
+          return result;
+        });
+        return buckets.size ? [...buckets.values()] : rows;
       },
       useRpc: (contract: { name: string }) => async () => {
         if (contract.name === "bots.avatar.generate") return { id: "b".repeat(32) };
@@ -268,6 +282,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
   load("./avatar-strip", "../client/bots/avatar-strip.tsx");
   const { BotsSection } = load("./sidebar-section", "../client/bots/sidebar-section.tsx");
   load("./draft", "../client/bots/draft.tsx");
+  const { BotsSidebarItem } = load("./panel-header", "../client/bots/panel-header.tsx");
   load("./panel", "../client/bots/panel.tsx");
   const { BotsScreen } = load("./screen", "../client/bots/screen.tsx");
   load("../web", "../client/web.ts");
@@ -282,6 +297,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
   };
   const render = () => renderer.render({
     type: renderer.reactRuntime.Fragment, key: null, props: { children: [
+      companions && { type: BotsSidebarItem, key: "companions", props: screenProps },
       includeSidebar && { type: BotsSection, key: "sidebar",
         props: { theme, store, openScreen: launcher.openScreen } },
       { key: null, type: mode === "screen" ? BotsScreen : mode === "new-workspace" ? BotShortcuts : BotComposer,
@@ -316,7 +332,8 @@ async function setup(t: TestContext, theme = light, width = 375) {
     await unregister();
   };
   return {
-    launcher, provider, host, bot, service, requests, opened, verified, probes, allBots, liveAgents,
+    launcher, provider, host, bot, service, requests, opened, verified, probes, allBots, liveAgents, store,
+    companions() { companions = true; },
     gate, attach, navigate, render, button, press, input, change, select, draft,
     openDraft() {
       webDocument.activeElement = otherButton;
@@ -426,6 +443,45 @@ test("panel avatar preview only updates the avatar after explicit confirmation",
   assert.deepEqual(h.bot.avatar, { ...before, kind: "generated", value: "b".repeat(32) });
 });
 
+test("companion ordering respects pins, preferences and limits without changing the source", async t => {
+  const h = await setup(t);
+  const items = ["b", "a", "d", "c"].map((id, index) => ({
+    ...h.bot, id, name: id, pinned: false, updatedAt: new Date(index * 1000).toISOString(),
+  }));
+  assert.deepEqual(model.sidebarCompanions(items).map(bot => bot.id), ["c", "d", "a"]);
+  items[0].pinned = items[1].pinned = true;
+  assert.deepEqual(model.sidebarCompanions(items).map(bot => bot.id), ["a", "b"]);
+  assert.deepEqual(model.sidebarCompanions(items, 1, ["b"]).map(bot => bot.id), ["b"]);
+  assert.deepEqual(items.map(bot => bot.id), ["b", "a", "d", "c"]);
+});
+
+test("companion shortcuts route recent and pending topics separately and preserve empty drafts", async t => {
+  const h = await setup(t, dark, 1024);
+  h.companions();
+  h.press("折叠伙伴");
+  assert.equal(h.button("打开伙伴 " + h.bot.name), undefined);
+  h.press("展开伙伴");
+  h.press("打开伙伴 " + h.bot.name);
+  assert.ok(h.draft());
+  assert.equal(h.requests.length, 0);
+  h.navigate();
+  for (const id of ["latest", "waiting"]) {
+    h.bot.threads.push({ agentId: id, createdAt: new Date().toISOString(), workspaceId: "ws" });
+    h.liveAgents.push({ id, hostId: h.host.id, workspaceId: "ws", title: id, status: "running",
+      attentionReason: id === "waiting" ? "permission" : undefined });
+  }
+  h.press(h.bot.name + " 待审批");
+  await Promise.resolve();
+  h.render();
+  assert.equal(h.opened.at(-1)?.agentId, "waiting");
+  h.press("打开伙伴 " + h.bot.name);
+  await Promise.resolve();
+  h.render();
+  assert.equal(h.opened.at(-1)?.agentId, "latest");
+  h.store.hostId = "other";
+  assert.equal(h.button("打开伙伴 " + h.bot.name), undefined);
+});
+
 test("Bots panel projects 100 topics in one host-scoped query and drops stale signals", async t => {
   const h = await setup(t, dark, 1024);
   for (let i = 0; i < 10; i++) {
@@ -437,14 +493,17 @@ test("Bots panel projects 100 topics in one host-scoped query and drops stale si
       h.liveAgents.push({ id, hostId: h.host.id, workspaceId: "ws", title: "Live " + id, status: "idle" });
     }
   }
-  h.liveAgents.push({ ...h.liveAgents[0], hostId: "foreign", title: "Wrong host" });
+  h.liveAgents.push({ ...h.liveAgents[0], hostId: "foreign", title: "Wrong host", attentionReason: "permission", currentModeId: "full-access" });
   h.probes.lists = h.probes.individual = 0;
   const body = collectText(h.render());
   assert.deepEqual(h.probes, { lists: 1, individual: 0 });
   assert.match(body, /Live /);
-  assert.doesNotMatch(body, /Wrong host/);
+  assert.doesNotMatch(body, /Wrong host|待审批|权限不一致/);
   for (const agent of h.liveAgents) agent.workspaceId = "other";
   assert.match(collectText(h.render()), /工作区不匹配/);
+  h.store.hostId = null;
+  assert.doesNotMatch(collectText(h.render()), /Live |工作区不匹配/);
+  h.store.hostId = h.host.id;
   h.liveAgents.length = 0;
   assert.doesNotMatch(collectText(h.render()), /Live |工作区不匹配/);
 });
