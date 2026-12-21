@@ -49,7 +49,19 @@ test("a Bot draft registers its selected model and ownership before exactly one 
     assert.equal(agents.get(agentId)?.metadata[BOT_ID_METADATA_KEY], bot.id);
     assert.equal(registered.runtime.model, bot.runtime.model);
   });
+  const updates: string[] = [];
+  const unsubscribe = store.subscribe(bots => {
+    updates.push(JSON.stringify(bots));
+    bots[0].name = "subscriber-local";
+  });
+  const names: string[] = [];
+  const stop = store.subscribe(bots => names.push(bots[0].name));
   const results = await Promise.all(Array.from({ length: 5 }, () => service.commitDraft(input, paseo)));
+  unsubscribe();
+  stop();
+  assert.equal(updates.length, 1);
+  assert.deepEqual(names, [bot.name]);
+  assert.doesNotMatch(updates[0], /draftReceipts/);
   assert.ok(results.every(item => item.status === "sent" && item.agentId === results[0].agentId));
   assert.equal(calls.create, 1);
   assert.equal(JSON.parse(calls.config).provider, "codex/gpt-5-mini");
