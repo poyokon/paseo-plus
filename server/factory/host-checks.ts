@@ -52,6 +52,16 @@ import {
 const execFileAsync = promisify(execFile);
 
 const DEFAULT_CHECK_TIMEOUT_MS = 180_000;
+
+export function checkBudget(command: string, kind: FactoryCheckRun["kind"], explicit?: number) {
+  if (explicit !== undefined) return { total: Math.max(500, explicit), idle: undefined };
+  const race = /^go test\b.*\s-race(?:\s|$)/.test(command);
+  const test = race || kind === "test" || /^(?:go test|npm (?:test|run check)|pytest|cargo test)\b/.test(command);
+  if (test || kind === "build") {
+    return { total: (race ? 30 : test ? 20 : 15) * 60_000, idle: (race ? 10 : 5) * 60_000 };
+  }
+  return { total: DEFAULT_CHECK_TIMEOUT_MS, idle: undefined };
+}
 const DEFAULT_MAX_PATCH_BYTES = 64 * 1024;
 const MAX_CAPTURE_BYTES = 256 * 1024;
 const MAX_UNTRACKED_PREVIEW_BYTES = 64 * 1024;
@@ -276,6 +286,7 @@ export type HostCheckOptions = {
   command?: string;
   kind?: FactoryCheckKind;
   timeoutMs?: number;
+  idleTimeoutMs?: number;
   signal?: AbortSignal;
   previewUrl?: string | null;
   declaredCommands?: readonly string[];
@@ -1007,6 +1018,7 @@ async function runSingleSegment(
   options: {
     cwd: string;
     timeoutMs: number;
+    idleMs?: number;
     signal?: AbortSignal;
     extraEnv: Record<string, string | undefined>;
   },
@@ -1048,11 +1060,28 @@ async function runSingleSegment(
       }
     };
 
-    const timer = setTimeout(() => {
+    let timeoutReason = "总时限 " + options.timeoutMs + "ms";
+    const expire = () => {
+      if (settled || timedOut || aborted) return;
       timedOut = true;
       terminate();
-    }, Math.max(200, options.timeoutMs));
+    };
+    const timer = setTimeout(expire, options.timeoutMs);
     unrefTimer(timer);
+    let lastOutput = performance.now();
+    let idle: ReturnType<typeof setTimeout> | undefined;
+    const checkIdle = () => {
+      if (!options.idleMs || settled || timedOut || aborted) return;
+      const remaining = options.idleMs - (performance.now() - lastOutput);
+      if (remaining > 0) {
+        idle = setTimeout(checkIdle, Math.ceil(remaining));
+        unrefTimer(idle);
+      } else {
+        timeoutReason = "无输出 " + options.idleMs + "ms";
+        expire();
+      }
+    };
+    if (options.idleMs && options.idleMs < options.timeoutMs) checkIdle();
 
     const onAbort = () => {
       aborted = true;
@@ -1062,6 +1091,7 @@ async function runSingleSegment(
 
     const cleanup = () => {
       clearTimeout(timer);
+      clearTimeout(idle);
       if (killEscalation !== null) {
         clearTimeout(killEscalation);
         killEscalation = null;
@@ -1081,9 +1111,11 @@ async function runSingleSegment(
     };
 
     child.stdout?.on("data", (chunk: Buffer) => {
+      if (chunk.length) lastOutput = performance.now();
       appendBounded(chunks, totalRef, chunk, MAX_CAPTURE_BYTES);
     });
     child.stderr?.on("data", (chunk: Buffer) => {
+      if (chunk.length) lastOutput = performance.now();
       appendBounded(chunks, totalRef, chunk, MAX_CAPTURE_BYTES);
     });
 
@@ -1094,7 +1126,7 @@ async function runSingleSegment(
 
     child.once("close", (code, sig) => {
       if (timedOut) {
-        finish(124, `命令执行超时（>${options.timeoutMs}ms）并已终止进程树`);
+        finish(124, `命令执行超时（${timeoutReason}）并已终止进程树`);
         return;
       }
       if (aborted) {
@@ -1122,7 +1154,7 @@ export async function runHostCheck(options: HostCheckOptions): Promise<FactoryCh
     throw new HostCheckRejectedError(requestedCommand, validation.reason);
   }
 
-  const totalTimeoutMs = Math.max(500, options.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS);
+  const budget = checkBudget(validation.normalized, options.kind ?? validation.kind, options.timeoutMs);
   const extraEnv: Record<string, string | undefined> = {
     CI: "1",
     ...(options.previewUrl ? { PREVIEW_URL: options.previewUrl } : {}),
@@ -1138,10 +1170,16 @@ export async function runHostCheck(options: HostCheckOptions): Promise<FactoryCh
   } else {
     for (const segment of validation.segments) {
       const elapsed = Date.now() - startedAt;
-      const remainingMs = Math.max(200, totalTimeoutMs - elapsed);
+      const remainingMs = budget.total - elapsed;
+      if (remainingMs <= 0) {
+        combinedOutputs.push("命令执行超时，已达到总时限");
+        finalExitCode = 124;
+        break;
+      }
       const result = await runSingleSegment(segment, {
         cwd: options.cwd,
         timeoutMs: remainingMs,
+        idleMs: options.idleTimeoutMs ?? budget.idle,
         signal: options.signal,
         extraEnv,
       });
@@ -1557,7 +1595,7 @@ export class HostChecksManager {
   private readonly now: () => string;
   private readonly execImpl: RemoteExecFn;
   private readonly lookupImpl: DnsLookupFn;
-  private readonly defaultTimeoutMs: number;
+  private readonly defaultTimeoutMs?: number;
   private readonly localRuntime: LocalPreviewRuntime;
   private readonly remoteDocker: RemoteDockerRuntime;
   private readonly remoteLeases = new Map<string, RemoteLeaseRecord>();
@@ -1576,7 +1614,7 @@ export class HostChecksManager {
     this.now = deps.now ?? (() => new Date().toISOString());
     this.execImpl = deps.execFile ?? defaultRemoteExec;
     this.lookupImpl = deps.lookup ?? defaultDnsLookup;
-    this.defaultTimeoutMs = deps.defaultTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS;
+    this.defaultTimeoutMs = deps.defaultTimeoutMs;
     this.localRuntime = new LocalPreviewRuntime({
       now: this.now,
       reportsRoot: deps.reportsRoot,

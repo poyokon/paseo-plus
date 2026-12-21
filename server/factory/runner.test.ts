@@ -1396,6 +1396,77 @@ test("daemon restart recovery marks persisted running runs as interrupted and cl
   assert.equal(finalRun.review?.verdict, "approved");
 });
 
+test("invalid overrides and unsafe baselines fail before creating a workspace", async (t) => {
+  const dir = await makeTempDir(t);
+  let prepared = false;
+  const runner = new FactoryRunner({
+    settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, slotProfileIds: { reviewer: "prof-builder" } }),
+    store: new FactoryStore(join(dir, "runs.json")), hostChecks: createFakeHostChecks().manager,
+    prepareInvestigation: async () => { prepared = true; throw new Error("unexpected workspace"); },
+    now: makeClock(),
+  });
+  t.after(() => runner.close());
+  const { paseo } = createFakePaseo(() => runner.getToolHandlers(), async () => {});
+  const input = { projectId: "proj-1", requirement: "Preflight" };
+  await assert.rejects(runner.startRun({ ...input, baseBranch: "--help" }, paseo), /基线分支/);
+  await assert.rejects(runner.startRun(input, paseo), /岗位预设/);
+  assert.equal(prepared, false);
+});
+
+test("supplement request runs only the reviewer and persists refreshed evidence at preview", async (t) => {
+  const dir = await makeTempDir(t);
+  const file = join(dir, "runs.json");
+  let runner!: InstanceType<typeof FactoryRunner>;
+  let reviews = 0;
+  const { paseo, sentPrompts } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await handlers.onSubmitPlan(agentId, {
+          summary: "Plan", steps: ["Build"], acceptance: ["Browser"], commands: [], affectedAreas: [], questions: [],
+        });
+      } else if (slot === "builder") {
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Built", changedFiles: ["src/a.ts"], commitSha: "b".repeat(40),
+          proofs: [{ label: "Browser", excerpt: "31 passed" }],
+        });
+      } else {
+        reviews++;
+        if (reviews === 2) await handlers.onRunChecks(agentId, { command: "npm test" });
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved", summary: "Reviewed", blockers: [], advisories: [],
+          unverified: reviews === 1 ? ["Browser"] : [], commitSha: "b".repeat(40),
+        });
+      }
+    },
+  );
+  runner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS, store: new FactoryStore(file),
+    hostChecks: createFakeHostChecks().manager, prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir), now: makeClock(),
+  });
+  t.after(() => runner.close());
+  const started = await runner.startRun({ projectId: "proj-1", requirement: "Supplement", skipPlanConfirm: true }, paseo);
+  await runner.waitForIdle(started.id);
+  const ready = (await runner.getRun(started.id))!;
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.build?.proofs?.[0].excerpt, "31 passed");
+  const control = { runId: started.id, expectedRevision: ready.revision, action: "retry" as const, evidenceOnly: true };
+  await runner.controlRun(control, paseo);
+  await runner.waitForIdle(started.id);
+  await assert.rejects(runner.controlRun(control, paseo));
+  const final = (await runner.getRun(started.id))!;
+  assert.deepEqual(sentPrompts.map(p => p.slot), ["planner", "builder", "reviewer", "reviewer"]);
+  assert.match(sentPrompts.at(-1)!.prompt, /本轮仅补证/);
+  assert.equal(final.stopAt, "preview");
+  assert.equal(final.status, "ready");
+  assert.deepEqual(final.build, ready.build);
+  assert.deepEqual(final.review?.unverified, []);
+  assert.equal(final.workspaceId, ready.workspaceId);
+  assert.equal(final.reworkRound, ready.reworkRound);
+  assert.equal(JSON.parse(await readFile(file, "utf8"))[0].stopAt, "preview");
+});
+
 test("preview unavailable or throwing syncHybridPreview degrades gracefully and never blocks review/ready or acceptance", async (t) => {
   const dir = await makeTempDir(t);
   const store = new FactoryStore(join(dir, "runs.json"));
@@ -2194,13 +2265,13 @@ test("status=permission from waitForFinish waits cleanly without failing, and re
   assert.equal(waitCalls, 2, "must loop back to waitForFinish after permission clears");
 });
 
-for (const scenario of ["busy", "submitted", "recovered", "permission", "closed", "shutdown", "progress", "watchdog", "pendingReceipt"] as const) {
+for (const scenario of ["busy", "submitted", "recovered", "permission", "closed", "shutdown", "progress", "watchdog", "pendingReceipt", "clearedReceipt"] as const) {
   test(`runner handles consecutive busy timeouts (${scenario})`, async (t) => {
     const dir = await makeTempDir(t);
     let runner!: InstanceType<typeof FactoryRunner>;
     const timeouts: number[] = [];
     const expectedWaits = scenario === "permission" || scenario === "progress" ? 6
-      : scenario === "watchdog" || scenario === "pendingReceipt" ? 1 : scenario === "recovered" ? 2 : 3;
+      : scenario === "watchdog" || scenario === "pendingReceipt" || scenario === "clearedReceipt" ? 1 : scenario === "recovered" ? 2 : 3;
     let submit = async () => {};
     let status = "running";
     let permissionRefreshes = 0;
@@ -2238,10 +2309,10 @@ for (const scenario of ["busy", "submitted", "recovered", "permission", "closed"
           if (attempt > expectedWaits) {
             return { status: "error", error: "unexpected extra wait" };
           }
-          if (scenario === "pendingReceipt") {
+          if (scenario === "pendingReceipt" || scenario === "clearedReceipt") {
             await submit();
             status = "idle";
-            permissionRefreshes = 5;
+            permissionRefreshes = scenario === "clearedReceipt" ? 2 : 5;
             return { status: "permission" };
           }
           if (scenario === "watchdog") {
@@ -2286,7 +2357,7 @@ for (const scenario of ["busy", "submitted", "recovered", "permission", "closed"
       assert.equal(result.status, "interrupted");
       assert.equal(result.slotExecution?.received, true);
       assert.match(result.lastError ?? "", /待处理请求/);
-    } else if (scenario === "submitted" || scenario === "recovered" || scenario === "watchdog") {
+    } else if (scenario === "submitted" || scenario === "recovered" || scenario === "watchdog" || scenario === "clearedReceipt") {
       assert.equal(result.status, scenario === "submitted" ? "interrupted" : "needs_input");
       assert.equal(result.plan?.summary, "Offline timeout fixture");
       if (scenario === "submitted") {

@@ -1,12 +1,14 @@
+import { randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer, type RequestListener, type Server } from "node:http";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
-import { extname, join, normalize, resolve } from "node:path";
+import { extname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import {
   FactoryPreviewEnvSchema,
   FactoryTestReportSchema,
+  type FactoryRun,
   type FactoryPreviewEnv,
   type FactoryTestReport,
 } from "../../shared/factory";
@@ -187,21 +189,24 @@ export class LocalReportServer {
       if (this.closed) return null;
 
       const server = this.createServerImpl(async (req, res) => {
+        if (req.method !== "GET" && req.method !== "HEAD") {
+          res.writeHead(405).end();
+          return;
+        }
         const url = new URL(req.url || "/", "http://127.0.0.1");
         if (!url.pathname.startsWith("/reports/")) {
           res.statusCode = 404;
           res.end("not found");
           return;
         }
-        const rel = normalize(decodeURIComponent(url.pathname.slice("/reports/".length))).replace(/^(\.\.(\/|\\|$))+/, "");
-        const target = resolve(this.root, rel);
-        if (!target.startsWith(this.root)) {
-          res.statusCode = 403;
-          res.end("forbidden");
-          return;
-        }
         try {
+          const match = /^\/reports\/([a-z0-9-]+)\/([a-zA-Z0-9_-]+\.(?:txt|json))$/.exec(url.pathname);
+          if (!match) throw new Error("无效报告路径");
+          const target = join(this.root, match[1], match[2]);
+          if (await realpath(target) !== join(await realpath(this.root), match[1], match[2])) throw new Error("报告路径异常");
           const data = await readFile(target);
+          res.setHeader("X-Content-Type-Options", "nosniff");
+          res.setHeader("Cache-Control", "no-store");
           res.statusCode = 200;
           res.setHeader("content-type", REPORT_CONTENT_TYPES[extname(target)] ?? "application/octet-stream");
           res.end(data);
@@ -259,17 +264,32 @@ export class LocalReportServer {
     }
   }
 
+  async writeEvidenceIndex(run: FactoryRun): Promise<string | null> {
+    const base = await this.ensureStarted();
+    if (!base) return null;
+    const checks = run.checkRuns.map(({ id, repoId, command, exitCode, summary, logUrl }) => ({
+      id, repoId, command, exitCode, summary,
+      report: logUrl && /^chk_[a-f0-9-]+$/.test(id)
+        ? base + "/reports/" + sanitizeSlug(run.id) + "/" + id + ".txt" : null,
+    }));
+    return this.writeTextReport(run.id, "evidence-" + run.revision + "-" + randomUUID() + ".json",
+      JSON.stringify({ runId: run.id, revision: run.revision, checks, builderClaims: run.build?.proofs ?? [], gaps: run.review?.unverified ?? [] }));
+  }
+
   async writeTextReport(runId: string, filename: string, content: string): Promise<string | null> {
     if (this.closed) return null;
     const base = await this.ensureStarted();
     if (!base || this.closed) return null;
+    if (!/^[a-zA-Z0-9_-]+\.(?:txt|json)$/.test(filename)) throw new Error("无效报告文件名");
     const slug = sanitizeSlug(runId);
     const dir = join(this.root, slug);
-    await mkdir(dir, { recursive: true });
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    if (await realpath(dir) !== join(await realpath(this.root), slug)) throw new Error("报告目录异常");
     if (this.closed) return null;
-    await writeFile(join(dir, filename), content, "utf8");
+    const output = filename.startsWith("verify-") ? randomUUID() + "-" + filename : filename;
+    await writeFile(join(dir, output), content, { encoding: "utf8", mode: 0o600, flag: "wx" });
     if (this.closed) return null;
-    return `${base}/reports/${slug}/${encodeURIComponent(filename)}`;
+    return `${base}/reports/${slug}/${encodeURIComponent(output)}`;
   }
 
   async removeRunReports(runId: string): Promise<void> {

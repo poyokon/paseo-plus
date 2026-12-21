@@ -20,6 +20,7 @@ const loader = registerLocalTs();
 
 const { FACTORY_MAX_REWORK, FactoryRunSchema } = await import("../../shared/factory");
 const {
+  startEvidenceReview,
   NO_CHECK_RUNS_UNVERIFIED_NOTE,
   applyExternalPrSync,
   approvePlan,
@@ -51,6 +52,8 @@ const {
   revisePlan,
 } = await import("./state-machine");
 const { FactoryStore, retainRuns } = await import("./store");
+const { latestCheckRunsByCommand } = await import("../../shared/factory-evidence");
+const { LocalReportServer } = await import("./local-preview");
 loader.deregister();
 
 const T0 = "2026-04-01T00:00:00.000Z";
@@ -188,6 +191,67 @@ async function makeTempDir(t: TestContext): Promise<string> {
   });
   return dir;
 }
+
+test("supplement verification preserves code, stops at preview and cannot restart implementation", () => {
+  const ready = toStage3Ready({}, { unverified: ["missing browser proof"] });
+  assert.throws(() => startEvidenceReview(ready, ready.revision - 1, T6));
+  const clean = toStage3Ready();
+  assert.throws(() => startEvidenceReview(clean, clean.revision, T6));
+  const next = assertValid(startEvidenceReview(ready, ready.revision, T6), ready.revision + 1);
+  assert.deepEqual(next.build, ready.build);
+  assert.deepEqual(next.checkRuns, ready.checkRuns);
+  assert.equal(next.stopAt, "preview");
+  assert.equal(next.autoMergePr, false);
+  assert.equal(next.activeSlot, "reviewer");
+  assert.equal(next.evidenceOnly, true);
+  const blocked = recordReview(next, makeReview({ verdict: "rework", blockers: ["bug"] }), T6);
+  assert.equal(blocked.status, "ready");
+  assert.equal(blocked.activeSlot, null);
+  assert.equal(blocked.reworkRound, ready.reworkRound);
+  assert.equal(blocked.evidenceOnly, undefined);
+});
+
+test("Go split reruns cover only matching packages in the same repo and execution", async () => {
+  const base = { repoId: "repo", executionId: "turn" };
+  const fail = makeCheck({ ...base, command: "go test -race ./a ./b", exitCode: 124 });
+  const a = makeCheck({ ...base, id: "a", command: "go test -race ./a", at: T4 });
+  const b = makeCheck({ ...base, id: "b", command: "go test -race ./b", at: T5 });
+  assert.deepEqual(latestCheckRunsByCommand([fail, a, b]), [a, b]);
+  for (const patch of [{repoId:"other"}, {executionId:"other"}, {command:"go test ./b"},
+    {command:"go test -race -run X ./b"}, {passed:0}, {exitCode:1}, {at:T1}]) {
+    assert.equal(latestCheckRunsByCommand([fail, a, {...b, ...patch}])[0], fail);
+  }
+  assert.equal(latestCheckRunsByCommand([{...fail, failed:1}, a, b]).length, 3);
+});
+
+test("a reviewer reads a task index and host log while builder claims remain separate", async (t) => {
+  const dir = await makeTempDir(t);
+  const reports = new LocalReportServer(dir);
+  t.after(() => reports.close());
+  const ready = toStage3Ready({}, { unverified: ["Docker"] });
+  ready.build!.proofs = [{ label: "Browser", excerpt: "31 passed" }];
+  const logUrl = await reports.writeTextReport(ready.id, "chk_a1.txt", "host result");
+  ready.checkRuns = [makeCheck({ id: "chk_a1", logUrl })];
+  const index = await reports.writeEvidenceIndex(FactoryRunSchema.parse(ready));
+  assert.ok(index);
+  const data = await (await fetch(index)).json() as {
+    runId: string; builderClaims: unknown; gaps: string[]; checks: { report: string }[];
+  };
+  assert.equal(data.runId, ready.id);
+  assert.deepEqual(data.builderClaims, ready.build!.proofs);
+  assert.deepEqual(data.gaps, ["Docker"]);
+  assert.equal(await (await fetch(data.checks[0].report)).text(), "host result");
+  await assert.rejects(reports.writeTextReport(ready.id, "../bad.txt", "escape"));
+  await reports.removeRunReports(ready.id);
+  assert.equal((await fetch(index)).status, 404);
+});
+
+test("history churn cannot silently remove a failing verification", () => {
+  let run = recordCheckRun(makeRun(), makeCheck({ exitCode: 1 }), undefined, T2);
+  for (let i=0; i<55; i++) run = recordCheckRun(run, makeCheck({ id: String(i), command: "test " + i }), undefined, T3);
+  assert.equal(run.checkRuns[0].exitCode, 1);
+  assert.equal(run.checkRuns.length, 50);
+});
 
 test("createRun initializes invariants, derives title, and rejects blank requirement", () => {
   const run = assertValid(makeRun({ title: undefined, requirement: "\n  Support dark mode  \nSecond line" }), 0);

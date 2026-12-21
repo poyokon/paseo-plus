@@ -1,4 +1,4 @@
-import { getVerificationBlockReason } from "../../shared/factory-evidence";
+import { canSupplementEvidence, getVerificationBlockReason } from "../../shared/factory-evidence";
 import { EMPTY_TEST_EVIDENCE, getCheckIssue } from "../../shared/factory-evidence";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl } from "@getpaseo/plugin/client";
@@ -1119,14 +1119,15 @@ export function FactoryArtifactBench({
     }
   }
 
-  async function handleControl(action: "pause" | "resume" | "retry") {
-    if (!isCurrentRunSession() || disabled || !controlActions.includes(action) || controlRunIdsRef.current.has(run.id)) return;
+  async function handleControl(action: "pause" | "resume" | "retry", evidenceOnly = false) {
+    if (!isCurrentRunSession() || disabled || (evidenceOnly ? !canSupplementEvidence(run) : !controlActions.includes(action)) || controlRunIdsRef.current.has(run.id)) return;
     controlRunIdsRef.current.add(run.id);
     try {
       const updated = await feed.controlRun({
         runId: run.id,
         expectedRevision: run.revision,
         action,
+        ...(evidenceOnly ? { evidenceOnly: true } : {}),
         ...(action === "resume" && factoryCanPreserveChanges(run)
           ? { preserveChanges: true } : {}),
       });
@@ -2168,6 +2169,10 @@ export function FactoryArtifactBench({
             gap: space.sm,
           }}
         >
+          {canSupplementEvidence(run) && (
+            <ActionButton theme={theme} icon="RotateCcw" label="仅补证复核 · 停在预览"
+              disabled={disabled} onPress={() => void handleControl("retry", true)} />
+          )}
           {!isOpsLocal && !reuseLegacyPr ? (
             <View style={row}>
               {deliveryPolicy.allowedModes.map((mode) => {
@@ -2401,6 +2406,9 @@ export function FactoryArtifactBench({
       </View>
       {mainAction || conversationAgentId || onOpenWorkspace || hasMore ? (
         <View style={row}>
+          {run.slotExecution && (run.status === "interrupted" || run.status === "running") &&
+            (run.lastError?.includes("待处理请求") || run.events.at(-1)?.kind === "permission_waiting") &&
+            <QuietButton theme={theme} label="查看原岗位请求" onPress={() => onOpenAgent(run.slotExecution!.agentId)} />}
           {mainAction ? <MonoPrimaryButton theme={theme} label={mainAction.label} disabled={mainAction.disabled} expanded={mainAction.expanded} onPress={mainAction.press} /> : null}
           {conversationAgentId || onOpenWorkspace ? (
             <QuietButton theme={theme} label={conversationAgentId ? "对话" : "打开工作区"}

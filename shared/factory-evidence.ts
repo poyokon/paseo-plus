@@ -24,6 +24,21 @@ export function isCheckUnsuccessful(check: FactoryCheckRun): boolean {
   return getCheckIssue(check) !== null;
 }
 
+function goScope(check: FactoryCheckRun) {
+  if (!check.executionId || check.source !== "local-host") return;
+  const match = /^(go test(?: -(?:race|v|count=[1-9]\d*))*)((?: \.\/[a-zA-Z0-9_./-]+)+)$/.exec(check.command.trim());
+  if (!match) return;
+  return { flags: match[1], packages: match[2].trim().split(" ") };
+}
+
+export function canSupplementEvidence(run: FactoryRun): boolean {
+  return run.phase === "review" && run.status === "ready" && !!run.build &&
+    !run.slotExecution && !run.recoveryPending && !run.remoteActivity &&
+    !run.delivery && !run.prUrl && !run.prNumber && !run.remoteDelivery?.length &&
+    run.review?.verdict === "approved" && !run.review.blockers.length &&
+    !!getVerificationBlockReason(run);
+}
+
 export function latestCheckRunsByCommand(checks: readonly FactoryCheckRun[]): FactoryCheckRun[] {
   const latest = new Map<string, number>();
   for (const [index, check] of checks.entries()) {
@@ -33,7 +48,21 @@ export function latestCheckRunsByCommand(checks: readonly FactoryCheckRun[]): Fa
       latest.set(key, index);
     }
   }
-  return [...latest.values()].sort((a, b) => a - b).map((index) => checks[index]);
+  const ordered = [...latest.values()].sort((a, b) => a - b).map((index) => checks[index]);
+  return ordered.filter((check, index) => {
+    if (check.exitCode !== 124 || check.failed) return true;
+    const scope = goScope(check);
+    if (!scope || scope.packages.length < 2) return true;
+    const covered = new Set<string>();
+    for (const result of ordered.slice(index + 1)) {
+      if (result.repoId !== check.repoId || result.executionId !== check.executionId ||
+          !result.passed || getCheckIssue(result) || !parseTimestamp(check.at) ||
+          parseTimestamp(result.at) < parseTimestamp(check.at)) continue;
+      const part = goScope(result);
+      if (part?.flags === scope.flags && part.packages.length === 1) covered.add(part.packages[0]);
+    }
+    return !scope.packages.every(pkg => covered.has(pkg));
+  });
 }
 
 export function getVerificationBlockReason(
