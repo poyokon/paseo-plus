@@ -1396,6 +1396,37 @@ test("daemon restart recovery marks persisted running runs as interrupted and cl
   assert.equal(finalRun.review?.verdict, "approved");
 });
 
+test("failure capacity is checked before host dispatch and survives reload", async (t) => {
+  const dir = await makeTempDir(t);
+  const path = join(dir, "runs.json");
+  const now = makeClock();
+  const run = createRun({
+    id: "limit", projectId: "api", projectName: "API", workspaceId: "ws", workspaceName: "ws",
+    cwd: dir, requirement: "Check capacity",
+  }, now());
+  run.checkRuns = Array.from({ length: 50 }, (_, i) => ({
+    id: String(i), command: "npm run test-" + i, kind: "test", exitCode: 1,
+    durationMs: 1, summary: "failed", logUrl: null, at: now(), source: "local-host",
+  }));
+  await new FactoryStore(path).save([run]);
+  const calls: string[] = [];
+  const checks = createFakeHostChecks({ runHostCheck: async ({ command }) => {
+    calls.push(command);
+    return { ...run.checkRuns[0], id: "retry", command: "npm run test-0", exitCode: 0, at: now() };
+  } });
+  const runner = new FactoryRunner({
+    store: new FactoryStore(path), hostChecks: checks.manager, settings: async () => DEFAULT_FACTORY_SETTINGS, now,
+  });
+  t.after(() => runner.close());
+  await assert.rejects(runner.runChecks({ runId: run.id, command: "npm run new" }), /50/);
+  assert.deepEqual(calls, []);
+  const { run: updated } = await runner.runChecks({ runId: run.id, command: "npm  run test-0" });
+  assert.equal(calls.length, 1);
+  assert.equal(updated.checkRuns.length, 50);
+  assert.equal(updated.checkRuns.at(-1)?.exitCode, 0);
+  assert.equal(JSON.parse(await readFile(path, "utf8"))[0].checkRuns.length, 50);
+});
+
 test("invalid overrides and unsafe baselines fail before creating a workspace", async (t) => {
   const dir = await makeTempDir(t);
   let prepared = false;

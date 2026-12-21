@@ -640,6 +640,14 @@ export function recordDiffStats(
   return next;
 }
 
+export function assertCheckCapacity(run: FactoryRun, command: string, repoId?: string | null): void {
+  if (run.checkRuns.length < MAX_CHECK_RUNS) return;
+  const failures = latestCheckRunsByCommand(run.checkRuns).filter(check => getCheckIssue(check));
+  if (failures.length < MAX_CHECK_RUNS) return;
+  if (failures.some(check => (check.repoId ?? "") === (repoId ?? "") && check.command.trim() === command.trim())) return;
+  throw new Error("已有 " + MAX_CHECK_RUNS + " 条未解决的失败检查，请先在原仓库重试失败命令，再添加新检查");
+}
+
 export function recordCheckRun(
   run: FactoryRun,
   checkRun: FactoryCheckRun,
@@ -649,16 +657,18 @@ export function recordCheckRun(
 ): FactoryRun {
   assertNotTerminal(run);
   const parsedCheck = FactoryCheckRunSchema.parse(checkRun);
+  assertCheckCapacity(run, parsedCheck.command, parsedCheck.repoId);
   const next = cloneNext(run, nowIso);
   if (run.slotExecution) parsedCheck.executionId = run.slotExecution.id;
   next.checkRuns.push(parsedCheck);
-  if (next.checkRuns.length > MAX_CHECK_RUNS) {
+  while (next.checkRuns.length > MAX_CHECK_RUNS) {
     const latest = new Set(latestCheckRunsByCommand(next.checkRuns));
     const obsolete = next.checkRuns.findIndex(check => !latest.has(check));
     if (obsolete >= 0) next.checkRuns.splice(obsolete, 1);
     else {
       const success = next.checkRuns.findIndex(check => !getCheckIssue(check));
-      if (success >= 0 && success < next.checkRuns.length - 1) next.checkRuns.splice(success, 1);
+      if (success < 0 || success === next.checkRuns.length - 1) break;
+      next.checkRuns.splice(success, 1);
     }
   }
   if (repoPreviews && next.repos.length > 0) {

@@ -48,13 +48,13 @@ export function latestCheckRunsByCommand(checks: readonly FactoryCheckRun[]): Fa
       latest.set(key, index);
     }
   }
-  const ordered = [...latest.values()].sort((a, b) => a - b).map((index) => checks[index]);
-  return ordered.filter((check, index) => {
+  return [...latest.values()].sort((a, b) => a - b).filter(index => {
+    const check = checks[index];
     if (check.exitCode !== 124 || check.failed) return true;
     const scope = goScope(check);
     if (!scope || scope.packages.length < 2) return true;
     const covered = new Set<string>();
-    for (const result of ordered.slice(index + 1)) {
+    for (const result of checks.slice(index + 1)) {
       if (result.repoId !== check.repoId || result.executionId !== check.executionId ||
           !result.passed || getCheckIssue(result) || !parseTimestamp(check.at) ||
           parseTimestamp(result.at) < parseTimestamp(check.at)) continue;
@@ -62,7 +62,7 @@ export function latestCheckRunsByCommand(checks: readonly FactoryCheckRun[]): Fa
       if (part?.flags === scope.flags && part.packages.length === 1) covered.add(part.packages[0]);
     }
     return !scope.packages.every(pkg => covered.has(pkg));
-  });
+  }).map(index => checks[index]);
 }
 
 export function getVerificationBlockReason(

@@ -108,7 +108,7 @@ import {
   type DeliveryCommandRunner,
 } from "./delivery";
 import { routeSlot, bounded, type DispatchPlan } from "./routing";
-import { HostChecksManager } from "./host-checks";
+import { HostChecksManager, normalizeWhitespace } from "./host-checks";
 import { sanitizeSlug } from "./local-preview";
 import {
   buildSlotAgentConfig,
@@ -133,6 +133,7 @@ import {
   mergeInvestigationWorkspaces,
   pauseRun,
   recordBuild,
+  assertCheckCapacity,
   recordCheckRun,
   recordDiffStats,
   recordPlan,
@@ -3467,6 +3468,7 @@ export class FactoryRunner {
             throw new Error("未配置或探测到可执行的验证命令，请显式指定 command");
           }
           if (command) {
+            assertCheckCapacity(current, normalizeWhitespace(command), multiRepo ? resolvedRepo.projectId : null);
             const labelPrefix = multiRepo ? `[${resolvedRepo.projectName}] ` : "";
             current = await this.commitRun(
               recordProgress(current, "host", "check_started", `正在运行验证检查：${labelPrefix}${command}`, this.now()),

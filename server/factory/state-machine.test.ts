@@ -52,7 +52,7 @@ const {
   revisePlan,
 } = await import("./state-machine");
 const { FactoryStore, retainRuns } = await import("./store");
-const { latestCheckRunsByCommand } = await import("../../shared/factory-evidence");
+const { latestCheckRunsByCommand, getVerificationBlockReason } = await import("../../shared/factory-evidence");
 const { LocalReportServer } = await import("./local-preview");
 loader.deregister();
 
@@ -244,6 +244,45 @@ test("a reviewer reads a task index and host log while builder claims remain sep
   await assert.rejects(reports.writeTextReport(ready.id, "../bad.txt", "escape"));
   await reports.removeRunReports(ready.id);
   assert.equal((await fetch(index)).status, 404);
+});
+
+test("later package retries do not revive a resolved Go timeout or conceal new failures", () => {
+  const run = toStage3Ready();
+  const original = { executionId: "A", repoId: "api" };
+  const timeout = makeCheck({ ...original, command: "go test -race ./a ./b", exitCode: 124, passed: 0 });
+  const a = makeCheck({ ...original, id: "a", command: "go test -race ./a", at: T4 });
+  const b = makeCheck({ ...original, id: "b", command: "go test -race ./b", at: T4 });
+  const retry = { ...a, id: "retry", executionId: "B", at: T5 };
+  run.checkRuns = [timeout, a, b, retry];
+  assert.deepEqual(latestCheckRunsByCommand(run.checkRuns), [b, retry]);
+  assert.equal(getVerificationBlockReason(run), null);
+  run.checkRuns.push({ ...retry, id: "new-failure", exitCode: 1, failed: 1, at: T6 });
+  const reason = getVerificationBlockReason(run);
+  assert.match(reason ?? "", /go test -race \.\/a /);
+  assert.doesNotMatch(reason ?? "", /124/);
+  assert.equal(latestCheckRunsByCommand([timeout, b, retry])[0], timeout);
+});
+
+test("50 outstanding failures reject new commands but allow retries and release capacity", () => {
+  let run = toStage3Ready();
+  run.checkRuns = [];
+  const failure = (i: number) => makeCheck({ id: String(i), command: "test " + i, exitCode: 1, repoId: "api" });
+  for (let i = 0; i < 50; i++) run = recordCheckRun(run, failure(i), undefined, T3);
+  for (let i = 50; i < 60; i++) {
+    assert.throws(() => recordCheckRun(run, failure(i), undefined, T3), /50/);
+  }
+  assert.throws(() => recordCheckRun(run, { ...failure(0), repoId: "web" }, undefined, T3), /50/);
+  run = recordCheckRun(run, { ...failure(0), id: "again", at: T4 }, undefined, T4);
+  assert.equal(run.checkRuns.length, 50);
+  for (let i = 0; i < 50; i++) {
+    assert.ok(getVerificationBlockReason(run));
+    run = recordCheckRun(run, { ...failure(i), id: "pass-" + i, at: T5, exitCode: 0 }, undefined, T5);
+    assert.equal(run.checkRuns.length, 50);
+  }
+  assert.equal(getVerificationBlockReason(run), null);
+  run = recordCheckRun(run, failure(51), undefined, T6);
+  assert.equal(run.checkRuns.length, 50);
+  assert.match(getVerificationBlockReason(run) ?? "", /test 51/);
 });
 
 test("history churn cannot silently remove a failing verification", () => {
