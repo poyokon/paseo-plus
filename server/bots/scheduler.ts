@@ -90,6 +90,7 @@ export class BotScheduler {
       }
       this.refresh(bots);
     }).catch(() => {
+      this.recovery = undefined;
       console.warn("[bots] 无法恢复巡检计划");
     });
     return this.recovery;

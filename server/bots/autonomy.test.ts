@@ -24,6 +24,18 @@ test("automation allows only configured preview and internal controls, with univ
   }
 });
 
+test("only authorized automated launches get guidance about omitted stopAt", () => {
+  const launch = "factory_launch_autopilot";
+  const bot = { autonomy: botAutonomySchema.parse({ mode: "custom", allowedActions: ["factory_launch_preview"] }) };
+  assert.match(evaluateBotToolAction(bot, launch, {})!, /显式传入 stopAt: "preview"/);
+  assert.match(evaluateBotToolAction(bot, launch, {}, "schedule")!, /只读/);
+  assert.match(evaluateBotToolAction(bot, launch, { autoMergePr: true })!, /禁止/);
+  bot.autonomy.allowedActions = [];
+  assert.match(evaluateBotToolAction(bot, launch, {})!, /未获/);
+  bot.autonomy.mode = "report_only";
+  assert.match(evaluateBotToolAction(bot, launch, {})!, /用户发起/);
+});
+
 test("manual turns bypass the guard without consuming queued notifications, and marks expire", () => {
   let now = 0;
   const turns = createBotAutonomy(() => now, 100);

@@ -18,8 +18,8 @@ import {
 } from "../../shared/bots";
 import { createBotAutonomy, type FactoryBotsBridge } from "./autonomy";
 import {
-  handoffBotThread, isBusyBotThread,
-  type HandoffInput, type HandoffOptions, type HandoffWorkspaceContext,
+  handoffBotThread, isBusyBotThread, isWorkspacePermitted, shouldAutoHandoff,
+  type HandoffInput, type HandoffOptions, type HandoffWorkspaceContext, type WorkspaceScopeSnapshot,
 } from "./handoff";
 import { registerBotPrompt } from "./prompt";
 import { ensureProviderConfigured } from "./provider";
@@ -75,8 +75,6 @@ class DraftPreflightError extends Error {}
 
 const MAX_OPEN_THREADS_ERROR = "此 Bot 已达到 12 个同时进行的话题上限，请先结束部分话题。";
 
-type WorkspaceScopeSnapshot = { projectId?: string | null; metadata?: Readonly<Record<string, unknown>> } | null;
-
 function assertOpenThreadCapacity(bot: BotRecord, incomingAgentId: string, excludingAgentId?: string) {
   const existing = bot.threads.find((entry) => entry.agentId === incomingAgentId);
   if (existing && !existing.endedAt) return;
@@ -87,17 +85,9 @@ function assertOpenThreadCapacity(bot: BotRecord, incomingAgentId: string, exclu
 function assertWorkspacePermitted(bot: BotRecord, workspace: WorkspaceScopeSnapshot) {
   if (bot.scope.mode === "all_projects") return;
   if (!workspace) throw new Error("无法确认该会话所属工作区，请稍后重试。");
-  if (workspace.metadata?.[BOT_ID_METADATA_KEY] !== bot.id &&
-      !allowsBotProject(bot.scope, workspace.projectId ?? null)) {
+  if (!isWorkspacePermitted(bot, workspace)) {
     throw new Error("该会话所在项目不在当前 Bot 的允许范围内。");
   }
-}
-
-function isWorkspacePermitted(bot: BotRecord, workspace: WorkspaceScopeSnapshot): boolean {
-  if (bot.scope.mode === "all_projects") return true;
-  if (!workspace) return false;
-  return workspace.metadata?.[BOT_ID_METADATA_KEY] === bot.id ||
-    allowsBotProject(bot.scope, workspace.projectId ?? null);
 }
 
 function promoteNextOpenThread(bot: BotRecord) {
@@ -238,8 +228,8 @@ interface BotServiceOptions extends HandoffOptions {
 }
 
 export class BotService {
-  private readonly handoffs = new Set<string>();
-  private readonly automaticAttempts = new Map<string, string>();
+  private readonly handoffs = new Map<string, number>();
+  private readonly automaticAttempts = new Set<string>();
   private readonly botLocks = new Map<string, Promise<void>>();
   private projectCreateTail: Promise<void> = Promise.resolve();
 
@@ -400,30 +390,32 @@ export class BotService {
   }
 
   async handoff(input: HandoffInput, paseo: Paseo, expectedAgentId?: string) {
-    if (this.handoffs.has(input.id)) throw new Error("此 Bot 正在续命，请稍候");
-    this.handoffs.add(input.id);
+    if (!expectedAgentId && this.handoffs.has(input.id)) throw new Error("此 Bot 正在续命，请稍候");
+    this.handoffs.set(input.id, (this.handoffs.get(input.id) ?? 0) + 1);
     try {
       return await this.withBotLock(input.id, () => handoffBotThread(
         this.store, input, paseo, (bot, context) => this.resolveHandoffWorkspace(bot, context, paseo),
         this.options, expectedAgentId,
       ));
     } finally {
-      this.handoffs.delete(input.id);
+      const remaining = this.handoffs.get(input.id)! - 1;
+      if (remaining) this.handoffs.set(input.id, remaining);
+      else this.handoffs.delete(input.id);
     }
   }
 
   async autoHandoff(agentId: string, paseo: Paseo) {
-    const bot = (await this.store.read()).find((entry) => entry.activeAgentId === agentId);
-    if (!bot || bot.autonomy.autoHandoffMode !== "auto_when_idle" || this.handoffs.has(bot.id) ||
-        this.automaticAttempts.get(bot.id) === agentId) return;
-    const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
-    const used = agent?.lastUsage?.contextWindowUsedTokens;
-    const max = agent?.lastUsage?.contextWindowMaxTokens;
-    if (!agent || agent.status !== "idle" || isBusyBotThread(agent) || used == null || !max ||
-        used / max < bot.autonomy.autoHandoffOnContextRatio ||
-        this.handoffs.has(bot.id) || this.automaticAttempts.get(bot.id) === agentId) return;
-    this.automaticAttempts.set(bot.id, agentId);
-    await this.handoff({ id: bot.id }, paseo, agentId);
+    if (this.automaticAttempts.has(agentId)) return;
+    this.automaticAttempts.add(agentId);
+    try {
+      const bot = (await this.store.read()).find((entry) => isActiveBotAgent(entry, agentId));
+      if (!bot || bot.autonomy.autoHandoffMode !== "auto_when_idle") return;
+      const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+      if (!agent || !shouldAutoHandoff(bot, agent)) return;
+      await this.handoff({ id: bot.id, agentId }, paseo, agentId);
+    } finally {
+      this.automaticAttempts.delete(agentId);
+    }
   }
 
   private async resolveDedicatedBotProjectId(
@@ -1225,6 +1217,14 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
       const bot = (await store.read()).find((entry) => entry.id === botId);
       if (!bot) return;
       if (originAgentId && isActiveBotAgent(bot, originAgentId)) return { bot, agentId: originAgentId };
+      if (originAgentId) {
+        const threads = new Map(bot.threads.map(thread => [thread.agentId, thread]));
+        let thread = threads.get(originAgentId);
+        while (thread?.successorAgentId && threads.delete(thread.agentId)) {
+          thread = threads.get(thread.successorAgentId);
+          if (thread && !thread.endedAt) return { bot, agentId: thread.agentId };
+        }
+      }
       if (bot.activeAgentId) return { bot, agentId: bot.activeAgentId };
       const open = getOpenBotThreads(bot);
       const latest = open[open.length - 1];
@@ -1289,14 +1289,20 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   });
   const removeTurnCleanup = [
     server.addHook("agent.close.after", async ({ agent }) => bridge.autonomy.clearAutomatedTurn(agent.id)),
-    server.addHook("agent.archive.after", async ({ agent }) => {
+    server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
       bridge.autonomy.clearAutomatedTurn(agent.id);
       const botId = boundBotId(agent);
       if (!botId) return;
-      await store.transaction((bots) => {
+      const candidate = await store.transaction((bots) => {
         const bot = bots.find((entry) => entry.id === botId);
-        if (bot) markThreadEnded(bot, agent.id);
-      }).catch(() => {});
+        if (!bot) return;
+        const workspaceId = bot.threads.find(thread => thread.agentId === agent.id && !thread.endedAt)?.workspaceId;
+        markThreadEnded(bot, agent.id);
+        if (workspaceId && isWorkspaceSafeToArchiveInStore(bots, botId, workspaceId)) return workspaceId;
+      }).catch(() => undefined);
+      if (candidate) {
+        await archiveTopicWorkspaceIfUnused(store, paseo, botId, candidate).catch(() => {});
+      }
     }),
   ];
   const subscriptions = new Set<() => void>();

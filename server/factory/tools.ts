@@ -103,7 +103,7 @@ export const FACTORY_AUTOPILOT_SYSTEM_PROMPT = [
   FACTORY_AUTOPILOT_PROMPT_MARKER,
   "When the user discusses a feature or fix in this conversation, propose clear design options first (prefer concise structured options).",
   `Once the user approves a direction and wants background factory delivery, call ${FACTORY_TOOL_NAMES.launchAutopilot} with the approved plan and an explicit stopAt boundary:`,
-  '- stopAt: "preview" (default) — runs isolated worktree, coding, host checks, independent review, and Preview deployment, then pauses for user acceptance.',
+  '- stopAt: "preview" (default for manual turns, required explicitly for authorized automated launches) — runs isolated worktree, coding, host checks, independent review, and Preview deployment, then pauses for user acceptance.',
   '- stopAt: "pr" — ONLY when the user explicitly requests creating a PR; stops after PR creation without merging.',
   '- stopAt: "merge" — ONLY when the user explicitly authorizes auto-merge; completes PR CI/review, auto-merge, and cleanup.',
   `Immediately after ${FACTORY_TOOL_NAMES.launchAutopilot} succeeds, output a standalone triple-backtick \`\`\`factory fenced block containing ONLY strict JSON {"runId":"<runId>"} (no extra keys or prose inside the block) so the conversation UI renders the live factory card:`,
@@ -294,7 +294,7 @@ export const FactoryLaunchAutopilotInputSchema = z.strictObject({
   previewEnvId: z.string().trim().optional(),
   stagingEnvId: z.string().trim().optional(),
   stopAt: FactoryStopAtSchema.optional().describe(
-    '流水线停止边界：默认 "preview"（编码、宿主验证与预览后等待验收）；"pr"（仅在用户明确要求提 PR 时，创建 PR 后停止）；"merge"（仅在用户明确授权自动合并时，完成 PR 评审、自动合并与现场清理）。',
+    '手动轮次默认 "preview"，获授权的自动化轮次必须显式传入 "preview"，预览后等待验收。仅手动轮次可按用户明确要求传入 "pr"（创建 PR 后停止）或 "merge"（自动合并并清理）。',
   ),
   autoMergePr: z.boolean().optional(),
   executionKind: FactoryExecutionKindSchema.optional(),
@@ -1006,7 +1006,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
           name: FACTORY_TOOL_NAMES.launchAutopilot,
           title: "启动全自动后台交付流水线",
           description:
-            '用户确认方案后调用：后台执行隔离 Worktree、编码、宿主测试、独立复核与 Preview 预览。通过 stopAt 控制停止边界：默认 "preview"（等待验收）；"pr" 仅在用户明确要求提 PR 时使用；"merge" 仅在用户明确授权自动合并时使用。',
+            '用户确认方案后，后台执行隔离 Worktree、编码、宿主测试、独立复核与 Preview 预览。手动轮次默认停在预览等待验收，获授权的自动化轮次必须显式传入 stopAt: "preview"。定时巡检只读。仅手动轮次可按用户明确要求传入 "pr" 创建 PR 或 "merge" 自动合并。',
           input: FactoryLaunchAutopilotInputSchema,
           execute: async (input, context) => {
             const denied = await guard(context, FACTORY_TOOL_NAMES.launchAutopilot, input);

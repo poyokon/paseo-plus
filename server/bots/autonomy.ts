@@ -95,7 +95,8 @@ export function evaluateBotToolAction(bot: Pick<BotRecord, "autonomy">, toolName
   }
   if (toolName === "factory_discard_runs") return "自动化轮次仅可查询待处理任务，禁止批量放弃。";
   if (toolName === "factory_deploy_staging" || toolName === "factory_archive_runs" ||
-      (toolName === "factory_launch_autopilot" && (input.stopAt !== "preview" || input.autoMergePr === true)) ||
+      (toolName === "factory_launch_autopilot" &&
+        ((input.stopAt !== undefined && input.stopAt !== "preview") || input.autoMergePr === true)) ||
       (toolName === "factory_control" && input.action === "accept")) {
     return "自动化轮次禁止发布、归档、创建 PR、合并或验收，请由用户在手动轮次操作。";
   }
@@ -106,6 +107,9 @@ export function evaluateBotToolAction(bot: Pick<BotRecord, "autonomy">, toolName
   const permission = toolName === "factory_launch_autopilot" ? "factory_launch_preview"
     : toolName === "factory_control" ? `factory_control_${String(input.action)}` : undefined;
   if (!allowedActions.some((action) => action === permission)) return "此工厂操作未获 Bot 自主执行授权。";
+  if (toolName === "factory_launch_autopilot" && input.stopAt === undefined) {
+    return '自动化轮次必须显式传入 stopAt: "preview"。';
+  }
 }
 
 export interface FactoryBotsBridge {
