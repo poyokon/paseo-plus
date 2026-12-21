@@ -1917,7 +1917,7 @@ function ProjectMvpEditor({ theme, projectRefs, entries, readOnly, save }: {
   projectRefs: readonly ProjectRef[];
   entries: FactoryProjectMvp[];
   readOnly: boolean;
-  save: (id: string, previous?: FactoryProjectMvp, next?: FactoryProjectMvp) => void;
+  save: (id: string, previous: FactoryProjectMvp | undefined, next: FactoryProjectMvp | undefined, onSaved: () => void) => void;
 }) {
   const t = createUiTokens(theme);
   const [open, setOpen] = useState(false);
@@ -1936,9 +1936,10 @@ function ProjectMvpEditor({ theme, projectRefs, entries, readOnly, save }: {
     save(draft.id, draft.previous, remove ? undefined : FactoryProjectMvpSchema.parse({
       projectId: draft.id, loop: draft.loop, milestones: lines(draft.milestones),
       deferred: lines(draft.deferred), budget: draft.budget.trim() || undefined,
-    }));
-    setDraft(null);
-    setOpen(false);
+    }), () => {
+      setDraft(current => current === draft ? null : current);
+      setOpen(false);
+    });
   }
   return (
     <View style={{ gap: space.sm }}>
@@ -2011,7 +2012,7 @@ export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProp
       : DEFAULT_FACTORY_SETTINGS;
   const readOnly = feed.connectionState !== "connected" || Boolean(feed.error);
 
-  function update(patch: Partial<FactorySettings>, projectEdit?: { id: string; previous?: FactoryProjectMvp }) {
+  function update(patch: Partial<FactorySettings>, projectEdit?: { id: string; previous?: FactoryProjectMvp; onSaved: () => void }) {
     if (settings.status !== "ready" || readOnly) return;
     void enqueue(patch, async (nextPatch) => {
       const latest = await readRpc({});
@@ -2031,6 +2032,7 @@ export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProp
       if (!saved) {
         throw new Error("保存软件工厂设置失败，请重试");
       }
+      projectEdit?.onSaved();
       return true;
     });
   }
@@ -2251,9 +2253,9 @@ export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProp
 
           <SettingsSection title="项目 MVP">
             <ProjectMvpEditor theme={theme} projectRefs={projectRefs} entries={values.projectMvps ?? []} readOnly={readOnly}
-              save={(id, previous, next) => update({ projectMvps: [
+              save={(id, previous, next, onSaved) => update({ projectMvps: [
                 ...(values.projectMvps ?? []).filter(entry => entry.projectId !== id), ...(next ? [next] : []),
-              ] }, { id, previous })} />
+              ] }, { id, previous, onSaved })} />
           </SettingsSection>
 
           <SettingsSection title="项目组合预设">

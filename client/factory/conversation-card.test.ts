@@ -540,6 +540,7 @@ test("合成卡片拦截外链与验收，不发送真实操作", async () => {
   const tree = h.renderCard("agent-main");
   pressCardButton(tree, "打开预览");
   pressCardButton(tree, "验收（仅保留分支）");
+  pressCardButton(h.rerender(), "确认保存并关闭预览");
   await flushCardAction();
   assert.equal(intercepted, 2);
   assert.deepEqual(h.calls.acceptRun, []);
@@ -894,7 +895,7 @@ test("failed preview yields to blocked verification and preserves the acceptance
     assert.equal(findAll(tree, (node) => node.type === "CompactProgressBar").length, 0);
     assert.match(collectText(tree), /预览未能启动/);
     assert.equal(badgeColor(label), uiTokens.readableTextColor(tokens.tones[tone], tokens.surface2), label);
-    assert.equal(findPressables(tree, "看效果").length, 0);
+    assert.equal(findPressables(tree, "打开预览").length, 0);
   }
 });
 
@@ -1008,6 +1009,11 @@ test("ready preview keeps save and cleanup separate from viewing effects", () =>
   assert.doesNotMatch(collectText(card), /丢弃/);
   pressCardButton(card, "打开预览");
   assert.deepEqual(h.calls.openExternalUrl, ["https://example.test/demo"]);
+  assert.deepEqual(h.calls.acceptRun, []);
+  pressCardButton(card, "验收（仅保留分支）");
+  assert.deepEqual(h.calls.acceptRun, []);
+  assert.match(collectText(h.rerender()), /确认保存并关闭预览/);
+  pressCardButton(h.rerender(), "取消保存");
   assert.deepEqual(h.calls.acceptRun, []);
   assert.match(collectText(card), /改动只保存在本地.*当前预览会关闭.*验收（仅保留分支）/s);
 });

@@ -45,21 +45,22 @@ export function effectivePlan(input: FactoryPlan, mvps: FactoryProjectMvp[] = []
   });
 }
 
+export const scopeDirective = /^[ \t]*(?:新增[：:]|(?:取消|替代)[：: \t]+(?:[MC]\d+|目标)(?=[：: \t]|$))/mu;
+
 export function applyUserChange(run: FactoryRun, feedback: string, advisories: string[] = []) {
   const plan = run.plan;
   const previous = [run.requirement, ...run.confirmedConstraints];
   const additions: string[] = [];
-  const explicit = /^(新增|取消|替代)[：:\s]/mu;
+  const explicit = scopeDirective;
   const lines = explicit.test(feedback) ? feedback.split(/\r?\n/).map(s => s.trim()) : [feedback];
   const changes = [...lines, ...advisories.map(note => `新增：${note}`)].filter(Boolean);
   if (plan && !plan.items && changes.some(value => explicit.test(value))) run.plan = effectivePlan(plan, run.projectMvps);
   const active = run.plan;
   const items = active?.items;
-  let retired = false;
   let replacementGoal: string | undefined;
   for (const change of changes) {
     const match = /^(新增|取消|替代)[：:\s]+(.+)$/u.exec(change);
-    if (!match || !active || !items) {
+    if (!explicit.test(change) || !match || !active || !items) {
       checkMvp(run.projectMvps, [change], false);
       additions.push(change);
       continue;
@@ -85,6 +86,8 @@ export function applyUserChange(run: FactoryRun, feedback: string, advisories: s
     } else if (id.startsWith("C")) {
       const index = Number(id.slice(1)) - 1;
       if (!run.confirmedConstraints[index]) throw new Error("约束编号无效");
+      const old = run.confirmedConstraints[index];
+      if (run.planNote === old) run.planNote = value ?? null;
       run.confirmedConstraints[index] = value ?? "";
     } else {
       const index = items.findIndex(item => item.id === id);
@@ -92,19 +95,19 @@ export function applyUserChange(run: FactoryRun, feedback: string, advisories: s
       if (value) items[index] = { id, criterion: value, state: "pending" };
       else items.splice(index, 1);
     }
-    retired = true;
   }
   if (active && items) {
     if (!items.length || items.length > 8) throw new Error("请保留 1–8 个必做项，全部取消请停止任务");
     previous.push(active.goal ?? active.summary, active.summary, ...active.steps, ...active.acceptance);
     (active.history ??= []).push({ revision: run.requirementRevision, previous, change: changes.join("\n") });
+    const stepsMirrorItems = active.steps.length === active.acceptance.length &&
+      active.steps.every((step, index) => step === active.acceptance[index]);
     active.acceptance = items.map(item => item.criterion);
+    if (stepsMirrorItems) active.steps = [...active.acceptance];
     if (new Set(active.acceptance).size !== items.length) throw new Error("必做项重复");
-    if (retired) {
-      if (replacementGoal) {
-        active.goal = replacementGoal;
-        run.requirement = replacementGoal;
-      }
+    if (replacementGoal) {
+      active.goal = replacementGoal;
+      run.requirement = replacementGoal;
       active.summary = active.goal ?? active.summary;
       active.steps = [...active.acceptance];
       active.questions = [];
@@ -137,8 +140,10 @@ export function checkCoverage(run: FactoryRun, report: FactoryReviewReport, file
     if (coverage?.outsideScope.length) throw new Error("存在越界改动，请退回返工");
     if (!coverage || items.some(item => !coverage.items.some(entry => entry.id === item.id && entry.passed)))
       throw new Error("请逐项提供通过证据，漏验不得批准");
-    const covered = new Set(coverage.items.flatMap(entry => entry.files));
-    const missing = [...(run.build?.changedFiles ?? []), ...files].filter(file => !covered.has(file));
+    const normalize = (path: string) => path.replace(/^(?:\.\/)+/u, "");
+    const covered = new Set(coverage.items.flatMap(entry => entry.files).map(normalize));
+    const required = run.executionKind === "git-code" ? files : run.build?.changedFiles ?? [];
+    const missing = required.filter(file => !covered.has(normalize(file)));
     if (missing.length) throw new Error(`缺少改动归属：${missing.join("、")}`);
   }
   const hasFailedItem = coverage?.items.some(item => !item.passed);

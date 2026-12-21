@@ -1,4 +1,4 @@
-import { checkMvp, effectivePlan, projectScope } from "./scope";
+import { checkMvp, effectivePlan, projectScope, scopeDirective } from "./scope";
 import { setTimeout as setPrPollTimeout, clearTimeout as clearPrPollTimeout } from "node:timers";
 import { BOT_ID_METADATA_KEY, botBindingIssue, allowsBotProject, isActiveBotAgent, isExcludedBotSession, type BotRecord } from "../../shared/bots";
 import type { FactoryBotsBridge } from "../bots/autonomy";
@@ -2732,7 +2732,7 @@ export class FactoryRunner {
     }
 
     if (input.action === "change" && this.bots?.autonomy.getAutomatedTurn(input.originAgentId) &&
-        /^(新增|取消|替代)[：:\s]/mu.test(input.feedback ?? "")) {
+        scopeDirective.test(input.feedback ?? "")) {
       throw new Error("自动轮次不能变更批准范围，请用户明确授权");
     }
     switch (input.action) {

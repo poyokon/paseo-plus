@@ -1490,7 +1490,7 @@ test("changeConversationRequirement transitions from build (builder/reviewer/int
 
   const reworkedSnap = structuredClone(reworked);
   const changedInBuild = assertValid(
-    changeConversationRequirement(reworked, reworked.revision, "  新增 JSON 导出格式支持  ", T4),
+    changeConversationRequirement(reworked, reworked.revision, "  新增：JSON 导出格式支持  ", T4),
     reworked.revision + 1,
   );
   assert.deepEqual(reworked, reworkedSnap, "changeConversationRequirement must not mutate input run");
@@ -1514,7 +1514,7 @@ test("changeConversationRequirement transitions from build (builder/reviewer/int
   assert.equal(changedInBuild.events.at(-1)?.kind, "requirement_changed");
   assert.equal(changedInBuild.events.at(-1)?.slot, "user");
   assert.match(changedInBuild.events.at(-1)?.detail ?? "", /v2/);
-  assert.match(changedInBuild.events.at(-1)?.detail ?? "", /新增 JSON 导出格式支持/);
+  assert.match(changedInBuild.events.at(-1)?.detail ?? "", /新增：JSON 导出格式支持/);
 
   // 2. From build/reviewer (in review slot)
   const rebuilt = recordBuild(
@@ -2280,4 +2280,33 @@ test("review rejects missing items, unknown work and unassigned diff, then close
   assert.equal(approved.activeSlot, null);
   const legacy = FactoryRunSchema.parse({ ...built, plan: makePlan() });
   assert.equal(recordReview(legacy, makeReview({ coverage: undefined }), T6).status, "ready");
+});
+
+test("plain feedback stays unstructured and partial edits preserve approved checks", () => {
+  const start = makeRun({ approvedPlan: makePlan() });
+  start.confirmedConstraints = ["keep"];
+  start.planNote = "unrelated";
+  for (const feedback of ["取消 弹窗自动关闭", "替代 浅色背景", "新增 提示"]) {
+    const next = changeConversationRequirement(start, start.revision, feedback, T2);
+    assert.deepEqual(next.plan?.acceptance, start.plan?.acceptance);
+    assert.ok(next.confirmedConstraints.includes(feedback));
+  }
+  const next = changeConversationRequirement(start, start.revision, "取消 C1\n替代 M1 新条件", T2);
+  assert.deepEqual(next.plan?.commands, ["npm run check"]);
+  assert.deepEqual(next.plan?.steps, start.plan?.steps);
+  assert.deepEqual(next.plan?.affectedAreas, start.plan?.affectedAreas);
+  assert.equal(next.planNote, "unrelated");
+});
+
+test("evidence review attributes only current host paths and preserves repo identity", () => {
+  const run = toBuildReadyForReview();
+  run.evidenceOnly = true;
+  run.build!.changedFiles = ["src/a.ts", "reverted.ts"];
+  const coverage = makeCoverage();
+  coverage.items[0]!.files = ["./backend/src/a.ts"];
+  coverage.items[1]!.files = ["frontend/src/a.ts"];
+  const files = ["backend/src/a.ts", "./frontend/src/a.ts"];
+  assert.equal(recordReview(run, makeReview({ coverage }), T5, files).status, "ready");
+  coverage.items[1]!.files = ["src/a.ts"];
+  assert.throws(() => recordReview(run, makeReview({ coverage }), T5, files), /归属/);
 });

@@ -384,6 +384,7 @@ function ConversationCardContent({
   const [changesFeedback, setChangesFeedback] = useState("");
   const [selectedAdvisories, setSelectedAdvisories] = useState<string[]>([]);
   const [clearedDraft, setClearedDraft] = useState<{ feedback: string; advisories: string[] } | null>(null);
+  const [confirmSave, setConfirmSave] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [evidenceOpen, setEvidenceOpen] = useState(false);
   const [allChecksOpen, setAllChecksOpen] = useState(false);
@@ -424,6 +425,7 @@ function ConversationCardContent({
   const lifecycleDisabled = actionsDisabled || Boolean(activeRun.remoteActivity);
 
   useLayoutEffect(() => {
+    setConfirmSave(false);
     setMoreOpen(false);
     setPendingDestructive(null);
     return () => {
@@ -770,6 +772,10 @@ function ConversationCardContent({
     if (!mountedRef.current || !canAcceptSafe) {
       return;
     }
+    if (hasPreviewForRun && !confirmSave) {
+      setConfirmSave(true);
+      return;
+    }
     const acceptedBox: { run: FactoryRun | null } = { run: null };
     const ok = await runGuardedAction("accept", "验收提交失败", async () => {
       acceptedBox.run = await feed.acceptRun({
@@ -862,7 +868,7 @@ function ConversationCardContent({
   const hasChecklist = Boolean(activeRun.plan?.items?.length);
   const outline = { borderWidth: stroke.thin, borderColor: alphaHex(t.foreground, 0.26),
     borderRadius: radius.medium, maxWidth: "100%" as const };
-  const previewButton = primaryPreviewUrl && !waitingPermission && !fixRequest ? (
+  const previewButton = primaryPreviewUrl && activeRun.preview?.status !== "failed" && !waitingPermission && !fixRequest ? (
     <View style={outline}>
       <Button theme={theme} size="sm" variant="secondary" icon="ExternalLink" label="打开预览"
         accessibilityLabel="打开预览地址" onPress={() => void handleOpenUrl(primaryPreviewUrl)} />
@@ -1486,7 +1492,7 @@ function ConversationCardContent({
             );
           })}
 
-          {moreOpen || planNote ? <TextInput
+          <TextInput
             accessibilityLabel="方案补充说明"
             value={planNote}
             onChangeText={setPlanNote}
@@ -1495,7 +1501,7 @@ function ConversationCardContent({
             maxLength={MAX_FEEDBACK_LENGTH}
             editable={!actionsDisabled}
             style={fieldStyle(theme)}
-          /> : null}
+          />
           {trimmedPlanNote.length > 0 ? (
             <Text
               style={{
@@ -1745,7 +1751,7 @@ function ConversationCardContent({
                   theme={theme}
                   size="sm"
                   variant={
-                    canReworkInReview && acceptance.blockers.length > 0
+                    canReworkInReview && !fixRequest && acceptance.blockers.length > 0
                       ? "primary"
                       : "secondary"
                   }
@@ -1819,6 +1825,9 @@ function ConversationCardContent({
               />
             ) : null}
             <View style={{ ...row, maxWidth: "100%", justifyContent: "flex-end" }}>
+              {confirmSave && canAcceptSafe ? (
+                <Button theme={theme} size="sm" variant="ghost" label="取消保存" onPress={() => setConfirmSave(false)} />
+              ) : null}
               {canAcceptSafe ? (
                 <Button
                   theme={acceptTheme}
@@ -1830,6 +1839,7 @@ function ConversationCardContent({
                   label={
                     pendingAction === "accept"
                       ? "验收中…"
+                      : confirmSave ? "确认保存并关闭预览"
                       : safeMode === "complete-report"
                         ? "验收并归档报告"
                         : "验收（仅保留分支）"
