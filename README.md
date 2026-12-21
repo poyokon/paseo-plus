@@ -36,6 +36,12 @@ To follow a task in the same chat, confirm your plan and tell the supervisor, �
 - **Milestone notifications**: Conversation milestone notices cover `needs_decision`, `ready_for_acceptance`, `blocked`, and `completed` events. Notices stay brief, deduplicate by `(originAgentId, runId, revision, event)`, redact credentials, local paths, and raw logs, and persist in a retryable queue to avoid duplicate delivery on recovery.
 - **Natural-language fallback on older hosts**: If a host does not render inline ```` ```factory ```` cards or support the declarative composer pill API (which falls back to the imperative composer pill API when available), users can still check status and control runs in natural language inside the supervisor conversation (via `factory_autopilot_status` and `factory_control` with `expectedRevision`) or use the Software Factory workspace board and sidebar overview.
 
+## White companion avatars
+
+Save an OpenAI API key under Settings → Plugins → Bots. The host stores it in a plaintext `avatar-api-key` file (mode 0600) under the plugin data directory. Only configuration status is returned. Without a saved key, the plugin checks `PASEO_PLUS_AVATAR_API_KEY` in the Paseo daemon environment. It falls back to `OPENAI_API_KEY`. In the Bot editor, optionally describe an accessory and generate a preview. Each generation sends the role title, accessory description and accent color to OpenAI Images (`gpt-image-2.6-flare`) and may incur charges. Keep sensitive information out of these fields.
+
+Choosing a preview writes the image to `bot-avatars/` under the plugin data directory. Save the Bot to switch avatars. Canceling the edit keeps the image file.
+
 ## Auto Review for Gemini Auto
 
 Review is enabled by default for interactive top-level Antigravity sessions running Gemini in Auto mode. Each host saves its own settings. The reviewer uses a signed-in Codex CLI and consumes its quota. Native Guardian is the default. You can select a separate model directly or use it as a fallback (initially `gpt-6.3-astra` with medium reasoning). Turning review off cancels outstanding reviews.

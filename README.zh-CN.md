@@ -35,6 +35,12 @@ Paseo Plus 是面向 [Paseo](https://paseo.sh)（`>=0.19.1`）的效率增强插
 - **里程碑通知**：会话里程碑通知覆盖 `needs_decision`、`ready_for_acceptance`、`blocked` 与 `completed` 事件。通知保持简洁，按 `(originAgentId, runId, revision, event)` 去重，自动脱敏凭据、本地路径与原始日志，并通过可重试持久化队列投递，避免恢复后重复送达。
 - **旧宿主自然语言回退**：若宿主不支持渲染行内 ```` ```factory ```` 卡片或声明式输入框胶囊 API（可用时会自动回退到命令式胶囊 API），用户仍可在主管会话中以自然语言查询状态并控制任务（通过 `factory_autopilot_status` 及携带 `expectedRevision` 的 `factory_control`），或直接使用软件工厂工作区看板与侧栏总览屏。
 
+## Bot 白色伙伴头像
+
+在「设置 → 插件 → Bots」填写 OpenAI API Key 并点击「保存密钥」，立即生效。密钥以明文保存在宿主机插件数据目录的 `avatar-api-key` 文件（权限 0600），设置页只回显配置状态。未保存或清除后，优先读取守护进程环境变量 `PASEO_PLUS_AVATAR_API_KEY`，未设置时使用 `OPENAI_API_KEY`。打开「新建 Bot」或「编辑 Bot」的头像区，可选填配件，例如深蓝耳机。点击「AI 生成头像」或「重新生成」会将角色、配件和配色发给 OpenAI Images API（`gpt-image-2.6-flare`），每次都可能计费。请勿在这些字段填写敏感信息。
+
+预览满意后点「使用此头像」，图片会写入插件数据目录的 `bot-avatars/`。保存 Bot 后才会替换当前头像。取消编辑不会删除已写入的图片。
+
 ## Bot 新话题
 
 按 ⌘N 打开「新建工作区」，点「导入会话」旁的「新建 Bot 话题」。按名称或角色搜索，用 ↑ ↓ 选择，回车开始空白新话题，Esc 关闭面板。列表下方的「创建新 Bot」可打开创建表单。工作区输入框里的文字会保留，之前写过的 Bot 草稿可从管理台恢复。要继续已有对话，请从侧栏打开。

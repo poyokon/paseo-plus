@@ -1,11 +1,11 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { usePaseo, useProject, useProjects, useWorkspace, useWorkspaces, type ProjectRef, type WorkspaceRef } from "@getpaseo/plugin/client";
+import { useRpc, usePaseo, useProject, useProjects, useWorkspace, useWorkspaces, type ProjectRef, type WorkspaceRef } from "@getpaseo/plugin/client";
 import { Modal, ScrollView, SettingsCard, SettingsSelect, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Pressable, Switch, Text, View } from "react-native";
+import { Image, Pressable, Switch, Text, View } from "react-native";
 import {
-  BOT_AVATAR_ICONS, BOT_DEFAULT_ACTIONS, allowsBotProject, botDraftSchema,
+  generateAvatarRpc, previewAvatarRpc, applyAvatarRpc, BOT_AVATAR_ICONS, BOT_DEFAULT_ACTIONS, allowsBotProject, botDraftSchema,
   type BotDraft, type BotRecord,
 } from "../../shared/bots";
 import { Button, ConfirmBar, Notice, SegmentedControl, row } from "../ui/primitives";
@@ -572,6 +572,64 @@ function mapValidationIssues(issues: readonly { path: readonly PropertyKey[]; me
   return { fields, hasAdvanced, banner };
 }
 
+function CompanionPicker({ theme, role, accent, busy, onApply }: Theme & {
+  role: string; accent: string; busy: boolean; onApply(id: string): void;
+}) {
+  const generate = useRpc(generateAvatarRpc);
+  const preview = useRpc(previewAvatarRpc);
+  const apply = useRpc(applyAvatarRpc);
+  const cache = useQueryClient();
+  const [detail, setDetail] = useState("");
+  const [job, setJob] = useState("");
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState("");
+  const [loaded, setLoaded] = useState("");
+  const result = useQuery({
+    queryKey: ["bot-avatar-preview", job], enabled: !!job, queryFn: () => preview({ id: job }),
+    refetchInterval: (query) => query.state.data?.state === "pending" ? 2000 : false,
+    retry: 1, staleTime: Infinity,
+  });
+  const data = result.data;
+  const waiting = !!job && !result.isError && (!data || data.state === "pending");
+  const disabled = busy || working || waiting;
+  async function request(usePreview: boolean) {
+    if (disabled) return;
+    setWorking(true);
+    setError("");
+    try {
+      if (usePreview && data?.state === "ready") {
+        await apply({ id: job });
+        cache.setQueryData(["bot-avatar", job], { image: data.image });
+        onApply(job);
+        setJob("");
+      } else {
+        setJob((await generate({ role, detail, accent })).id);
+      }
+    } catch (cause) {
+      setError(formatBotRpcError(cause, "头像操作失败，请重试。"));
+    } finally {
+      setWorking(false);
+    }
+  }
+  const message = error || (result.isError ? "预览读取失败" : data?.state === "error" ? data.message : "");
+  return <View style={{ gap: space.xs }}>
+    <BotField theme={theme} label="白色伙伴 · 配件（可选）" value={detail} onChangeText={setDetail}
+      editable={!disabled} maxLength={160} placeholder="例如深蓝耳机、嫩芽圆眼镜或黄色围巾"
+      hint="生成时会将角色、配件和配色发送给 OpenAI，可能产生费用。使用后保存 Bot 才会生效。" />
+    {data?.state === "ready" && <Image key={job} accessibilityLabel="白色伙伴头像预览"
+      source={{ uri: "data:image/webp;base64," + data.image }} style={{ width: 128, height: 128 }}
+      onLoad={() => setLoaded(job)} onError={() => setError("无法显示头像，请重新生成。")} />}
+    <View style={row}>
+      <Button theme={theme} label={waiting ? "生成中…" : job ? "重新生成" : "AI 生成头像"}
+        size="sm" busy={waiting || working} disabled={disabled} onPress={() => void request(false)} />
+      {data?.state === "ready" && <Button theme={theme} variant="primary" label="使用此头像"
+        size="sm" disabled={disabled || loaded !== job} onPress={() => void request(true)} />}
+      {result.isError && <Button theme={theme} size="sm" label="重新读取" onPress={() => void result.refetch()} />}
+    </View>
+    {!!message && <Notice theme={theme} tone="warning" message={message} />}
+  </View>;
+}
+
 export function BotForm({
   theme, hostId, initial, onSave, onDelete, children, submitLabel, onClose,
   onBusyChange, stickyFooter = false, header, successMessage, deleteSuccessMessage,
@@ -760,7 +818,7 @@ export function BotForm({
             onPress={() => { set("avatar", { ...draft.avatar, value: icon }); clearErrors("avatarValue"); }}
           />
         ))}
-      </View> : (
+      </View> : draft.avatar.kind === "generated" ? <BotAvatar bot={previewBot} size={96} /> : (
         <BotField
           theme={theme}
           label={draft.avatar.kind === "emoji" ? "表情" : "字母"}
@@ -772,6 +830,11 @@ export function BotForm({
           onChangeText={(value) => { set("avatar", { ...draft.avatar, value }); clearErrors("avatarValue"); }}
         />
       )}
+      <CompanionPicker theme={theme} role={draft.roleTitle} accent={safeAccent} busy={busy}
+        onApply={(value) => {
+          setDraft((current) => ({ ...current, avatar: { ...current.avatar, kind: "generated", value } }));
+          clearErrors("avatarValue");
+        }} />
     </View>
 
     <View style={{ gap: space.xs }}>
