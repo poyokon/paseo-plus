@@ -210,13 +210,26 @@ function createFakePaseo(
     const record = createdAgents.find((item) => item.agentId === state.id);
     record?.prompts.push(prompt);
     state.pendingTurn = setImmediate().then(async () => {
+      const handlers = getHandlers();
+      const reviewer: FactoryToolHandlers["onSubmitReview"] = async (id, input, caller) => {
+        if (input.verdict === "approved" && !input.coverage) {
+          const [run] = await handlers.autopilot!.onGetStatus(state.labels[FACTORY_RUN_LABEL]);
+          if (run?.plan?.items?.length === 1) {
+            const files = [...(run.build?.changedFiles ?? []), ...(run.diffStats?.files.map(file => file.path) ?? [])];
+            input = { ...input, coverage: { outsideScope: [], items: [
+              { id: run.plan.items[0]!.id, passed: true, evidence: input.summary, files },
+            ] } };
+          }
+        }
+        return handlers.onSubmitReview(id, input, caller);
+      };
       const outcome = await script({
         agentId: state.id,
         slot: state.slot,
         prompt,
         turnNumber,
         reused,
-        handlers: getHandlers(),
+        handlers: { ...handlers, onSubmitReview: reviewer },
       });
       return outcome ?? { status: "idle" };
     });
@@ -1196,6 +1209,10 @@ test("auto-rework reuses builder session, enforces hard cap at 2, and requestCha
         await handlers.onSubmitReview(agentId, {
           verdict: "approved",
           summary: "Fixed after human change request",
+          coverage: { outsideScope: [], items: [
+            { id: "M1", passed: true, files: ["src/x.ts", "src/index.ts"], evidence: "test passes" },
+            { id: "M2", passed: true, files: ["src/x.ts"], evidence: "log checked" },
+          ] },
           blockers: [],
           advisories: [],
           unverified: [],
@@ -11391,7 +11408,7 @@ test("investigation workspace lifecycle: keep-branch after restart, ops-local co
     () => runner2.getRun(opsDoneRun.id),
     (r) => r.phase === "review" && r.status === "ready",
   );
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await runner2.waitForIdle(opsReady.id);
   const opsLatest = (await runner2.getRun(opsDoneRun.id))!;
   const opsDone = await runner2.acceptRun({
     runId: opsDoneRun.id,
@@ -13131,14 +13148,19 @@ async function recoveryFixture(t: TestContext, originalSlot: "builder" | "planne
     model: "gpt-5-codex", effectiveThinkingOptionId: "medium", lastUsage: { inputTokens: 51, outputTokens: 17 },
     pendingPermissions: state === "permission" ? [{ id: "permission", name: "test" }] : [],
   });
+  let idleAfterRefresh = false;
+  let wait: (() => Promise<TurnOutcome>) | undefined;
   const handle = {
     id: agentId,
     refresh: async () => {
       await observationGate;
-      return state === "unknown" ? null : { agent: snapshot() };
+      const result = state === "unknown" ? null : { agent: snapshot() };
+      if (idleAfterRefresh) state = "idle";
+      return result;
     },
     queue: { list: async () => ({ items: queued ? [{ id: "queued" }] : [] }) },
     waitForFinish: async () => {
+      if (wait) return wait();
       if (state === "permission") return { status: "permission" };
       await turnEnded.promise;
       return { status: "idle" };
@@ -13190,6 +13212,8 @@ async function recoveryFixture(t: TestContext, originalSlot: "builder" | "planne
 
   return {
     original, dir, path, file, fake, boot, submit, turnEnded,
+    finishAfterRefresh: () => { idleAfterRefresh = true; },
+    setWait: (next: typeof wait) => { wait = next; },
     state: (next: typeof state) => { state = next; },
     owner: (next: string) => { owner = next; },
     queue: (next: boolean) => { queued = next; },
@@ -13396,6 +13420,77 @@ test("reload resumes a persisted recovery checkpoint while leaving a manually pa
   assert.equal(f.fake.sentPrompts.length, 0);
 });
 
+for (const scenario of ["progress", "stalled", "offline"] as const) {
+  test(`recovered writer survives the first timeout and reconciles ${scenario}`, async (t) => {
+    const f = await recoveryFixture(t);
+    const runner = f.boot(50);
+    const id = f.original.id;
+    let windows = 0;
+    f.setWait(async () => {
+      windows++;
+      if (windows === 1) await delay(75);
+      if (scenario === "offline") f.state("unknown");
+      if (scenario === "progress" && windows === 3) {
+        const live = runner["runs"].get(id)!;
+        live.checkRuns.push({
+          id: "completed-check", command: "npm test", kind: "test", exitCode: 0, summary: "passed",
+          durationMs: 1, at: live.updatedAt, source: "local-host", logUrl: null,
+        });
+      }
+      if (windows === 4) {
+        await writeFile(f.file, "original changes");
+        assert.ok(!(await f.submit(runner)).isError);
+        f.state("idle");
+      }
+      return { status: "timeout" };
+    });
+    await runner.observeHost(f.fake.paseo);
+    await runner.waitForIdle(id);
+    const run = (await runner.getRun(id))!;
+    if (scenario === "progress") {
+      assert.equal(run.status, "ready");
+      assert.equal(windows, 4);
+      assert.equal(run.slotExecution, null);
+      assert.equal(run.recoveryPending, false);
+      assert.equal(run.events.filter(e => e.kind === "execution_drained").length, 1);
+      assert.deepEqual(f.fake.sentPrompts.map(p => p.slot), ["reviewer"]);
+    } else {
+      assert.equal(run.status, "interrupted");
+      assert.equal(run.recoveryPending, true);
+      assert.equal(run.slotExecution?.id, f.original.slotExecution?.id);
+      assert.equal(windows, scenario === "offline" ? 1 : 3);
+      assert.match(run.lastError ?? "", scenario === "offline" ? /无法确认岗位状态/ : /连续 3 次等待超时/);
+      assert.equal(f.fake.sentPrompts.length, 0);
+    }
+  });
+}
+
+for (const finishes of [true, false]) {
+  test(`recovered receipt at final busy timeout requires confirmed idle (finishes=${finishes})`, async (t) => {
+    const f = await recoveryFixture(t);
+    const runner = f.boot();
+    let windows = 0;
+    f.setWait(async () => {
+      if (++windows === 3) {
+        await writeFile(f.file, "original changes");
+        assert.ok(!(await f.submit(runner)).isError);
+        if (finishes) f.finishAfterRefresh();
+      }
+      return { status: "timeout" };
+    });
+    await runner.observeHost(f.fake.paseo);
+    await runner.waitForIdle(f.original.id);
+    const run = (await runner.getRun(f.original.id))!;
+    assert.equal(windows, 3);
+    assert.equal(run.status, finishes ? "ready" : "interrupted");
+    assert.equal(run.recoveryPending, !finishes);
+    assert.equal(run.events.filter(e => e.kind === "build_submitted").length, 1);
+    assert.equal(run.events.some(e => e.kind === "execution_drained"), finishes);
+    assert.deepEqual(f.fake.sentPrompts.map(p => p.slot), finishes ? ["reviewer"] : []);
+    if (!finishes) assert.equal(run.slotExecution?.received, true);
+  });
+}
+
 test("recovered permission wait stops at its deadline without dispatching a replacement", async (t) => {
   const f = await recoveryFixture(t);
   f.state("permission");
@@ -13407,7 +13502,7 @@ test("recovered permission wait stops at its deadline without dispatching a repl
   const held = (await runner.getRun(f.original.id))!;
   assert.equal(held.status, "interrupted");
   assert.ok(held.events.some((e) => e.kind === "permission_waiting"));
-  assert.match(held.lastError ?? "", /检查原会话及权限/);
+  assert.match(held.lastError ?? "", /岗位权限等待超时/);
   assert.equal(f.fake.sentPrompts.length, 0);
 });
 
@@ -14685,6 +14780,8 @@ test("reload recovery skips queue.list on archived historical workers and reatta
     {
       verdict: "approved",
       summary: "Review passed",
+      coverage: { outsideScope: [], items: [{ id: "M1", passed: true, evidence: "Reviewed fixture",
+        files: ["src/index.ts", ...(reattached.build?.changedFiles ?? [])] }] },
       blockers: [],
       advisories: [],
       unverified: [],
@@ -15513,4 +15610,93 @@ test("simultaneous recovery scans share pagination without retaining stale snaps
   assert.deepEqual([...a.keys()], ["1", "2"]);
   assert.equal(a, b);
   assert.deepEqual([...(await recoveryInventory(paseo)).keys()], ["3"]);
+});
+
+test("project scope gates dispatch, persists one current item and reconciles actual review paths", async t => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const runner = new FactoryRunner({
+    settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, projectMvps: [
+      { projectId: "proj-1", loop: "借阅", milestones: ["登记"], deferred: ["预约"], budget: "2小时" },
+      { projectId: "proj-2", loop: "盘点", milestones: [], deferred: [] },
+    ] }),
+    store, hostChecks: createFakeHostChecks().manager, now: makeClock(),
+    prepareInvestigation: makeFakePrepareInvestigation(dir), prepareWorktree: makeFakePrepareWorktree(dir),
+  });
+  t.after(() => runner.close());
+  const { paseo, createdAgents } = createFakePaseo(() => runner.getToolHandlers(), async ({ slot, agentId, prompt }) => {
+    const handlers = runner.getToolHandlers();
+    assert.match(prompt, /2小时/);
+    assert.doesNotMatch(prompt, /盘点/);
+    if (slot === "builder") {
+      const progress = { id: "M1", detail: "必要修复：空值", ready: true };
+      const result = await handlers.onRunChecks(agentId, { progress });
+      assert.match(result.summary, /M2/);
+      const [saved] = await store.load();
+      assert.equal(saved?.plan?.items?.[0]?.state, "ready");
+      assert.equal(saved?.checkRuns.length, 0);
+      await assert.rejects(async () => handlers.onRunChecks(agentId, { progress: { ...progress, id: "M3" } }), /当前/);
+      await handlers.onRunChecks(agentId, { command: "npm test" });
+      await handlers.onSubmitBuild(agentId, { summary: "登记已完成", changedFiles: [], commitSha: null });
+    } else if (slot === "reviewer") {
+      assert.match(prompt, /必要修复：空值/);
+      const review = {
+        verdict: "approved" as const, summary: "合成借阅通过", blockers: [], advisories: [], unverified: [], commitSha: null,
+      };
+      await assert.rejects(async () => handlers.onSubmitReview(agentId, review), /逐项/);
+      const items = ["M1", "M2"].map(id => ({ id, evidence: id + " 用例通过", passed: true, files: [] as string[] }));
+      const coverage = { outsideScope: [], items };
+      await assert.rejects(async () => handlers.onSubmitReview(agentId, { ...review, coverage }), /src\/index.ts/);
+      items[0]!.files.push("src/index.ts");
+      await handlers.onSubmitReview(agentId, { ...review, coverage });
+    }
+  });
+  const input = {
+    projectId: "proj-1", requirement: "借阅登记", approvedPlan: {
+      summary: "借阅登记", steps: ["登记"], acceptance: ["库存减少", "记录可查"], questions: [], affectedAreas: [], commands: [],
+    },
+  };
+  await assert.rejects(runner.startRun({ ...input, requirement: "借阅预约" }, paseo), /推迟/);
+  assert.equal(createdAgents.length, 0);
+  const run = await runner.startRun(input, paseo);
+  await runner.waitForIdle(run.id);
+  const result = await runner.getRun(run.id);
+  assert.equal(result?.status, "ready", result?.lastError ?? undefined);
+  assert.deepEqual(result.plan?.items?.map(i => i.state), ["verified", "verified"]);
+  assert.equal(result.activeSlot, null);
+});
+
+test("Preview library samples exist only in snapshots and cannot enter recovery or dispatch", async t => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const options = { store, settings: async () => DEFAULT_FACTORY_SETTINGS };
+  const env = {
+    PREVIEW_MODE: process.env.PREVIEW_MODE,
+    PASEO_FACTORY_PREVIEW_SAMPLE: process.env.PASEO_FACTORY_PREVIEW_SAMPLE,
+  };
+  t.after(() => {
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.PASEO_FACTORY_PREVIEW_SAMPLE = "library-with-card";
+  process.env.PREVIEW_MODE = "false";
+  const normal = new FactoryRunner(options);
+  t.after(() => normal.close());
+  assert.deepEqual((await normal.snapshot()).runs, []);
+  assert.equal((await normal.snapshot()).conversationSample, undefined);
+  process.env.PREVIEW_MODE = "true";
+  const preview = new FactoryRunner(options);
+  t.after(() => preview.close());
+  assert.deepEqual((await preview.snapshot()).runs.map(run => run.status), ["running", "canceled", "done"]);
+  assert.equal((await preview.snapshot()).conversationSample, true);
+  process.env.PASEO_FACTORY_PREVIEW_SAMPLE = "library";
+  const legacy = new FactoryRunner(options);
+  t.after(() => legacy.close());
+  assert.equal((await legacy.snapshot()).conversationSample, undefined);
+  assert.equal((await legacy.snapshot()).runs.length, 3);
+  assert.deepEqual((await preview.snapshot({ projectId: "unrelated" })).runs, []);
+  assert.deepEqual(await preview.readRunsForWorktreeManager(), []);
+  assert.deepEqual(await store.load(), []);
 });

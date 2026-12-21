@@ -1,3 +1,4 @@
+import { mvpTargets } from "./scope";
 import { BOT_ID_METADATA_KEY, botBindingIssue, allowsBotProject, boundBotId, isActiveBotAgent, isExcludedBotSession, type BotRecord } from "../../shared/bots";
 import { evaluateBotToolAction, type FactoryBotsBridge } from "../bots/autonomy";
 import { shouldSkipPromptAppend } from "../session-open-guard";
@@ -17,6 +18,7 @@ import {
   FACTORY_STOP_ATS,
   factoryControlInterruption,
   factoryRecoveryNotice,
+  FactoryScopeFields, FactoryCoverageSchema, FactoryItemProgressSchema, type FactoryProjectMvp,
   FactoryProofsSchema,
   FactoryExecutionKindSchema,
   FactoryReviewVerdictSchema,
@@ -110,6 +112,7 @@ export const FACTORY_AUTOPILOT_SYSTEM_PROMPT = [
   "```",
   `In a normal human supervisor session (non-Bot, manual user turn), when the user explicitly instructs inspecting, accepting, approving, resuming, changing, archiving, or discarding runs across other sessions, the board, or Bots, query ${FACTORY_TOOL_NAMES.autopilotStatus} with scope: "waiting" (or "terminal") to get runId and revision, then execute directly via ${FACTORY_TOOL_NAMES.control} with crossSession: true (optional acceptMode for "accept"), ${FACTORY_TOOL_NAMES.discardRuns}, or ${FACTORY_TOOL_NAMES.archiveRuns}. You may also output a standalone triple-backtick \`\`\`factory-panel fenced block containing ONLY strict JSON (either {"view":"waiting"|"review"|"terminal","title"?:string} or {"runIds":["<runId>"],"title"?:string}) when the user wants an interactive panel in chat.`,
   `The user can control active factory runs from this conversation in natural language (pause, resume, retry, stop/cancel, approve plan or answer questions, request changes with feedback, or accept and continue). Check the current run state and revision with ${FACTORY_TOOL_NAMES.autopilotStatus}, then call ${FACTORY_TOOL_NAMES.control} with runId, expectedRevision, action ("pause" | "resume" | "retry" | "stop" | "approve" | "change" | "accept"), and optional acceptMode, crossSession, feedback, or answers. When accepting while retaining the working directory, set keepWorktree: true. Keeping the branch alone does not retain its worktree. If the user explicitly chooses to preserve an interrupted worktree, send action "resume" with preserveChanges: true.`,
+  "推荐下一步或启动前用 factory_list_docker_envs(projectId) 核对各目标项目 MVP。按真实使用闭环的未完成缺口推荐，遵守预算，不推荐推迟项或无依据扩展。配置后需求和计划各自原文引用闭环或里程碑。每条 acceptance 是一项必做结果及其验收条件，另填 goal、nonGoals、stopConditions。调整项目范围须用户明确更新设置。",
   `Use ${FACTORY_TOOL_NAMES.listDockerEnvs} to inspect configured Preview/Staging Docker environments and project groups, and call ${FACTORY_TOOL_NAMES.deployStaging} ONLY when the user explicitly requests releasing a verified version to Staging.`,
   `Use ${FACTORY_TOOL_NAMES.archiveRuns} with runIds (1–50) and optional archived (default true; false to restore) to archive or restore terminal runs (done/canceled) across all sessions and board history. Query ${FACTORY_TOOL_NAMES.autopilotStatus} with scope: "terminal" and optional archived (true/false) to inspect terminal runs before archiving or restoring.`,
   `Use ${FACTORY_TOOL_NAMES.autopilotStatus} with scope: "waiting" to inspect pending runs across sessions. Use ${FACTORY_TOOL_NAMES.discardRuns} only on explicit user request to soft-discard selected runs and archive them by default while keeping all worktrees. Set allowDirtyWorktree only when the user explicitly authorizes discarding runs with dirty or unverifiable worktrees. Never invoke this tool in an automated turn.`,
@@ -181,6 +184,7 @@ const FactoryToolQuestionSchema = z.object({
 });
 
 export const FactorySubmitPlanInputSchema = z.object({
+  ...FactoryScopeFields,
   executionId: z.string().uuid().optional(),
   summary: z.string().min(1),
   executionKind: FactoryExecutionKindSchema.optional(),
@@ -197,6 +201,7 @@ export const FactorySubmitPlanInputSchema = z.object({
 export type FactorySubmitPlanInput = FactoryPlan;
 
 export const FactoryRunChecksInputSchema = z.object({
+  progress: FactoryItemProgressSchema.optional().describe("仅开发岗，单独报告当前项技术子项与进度，ready 表示待复核"),
   executionId: z.string().uuid().optional(),
   repoId: z.string().trim().min(1).optional(),
   command: z.string().trim().min(1).optional(),
@@ -219,6 +224,7 @@ export type FactorySubmitBuildInput = {
 };
 
 export const FactorySubmitReviewInputSchema = z.object({
+  coverage: FactoryCoverageSchema.optional().describe("逐项证据、改动归属及所有越界事项"),
   failureKind: FactoryFailureKindSchema.optional().describe("仅设计或逻辑推理缺陷用 reasoning，编译和实现问题用 implementation。"),
   executionId: z.string().uuid().optional(),
   verdict: FactoryReviewVerdictSchema,
@@ -234,6 +240,7 @@ export const FactorySubmitReviewInputSchema = z.object({
   commitSha: z.string().optional(),
 });
 export type FactorySubmitReviewInput = {
+  coverage?: z.infer<typeof FactoryCoverageSchema>;
   failureKind?: z.infer<typeof FactoryFailureKindSchema>;
   verdict: FactoryReviewVerdict;
   summary: string;
@@ -269,6 +276,7 @@ export interface FactoryRunChecksResult {
 }
 
 export const FactoryLaunchAutopilotInputSchema = z.strictObject({
+  ...FactoryScopeFields,
   title: z.string().trim().min(1).max(120).describe("使用用户的语言填写任务显示名，用于任务、工作区和岗位。"),
   prTitle: FactoryPrTitleSchema.optional().describe("可选的 PR 交付标题，建议使用 Conventional Commits 格式，例如 feat(api): add health endpoint。"),
   requirement: z.string().trim().min(1),
@@ -300,7 +308,7 @@ export const FactoryControlInputSchema = z.object({
   keepWorktree: z.boolean().optional().describe("验收时明确保留工作树请传 true。省略或 false 沿用清理设置。"),
   crossSession: z.boolean().optional(),
   preserveChanges: z.boolean().optional(),
-  feedback: z.string().trim().min(1).optional(),
+  feedback: z.string().trim().min(1).optional().describe("仅用户明确授权范围变更时，change 每行使用 新增：验收条件、取消 M2、替代 M1 新条件 或 替代 C1 新约束。普通反馈仅用于范围内修复。"),
   answers: z.record(z.string().trim().min(1), z.string().trim().min(1)).optional(),
 });
 export type FactoryControlInput = z.output<typeof FactoryControlInputSchema>;
@@ -353,6 +361,7 @@ export interface FactoryAutopilotToolHandlers {
     repoId?: string,
   ): Promise<{ run: FactoryRun; deployment: FactoryPreview }>;
   onListDockerEnvs(): Promise<readonly FactoryDockerEnv[]>;
+  onProjectMvp?(projectId: string): Promise<FactoryProjectMvp | undefined>;
   onListProjectGroups?(): Promise<readonly FactoryProjectGroup[]>;
   onConversationAction?(input: ConversationAction, paseo: PluginHookContext["paseo"]): Promise<FactoryRun>;
   onInspectRunWorktrees?(runIds: readonly string[]): Promise<FactoryRunSafety[]>;
@@ -856,6 +865,9 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
     execute: async (input, context) => {
       const impact = cleanOptionalText(input.impact);
       const normalized: FactorySubmitPlanInput = {
+        ...(input.goal ? { goal: input.goal } : {}),
+        ...(input.nonGoals ? { nonGoals: input.nonGoals } : {}),
+        ...(input.stopConditions ? { stopConditions: input.stopConditions } : {}),
         summary: input.summary.trim(),
         ...(input.executionKind ? { executionKind: input.executionKind } : {}),
         ...(impact ? { impact } : {}),
@@ -903,6 +915,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
     execute: async (input, context) => {
       try {
         const result = await handlers.onRunChecks(context.agent.id, {
+          ...(input.progress ? { progress: input.progress } : {}),
           ...(input.repoId ? { repoId: input.repoId } : {}),
           ...(input.command ? { command: input.command } : {}),
           ...(input.withPreview !== undefined ? { withPreview: input.withPreview } : {}),
@@ -963,6 +976,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
     input: FactorySubmitReviewInputSchema,
     execute: async (input, context) => {
       const normalized: FactorySubmitReviewInput = {
+        ...(input.coverage ? { coverage: input.coverage } : {}),
         ...(input.failureKind ? { failureKind: input.failureKind } : {}),
         verdict: input.verdict,
         summary: input.summary.trim(),
@@ -1012,6 +1026,9 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
             try {
               const executionKind = input.executionKind ?? "git-code";
               const approvedPlan: FactoryPlan = {
+                ...(input.goal ? { goal: input.goal } : {}),
+                ...(input.nonGoals ? { nonGoals: input.nonGoals } : {}),
+                ...(input.stopConditions ? { stopConditions: input.stopConditions } : {}),
                 summary: input.planSummary.trim(),
                 ...(input.taskKind ? { taskKind: input.taskKind } : {}),
                 ...(input.complexity ? { complexity: input.complexity } : {}),
@@ -1233,6 +1250,10 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                 ...(run.plan
                   ? {
                       planSummary: run.plan.summary,
+                      ...(scope === "session" && run.plan.items ? {
+                        goal: run.plan.goal, items: run.plan.items, nonGoals: run.plan.nonGoals,
+                        stopConditions: run.plan.stopConditions, constraints: run.confirmedConstraints,
+                      } : {}),
                       taskKind: run.plan.taskKind,
                       complexity: run.plan.complexity,
                       ...(run.plan.questions && run.plan.questions.length > 0
@@ -1328,10 +1349,21 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
         defineAgentTool({
           name: FACTORY_TOOL_NAMES.listDockerEnvs,
           title: "查看已配置的 Docker 环境与项目组合",
-          description: "列出软件工厂中已配置的 Preview（实时预览）、Staging（稳定测试）Docker 环境以及多项目组合预设。",
-          input: z.object({}),
+          description: "列出软件工厂中已配置的 Preview（实时预览）、Staging（稳定测试）Docker 环境以及多项目组合预设。传 projectId 仅读取对应项目的 MVP 与下一步候选。",
+          input: z.object({ projectId: z.string().trim().min(1).optional() }),
           execute: async (_input, context) => {
             try {
+              if (_input?.projectId) {
+                const caller = requireCallerOrigin(context);
+                if (!caller || (!handlers.bots && boundBotId(context.agent))) return toolError(BOT_SCOPE_DENIED);
+                const { scopedBot, error } = await resolveToolCaller(context, caller);
+                if (error) return toolError(error);
+                const id = _input.projectId;
+                if (scopedBot && !allowsBotProject(scopedBot.scope, id)) return toolError(BOT_SCOPE_DENIED);
+                const mvp = await autopilotHandlers.onProjectMvp?.(id);
+                const payload = { projectId: id, mvp: mvp ?? null, candidates: mvp ? mvpTargets(mvp) : [] };
+                return { text: JSON.stringify(payload), structuredContent: payload };
+              }
               if (handlers.bots) {
                 if (isExcludedBotSession(context.agent)) {
                   return toolError(EXCLUDED_SESSION_TOOL_ERROR);
