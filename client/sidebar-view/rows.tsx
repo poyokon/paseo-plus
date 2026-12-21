@@ -12,7 +12,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { SidebarGroupingMode } from "../../shared/sidebar-view";
-import { alphaHex, font, isDarkSurface, radius, space, statusInfoColor, stroke, readableTextColor } from "../ui/tokens";
+import { alphaHex, font, radius, space, statusInfoColor, stroke, readableTextColor } from "../ui/tokens";
 import {
   formatWorkspaceDiffStat,
   formatWorkspaceRowLabels,
@@ -459,46 +459,6 @@ export interface WorkspaceRowBotBadge {
 
 const BOT_LEAD_SLOT_SIZE = 34;
 
-function parseHexChannels(hex: string): [number, number, number] | null {
-  const full = alphaHex(hex, 1);
-  if (!/^#[0-9a-f]{8}$/i.test(full)) return null;
-  return [
-    parseInt(full.slice(1, 3), 16),
-    parseInt(full.slice(3, 5), 16),
-    parseInt(full.slice(5, 7), 16),
-  ];
-}
-
-function channelLuminance([r, g, b]: readonly [number, number, number]): number {
-  const toLinear = (v: number) => {
-    const n = v / 255;
-    return n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
-  };
-  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
-}
-
-function readableAccentTint(accent: string, surface: string): string {
-  const fg = parseHexChannels(accent);
-  const bg = parseHexChannels(surface);
-  if (!fg || !bg) return readableTextColor(accent, surface);
-  const bgLum = channelLuminance(bg);
-  const target = isDarkSurface(surface) ? 255 : 0;
-  for (let step = 0; step <= 20; step += 1) {
-    const ratio = step / 20;
-    const candidate: [number, number, number] = [
-      Math.round(fg[0] + (target - fg[0]) * ratio),
-      Math.round(fg[1] + (target - fg[1]) * ratio),
-      Math.round(fg[2] + (target - fg[2]) * ratio),
-    ];
-    const fgLum = channelLuminance(candidate);
-    const contrast = (Math.max(fgLum, bgLum) + 0.05) / (Math.min(fgLum, bgLum) + 0.05);
-    if (contrast >= 4.5) {
-      return `#${candidate.map((c) => c.toString(16).padStart(2, "0")).join("")}`;
-    }
-  }
-  return readableTextColor(accent, surface);
-}
-
 function BotLeadAvatar({
   bot,
   indicator,
@@ -902,7 +862,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
                 <Text
                   numberOfLines={1}
                   style={{
-                    color: readableAccentTint(botBadge.avatar.accent, rowSurface),
+                    color: colors.foregroundMuted,
                     fontSize: font.small,
                     fontWeight: "500",
                     lineHeight: 16,
