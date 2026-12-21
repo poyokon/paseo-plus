@@ -457,42 +457,31 @@ export interface WorkspaceRowBotBadge {
   };
 }
 
-const BOT_LEAD_SLOT_SIZE = 34;
+const BOT_LEAD_AVATAR_SIZE = 30;
 
-function BotLeadAvatar({
-  bot,
-  indicator,
-  surface,
-  colors,
-}: {
-  bot: WorkspaceRowBotBadge;
-  indicator: WorkspaceIndicator | null;
-  surface: string;
-  colors: PluginSidebarViewProps["theme"]["colors"];
-}) {
+function BotLeadAvatar({ bot }: { bot: WorkspaceRowBotBadge }) {
   return (
     <View
       style={{
-        width: BOT_LEAD_SLOT_SIZE,
-        height: BOT_LEAD_SLOT_SIZE,
+        width: BOT_LEAD_AVATAR_SIZE,
+        height: BOT_LEAD_AVATAR_SIZE,
         alignItems: "center",
         justifyContent: "center",
-        position: "relative",
         flexShrink: 0,
       }}
     >
       {bot.avatar.kind === "generated" ? (
         <GeneratedAvatar
           id={bot.avatar.value}
-          size={BOT_LEAD_SLOT_SIZE}
+          size={BOT_LEAD_AVATAR_SIZE}
           accent={bot.avatar.accent}
         />
       ) : (
         <View
           style={{
-            width: 30,
-            height: 30,
-            borderRadius: 9,
+            width: 26,
+            height: 26,
+            borderRadius: 8,
             borderWidth: stroke.thin,
             borderColor: alphaHex(bot.avatar.accent, 0.55),
             backgroundColor: alphaHex(bot.avatar.accent, 0.14),
@@ -501,13 +490,13 @@ function BotLeadAvatar({
           }}
         >
           {bot.avatar.kind === "icon" ? (
-            <Icon name={bot.avatar.value} size={16} color={bot.avatar.accent} />
+            <Icon name={bot.avatar.value} size={14} color={bot.avatar.accent} />
           ) : (
             <Text
               numberOfLines={1}
               style={{
                 color: bot.avatar.accent,
-                fontSize: 14,
+                fontSize: 13,
                 fontWeight: "700",
               }}
             >
@@ -516,20 +505,6 @@ function BotLeadAvatar({
           )}
         </View>
       )}
-      {indicator ? (
-        <View
-          style={{
-            position: "absolute",
-            right: -1,
-            bottom: 0,
-            padding: 1.5,
-            borderRadius: 999,
-            backgroundColor: surface,
-          }}
-        >
-          <IndicatorDot indicator={indicator} colors={colors} size={8} />
-        </View>
-      ) : null}
     </View>
   );
 }
@@ -541,7 +516,6 @@ export interface WorkspaceRowBotContext {
     readonly metadata?: Readonly<Record<string, unknown>> | null;
   }) => WorkspaceRowBotBadge | null;
   readonly projectDisplayNameByKey: ReadonlyMap<string, string>;
-  readonly hasBots?: boolean;
 }
 
 export const WorkspaceItemRow = memo(function WorkspaceItemRow({
@@ -678,14 +652,6 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   } as const;
   const leftPadding = nested ? 9 : 12;
   const actionButtonSize = compact ? 32 : 26;
-  const rowSurface = active
-    ? colors.surface2
-    : hitstopActive || rowHovered
-      ? colors.surface1
-      : colors.surface0;
-  const alignWithBotLead = showProjectName && !nested && Boolean(botContext?.hasBots);
-  const useBotLeadLayout = Boolean(botBadge) || alignWithBotLead;
-  const baseLeftPadding = useBotLeadLayout ? Math.max(8, leftPadding - 4) : leftPadding;
 
   return (
     <View
@@ -730,35 +696,15 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
           flexDirection: "row",
           alignItems: "center",
           minHeight: compact ? 44 : 34,
-          paddingLeft: impactRailColor ? Math.max(5, baseLeftPadding - 3) : baseLeftPadding,
+          paddingLeft: impactRailColor ? Math.max(6, leftPadding - 3) : leftPadding,
           paddingRight: 4,
           paddingVertical: compact ? space.sm : 6,
-          gap: useBotLeadLayout ? 10 : 8,
+          gap: 8,
           backgroundColor: pressed && !active ? colors.surface1 : "transparent",
         })}
       >
-        {botBadge ? (
-          <BotLeadAvatar
-            bot={botBadge}
-            indicator={effectiveIndicator}
-            surface={rowSurface}
-            colors={colors}
-          />
-        ) : alignWithBotLead ? (
-          <View
-            style={{
-              width: BOT_LEAD_SLOT_SIZE,
-              height: BOT_LEAD_SLOT_SIZE,
-              alignItems: "center",
-              justifyContent: "center",
-              flexShrink: 0,
-            }}
-          >
-            <IndicatorDot indicator={effectiveIndicator} colors={colors} size={8} />
-          </View>
-        ) : (
-          <IndicatorDot indicator={effectiveIndicator} colors={colors} size={8} />
-        )}
+        <IndicatorDot indicator={effectiveIndicator} colors={colors} size={8} />
+        {botBadge ? <BotLeadAvatar bot={botBadge} /> : null}
         <View style={{ flex: 1, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Text
