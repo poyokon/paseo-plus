@@ -914,3 +914,10 @@ test("draft send shortcut supports Ctrl and Command while preserving IME and pla
   assert.equal(isDraftSendShortcut({ key: "Enter", ctrlKey: true, keyCode: 229 }), false);
   assert.equal(isDraftSendShortcut({ key: "Enter", ctrlKey: true, repeat: true }), false);
 });
+
+test("pending Bot titles yield to manual topic and agent names", () => {
+  const meta = { "paseo-plus.auto-title.pending": { original: "question", generated: "suggested" } };
+  assert.equal(threadDisplayTitle({ agentId: "a" }, 0, "question", "Bot", meta), "suggested");
+  assert.equal(threadDisplayTitle({ agentId: "a" }, 0, "edited", "Bot", meta), "edited");
+  assert.equal(threadDisplayTitle({ agentId: "a", title: "chosen" }, 0, "question", "Bot", meta), "chosen");
+});

@@ -24,6 +24,7 @@ after(() => {
 
 const {
   AUTO_TITLE_DONE_METADATA_KEY,
+  AUTO_TITLE_PENDING_KEY,
   AUTO_TITLE_EXPLICIT_METADATA_KEY,
   DEFAULT_AUTO_TITLE_SETTINGS,
   readPaseoTitlePromptRpc,
@@ -92,6 +93,7 @@ function createFakePaseo(config: {
   assistantText?: string;
   turnId?: string;
   onRefresh?: () => { title: string | null; metadata?: Record<string, unknown> };
+  onWorkspaceTitle?: (title: string) => void;
   onSetMetadata?: (patch: Record<string, unknown>) => void;
   workspace?: { id: string; metadata?: Record<string, unknown> } | null;
   listedAgents?: Array<{ id: string; workspaceId: string; archivedAt?: string | null }>;
@@ -163,6 +165,7 @@ function createFakePaseo(config: {
             async refresh() {
               return config.workspace;
             },
+            async setTitle(title: string) { config.onWorkspaceTitle?.(title); },
           };
         },
       },
@@ -727,4 +730,55 @@ test("generateAutoAgentTitle uses Paseo prompt when available and falls back to 
   } finally {
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
   }
+});
+
+test("Bot title uses workspace SDK during a CLI outage and retries once without regenerating", async t => {
+  const harness = createHarness();
+  const workspace: string[] = [];
+  const patches: Record<string, unknown>[] = [];
+  const agent = { id: "topic", title: "original", metadata: { [BOT_ID_METADATA_KEY]: "bot" } };
+  const context = createFakePaseo({
+    agent, userText: "original question", assistantText: "answer",
+    workspace: { id: "ws-1", metadata: { ...agent.metadata, [BOT_TOPIC_WORKSPACE_METADATA_KEY]: agent.id } },
+    onWorkspaceTitle: title => workspace.push(title), onSetMetadata: patch => patches.push(patch),
+  });
+  let generated = 0;
+  let applied = 0;
+  const cleanup = registerAutoTitle(harness.server, {
+    debounceMs: 1, retryDelays: [2], readPaseoInstructions: async () => null,
+    async generateTitle() { generated++; return "generated"; },
+    async applyTitle() { if (++applied === 1) throw new Error("DAEMON_UNREACHABLE ECONNREFUSED"); },
+  });
+  t.after(cleanup);
+  await harness.hooks.get("agent.turn.after")!({ agent, turnId: "turn-1", outcome: { kind: "completed" } }, context);
+  for (let i = 0; i < 40 && applied < 2; i++) await waitTick(10);
+  assert.equal(applied, 2);
+  assert.equal(generated, 1);
+  assert.deepEqual(workspace, ["generated"]);
+  assert.deepEqual(patches, [
+    { [AUTO_TITLE_PENDING_KEY]: { original: "original", generated: "generated" } },
+    { [AUTO_TITLE_PENDING_KEY]: null },
+    { [AUTO_TITLE_DONE_METADATA_KEY]: "generated" },
+  ]);
+});
+
+test("pending title survives later messages but never replaces a manual rename", async t => {
+  const harness = createHarness();
+  const applied: string[] = [];
+  const cleanup = registerAutoTitle(harness.server, {
+    debounceMs: 1, readPaseoInstructions: async () => null,
+    async generateTitle() { return "unexpected"; },
+    async applyTitle(id, title) { applied.push(id + ":" + title); },
+  });
+  t.after(cleanup);
+  for (const id of ["same", "changed"]) {
+    const agent = { id, title: "initial", metadata: {
+      [BOT_ID_METADATA_KEY]: "bot", [AUTO_TITLE_PENDING_KEY]: { original: "initial", generated: "saved" },
+    } };
+    const ctx = createFakePaseo({ agent, userText: "a later unrelated question", assistantText: "answer",
+      onRefresh: () => ({ title: id === "same" ? "initial" : "manual" }) });
+    await harness.hooks.get("agent.turn.after")!({ agent, turnId: "turn-1", outcome: { kind: "completed" } }, ctx);
+  }
+  await waitTick();
+  assert.deepEqual(applied, ["same:saved"]);
 });
