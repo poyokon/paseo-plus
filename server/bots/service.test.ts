@@ -566,7 +566,7 @@ test("layout preview blocks Bot RPCs even if its host identity changes", async (
   t.after(registerBots(server, previewStore));
   assert.deepEqual(await snapshot(), { bots: [], hostId: null, error: null, layoutPreview: true });
   const calls = [...rpcs.entries()];
-  assert.equal(calls.length, 22);
+  assert.equal(calls.length, 28);
   for (const [name, call] of calls) {
     await assert.rejects(async () => call(name === "bots.create" ? draft : { id: "sample" }, context), /隔离预览/, name);
   }

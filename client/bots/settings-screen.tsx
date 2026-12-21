@@ -1,12 +1,79 @@
-import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { useRpc, useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { SettingsCard, SettingsInput, SettingsSection, useToast, type SettingsInputHandle } from "@getpaseo/plugin/client/ui";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useRef, useState } from "react";
 import { Text, View } from "react-native";
-import { botsSettings, type BotsSettingsValues } from "../../shared/bots";
+import { avatarKeyStatusRpc, saveAvatarKeyRpc, botsSettings, type BotsSettingsValues } from "../../shared/bots";
 import { Button, Notice, row } from "../ui/primitives";
 import { SettingsFeedback } from "../ui/settings-page";
 import { font, space } from "../ui/tokens";
 import { formatBotRpcError } from "./model";
+
+function AvatarKeySettings({ theme }: Pick<PluginSurfaceProps, "theme">) {
+  const getStatus = useRpc(avatarKeyStatusRpc);
+  const save = useRpc(saveAvatarKeyRpc);
+  const input = useRef<SettingsInputHandle | null>(null);
+  const key = useRef("");
+  const [filled, setFilled] = useState(false);
+  const cache = useQueryClient();
+  const queryKey = ["bots", "avatar-key-status"] as const;
+  const statusQuery = useQuery({ queryKey, queryFn: () => getStatus({}), retry: 1 });
+  const source = statusQuery.data?.source;
+  const [busy, setBusy] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const [error, setError] = useState("");
+  const toast = useToast();
+  async function persist(clear: boolean) {
+    if (busy || !source) return;
+    if (!clear && !/^[!-~]{1,1024}$/.test(key.current)) {
+      setError("请输入不含空格或换行的 API Key。");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const result = await save({ key: clear ? null : key.current });
+      await cache.cancelQueries({ queryKey });
+      cache.setQueryData(queryKey, result);
+      key.current = "";
+      input.current?.replaceText("");
+      setFilled(false);
+      toast.show(clear ? "已清除本机头像密钥" : "头像密钥已保存，立即生效", { variant: "success" });
+    } catch {
+      setError("密钥更新失败，请检查宿主机数据目录权限。");
+    } finally {
+      setConfirm(false);
+      setBusy(false);
+    }
+  }
+
+  const label = source === "saved" ? "已在本机保存" : source === "environment" ? "使用环境变量" :
+    source === "none" ? "未配置" : "读取中…";
+  return <SettingsSection title="AI 生成头像 · 白色伙伴">
+    {statusQuery.isError && <Notice theme={theme} tone="warning" message="无法读取密钥状态。">
+      <Button theme={theme} label="重试" onPress={() => void statusQuery.refetch()} />
+    </Notice>}
+    <SettingsCard>
+      <SettingsInput ref={input} label={"OpenAI API Key · " + label}
+        hint="保存在宿主机的用户私有文件中，优先于环境变量。每次生成可能产生费用。"
+        initialValue="" placeholder={source === "saved" ? "输入新密钥以替换" : "sk-…"}
+        secureTextEntry disabled={busy || !source}
+        onChangeText={(text) => {
+          key.current = text.trim();
+          setFilled(!!key.current);
+          setConfirm(false);
+        }} />
+      <View style={{ ...row, padding: space.md }}>
+        <Button theme={theme} label="保存密钥" variant="primary" disabled={busy || !filled || !source}
+          onPress={() => void persist(false)} />
+        {source === "saved" && <Button theme={theme} label={confirm ? "确认清除" : "清除密钥"}
+          variant="danger" disabled={busy} onPress={() => confirm ? void persist(true) : setConfirm(true)} />}
+        {confirm && <Button theme={theme} label="取消" disabled={busy} onPress={() => setConfirm(false)} />}
+      </View>
+      {!!error && <Notice theme={theme} tone="danger" message={error} />}
+    </SettingsCard>
+  </SettingsSection>;
+}
 
 export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
   const settings = useSettings(botsSettings);
@@ -108,6 +175,7 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
     {errorMessage && <Notice theme={theme} tone="danger" message={errorMessage}>
       <Button theme={theme} label="重新加载" disabled={settings.saving} onPress={reload} />
     </Notice>}
+    <AvatarKeySettings theme={theme} />
     <SettingsSection title="Bot 设置">
       <SettingsCard>
         <View style={{ paddingHorizontal: space.md, paddingTop: space.md, paddingBottom: space.xs }}>

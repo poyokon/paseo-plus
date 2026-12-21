@@ -1,3 +1,5 @@
+import { AvatarGenerator, AvatarKeyStore } from "./avatar";
+import { avatarKeyStatusRpc, saveAvatarKeyRpc, generateAvatarRpc, previewAvatarRpc, applyAvatarRpc, readAvatarRpc } from "../../shared/bots";
 import { isDeepStrictEqual } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
@@ -1255,6 +1257,32 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     const { paseo } = context;
     scheduler.observe(paseo);
     return { ...await service.list(), hostId: await hostIdFor(paseo) };
+  });
+  const avatarKeys = new AvatarKeyStore();
+  server.handle(avatarKeyStatusRpc, async (_, context) => {
+    await requireBotAccess?.(context);
+    return avatarKeys.status();
+  });
+  server.handle(saveAvatarKeyRpc, async ({ key }, context) => {
+    await requireBotAccess?.(context);
+    return avatarKeys.save(key);
+  });
+  const avatars = new AvatarGenerator();
+  server.handle(generateAvatarRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    return avatars.start(input, await avatarKeys.resolve());
+  });
+  server.handle(previewAvatarRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    return avatars.preview(input.id);
+  });
+  server.handle(applyAvatarRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    return avatars.apply(input.id);
+  });
+  server.handle(readAvatarRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    return avatars.read(input.id);
   });
   server.handle(createBotRpc, async (draft, context) => {
     await requireBotAccess?.(context);
