@@ -1,15 +1,21 @@
 import { useAgent, useRpc, useSubscription, useWorkspaces, type PluginScreenProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { copyText, Icon, Modal, ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import type { BotRecord } from "../../shared/bots";
+import { BOTS_PREVIEW_SERVER_ID, type BotRecord } from "../../shared/bots";
 import { deleteTodo, TODOS_SCREEN_ID, updateTodo, watchTodos, type Todo, type TodoSnapshot } from "../../shared/todos";
 import type { BotLauncher } from "../bots/launch";
 import { useBotList } from "../bots/store";
-import { Button, Card, ConfirmBar, Notice, SearchField, SegmentedControl, row } from "../ui/primitives";
-import { createUiTokens, font, radius, readableTextColor, space } from "../ui/tokens";
-import { CaptureDialog, TodoEditor } from "./dialogs";
-import { continuation, filterTodos, origin, resumeDraft, sources, states, type SourceFilter, type StateFilter } from "./model";
+import { todoText } from "../../shared/todo-text";
+import { Card } from "../observatory/charts";
+import { hue, Segmented } from "../observatory/kit";
+import { localTime } from "../observatory/local-time";
+import { previewThemes } from "../observatory/preview";
+import { TodoOverview } from "./overview";
+import { Button, ConfirmBar, Notice, SearchField, row } from "../ui/primitives";
+import { createUiTokens, font, radius, readableSurfaceTheme, space } from "../ui/tokens";
+import { CaptureDialog, TodoEditor, type CaptureTarget } from "./dialogs";
+import { continuation, filterTodos, origin, resumeAction, resumeDraft, sources, states, type SourceFilter, type StateFilter } from "./model";
 
 function useTodos() {
   const [snapshot, set] = useState<TodoSnapshot>();
@@ -29,22 +35,33 @@ export function TodosSidebarItem({ theme, currentScreen, openScreen }: PluginSid
         paddingHorizontal: space.sm, lineHeight: 20, borderRadius: radius.large, backgroundColor: t.accentSoft }}>{count}</Text> : null} />;
 }
 
-type PageProps = PluginScreenProps & { launcher: BotLauncher };
-function TodoRow({ theme, todo, edit, bots, resume }: Pick<PageProps, "theme"> & {
-  todo: Todo; edit(): void; bots: BotRecord[]; resume(bot?: BotRecord, copyOnly?: boolean): void;
+type PageProps = PluginScreenProps & { launcher: BotLauncher; initialCapture?: CaptureTarget; clearCapture(): void };
+function TodoRow({ theme, todo, edit, bots, active, navigation, host, resume, copy }: Pick<PageProps, "theme" | "navigation" | "host"> & {
+  todo: Todo; edit(): void; bots: BotRecord[]; active: ReadonlySet<string>; resume(bot: BotRecord): void; copy(): void;
 }) {
-  const [expanded, expand] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [original, showOriginal] = useState(false);
+  function toggle() {
+    setExpanded(!expanded);
+    showOriginal(false);
+    confirm(false);
+  }
   const [deleting, confirm] = useState(false);
   const [choosing, choose] = useState(false);
   const update = useRpc(updateTodo);
   const remove = useRpc(deleteTodo);
   const toast = useToast();
   const t = createUiTokens(theme);
-  const { id, title, status, pinned, source, note, summary, excerpt } = todo;
+  const { id, title, status, pinned, source, note } = todo;
+  const summary = todo.summary !== todo.excerpt ? todoText(todo.summary).trim() : "";
+  const excerpt = todoText(todo.excerpt);
+  const preview = summary || note || excerpt;
   const done = status === "done";
   const fail = () => toast.error("操作失败，请检查待办状态后重试。");
-  const bot = bots.find(b => b.id === source.botId);
-  return <Card theme={theme} compact tone={pinned ? "info" : undefined}>
+  const action = resumeAction(source, bots, active, !!navigation);
+  const stripe = hue(theme, done ? "green" : pinned ? "amber" : "blue");
+  const copyButton = <Button theme={theme} size="sm" label="复制续接提示词" icon="Copy" onPress={copy} />;
+  return <Card theme={theme} style={{ borderLeftWidth: 3, borderLeftColor: stripe }}>
     <View style={{ ...row, flexWrap: "nowrap" }}>
       <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: done }} accessibilityLabel={(done ? "重新打开 " : "完成 ") + title}
         onPress={() => void update({ id, changes: { status: done ? "open" : "done" } }).catch(fail)}
@@ -52,26 +69,35 @@ function TodoRow({ theme, todo, edit, bots, resume }: Pick<PageProps, "theme"> &
         <Icon name={done ? "CheckCircle" : "Circle"} size={21} color={done ? t.success : t.muted} />
       </Pressable>
       <Pressable accessibilityRole="button" accessibilityState={{ expanded }} style={{ flex: 1, minWidth: 0, gap: space.xs }}
-        onPress={() => expand(!expanded)}>
+        onPress={toggle}>
         <Text style={{ fontSize: font.title, fontWeight: "600", color: done ? t.muted : t.foreground,
           textDecorationLine: done ? "line-through" : "none" }}>{title}</Text>
-        <Text style={{ color: t.muted, fontSize: font.small }}>{origin(source)}</Text>
+        <Text style={{ color: t.muted, fontSize: font.small }}>{origin(source)} · {localTime(todo.updatedAt)}</Text>
+        {action.kind === "choose" && !!action.notice && <Text style={{ fontSize: font.small, color: t.warning }}>{action.notice}</Text>}
       </Pressable>
       <Button theme={theme} size="sm" label="" icon={pinned ? "PinOff" : "Pin"} variant="ghost" selected={pinned}
         accessibilityLabel={pinned ? "取消置顶" : "置顶"} onPress={() => void update({ id, changes: { pinned: !pinned } }).catch(fail)} />
     </View>
-    {!!note && <Text selectable style={{ color: t.foreground, fontSize: font.body, lineHeight: 21 }}>{note}</Text>}
+    {!expanded && !!preview && <View style={{ gap: space.xs }}>
+      <Text selectable numberOfLines={3} style={{ color: t.foreground, fontSize: font.body, lineHeight: 21 }}>{preview}</Text>
+      {!!summary && !!note && <Text numberOfLines={1} style={{ color: t.muted, fontSize: 13 }}>备注 · {note}</Text>}
+    </View>}
     {expanded && <>
-      {!!summary && summary !== excerpt && <View style={{ gap: space.xs }}>
+      {!!summary && <View style={{ gap: space.xs }}>
         <Text style={{ color: t.muted, fontSize: font.small }}>断点摘要</Text>
         <Text selectable style={{ color: t.foreground, lineHeight: 22 }}>{summary}</Text>
       </View>}
-      {!!excerpt && <View style={{ backgroundColor: t.surface0, borderRadius: radius.medium, gap: space.sm, padding: space.md }}>
-        <Text style={{ color: t.muted, fontSize: font.small }}>{summary === excerpt ? "断点摘要 · 脱敏摘录" : "脱敏摘录"}</Text>
-        <Text selectable style={{ color: t.foreground, lineHeight: 21 }}>{excerpt}</Text>
+      {!!note && <Text selectable style={{ color: t.foreground, lineHeight: 21 }}>备注 · {note}</Text>}
+      {!!excerpt && <View style={{ backgroundColor: t.surface1, borderRadius: radius.medium, padding: space.sm }}>
+        <Pressable accessibilityRole="button" accessibilityState={{ expanded: original }} onPress={() => showOriginal(!original)}
+          style={{ ...row, minHeight: 36 }}>
+          <Icon name={original ? "ChevronUp" : "ChevronDown"} color={t.muted} size={16} />
+          <Text style={{ color: t.muted, fontSize: 13 }}>脱敏原文摘录</Text>
+        </Pressable>
+        {original && <Text selectable style={{ color: t.foreground, lineHeight: 21 }}>{excerpt}</Text>}
       </View>}
       <View style={row}>
-        <Button theme={theme} size="sm" label="复制续接提示词" icon="Copy" onPress={() => resume(undefined, true)} />
+        {action.kind !== "choose" && copyButton}
         <Button theme={theme} size="sm" label="删除" variant="danger" onPress={() => confirm(true)} />
       </View>
       {deleting && <ConfirmBar theme={theme} message="删除待办及断点记录？" label="确认删除"
@@ -80,30 +106,37 @@ function TodoRow({ theme, todo, edit, bots, resume }: Pick<PageProps, "theme"> &
     <View style={{ ...row, justifyContent: "space-between" }}>
       <View style={{ ...row, gap: space.xs }}>
         <Button theme={theme} size="sm" label={expanded ? "收起" : "详情"} icon={expanded ? "ChevronUp" : "ChevronDown"}
-          variant="ghost" expanded={expanded} onPress={() => expand(!expanded)} />
+          variant="ghost" expanded={expanded} onPress={toggle} />
         <Button theme={theme} size="sm" label="编辑" variant="ghost" onPress={edit} />
       </View>
-      <Button theme={theme} size="sm" label="继续处理" icon="ArrowRight" onPress={() => {
-        if (source.kind === "workspace" || bot) resume(bot);
-        else choose(!choosing);
-      }} />
+      {action.kind === "workspace" ? <Button theme={theme} size="sm" label="继续处理" icon="ArrowRight"
+        onPress={() => navigation?.openWorkspace({ workspaceId: action.workspaceId, serverId: host.id })} />
+        : action.kind === "bot" ? <Button theme={theme} size="sm" label="继续处理" icon="Bot" onPress={() => resume(action.bot)} />
+        : <View style={row}>
+          {copyButton}
+          {bots.length > 0 && <Button theme={theme} size="sm" label="选 Bot 续接" expanded={choosing} icon="Bot" onPress={() => choose(!choosing)} />}
+        </View>}
     </View>
-    {choosing && <View style={row}>
-      <Text style={{ color: t.muted }}>{bot || !source.botId ? "选择 Bot" : "原 Bot 不可用，请选择其他 Bot"}</Text>
-      {bots.length ? bots.map(b => <Button key={b.id} theme={theme} size="sm" label={b.name} onPress={() => resume(b)} />)
-        : <Notice theme={theme} message="暂无可用 Bot，可在详情里复制提示词。" />}
+    {action.kind === "choose" && choosing && bots.length > 0 && <View style={row}>
+      <Text style={{ color: t.muted }}>带上下文打开草稿</Text>
+      {bots.map(b => <Button key={b.id} theme={theme} size="sm" label={b.name} onPress={() => resume(b)} />)}
     </View>}
   </Card>;
 }
 
-export function TodosScreen({ theme, host, layout, navigation, params, launcher }: PageProps) {
-  const { todos, loading, count, error } = useTodos();
+export function TodosScreen({ theme: hostTheme, host, layout, navigation, params, launcher, initialCapture, clearCapture }: PageProps) {
+  const { todos, loading, error } = useTodos();
+  const [demo, setDemo] = useState<keyof typeof previewThemes>("light");
+  const preview = host.id === BOTS_PREVIEW_SERVER_ID;
+  const theme = readableSurfaceTheme(preview ? previewThemes[demo] : hostTheme);
   const [state, setState] = useState<StateFilter>("open");
   const [kind, setKind] = useState<SourceFilter>("all");
   const [query, search] = useState("");
   const [editor, edit] = useState<Todo | "new">();
   const [manualCopy, showPrompt] = useState("");
-  const [capture, setCapture] = useState(!!params.agentId);
+  const [pending] = useState(initialCapture);
+  useLayoutEffect(() => { if (initialCapture) clearCapture(); }, [initialCapture, clearCapture]);
+  const [capture, setCapture] = useState(!!params.agentId || !!pending);
   const agent = useAgent(params.agentId || "");
   const { snapshot } = useBotList();
   const bots = snapshot?.hostId === host.id ? snapshot.bots : [];
@@ -111,13 +144,9 @@ export function TodosScreen({ theme, host, layout, navigation, params, launcher 
   const toast = useToast();
   const t = createUiTokens(theme);
   const visible = filterTodos(todos, state, kind, query);
-  const filters = { colors: { ...theme.colors, accent: readableTextColor(t.accent, t.surface1, t.surface2) } };
-  function resume(todo: Todo, bot?: BotRecord, copyOnly = false) {
-    if (bot) return resumeDraft(launcher, host.id, bot, todo);
-    const { workspaceId, projectName } = todo.source;
-    if (!copyOnly && workspaceId && navigation && workspaces.some(w => w.id === workspaceId)) {
-      return navigation.openWorkspace({ workspaceId, serverId: host.id });
-    }
+  const active = new Set(workspaces.map(w => w.id));
+  function copy(todo: Todo) {
+    const { projectName } = todo.source;
     void copyText(continuation(todo)).then(() => toast.show("已复制续接提示词" +
       (projectName ? "，请在「" + projectName + "」中继续。" : ""), { variant: "success" }),
       () => showPrompt(continuation(todo)));
@@ -125,18 +154,16 @@ export function TodosScreen({ theme, host, layout, navigation, params, launcher 
   const reset = () => { setState("open"); setKind("all"); search(""); };
   return <ScrollView style={{ flex: 1, backgroundColor: t.surface0 }} keyboardShouldPersistTaps="handled"
     contentContainerStyle={{ alignItems: "center", padding: layout.compact ? space.md : space.xl }}>
-    <View style={{ width: "100%", maxWidth: 840, gap: space.lg }}>
-      <View style={{ ...row, justifyContent: "space-between" }}>
-        <View style={{ gap: space.xs }}>
-          <Text accessibilityRole="header" style={{ fontSize: font.heading, color: t.foreground, fontWeight: "700" }}>待办事项</Text>
-          <Text style={{ color: t.muted, fontSize: font.small }}>{count} 项待处理 · {todos.length - count} 项已完成</Text>
-        </View>
-        <Button theme={theme} icon="Plus" label="新建待办" variant="primary" onPress={() => edit("new")} />
-      </View>
+    <View style={{ width: "100%", maxWidth: 980, gap: layout.compact ? space.md : space.lg }}>
+      {preview && <Segmented theme={theme} value={demo} onChange={setDemo}
+        options={[{ value: "light", label: "浅色示例" }, { value: "dark", label: "深色示例" }]} />}
+      <TodoOverview theme={theme} compact={layout.compact} todos={todos} create={() => edit("new")} />
       <SearchField theme={theme} value={query} onChangeText={search} placeholder="搜索标题、备注或断点" />
       <View style={{ ...row, justifyContent: "space-between" }}>
-        <SegmentedControl<StateFilter> theme={filters} value={state} onChange={setState} options={states} />
-        <SegmentedControl<SourceFilter> theme={filters} value={kind} onChange={setKind} options={sources} />
+        <Segmented<StateFilter> theme={theme} accessibilityLabel="待办状态" value={state} onChange={setState}
+          options={states.map(([value, label]) => ({ value, label }))} />
+        <Segmented<SourceFilter> theme={theme} accessibilityLabel="待办来源" value={kind} onChange={setKind}
+          options={sources.map(([value, label]) => ({ value, label }))} />
       </View>
       {error ? <Notice theme={theme} tone="danger" message={error} /> : loading ? <Notice theme={theme} message="正在读取待办…" />
         : !visible.length && <View style={{ paddingVertical: space.xxl, alignItems: "center", gap: space.md }}>
@@ -146,7 +173,7 @@ export function TodosScreen({ theme, host, layout, navigation, params, launcher 
             : <Text style={{ textAlign: "center", color: t.muted, lineHeight: 21 }}>在会话中输入 /todo 加一句备注，保存进展和下一步。</Text>}
         </View>}
       {visible.map(todo => <TodoRow key={todo.id} theme={theme} todo={todo} bots={bots} edit={() => edit(todo)}
-        resume={(bot, copyOnly) => resume(todo, bot, copyOnly)} />)}
+        active={active} host={host} navigation={navigation} copy={() => copy(todo)} resume={bot => resumeDraft(launcher, host.id, bot, todo)} />)}
     </View>
     {editor && <TodoEditor theme={theme} hostId={host.id} bots={bots} todo={editor === "new" ? undefined : editor}
       close={() => edit(undefined)} onCreated={reset} />}
@@ -156,7 +183,7 @@ export function TodosScreen({ theme, host, layout, navigation, params, launcher 
         <Text selectable style={{ color: t.foreground, lineHeight: 22 }}>{manualCopy}</Text>
       </Modal.Content>
     </Modal>}
-    {capture && <CaptureDialog theme={theme} target={{ hostId: host.id, agentId: params.agentId, workspaceId: params.workspaceId,
+    {capture && <CaptureDialog theme={theme} target={pending ?? { hostId: host.id, agentId: params.agentId, workspaceId: params.workspaceId,
       title: agent?.title || "未命名会话" }} close={() => setCapture(false)} />}
   </ScrollView>;
 }

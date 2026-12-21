@@ -200,7 +200,9 @@ function hasUserMessage(turn: TimelineEntry[]): boolean {
   return turn.some(({ item }) => item.type === "user_message");
 }
 
-function extractMessages(turns: TimelineEntry[][], redact = redactSecrets): ConversationMessage[] {
+type MessageRedactor = (text: string, role: ConversationMessage["role"]) => string;
+
+function extractMessages(turns: TimelineEntry[][], redact: MessageRedactor = redactSecrets): ConversationMessage[] {
   const messages = turns.flatMap((turn) => {
     const items: ConversationMessage[] = [];
     for (const { item } of turn) {
@@ -216,7 +218,7 @@ function extractMessages(turns: TimelineEntry[][], redact = redactSecrets): Conv
 
   let remaining = CONTEXT_LIMIT;
   return messages.map(({ role, text }, index) => {
-    const safeText = clip(redact(text).trim(), Math.floor(remaining / (messages.length - index)));
+    const safeText = clip(redact(text, role).trim(), Math.floor(remaining / (messages.length - index)));
     remaining -= safeText.length;
     return { role, text: safeText };
   }).filter(({ text }) => text.length > 0);
@@ -228,7 +230,7 @@ export async function readRecentConversation(
   signal: AbortSignal,
   expectedTurnId?: string,
   observeUser?: (turnId: string, text: string) => void,
-  redact = redactSecrets,
+  redact: MessageRedactor = redactSecrets,
 ): Promise<{ agent: TimelinePage["agent"]; messages: ConversationMessage[]; latestTurnHasAssistant: boolean; hasChoices?: boolean } | null> {
   signal.throwIfAborted();
   const timeline = paseo.agents.ref(agentId).timeline;

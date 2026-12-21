@@ -80,6 +80,33 @@ test("model receives only redacted context, output is cleaned and failure falls 
   }
 });
 
+test("checkpoint extracts split assistant cards before clipping and redacts decoded text before completion", async t => {
+  const { paseo } = await fixture(t);
+  const reply = JSON.stringify({
+    title: "筛选结果", summary: "宽屏通过 fakeConfiguredKey", ignored: "x".repeat(4500),
+    sections: [{ title: "下一步", body: "检查窄屏\n密码：hidden", items: ["搜索", "对比度 token=private"] }],
+  });
+  const choices = JSON.stringify({ questions: [{ title: "优先级", options: [
+    { label: "现在验证", description: "复查手机", value: "internal" }, { label: "稍后" },
+  ] }] });
+  const entries = [
+    { item: { type: "user_message", text: "请检查\n```reply\n样例\n```" } },
+    { item: { type: "assistant_message", text: "已处理\n```reply\n" + reply.slice(0, 32) } },
+    { item: { type: "assistant_message", text: [reply.slice(32), "```", "```choices", choices, "```",
+      "```factory", '{"runId":"opaque"}', "```", "结束"].join("\n") } },
+  ];
+  const api = { agents: { ref: () => ({ timeline: { refetch: async () => ({ entries }) } }) } } as unknown as typeof paseo;
+  let payload = "";
+  const result = await checkpoint(api, "a", settings, async (_, data) => { payload = data; return []; });
+  assert.equal(JSON.parse(payload).conversation, result.excerpt);
+  assert.equal(result.summary, result.excerpt);
+  assert.match(result.excerpt, /用户：请检查\n```reply\n样例/);
+  const assistant = result.excerpt.split("助手：")[1];
+  assert.match(assistant, /已处理.*筛选结果.*宽屏通过.*下一步.*检查窄屏.*搜索.*对比度.*优先级.*现在验证.*复查手机.*稍后.*工厂任务.*结束/s);
+  assert.doesNotMatch(assistant, /fakeConfiguredKey|hidden|private|internal|opaque|```|\{|sections|options/);
+  assert.ok(result.excerpt.length <= 6000);
+});
+
 test("workspace archive observes persisted sanitized fallback and verifies host receipt", async t => {
   const f = await fixture(t);
   let persisted = false;

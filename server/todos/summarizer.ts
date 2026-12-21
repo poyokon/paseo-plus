@@ -1,6 +1,7 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import type { NextPromptSettingsValues } from "../../shared/next-prompt";
+import { todoText } from "../../shared/todo-text";
 import { redactHandoff } from "../bots/handoff";
 import { extractJsonCandidates, readRecentConversation, redactSecrets, runStructuredCompletion, withAbort } from "../next-prompt/predictor";
 
@@ -21,7 +22,7 @@ export async function checkpoint(
 ) {
   const clean = (text: string) => redactTodo(text, settings?.apiKey);
   const conversation = await readRecentConversation(paseo, agentId, AbortSignal.timeout(4000),
-    undefined, undefined, clean).catch(() => null);
+    undefined, undefined, (text, role) => clean(role === "assistant" ? todoText(text) : text)).catch(() => null);
   const excerpt = conversation?.messages.map(m => (m.role === "user" ? "用户：" : "助手：") + m.text)
     .join("\n").slice(-6000) ?? "";
   const fallback = { excerpt, summary: excerpt };
