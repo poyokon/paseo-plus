@@ -19,6 +19,7 @@ import {
   factoryControlInterruption,
   factoryRecoveryNotice,
   FactoryScopeFields, FactoryCoverageSchema, FactoryItemProgressSchema, type FactoryProjectMvp,
+  FactoryProofsSchema,
   FactoryExecutionKindSchema,
   FactoryReviewVerdictSchema,
   FactoryReviewScopeNotesSchema,
@@ -209,12 +210,14 @@ export const FactoryRunChecksInputSchema = z.object({
 export type FactoryRunChecksInput = z.output<typeof FactoryRunChecksInputSchema>;
 
 export const FactorySubmitBuildInputSchema = z.object({
+  proofs: FactoryProofsSchema.optional().describe("外部验证的脱敏文本摘录，含命令、版本和结果，禁止凭据及原始敏感数据"),
   executionId: z.string().uuid().optional(),
   summary: z.string().trim().min(1),
   changedFiles: z.array(z.string()).optional(),
   commitSha: z.string().optional(),
 });
 export type FactorySubmitBuildInput = {
+  proofs?: z.infer<typeof FactoryProofsSchema>;
   summary: string;
   changedFiles: string[];
   commitSha: string | null;
@@ -948,6 +951,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
     input: FactorySubmitBuildInputSchema,
     execute: async (input, context) => {
       const normalized: FactorySubmitBuildInput = {
+        ...(input.proofs?.length ? { proofs: input.proofs } : {}),
         summary: input.summary.trim(),
         changedFiles: cleanStringList(input.changedFiles ?? []),
         commitSha: cleanOptionalSha(input.commitSha),

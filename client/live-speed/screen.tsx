@@ -1,5 +1,6 @@
+import { localTimeZone } from "../observatory/local-time";
 import { InsightsPanel } from "../insights/panel";
-import { previewThemes, sampleQuota, sampleStats, sampleTokens } from "../observatory/preview";
+import { previewThemes, sampleFingerprint, sampleQuota, sampleStats, sampleTokens } from "../observatory/preview";
 import { BOTS_PREVIEW_SERVER_ID } from "../../shared/bots";
 import { Button, Notice } from "../ui/primitives";
 import { useQuery } from "@tanstack/react-query";
@@ -83,15 +84,8 @@ function SkeletonOverview({ colors, compact }: { colors: Colors; compact: boolea
   );
 }
 
-function localTimeZone(): string | undefined {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 type TokenRangeEntry = {
+  zoneKey?: string;
   snapshot?: TokenStatsSnapshot;
   error?: string;
   request?: { force: boolean; result: Promise<boolean> };
@@ -108,8 +102,9 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
   const requestedTab = dashboardTab(params?.tab, search);
   const [activeTab, setActiveTab] = useState<DashboardTab>(requestedTab);
   const [example, setExample] = useState<keyof typeof previewThemes | null>(null);
-  const canPreview = host.id === BOTS_PREVIEW_SERVER_ID && activeTab !== "fingerprint";
+  const canPreview = host.id === BOTS_PREVIEW_SERVER_ID;
   const demo = canPreview && example;
+  const fingerprintDemo = useMemo(() => demo ? sampleFingerprint(Date.now()) : undefined, [demo]);
   const theme = demo ? previewThemes[demo] : hostTheme;
   const [range, setRange] = useState<TokenStatsRange>("7d");
   const [dimension, setDimension] = useState<BreakdownDimension>("models");
@@ -133,7 +128,8 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
   const [snapshot, setSnapshot] = useState<LiveSpeedSnapshot | null>(null);
   const tokenCacheRef = useRef<TokenRangeCache>({});
   const [tokenCache, setTokenCache] = useState(tokenCacheRef.current);
-  const tokenEntry = tokenCache[range];
+  const zoneKey = `${timeZone ?? ""}:${utcOffsetMinutes}`;
+  const tokenEntry = tokenCache[range]?.zoneKey === zoneKey ? tokenCache[range] : undefined;
   const tokenStats = useMemo(() => tokenEntry?.snapshot && demo ? sampleTokens(tokenEntry.snapshot)
     : tokenEntry?.snapshot ?? null, [tokenEntry?.snapshot, demo]);
   const stats = useMemo(() => execution.data && demo ? sampleStats(execution.data) : execution.data, [demo, execution.data]);
@@ -175,11 +171,12 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
   }, []);
 
   const fetchTokenStats = useCallback((targetRange: TokenStatsRange, forceRefresh = false): Promise<boolean> => {
-    const entry = tokenCacheRef.current[targetRange];
+    const cached = tokenCacheRef.current[targetRange];
+    const entry = cached?.zoneKey === zoneKey ? cached : undefined;
     if (entry?.request && (!forceRefresh || entry.request.force)) return entry.request.result;
 
     const update = (next: TokenRangeEntry) => {
-      tokenCacheRef.current = { ...tokenCacheRef.current, [targetRange]: next };
+      tokenCacheRef.current = { ...tokenCacheRef.current, [targetRange]: { ...next, zoneKey } };
       setTokenCache(tokenCacheRef.current);
     };
     const finish = (next: TokenRangeEntry) => {
@@ -191,8 +188,8 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
       try {
         const snapshot = await readTokenStats({
           range: targetRange,
-          utcOffsetMinutes: -new Date().getTimezoneOffset(),
-          timeZone: localTimeZone(),
+          utcOffsetMinutes,
+          timeZone,
           forceRefresh,
         });
         if (snapshot.range !== targetRange) throw new Error("返回的统计区间与请求不符");
@@ -203,7 +200,7 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
     });
     update({ ...entry, request: { force: forceRefresh, result: request } });
     return request;
-  }, [readTokenStats]);
+  }, [readTokenStats, timeZone, utcOffsetMinutes, zoneKey]);
 
   const fetchQuota = useCallback(async (forceRefresh = false) => {
     const reqId = ++quotaReqIdRef.current;
@@ -407,12 +404,12 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
           </SectionErrorBoundary>
         ) : activeTab === "fingerprint" ? (
           <SectionErrorBoundary sectionName="会话指纹总览" theme={theme}>
-            <FingerprintOverviewTab theme={theme} twoColumns={contentWidth >= 960} />
+            <FingerprintOverviewTab theme={theme} preview={fingerprintDemo} twoColumns={contentWidth >= 960} />
           </SectionErrorBoundary>
         ) : (
           <>
         <StatsHeader theme={theme} compact={compactStats} range={range} onRange={setRange}
-          onRefresh={handleRefreshAll} loading={refreshing} generatedAt={tokenStats ? new Date(updatedAt ?? tokenStats.generatedAt).toISOString() : undefined}
+          onRefresh={handleRefreshAll} loading={refreshing} generatedAt={tokenStats ? updatedAt ?? tokenStats.generatedAt : undefined}
           extra={<IconButton theme={theme} icon="SlidersHorizontal" size="sm" label="实时诊断与校准" onPress={() => setDiagnosticsOpen(true)} />}
           infoTitle="Token 与速度统计口径" info={[
             "按设备时区汇总本机 CLI 日志。总量含缓存读写与新输入，输出含日志报告的思考 Token。环比取上一等长周期。",

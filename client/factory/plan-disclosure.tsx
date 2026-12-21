@@ -6,8 +6,9 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { alphaHex, createUiTokens, readableTextColor, font, radius, space, stroke } from "../ui/tokens";
 import { CompactProgressBar } from "./session-detail";
 
-export function FactoryPlanDisclosure({ theme, run, view = "full" }: {
+export function FactoryPlanDisclosure({ theme, run, view = "full", summaryVisible = false }: {
   view?: "full" | "conversation-list" | "details";
+  summaryVisible?: boolean;
   theme: PluginHostProps["theme"];
   run: Pick<FactoryRun, "plan" | "phase" | "status">;
 }) {
@@ -135,7 +136,7 @@ export function FactoryPlanDisclosure({ theme, run, view = "full" }: {
           {plan ? (
             <>
               {view === "details" && plan.goal && plan.goal !== plan.summary ? <Text selectable style={body}>{plan.goal}</Text> : null}
-              <Text selectable style={body}>{plan.summary}</Text>
+              {!summaryVisible ? <Text selectable style={body}>{plan.summary}</Text> : null}
               <View style={{ gap: space.xs }}>
                 <Text accessibilityRole="header" style={{ ...body, fontWeight: "600" }}>执行步骤</Text>
                 {plan.steps.map((step, index) => (

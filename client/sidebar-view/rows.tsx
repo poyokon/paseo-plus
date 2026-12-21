@@ -457,6 +457,58 @@ export interface WorkspaceRowBotBadge {
   };
 }
 
+const BOT_LEAD_AVATAR_SIZE = 30;
+
+function BotLeadAvatar({ bot }: { bot: WorkspaceRowBotBadge }) {
+  return (
+    <View
+      style={{
+        width: BOT_LEAD_AVATAR_SIZE,
+        height: BOT_LEAD_AVATAR_SIZE,
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+      }}
+    >
+      {bot.avatar.kind === "generated" ? (
+        <GeneratedAvatar
+          id={bot.avatar.value}
+          size={BOT_LEAD_AVATAR_SIZE}
+          accent={bot.avatar.accent}
+        />
+      ) : (
+        <View
+          style={{
+            width: 26,
+            height: 26,
+            borderRadius: 8,
+            borderWidth: stroke.thin,
+            borderColor: alphaHex(bot.avatar.accent, 0.55),
+            backgroundColor: alphaHex(bot.avatar.accent, 0.14),
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          {bot.avatar.kind === "icon" ? (
+            <Icon name={bot.avatar.value} size={14} color={bot.avatar.accent} />
+          ) : (
+            <Text
+              numberOfLines={1}
+              style={{
+                color: bot.avatar.accent,
+                fontSize: 13,
+                fontWeight: "700",
+              }}
+            >
+              {bot.avatar.value}
+            </Text>
+          )}
+        </View>
+      )}
+    </View>
+  );
+}
+
 export interface WorkspaceRowBotContext {
   readonly resolveBot: (workspace: {
     readonly ref: { readonly key: string };
@@ -484,6 +536,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   onIgnorePending,
   onTogglePin,
   onRequestArchive,
+  onCapture,
 }: {
   reference: WorkspaceRef;
   active: boolean;
@@ -502,6 +555,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   onIgnorePending?: () => void;
   onTogglePin?: (ref: WorkspaceRef, currentPinned: boolean) => void;
   onRequestArchive?: (ref: WorkspaceRef, title: string) => void;
+  onCapture?: (ref: WorkspaceRef, title: string) => void;
 }) {
   const workspace = useWorkspace(reference);
   const [rowHovered, setRowHovered] = useState(false);
@@ -652,6 +706,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
         })}
       >
         <IndicatorDot indicator={effectiveIndicator} colors={colors} size={8} />
+        {botBadge ? <BotLeadAvatar bot={botBadge} /> : null}
         <View style={{ flex: 1, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Text
@@ -752,37 +807,18 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
               }}
             >
               {botBadge ? (
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                  <View style={{
-                    width: 14, height: 14, borderRadius: 4, borderWidth: 1,
-                    borderColor: alphaHex(botBadge.avatar.accent, 0.55),
-                    backgroundColor: alphaHex(botBadge.avatar.accent, 0.14),
-                    alignItems: "center", justifyContent: "center", flexShrink: 0,
-                  }}>
-                    {botBadge.avatar.kind === "generated" ? (
-                      <GeneratedAvatar id={botBadge.avatar.value} size={14} accent={botBadge.avatar.accent} />
-                    ) : botBadge.avatar.kind === "icon" ? (
-                      <Icon name={botBadge.avatar.value} size={9} color={botBadge.avatar.accent} />
-                    ) : (
-                      <Text numberOfLines={1} style={{
-                        color: botBadge.avatar.accent, fontSize: 8, fontWeight: "700",
-                      }}>
-                        {botBadge.avatar.value}
-                      </Text>
-                    )}
-                  </View>
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      color: colors.foregroundMuted,
-                      fontSize: font.small,
-                      fontWeight: "500",
-                      lineHeight: 16,
-                    }}
-                  >
-                    {botBadge.name}
-                  </Text>
-                </View>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: colors.foregroundMuted,
+                    fontSize: font.small,
+                    fontWeight: "500",
+                    lineHeight: 16,
+                    flexShrink: 0,
+                  }}
+                >
+                  {botBadge.name}
+                </Text>
               ) : null}
               {metaText.length > 0 ? (
                 <Text
@@ -867,6 +903,17 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
           />
         </Pressable> : null}
 
+        {onCapture && <Pressable accessibilityRole="button" accessibilityLabel={`转入待办 ${title}`}
+          disabled={isArchiving} onPress={() => onCapture(reference, title)}
+          onHoverIn={() => setRowHovered(true)} onHoverOut={() => setRowHovered(false)}
+          style={({ pressed }) => ({
+            width: actionButtonSize, height: actionButtonSize, borderRadius: radius.medium,
+            alignItems: "center", justifyContent: "center",
+            backgroundColor: pressed ? colors.surface2 : "transparent",
+            opacity: isArchiving ? 0.35 : rowHovered || active || compact ? 0.85 : 0.48,
+          })}>
+          <Icon name="ListChecks" size={14} color={colors.foregroundMuted} />
+        </Pressable>}
         {onRequestArchive ? <Pressable
           accessibilityRole="button"
           accessibilityLabel={`归档工作区 ${title}`}

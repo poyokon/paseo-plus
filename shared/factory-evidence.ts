@@ -10,18 +10,42 @@ function parseTimestamp(iso: string | null | undefined): number {
 
 export const EMPTY_TEST_EVIDENCE = "未执行有效测试";
 
-export function getCheckIssue(check: Pick<FactoryCheckRun, "exitCode" | "passed" | "failed">): string | null {
+export const UNKNOWN_TEST_EVIDENCE = "未能确认测试数量";
+
+export function getCheckIssue(check: Pick<FactoryCheckRun, "exitCode" | "passed" | "failed"> &
+  Partial<Pick<FactoryCheckRun, "kind">>): string | null {
   if (typeof check.failed === "number" && check.failed > 0) {
     return `failed ${check.failed}, exit ${check.exitCode}`;
   }
   if (check.exitCode !== 0) {
     return `exit ${check.exitCode}`;
   }
-  return check.passed === 0 && check.failed === 0 ? EMPTY_TEST_EVIDENCE : null;
+  if (check.passed === 0 && (check.failed === 0 || check.kind === "test")) return EMPTY_TEST_EVIDENCE;
+  return check.kind === "test" && check.passed === undefined ? UNKNOWN_TEST_EVIDENCE : null;
+}
+
+export function missingTestEvidence(check: FactoryCheckRun): boolean {
+  const issue = getCheckIssue(check);
+  return issue === EMPTY_TEST_EVIDENCE || issue === UNKNOWN_TEST_EVIDENCE;
 }
 
 export function isCheckUnsuccessful(check: FactoryCheckRun): boolean {
   return getCheckIssue(check) !== null;
+}
+
+function goScope(check: FactoryCheckRun) {
+  if (!check.executionId || check.source !== "local-host") return;
+  const match = /^(go test(?: -(?:race|v|count=[1-9]\d*))*)((?: \.\/[a-zA-Z0-9_./-]+)+)$/.exec(check.command.trim());
+  if (!match) return;
+  return { flags: match[1], packages: match[2].trim().split(" ") };
+}
+
+export function canSupplementEvidence(run: FactoryRun): boolean {
+  return run.phase === "review" && run.status === "ready" && !!run.build &&
+    !run.slotExecution && !run.recoveryPending && !run.remoteActivity &&
+    !run.delivery && !run.prUrl && !run.prNumber && !run.remoteDelivery?.length &&
+    run.review?.verdict === "approved" && !run.review.blockers.length &&
+    !!getVerificationBlockReason(run);
 }
 
 export function latestCheckRunsByCommand(checks: readonly FactoryCheckRun[]): FactoryCheckRun[] {
@@ -33,7 +57,21 @@ export function latestCheckRunsByCommand(checks: readonly FactoryCheckRun[]): Fa
       latest.set(key, index);
     }
   }
-  return [...latest.values()].sort((a, b) => a - b).map((index) => checks[index]);
+  return [...latest.values()].sort((a, b) => a - b).filter(index => {
+    const check = checks[index];
+    if (check.exitCode !== 124 || check.failed) return true;
+    const scope = goScope(check);
+    if (!scope || scope.packages.length < 2) return true;
+    const covered = new Set<string>();
+    for (const result of checks.slice(index + 1)) {
+      if (result.repoId !== check.repoId || result.executionId !== check.executionId ||
+          !result.passed || getCheckIssue(result) || !parseTimestamp(check.at) ||
+          parseTimestamp(result.at) < parseTimestamp(check.at)) continue;
+      const part = goScope(result);
+      if (part?.flags === scope.flags && part.packages.length === 1) covered.add(part.packages[0]);
+    }
+    return !scope.packages.every(pkg => covered.has(pkg));
+  }).map(index => checks[index]);
 }
 
 export function getVerificationBlockReason(

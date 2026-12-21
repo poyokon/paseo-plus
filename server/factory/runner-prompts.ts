@@ -334,6 +334,7 @@ export function buildSlotPrompt(
   if (slot === "builder") {
     const lines = [...header];
     if (run.plan?.items) lines.push("可单独调用 factory_run_checks 的 progress={id,detail,ready} 报告当前项技术子项或必要修复，ready=true 转下一项。进度不代表验收，全部实现后验证并提交。");
+    lines.push("外部验证请通过构建回执 proofs 提供脱敏证据摘录（命令、版本、结果），勿只给临时目录路径。禁止包含凭据、私密数据。");
     if (run.events.some((event) => event.kind === "execution_preserved")) {
       lines.push("用户已选择保留原工作区改动。先核对并保留已有修改，按当前有效清单完成剩余工作，重新运行受影响的检查。");
     }
@@ -398,7 +399,11 @@ export function buildSlotPrompt(
       JSON.stringify({ summary, blockers, unverified, advisories }),
     );
   }
-  const recentChecks = run.checkRuns.slice(-5);
+  if (run.evidenceOnly) {
+    lines.push("本轮仅补证。禁止编辑实现或重建工作树。逐项复验下列未验证项及失败检查，无法验证的保留在 unverified。发现代码阻断时如实列出，不自动派发修改。",
+      ...(run.review?.unverified ?? []));
+  }
+  const recentChecks = run.evidenceOnly ? run.checkRuns : run.checkRuns.slice(-5);
   if (recentChecks.length > 0) {
     lines.push(
       `最近宿主实跑检查记录：\n${recentChecks.map((check) => `- ${check.repoName ? `[${check.repoName}] ` : ""}${check.command} (exit ${check.exitCode}): ${check.summary}`).join("\n")}`,

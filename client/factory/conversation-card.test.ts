@@ -56,7 +56,7 @@ function createHarness(opts: {
 }) {
   const renderer = createRenderer();
   const calls = {
-    acceptRun: [] as unknown[], refresh: 0, openExternalUrl: [] as string[], errors: [] as string[],
+    permissions: [] as string[], acceptRun: [] as unknown[], refresh: 0, openExternalUrl: [] as string[], errors: [] as string[],
     syncPrStatus: [] as unknown[], syncRemoteHead: [] as unknown[], closeExternalPr: [] as unknown[],
     discardRun: [] as unknown[], archiveRuns: [] as unknown[], deleteRuns: [] as unknown[],
   };
@@ -68,6 +68,7 @@ function createHarness(opts: {
     onSampleAction: opts.onSampleAction,
     snapshot, runs, connectionState: opts.connectionState ?? "connected", error: opts.error ?? null, actionError: null,
     busyRunIds: new Set<string>(), isRunBusy: () => false, openOverview: () => true, clearActionError: () => {},
+    openPermission: (id: string) => { calls.permissions.push(id); return true; },
     refresh: async () => { calls.refresh += 1; },
     acceptRun: async (input: unknown) => { calls.acceptRun.push(input); return makeReviewRun({ phase: "done", status: "done" }); },
     async syncPrStatus(input: unknown) {
@@ -118,13 +119,14 @@ function createHarness(opts: {
   const cardMod: Record<string, unknown> = {};
   loadConversationCard(cardMod, req);
   const ConversationCard = cardMod.ConversationCard as (props: ConversationCardProps) => unknown;
+  const renderCard = (agentId: string, runId = "run-1", activeTheme: PluginHostProps["theme"] = theme, workspaceId = "ws-source") =>
+    renderer.render({ type: ConversationCard, props: { agentId, workspaceId, runId, theme: activeTheme, staticPreview: opts.staticPreview }, key: null });
   return {
     calls,
     feed,
     primitives,
     render: renderer.render,
-    renderCard: (agentId: string, runId = "run-1", activeTheme: PluginHostProps["theme"] = theme, workspaceId = "ws-source") =>
-      renderer.render({ type: ConversationCard, props: { agentId, workspaceId, runId, theme: activeTheme, staticPreview: opts.staticPreview }, key: null }),
+    renderCard,
     rerender: renderer.rerender,
   };
 }
@@ -226,14 +228,14 @@ test("验收未检查与检查失败时禁止点击验收", () => {
   assert.match(collectText(failed), /当前暂不可直接验收/);
 });
 
-test("无需自动检查的本地任务展示可核对归档的绿色结论", () => {
+test("无需自动检查的本地任务展示可核对归档的警告色结论", () => {
   const tree = createHarness({
     runs: [makeReviewRun({ executionKind: "ops-local", checkRuns: [] })],
   }).renderCard("agent-main");
   assert.match(collectText(tree), /报告已就绪，请人工核对后归档/);
   assert.doesNotMatch(collectText(tree), /未跑.*检查|跑一下检查/);
   const verdict = findAll(tree, (node) => node.type === "Text" && node.props.children === "待核对归档" && node.props.numberOfLines === 1).at(-1);
-  assert.equal((verdict?.props.style as { color?: string } | undefined)?.color, theme.colors.statusSuccess);
+  assert.equal((verdict?.props.style as { color?: string } | undefined)?.color, uiTokens.createUiTokens(uiTokens.readableSurfaceTheme(theme)).warning);
 });
 
 test("聊天卡预览失败用危险色，待合并 PR 用提示色", () => {
@@ -331,7 +333,7 @@ test("断连可查看多仓当前失败，只有安全日志链接可打开", ()
 test("检查与复核通过后仅提供 keep-branch 安全验收并沿用服务端清理设置", async () => {
   const h = createHarness({ runs: [makeReviewRun()] });
   const tree = h.renderCard("agent-main");
-  assert.match(collectText(tree), /保留分支，按设置安全清理工作树（不合并、不推送/);
+  assert.match(collectText(tree), /改动只保存在本地.*会清理没有未保存改动的临时目录/);
   assert.equal(findPressables(tree, /合并|推送|清理/).length, 0);
   const acceptBtn = findPressables(tree, "验收（仅保留分支）")[0];
   assert.ok(acceptBtn && acceptBtn.props.disabled === false);
@@ -340,7 +342,7 @@ test("检查与复核通过后仅提供 keep-branch 安全验收并沿用服务�
   assert.deepEqual(h.calls.acceptRun, [
     { runId: "run-1", expectedRevision: 3, mode: "keep-branch" },
   ]);
-  assert.match(collectText(h.rerender()), /已结束任务 · 已保留分支与工作树/);
+  assert.match(collectText(h.rerender()), /改动已保存在本地，任务已结束/);
 });
 
 test("运行中状态指示在绿色主题 accent 下使用标准蓝，默认 info 徽章校正低对比度", () => {
@@ -775,7 +777,8 @@ test("聊天卡始终可只读展开规划，包括自动执行、失败和已�
     pressCardButton(tree, "技术详情");
     const [toggle] = findAll(h.rerender(), (node) => node.type === "Pressable" && collectText(node).trim() === "查看规划");
     assert.ok(toggle, state.status);
-    assert.doesNotMatch(collectText(tree), /规划摘要示例|执行步骤示例|验收标准示例/);
+    assert.doesNotMatch(collectText(tree), /执行步骤示例|验收标准示例/);
+    assert.equal(collectText(tree).includes("规划摘要示例"), state.status === "needs_input");
     (toggle.props.onPress as () => void)();
     const opened = h.rerender();
     if (state.plan) {
@@ -787,7 +790,7 @@ test("聊天卡始终可只读展开规划，包括自动执行、失败和已�
     const [close] = findAll(opened, (node) => node.type === "Pressable" && collectText(node).trim() === "收起规划");
     assert.ok(close);
     (close.props.onPress as () => void)();
-    assert.doesNotMatch(collectText(h.rerender()), /规划摘要示例|暂无规划/);
+    assert.doesNotMatch(collectText(h.rerender()), /执行步骤示例|验收标准示例|暂无规划/);
     assert.equal(h.feed.runs[0]?.status, state.status);
     assert.deepEqual(h.calls.acceptRun, []);
   }
@@ -833,8 +836,8 @@ test("技术证据可展开查看英文 API 错误，过滤后续堆栈和凭据
     runs: [makeReviewRun({ phase: "build", status: "failed", review: null, checkRuns: [],
       lastError: "API request failed: server returned 503.\n  at sync (/private/sync.ts:12:3)\nAuthorization: Bearer example-secret" })] });
   const card = h.renderCard("agent-main");
-  assert.match(collectText(card), /上游服务暂时不可用（HTTP 503）/);
-  assert.match(collectText(card), /等待服务恢复后，由有权限的人员重试/);
+  assert.match(collectText(card), /服务暂时连不上/);
+  assert.match(collectText(card), /稍后可以再试一次/);
   assert.doesNotMatch(collectText(card), /server returned 503/);
   pressCardButton(card, "技术详情");
   const copy = collectText(h.rerender());
@@ -962,4 +965,49 @@ test("待验收时清单重新展开，统计使用本轮结果，详情与更�
   assert.equal(findPressables(openMore(h, h.rerender()), "丢弃").length, 1);
   assert.deepEqual(h.calls.discardRun, []);
   assert.deepEqual(h.calls.acceptRun, []);
+});
+test("permission requests open the worker without showing commands or approving anything", () => {
+  const run = makeReviewRun({
+    status: "running", phase: "build", activeSlot: "builder", activeAgentId: "worker", skipPlanConfirm: true,
+    events: [{ id: "p", phase: "build", slot: "builder", kind: "permission_waiting", detail: "internal-command", at: "2026-12-21" }],
+  });
+  const h = createHarness({ runs: [run] });
+  const card = h.renderCard("agent-main");
+  assert.match(collectText(card), /需要授权/);
+  assert.doesNotMatch(collectText(card), /internal-command|暂时不用操作|丢弃|工作树|变更需求/);
+  pressCardButton(card, "查看授权请求");
+  assert.deepEqual(h.calls.permissions, [run.id]);
+  assert.deepEqual(h.calls.acceptRun, []);
+  h.feed.runs = [{ ...run, revision: 4, events: [...run.events, { ...run.events[0]!, id: "c", kind: "permission_cleared" }] }];
+  assert.doesNotMatch(collectText(h.rerender()), /需要授权|查看授权请求/);
+});
+
+test("missing evidence offers one versioned repair request without typing, even on double press", async () => {
+  const run = makeReviewRun({ checkRuns: [] });
+  const calls: unknown[] = [];
+  const h = createHarness({ runs: [run], requestChanges: async (input) => {
+    calls.push(input);
+    return { ...run, revision: 4, requirementRevision: run.requirementRevision + 1, phase: "build", status: "running" };
+  } });
+  const card = h.renderCard("agent-main");
+  pressCardButton(card, "帮我修好并检查");
+  pressCardButton(card, "帮我修好并检查");
+  assert.match(collectText(h.rerender()), /提交中/);
+  await flushCardAction();
+  assert.deepEqual(calls, [{ runId: run.id, expectedRevision: run.revision, feedback: factoryModel.reviewFixRequest(run) }]);
+  assert.match((calls[0] as { feedback: string }).feedback, /补跑.*检查.*重新复核/);
+  assert.deepEqual(h.calls.acceptRun, []);
+});
+
+test("ready preview keeps save and cleanup separate from viewing effects", () => {
+  const run = makeReviewRun({ worktreeIsolated: true,
+    preview: { status: "ready", source: "local-host", url: "https://example.test/demo", note: null, updatedAt: "2026-12-20" } });
+  const h = createHarness({ runs: [run] });
+  const card = h.renderCard("agent-main");
+  assert.match(collectText(card), /打开预览.*反馈返工/s);
+  assert.doesNotMatch(collectText(card), /丢弃/);
+  pressCardButton(card, "打开预览");
+  assert.deepEqual(h.calls.openExternalUrl, ["https://example.test/demo"]);
+  assert.deepEqual(h.calls.acceptRun, []);
+  assert.match(collectText(card), /改动只保存在本地.*当前预览会关闭.*验收（仅保留分支）/s);
 });

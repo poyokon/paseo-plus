@@ -1,17 +1,18 @@
 import { openExternalUrl, type PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   factoryCanPreserveChanges,
   isFactoryTerminalPhase,
+  isFactoryPermissionWaiting,
   isFactoryWaitingRun,
   type FactoryRunSafety,
 } from "../../shared/factory";
 import type { FactoryPanelSpec } from "../../shared/factory-panel";
 import { Badge, Button, Card, Notice, row } from "../ui/primitives";
 import { createUiTokens, font, radius, space, stroke } from "../ui/tokens";
-import { batchCleanupRows, batchSkipLabel, factoryControlFeedback } from "./model";
+import { batchCleanupRows, batchSkipLabel, factoryControlFeedback, reviewFixRequest, saveResultHint } from "./model";
 import {
   buildQuickPanelRow,
   quickPanelTitle,
@@ -42,9 +43,52 @@ function formatError(error: unknown, fallback: string): string {
   return text.length > 0 ? text : fallback;
 }
 
+function DiscardButton({ theme, item, disabled, onDiscard }: {
+  theme: FactoryQuickPanelProps["theme"];
+  item: QuickPanelRowModel;
+  disabled: boolean;
+  onDiscard: () => void;
+}) {
+  const [pending, setPending] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useLayoutEffect(() => {
+    setPending(false);
+    return () => {
+      if (timer.current !== null) clearTimeout(timer.current);
+      timer.current = null;
+    };
+  }, [item.runId, item.run.revision, item.canDiscardDirectly, item.canConfirmDirtyDiscard, disabled]);
+
+  function finish(commit: boolean) {
+    if (timer.current === null) return;
+    clearTimeout(timer.current);
+    timer.current = null;
+    setPending(false);
+    if (commit && !disabled) onDiscard();
+  }
+  if (pending && !disabled) return (
+    <Notice theme={theme} tone="warning" message="3 秒后放弃任务，保留已有改动。">
+      <Button theme={theme} size="sm" label="撤销" onPress={() => finish(false)} />
+      <Button theme={theme} size="sm" variant="danger" label="立即执行" onPress={() => finish(true)} />
+    </Notice>
+  );
+  return (
+    <Button theme={theme} size="sm" variant={item.canConfirmDirtyDiscard ? "secondary" : "ghost"}
+      label={item.canDiscardDirectly ? "强制丢弃" : item.canConfirmDirtyDiscard ? "确认放弃（保留改动）" : "放弃"}
+      disabled={disabled}
+      onPress={() => {
+        if (disabled || timer.current !== null) return;
+        setPending(true);
+        timer.current = setTimeout(() => finish(true), 3000);
+      }} />
+  );
+}
+
 export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: FactoryQuickPanelProps) {
   const feed = useFactoryFeed();
   const t = useMemo(() => createUiTokens(theme), [theme]);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const inFlight = useRef(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<{ tone: "info" | "success" | "warning" | "danger"; message: string } | null>(null);
   const [batchCleanup, setBatchCleanup] = useState<BatchCleanupState | null>(null);
@@ -82,43 +126,6 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
     [matched],
   );
 
-  if (!feed.snapshot) {
-    if (feed.error || feed.connectionState === "error" || feed.connectionState === "reconnecting") {
-      return (
-        <Card
-          theme={theme}
-          compact
-          tone="warning"
-          style={{ marginVertical: space.xs, borderWidth: stroke.thin, borderColor: t.border }}
-        >
-          <Notice
-            theme={theme}
-            tone="warning"
-            message={
-              feed.error
-                ? `工厂连接异常（只读）：${feed.error}`
-                : "正在重新连接工厂主机（只读）…"
-            }
-          >
-            <Button theme={theme} size="sm" icon="RefreshCw" label="刷新" onPress={() => void feed.refresh()} />
-          </Notice>
-        </Card>
-      );
-    }
-    return (
-      <Card
-        theme={theme}
-        compact
-        style={{ marginVertical: space.xs, borderWidth: stroke.thin, borderColor: t.border }}
-      >
-        <View style={row}>
-          <Icon name="Factory" size={15} color={t.muted} />
-          <Text style={{ color: t.muted, fontSize: font.small }}>正在同步软件工厂任务…</Text>
-        </View>
-      </Card>
-    );
-  }
-
   const panelBusy = busyKey !== null;
   const actionsDisabled = readOnly || panelBusy;
 
@@ -127,7 +134,8 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
     fallbackError: string,
     action: () => Promise<{ tone: "info" | "success" | "warning" | "danger"; message: string }>,
   ) {
-    if (actionsDisabled) return;
+    if (actionsDisabled || inFlight.current) return;
+    inFlight.current = true;
     setBusyKey(key);
     setReceipt(null);
     try {
@@ -135,8 +143,19 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
     } catch (error) {
       setReceipt({ tone: "danger", message: formatError(error, fallbackError) });
     } finally {
+      inFlight.current = false;
       setBusyKey(null);
     }
+  }
+
+  function handleFix(item: QuickPanelRowModel, feedback: string) {
+    void runAction("fix:" + item.runId, "提交修改要求失败", async () => {
+      const updated = await feed.requestChanges({ runId: item.runId, expectedRevision: item.run.revision, feedback });
+      if (updated.id !== item.runId || updated.requirementRevision <= item.run.requirementRevision) {
+        throw new Error("还没确认是否开始修改，请刷新后查看。");
+      }
+      return { tone: "success", message: "已提交修改要求，工厂会重新检查。" };
+    });
   }
 
   function handleAccept(item: QuickPanelRowModel) {
@@ -149,7 +168,7 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
       });
       return {
         tone: "success",
-        message: `已验收「${item.title}」（${item.acceptLabel}）`,
+        message: `「${item.title}」已保存，任务已结束。`,
       };
     });
   }
@@ -358,6 +377,44 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
     });
   }
 
+  if (!feed.snapshot) {
+    if (feed.error || feed.connectionState === "error" || feed.connectionState === "reconnecting") {
+      return (
+        <Card
+          theme={theme}
+          compact
+          tone="warning"
+          style={{ marginVertical: space.xs, borderWidth: stroke.thin, borderColor: t.border }}
+        >
+          <Notice
+            theme={theme}
+            tone="warning"
+            message={
+              feed.error
+                ? `工厂连接异常（只读）：${feed.error}`
+                : "正在重新连接工厂主机（只读）…"
+            }
+          >
+            <Button theme={theme} size="sm" icon="RefreshCw" label="刷新" onPress={() => void feed.refresh()} />
+          </Notice>
+        </Card>
+      );
+    }
+    return (
+      <Card
+        theme={theme}
+        compact
+        style={{ marginVertical: space.xs, borderWidth: stroke.thin, borderColor: t.border }}
+      >
+        <View style={row}>
+          <Icon name="Factory" size={15} color={t.muted} />
+          <Text style={{ color: t.muted, fontSize: font.small }}>正在同步软件工厂任务…</Text>
+        </View>
+      </Card>
+    );
+  }
+
+  const cleanup = feed.snapshot.settings.cleanupWorktreeOnFinish;
   return (
     <Card
       theme={theme}
@@ -389,6 +446,11 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
             theme={theme}
             size="sm"
             variant="ghost"
+            expanded={moreOpen}
+            label={moreOpen ? "收起更多" : rows.some((item) => item.canAccept && item.previewUrl) ? "保存成果与更多操作" : "更多操作"}
+            onPress={() => setMoreOpen((open) => !open)}
+          />
+          <Button theme={theme} size="sm" variant="ghost"
             icon="ExternalLink"
             label="看板"
             onPress={() => {
@@ -406,9 +468,10 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
         />
       ) : null}
 
+      {panelBusy ? <Notice theme={theme} tone="info" message="处理中…" /> : null}
       {receipt ? <Notice theme={theme} tone={receipt.tone} message={receipt.message} /> : null}
 
-      {waitingRuns.length > 0 || archivableTerminalIds.length > 0 ? (
+      {moreOpen && (waitingRuns.length > 0 || archivableTerminalIds.length > 0) ? (
         <View style={row}>
           {waitingRuns.length > 0 ? (
             <Button
@@ -433,7 +496,7 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
         </View>
       ) : null}
 
-      {batchCleanup ? (
+      {moreOpen && batchCleanup ? (
         <View
           style={{
             gap: space.xs,
@@ -567,6 +630,10 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
           {rows.map((item) => {
             const rowBusy = busyKey !== null || feed.isRunBusy(item.runId);
             const rowDisabled = readOnly || rowBusy;
+            const waitingPermission = isFactoryPermissionWaiting(item.run);
+            const fixRequest = reviewFixRequest(item.run);
+            const previewUrl = item.canAccept ? item.previewUrl : null;
+            const showSave = item.canAccept && (!previewUrl || moreOpen);
             const subtitleParts = [
               item.projectName,
               item.branchShort,
@@ -599,17 +666,21 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
                   <View style={row}>
                     <Badge theme={theme} label={item.origin.label} tone={item.origin.tone} />
                     <Badge theme={theme} label={item.statusLabel} tone={item.statusTone} />
-                    {item.checksLabel ? (
+                    {moreOpen && item.checksLabel ? (
                       <Badge theme={theme} label={item.checksLabel} tone={item.checksTone} />
                     ) : null}
                   </View>
                 </View>
 
-                {subtitleParts.length > 0 ? (
+                {item.summary ? (
+                  <Text style={{ color: t.foreground, fontSize: font.body }}>{item.summary}</Text>
+                ) : null}
+
+                {moreOpen && subtitleParts.length > 0 ? (
                   <Text style={{ color: t.muted, fontSize: font.small }}>{subtitleParts.join(" · ")}</Text>
                 ) : null}
 
-                {item.verificationBlockReason ? (
+                {moreOpen && item.verificationBlockReason ? (
                   <Text style={{ color: t.warning, fontSize: font.small }}>
                     暂不可直接验收：{item.verificationBlockReason}
                   </Text>
@@ -617,12 +688,32 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
 
                 {item.hasPlanQuestions ? (
                   <Text style={{ color: t.warning, fontSize: font.small }}>
-                    含待回答问题，请点击「看板」确认方案。
+                    有问题需要你回答，答完就能继续。
                   </Text>
                 ) : null}
 
+                {showSave ? (
+                  <Text style={{ color: t.muted, fontSize: font.small }}>{saveResultHint(item.run, cleanup)}</Text>
+                ) : null}
                 <View style={row}>
-                  {item.canAccept ? (
+                  {waitingPermission ? (
+                    <Button theme={theme} size="sm" variant="primary" label="查看授权请求" disabled={rowDisabled}
+                      onPress={() => {
+                        if (!rowDisabled && !feed.openPermission(item.runId)) {
+                          setReceipt({ tone: "warning", message: "无法打开授权请求，请刷新任务。" });
+                        }
+                      }} />
+                  ) : null}
+                  {fixRequest ? (
+                    <Button theme={theme} size="sm" variant="primary" label="帮我修好并检查"
+                      disabled={rowDisabled} onPress={() => handleFix(item, fixRequest)} />
+                  ) : null}
+                  {previewUrl ? (
+                    <Button theme={theme} size="sm" variant="primary" label="看效果" icon="ExternalLink"
+                      onPress={() => void openExternalUrl(previewUrl).catch(() =>
+                        setReceipt({ tone: "warning", message: "预览暂时打不开，仍可查看任务。" }))} />
+                  ) : null}
+                  {showSave ? (
                     <Button
                       theme={theme}
                       size="sm"
@@ -642,7 +733,7 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
                       onPress={() => handleApprovePlan(item)}
                     />
                   ) : null}
-                  {item.canResume && item.resumeLabel ? (
+                  {item.canResume && item.resumeLabel && (!item.canSyncPrStatus || moreOpen) ? (
                     <Button
                       theme={theme}
                       size="sm"
@@ -657,12 +748,12 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
                       theme={theme}
                       size="sm"
                       variant="secondary"
-                      label="刷新 PR"
+                      label="刷新合并状态"
                       disabled={rowDisabled}
                       onPress={() => handleSyncPrStatus(item)}
                     />
                   ) : null}
-                  {item.canConfirmExternalMerge ? (
+                  {moreOpen && item.canConfirmExternalMerge ? (
                     <Button
                       theme={theme}
                       size="sm"
@@ -672,7 +763,7 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
                       onPress={() => handleCloseExternalPr(item, "merged")}
                     />
                   ) : null}
-                  {item.canConfirmExternalClose ? (
+                  {moreOpen && item.canConfirmExternalClose ? (
                     <Button
                       theme={theme}
                       size="sm"
@@ -682,21 +773,8 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
                       onPress={() => handleCloseExternalPr(item, "closed")}
                     />
                   ) : null}
-                  {item.canDiscard ? (
-                    <Button
-                      theme={theme}
-                      size="sm"
-                      variant={item.canConfirmDirtyDiscard ? "secondary" : "ghost"}
-                      label={
-                        item.canDiscardDirectly
-                          ? "强制丢弃"
-                          : item.canConfirmDirtyDiscard
-                            ? "确认放弃（保留改动）"
-                            : "放弃"
-                      }
-                      disabled={rowDisabled}
-                      onPress={() => handleDiscardOne(item)}
-                    />
+                  {moreOpen && item.canDiscard ? (
+                    <DiscardButton theme={theme} item={item} disabled={rowDisabled} onDiscard={() => handleDiscardOne(item)} />
                   ) : null}
                   {item.canArchive ? (
                     <Button
@@ -708,7 +786,7 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
                       onPress={() => handleArchiveIds([item.runId], `归档「${item.title}」`)}
                     />
                   ) : null}
-                  {item.prUrl ? (
+                  {moreOpen && item.prUrl ? (
                     <Button
                       theme={theme}
                       size="sm"
@@ -728,7 +806,7 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
                     theme={theme}
                     size="sm"
                     variant="ghost"
-                    label="看板"
+                    label={item.hasPlanQuestions ? "回答问题" : item.canApprovePlan ? "查看方案" : "查看任务"}
                     onPress={() => {
                       feed.openOverview(item.runId);
                     }}

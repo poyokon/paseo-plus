@@ -18,6 +18,10 @@ const quota = await import("../shared/quota");
 const ui = await import("../client/ui/tokens");
 const format = await import("../client/live-speed/format");
 const palette = await import("../client/live-speed/palette");
+const time = await import("../client/observatory/local-time");
+const fingerprint = await import("../shared/fingerprint");
+const uptime = await import("../client/fingerprint/uptime");
+const { sampleFingerprint } = await import("../client/observatory/preview");
 loader.deregister();
 
 const light: PluginHostProps["theme"] = { colors: {
@@ -53,6 +57,8 @@ test("renders execution and Token panels in " + (compact ? "compact" : "wide") +
     "../../shared/observatory-stats": stats, "../../shared/stats-view": view, "../../shared/stats-text": text,
     "../../shared/token-stats": token, "../../shared/live-speed": speed, "../../shared/quota": quota,
     "../live-speed/live-rate": { Ping: "Ping" }, "./live-rate": { Ping: "Ping" },
+    "./local-time": time, "../observatory/local-time": time, "../../shared/fingerprint": fingerprint,
+    "./uptime": uptime, "./store": { useFingerprintOverview: () => null },
     "../ui/tokens": ui, "./tokens": ui, "./format": format, "./palette": palette,
   };
   function load(path: string) {
@@ -74,6 +80,51 @@ test("renders execution and Token panels in " + (compact ? "compact" : "wide") +
     useToast: () => ({show() {}, error:assert.fail}), TextInput:"TextInput",
     Modal:Object.assign(({open,children}:{open:boolean;children:unknown}) => open ? children : null,{Content:"Content"}),
   });
+  const { FingerprintOverviewTab, FingerprintTargetCard } = load("fingerprint/overview-tab");
+  const sampleAt = Date.parse("2026-12-21T09:46:12Z");
+  const demo = sampleFingerprint(sampleAt);
+  const theme = night ? dark : light;
+  const page = renderer.render(renderer.reactRuntime.jsx(FingerprintOverviewTab, { theme, preview: demo, twoColumns: !compact }));
+  assert.match(collectText(page), /会话指纹监控.*1 个目标确认偏离.*监控目标.*偏离预警.*探测异常.*目标心跳.*未录基准/s);
+  assert.ok(collectText(page).includes(time.localTime(sampleAt, "detail")));
+  const all = findPressables(page, "全部探测")[0];
+  assert.equal(all.props.disabled, true);
+  (all.props.onPress as () => void)();
+  const stripes = findAll(page, n => Array.isArray(n.props.style) && n.props.style[0]?.height === 3);
+  assert.equal(stripes.length, 6);
+  const stripe = (stripes[3].props.style as Record<string, string>[])[1];
+  assert.match(stripe.backgroundImage ?? stripe.experimental_backgroundImage, /#94A3B8/);
+  assert.deepEqual(all.props.style, { flexDirection: "row", alignItems: "center", justifyContent: "center",
+    height: 38, borderRadius: 999, paddingHorizontal: 16, gap: 6, backgroundColor: "#FFFFFF", opacity: 1 });
+  assert.equal(findPressables(page, "录制基准").length, 6);
+  assert.equal(findAll(page, n => !!n.props.onHoverIn).length, 35 * 4 + 14);
+  const popup = renderer.render(renderer.reactRuntime.jsx(FingerprintTargetCard, { theme, item: demo.items[0], style: { width: 350 } }));
+  assert.equal(findPressables(popup, "录制基准").length, 0);
+  assert.equal(findPressables(popup, "立即探测")[0].props.disabled, false);
+  const bars = findAll(popup, n => !!n.props.onHoverIn);
+  assert.equal(bars.length, 24);
+  (bars[0].props.onHoverIn as () => void)();
+  assert.ok(collectText(renderer.rerender()).includes(time.localTime(sampleAt - 23 * 3600000, "detail")));
+  (bars[0].props.onHoverOut as () => void)();
+  (bars[23].props.onPress as () => void)();
+  assert.ok(collectText(renderer.rerender()).includes(time.localTime(sampleAt, "detail")));
+  (findPressables(renderer.rerender(), "关闭探测详情")[0].props.onPress as () => void)();
+  assert.ok(!collectText(renderer.rerender()).includes(time.localTime(sampleAt, "detail")));
+  const inputs: unknown[] = [];
+  const mocked = modules["@getpaseo/plugin/client"] as { useRpc: () => (input: unknown) => unknown };
+  const original = mocked.useRpc;
+  mocked.useRpc = () => input => { inputs.push(input); return { started: true }; };
+  modules["./store"] = { useFingerprintOverview: () => demo };
+  const live = renderer.render(renderer.reactRuntime.jsx(load("fingerprint/overview-tab").FingerprintOverviewTab, { theme }));
+  for (const action of ["全部探测", "录制基准", "立即探测"]) {
+    const button = findPressables(live, action)[0];
+    assert.equal(button.props.disabled, false);
+    (button.props.onPress as () => void)();
+  }
+  const key = fingerprint.targetKey(demo.items[0].target);
+  assert.deepEqual(inputs, [{ action: "all" }, { action: "record", key }, { action: "probe", key }]);
+  assert.equal(findPressables(live, "立即探测")[4].props.disabled, true);
+  mocked.useRpc = original;
   modules["./views"] = load("insights/views");
   const panel = load("insights/panel").InsightsPanel;
   let insightsTree = renderer.render(renderer.reactRuntime.jsx(panel,{theme:night ? dark : light,wide:!compact,preview:true,host:"test",top() {}}));

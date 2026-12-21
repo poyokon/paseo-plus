@@ -9,6 +9,7 @@ import {
   FACTORY_STOP_AT_LABELS,
   factoryCanPreserveChanges,
   isMultiRepoRun,
+  isFactoryPermissionWaiting,
   type FactoryControlAction,
   type FactoryDelivery,
   type FactoryRun,
@@ -36,6 +37,8 @@ import {
   formatDurationMs,
   resolveExternalPrUiState,
   reviewReadiness,
+  reviewFixRequest,
+  saveResultHint,
   latestProgressLabel,
   runProjectDisplayLabel,
   runStatusBadge,
@@ -159,19 +162,15 @@ function buildSafeAcceptReceipt(
   hadPreview: boolean,
 ): string {
   const mode = delivery?.mode ?? fallbackMode;
-  const parts: string[] = ["已结束任务"];
-  if (mode === "complete-report") {
-    parts.push("已归档报告并保留目录");
-  } else {
-    parts.push(delivery?.worktreeCleaned ? "已保留分支（工作树已清理）" : "已保留分支与工作树");
-  }
+  const parts = [mode === "complete-report" ? "报告已保存，任务已结束" : "改动已保存在本地，任务已结束"];
+  if (delivery?.worktreeCleaned) parts.push("临时目录已清理");
   const previewReleased = resolvePreviewReleased(delivery);
   if (previewReleased === true) {
-    parts.push("已释放预览");
+    parts.push("预览已关闭");
   } else if (previewReleased === false && hadPreview) {
-    parts.push("预览未释放");
+    parts.push("预览仍在运行");
   } else if (hadPreview) {
-    parts.push("预览释放状态待确认");
+    parts.push("预览是否关闭还未确认");
   }
   return parts.join(" · ");
 }
@@ -405,6 +404,8 @@ function ConversationCardContent({
   const rawStatusBadge = runStatusBadge(activeRun);
   const automaticRunning = (activeRun.skipPlanConfirm || activeRun.autopilot) && activeRun.status === "running";
   const overview = workbenchRunOverview(activeRun);
+  const waitingPermission = isFactoryPermissionWaiting(activeRun);
+  const fixRequest = reviewFixRequest(activeRun);
   const progress = buildRunProgress(activeRun);
   const stats = buildArtifactStats(activeRun, nowMs, acceptance);
   const hasFailedCheck = stats.checksFailed > 0;
@@ -456,7 +457,7 @@ function ConversationCardContent({
   const canAcceptSafe =
     !isTerminal &&
     activeRun.phase === "review" &&
-    activeRun.status === "ready" &&
+    activeRun.status === "ready" && !activeRun.archivedAt && !activeRun.recoveryPending && !activeRun.remoteActivity &&
     cardModel.actions.includes("accept");
   const delivery = deliveryPresentation(activeRun);
   const deliveryActive = delivery?.active === true;
@@ -504,14 +505,14 @@ function ConversationCardContent({
     : undefined;
   const statusBadge = {
     label: overview.status,
-    tone: activeRun.status === "failed" ? "danger" as const
+    tone: overview.tone ?? (activeRun.status === "failed" ? "danger" as const
       : activeRun.status === "interrupted" && overview.status === "已暂停" ? "muted" as const
       : activeRun.status === "running" ? "info" as const
       : isReviewReady ? progress.tone
       : activeRun.phase === "review" && !canAcceptSafe && !deliveryActive
         ? verdictBlocked ? "danger" as const : "warning" as const
         : hasFailedCheck && !isTerminal ? "danger" as const
-      : rawStatusBadge.tone,
+      : rawStatusBadge.tone),
   };
   const progressSubtitle = activeRun.status === "running" ? latestProgressLabel(activeRun) : null;
 
@@ -551,7 +552,9 @@ function ConversationCardContent({
     acceptance.advisories.length > 0 ? `${acceptance.advisories.length} 建议` : null,
   ].filter((part): part is string => Boolean(part));
 
-  const resultSummary = isTerminal ? activeRun.build?.summary?.trim() : undefined;
+  const resultSummary = isTerminal || canAcceptSafe
+    ? activeRun.build?.summary?.trim() || activeRun.review?.summary?.trim()
+    : undefined;
   const evidenceBuild = activeRun.build?.summary?.trim();
   const distinctBuild = evidenceBuild && evidenceBuild !== resultSummary ? evidenceBuild : null;
   const evidenceReview = activeRun.review?.summary?.trim();
@@ -859,7 +862,7 @@ function ConversationCardContent({
   const hasChecklist = Boolean(activeRun.plan?.items?.length);
   const outline = { borderWidth: stroke.thin, borderColor: alphaHex(t.foreground, 0.26),
     borderRadius: radius.medium, maxWidth: "100%" as const };
-  const previewButton = primaryPreviewUrl ? (
+  const previewButton = primaryPreviewUrl && !waitingPermission && !fixRequest ? (
     <View style={outline}>
       <Button theme={theme} size="sm" variant="secondary" icon="ExternalLink" label="打开预览"
         accessibilityLabel="打开预览地址" onPress={() => void handleOpenUrl(primaryPreviewUrl)} />
@@ -901,7 +904,7 @@ function ConversationCardContent({
       </View>
       <StageTrack stages={progress.stages} theme={theme} />
 
-      {(failedOrPaused || isReviewReady) && (overview.issue || overview.impact || overview.next) ? (
+      {overview.issue || overview.impact || overview.next ? (
         <View style={{ gap: space.xs }}>
           {overview.issue ? <Text style={{ color: t.statusTones[overview.tone ?? "danger"], fontSize: font.body }}>{overview.issue}</Text> : null}
           {overview.impact ? <Text style={{ color: t.muted, fontSize: font.body }}>{overview.impact}</Text> : null}
@@ -917,6 +920,14 @@ function ConversationCardContent({
         <View style={section}>
           <FactoryPlanDisclosure key={waitingAcceptance ? "ready" : "list"} theme={theme} run={activeRun} view="conversation-list" />
         </View>
+      ) : null}
+      {busy && !changesSubmitting ? (
+        <Text accessibilityLiveRegion="polite" style={{ color: t.muted, fontSize: font.body }}>处理中…</Text>
+      ) : activeRun.status === "running" && !waitingPermission ? (
+        <Text style={{ color: t.muted, fontSize: font.small }}>
+          {stall.hint ?? (activeRun.reworkRound > 0 && activeRun.activeSlot === "builder"
+            ? "发现了问题，正在修复，暂时不用操作。" : "暂时不用操作。")}
+        </Text>
       ) : null}
 
       {readOnly && !staticPreview ? (
@@ -949,10 +960,6 @@ function ConversationCardContent({
             onPress={handleDismissError}
           />
         </Notice>
-      ) : null}
-
-      {stall.stalled && activeRun.status === "running" && stall.hint ? (
-        <Notice theme={theme} tone="warning" message={stall.hint} />
       ) : null}
 
       {changesSubmitting && !(changesOpen && canRequestChanges) ? (
@@ -1100,7 +1107,7 @@ function ConversationCardContent({
               {[HUMAN_EXECUTION_KIND_LABELS[activeRun.executionKind], activeRun.stopAt ? FACTORY_STOP_AT_LABELS[activeRun.stopAt] : null,
                 progressSubtitle].filter(Boolean).join(" · ")}
             </Text>
-            <FactoryPlanDisclosure theme={theme} run={activeRun} view="details" />
+            <FactoryPlanDisclosure theme={theme} run={activeRun} view="details" summaryVisible={canApprovePlan && Boolean(planBrief)} />
             <DispatchHistory key={activeRun.id} run={activeRun} theme={theme} />
           </View>
         ) : null}
@@ -1353,7 +1360,7 @@ function ConversationCardContent({
           <View style={{ ...row, justifyContent: "space-between" }}>
             <View style={{ ...row, gap: space.xs, flexGrow: 1, flexShrink: 1, minWidth: 0 }}>
               <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "700" }}>
-                方案待拍板
+                请确认方案
               </Text>
               <Badge
                 theme={theme}
@@ -1384,6 +1391,7 @@ function ConversationCardContent({
             </View>
           </View>
 
+          <Text style={{ color: t.foreground, fontSize: font.body, lineHeight: 21 }}>{activeRun.plan.summary}</Text>
           {planBrief.compactQuestions.map((question) => {
             const currentAnswer = answers[question.id] ?? "";
             const hasOptions = question.options.length > 0;
@@ -1478,7 +1486,7 @@ function ConversationCardContent({
             );
           })}
 
-          <TextInput
+          {moreOpen || planNote ? <TextInput
             accessibilityLabel="方案补充说明"
             value={planNote}
             onChangeText={setPlanNote}
@@ -1487,7 +1495,7 @@ function ConversationCardContent({
             maxLength={MAX_FEEDBACK_LENGTH}
             editable={!actionsDisabled}
             style={fieldStyle(theme)}
-          />
+          /> : null}
           {trimmedPlanNote.length > 0 ? (
             <Text
               style={{
@@ -1709,13 +1717,7 @@ function ConversationCardContent({
         >
           {canAcceptSafe ? (
             <Text style={{ color: t.muted, fontSize: font.small, lineHeight: 18 }}>
-              {safeMode === "complete-report"
-                ? hasPreviewForRun
-                  ? "验收后将结束任务、归档报告并保留目录，同时释放当前预览。"
-                  : "验收后将结束任务、归档报告并保留目录（若有预览将一并释放）。"
-                : hasPreviewForRun
-                  ? "验收后将结束任务、如有改动会本地提交到隔离分支并保留分支，按设置安全清理工作树（不合并、不推送），同时释放当前预览。"
-                  : "验收后将结束任务、如有改动会本地提交到隔离分支并保留分支，按设置安全清理工作树（不合并、不推送；若有预览将一并释放）。"}
+              {saveResultHint(activeRun, feed.snapshot?.settings.cleanupWorktreeOnFinish ?? true)}
             </Text>
           ) : activeRun.phase === "review" && !automaticRunning ? (
             <Text style={{ color: t.muted, fontSize: 11 }}>
@@ -1725,7 +1727,19 @@ function ConversationCardContent({
 
           <View style={{ ...row, justifyContent: "flex-end" }}>
             {previewButton ? <View style={{ marginRight: "auto", maxWidth: "100%" }}>{previewButton}</View> : null}
-            {canRequestChanges ? (
+            {waitingPermission ? (
+              <Button theme={theme} size="sm" variant="primary" label="查看授权请求" disabled={actionsDisabled}
+                onPress={() => {
+                  if (!actionsDisabled && !feed.openPermission(activeRun.id)) setLocalError("无法打开授权请求，请刷新任务。");
+                }} />
+            ) : null}
+            {fixRequest && canReworkInReview && !changesOpen ? (
+              <Button theme={theme} size="sm" variant="primary" label="帮我修好并检查"
+                disabled={actionsDisabled} busy={pendingAction === "changes"}
+                onPress={() => void runGuardedAction("changes", "提交修改要求失败", () =>
+                  submitChanges({ ...versionedRun, feedback: fixRequest }))} />
+            ) : null}
+            {canRequestChanges && (!waitingPermission || moreOpen) ? (
               <View style={outline}>
                 <Button
                   theme={theme}

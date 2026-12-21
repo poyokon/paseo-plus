@@ -546,6 +546,7 @@ export const FactoryPlanSchema = z.object({
 export type FactoryPlan = z.infer<typeof FactoryPlanSchema>;
 
 export const FactoryCheckRunSchema = z.object({
+  executionId: z.string().min(1).optional(),
   id: z.string().min(1),
   command: z.string().min(1),
   kind: FactoryCheckKindSchema,
@@ -585,7 +586,13 @@ const FactoryCommitEvidenceSchema = z.record(z.string(), z.object({
 }));
 export type FactoryCommitEvidence = z.infer<typeof FactoryCommitEvidenceSchema>;
 
+export const FactoryProofsSchema = z.array(z.object({
+  label: z.string().trim().min(1).max(100),
+  excerpt: z.string().trim().min(1).max(3000),
+})).max(8);
+
 export const FactoryBuildReportSchema = z.object({
+  proofs: FactoryProofsSchema.optional(),
   summary: z.string().min(1),
   changedFiles: strings,
   commitEvidence: FactoryCommitEvidenceSchema.optional(),
@@ -792,6 +799,7 @@ const FactoryRemoteDeliveryIntentSchema = z.object({
 export type FactoryRemoteDeliveryIntent = z.infer<typeof FactoryRemoteDeliveryIntentSchema>;
 
 export const FactoryRunSchema = z.object({
+  evidenceOnly: z.boolean().optional(),
   adaptiveRouting: z.boolean().optional(),
   criticalAdvisor: z.boolean().optional(),
   advisorReport: FactoryReviewReportSchema.optional(),
@@ -1226,6 +1234,7 @@ export const factoryControlRunRpc = defineRpc({
     runId: z.string().min(1),
     expectedRevision: nonNegativeInt,
     action: FactoryControlActionSchema,
+    evidenceOnly: z.boolean().optional(),
     preserveChanges: z.boolean().optional(),
     note: z.string().max(2000).optional(),
   }),
@@ -1323,6 +1332,14 @@ export type FactoryBatchSkipReason = z.infer<typeof FactoryBatchSkipReasonSchema
 export type FactoryBatchSkip = z.infer<typeof FactoryBatchSkipSchema>;
 export type FactoryWorktreeSafety = z.infer<typeof FactoryWorktreeSafetySchema>;
 export type FactoryRunSafety = z.infer<typeof FactoryRunSafetySchema>;
+
+export function isFactoryPermissionWaiting(
+  run: Pick<FactoryRun, "status" | "phase"> & Partial<Pick<FactoryRun, "events">>,
+): boolean {
+  const latest = run.events?.at(-1);
+  return run.status === "running" && !isFactoryTerminalPhase(run.phase) &&
+    latest?.phase === run.phase && latest.kind === "permission_waiting";
+}
 
 export function isFactoryWaitingRun(run: Pick<FactoryRun, "archivedAt" | "phase" | "status">): boolean {
   return !run.archivedAt && !isFactoryTerminalPhase(run.phase) && isFactoryActiveStatus(run.status) && run.status !== "running";

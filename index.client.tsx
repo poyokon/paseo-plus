@@ -49,6 +49,8 @@ import { SupervisorSettingsScreen } from "./client/supervisor-settings";
 import { supervisorSettings } from "./shared/supervisor-workspaces";
 import { WORKTREES_SCREEN_ID } from "./shared/worktrees";
 import { GroupedSidebarView } from "./client/sidebar-view/view";
+import { TodosScreen, TodosSidebarItem } from "./client/todos/screen";
+import { captureTodo, TODOS_SCREEN_ID } from "./shared/todos";
 import { autoReviewSettings } from "./shared/auto-review";
 import { AUTO_TITLE_SETTINGS_ID, renameAgentTitleRpc } from "./shared/auto-title";
 import {
@@ -365,6 +367,28 @@ export default function contribute(client: PluginClientContext) {
     },
   });
   const launcher = createBotLauncher(input => client.openScreen(input));
+  const removeTodos = [
+    client.addSidebarHeaderItem({ id: TODOS_SCREEN_ID, title: "待办", Component: TodosSidebarItem }),
+    client.addScreen({ id: TODOS_SCREEN_ID, title: "待办事项", Component: props =>
+      <TodosScreen key={JSON.stringify([props.host.id, props.params.agentId])} {...props} launcher={launcher} /> }),
+    client.addCommandCenterItem({
+      id: "todos-open", title: "打开待办事项", context: "global", icon: "ListChecks",
+      onSelect: ({ openScreen }) => openScreen({ screenId: TODOS_SCREEN_ID }),
+    }),
+    client.addCommandCenterItem({
+      id: "todos-capture", title: "将当前会话转入待办", context: "agent", icon: "ListChecks",
+      onSelect: ({ agent, workspace, openScreen }) => openScreen({
+        screenId: TODOS_SCREEN_ID, params: { agentId: agent.id, workspaceId: workspace.id },
+      }),
+    }),
+    client.addSlashCommand({
+      name: "todo", context: "agent", description: "保存会话断点到待办", argumentHint: "[备注]",
+      async onSubmit({ rpc, agent, workspace, args, openScreen }) {
+        await rpc(captureTodo, { agentId: agent.id, workspaceId: workspace.id, hostId: agent.hostId, note: args.trim() });
+        openScreen({ screenId: TODOS_SCREEN_ID });
+      },
+    }),
+  ];
   const openBotsScreen = launcher.openScreen;
   const removeBotShortcuts = client.addNewWorkspaceItem({
     id: "bot-shortcuts", Component: props => <BotShortcuts {...props} launcher={launcher} />,
@@ -549,6 +573,7 @@ export default function contribute(client: PluginClientContext) {
 
   return () => {
     removeChoicesSlashCommand();
+    for (const remove of removeTodos) remove();
     removeReplySlashCommand();
     removeRichReplySettings();
     removeQuickChoicesSettings();

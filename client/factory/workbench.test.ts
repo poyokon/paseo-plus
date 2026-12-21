@@ -1248,7 +1248,7 @@ test("Vibe Kanban renders 3 zero-paragraph columns, opens split Artifact Bench, 
   (buildCard.props.onPress as () => void)();
   tree = renderScreen();
   let text = collectText(tree);
-  assert.ok(text.includes("正在实现改动"));
+  assert.ok(text.includes("正在修改"));
   assert.doesNotMatch(text, /现在无需操作|请留意任务进展/);
   assert.doesNotMatch(text, /npm run typecheck|client\/factory\/screen\.tsx|流水线进度/);
   (findPressableByText(tree, "技术详情").props.onPress as () => void)();
@@ -1914,9 +1914,12 @@ test("Workspace panel and badge reflect workspace-bound factory run cleanly", ()
   });
   const panelText = collectText(panelTree);
   assert.ok(panelText.includes("当前工作区任务"));
-  assert.ok(panelText.includes("编码中"));
-  assert.ok(panelText.includes("文件改动"));
-  assert.ok(panelText.includes("自动检查"));
+  assert.match(panelText, /正在实现改动/);
+  assert.doesNotMatch(panelText, /文件改动|自动检查|流水线进度/);
+  (findPressableByText(panelTree, "技术详情").props.onPress as () => void)();
+  const details = collectText(h.renderer.rerender());
+  assert.match(details, /文件改动/);
+  assert.match(details, /自动检查/);
 });
 
 test("FactorySidebarItem renders standard status dot counters (blue/yellow/green) even with a green accent and omits archived runs", () => {
@@ -2630,7 +2633,7 @@ test("Artifact Bench exposes a working PR link during CI and omits illegal contr
   const running = makeRun("run-stalled", { phase: "build", status: "running", events: [], createdAt: "2026-12-16T14:00:00Z", updatedAt: "2026-12-16T14:00:00Z" });
   h.setClockNowMs(Date.parse("2026-12-16T14:30:00Z"));
   const stalled = render(running);
-  assert.match(collectText(stalled), /等待响应较久/);
+  assert.match(collectText(stalled), /上次更新在.*暂时不用操作/);
   assert.doesNotMatch(collectText(stalled), /重试/);
   await (findPressableByText(stalled, "暂停").props.onPress as () => Promise<void>)();
   assert.deepEqual(h.calls.controlRun, [{ runId: running.id, expectedRevision: running.revision, action: "pause" }]);
@@ -3343,6 +3346,7 @@ test("任务详情在自动执行、等待、失败及完成时原地展示同�
 test("工作台首屏展示具体阻塞和无预览交付入口，展开后仍须确认", () => {
   const ready = makeRun("ready-report", {
     phase: "review", status: "ready", executionKind: "ops-local",
+    review: { verdict: "approved", blockers: [], summary: "复核完成", advisories: [], unverified: [], commitSha: null, at: "2026-12-19" },
     preview: null, prUrl: null, delivery: null,
   });
   const blocked = makeRun("blocked-report", {
@@ -3357,13 +3361,13 @@ test("工作台首屏展示具体阻塞和无预览交付入口，展开后仍�
   });
   assert.match(collectText(render(blocked)), /明细报表缺少日期。/);
   const tree = render(ready, true);
-  assert.doesNotMatch(collectText(tree), /标记完成|确认完成/);
-  (findPressableByText(render(ready), "标记完成").props.onPress as () => void)();
+  assert.doesNotMatch(collectText(tree), /保存报告/);
+  (findPressableByText(render(ready), "保存报告").props.onPress as () => void)();
   const connected = render(ready);
-  const confirmation = findPressableByText(connected, "确认完成");
+  const confirmation = findPressableByText(connected, "保存报告并结束");
   assert.equal(confirmation.props.disabled, false);
-  assert.ok(collectText(connected).indexOf("确认完成") < collectText(connected).indexOf("查看规划"));
-  assert.doesNotMatch(collectText(render(ready, true)), /确认完成/);
+  assert.ok(collectText(connected).indexOf("保存报告并结束") < collectText(connected).indexOf("查看规划"));
+  assert.doesNotMatch(collectText(render(ready, true)), /保存报告并结束/);
   assert.deepEqual(h.calls.acceptRun, []);
 });
 
@@ -3465,7 +3469,7 @@ test("workbench details show only additional sanitized failure information", () 
   const api = "API request failed: server returned 503.";
   for (const [error, summary, detail] of [
     [csv, csv, null],
-    [api + "\n  at sync (/private/sync.ts:12:3)\nAuthorization: Bearer example-secret", "上游服务暂时不可用（HTTP 503）。", api],
+    [api + "\n  at sync (/private/sync.ts:12:3)\nAuthorization: Bearer example-secret", "服务暂时连不上。", api],
   ] as const) {
     const run = makeRun("details-failure", { phase: "build", status: "failed", lastError: error });
     const h = createWorkbenchHarness({ runs: [run] });
@@ -3664,4 +3668,41 @@ test("清单按逐项验收计数，只有执行中的开发项高亮，折叠�
     (findPressableByText(collapsed, "展开已验收").props.onPress as () => void)();
     assert.match(collectText(h.renderer.rerender()), /M1 · 已验收/);
   }
+});
+
+test("workbench points to the current worker for authorization and keeps save local with explicit confirmation", async () => {
+  const waiting = makeRun("permission", {
+    phase: "build", status: "running", activeSlot: "builder", activeAgentId: "worker", leadAgentId: "lead",
+    events: [{ id: "p", phase: "build", slot: "builder", kind: "permission_waiting", detail: "internal-command", at: "2026-12-21" }],
+  });
+  const ready = makeRun("verified", {
+    phase: "review", status: "ready", stopAt: "preview", worktreeIsolated: true,
+    review: { verdict: "approved", summary: "复核完成", blockers: [], advisories: [], unverified: [], commitSha: null, at: "2026-12-21" },
+    checkRuns: [makeCheckRun({ passed: 5, failed: 0 })],
+  });
+  const h = createWorkbenchHarness({ runs: [waiting, ready] });
+  const opened: string[] = [];
+  const render = (run: FactoryRun) => h.renderer.render({
+    type: h.artifactBenchMod.FactoryArtifactBench, key: run.id,
+    props: { theme: baseTheme, run, readOnly: false, workbench: true, onOpenAgent: (id: string) => opened.push(id) },
+  });
+  const card = render(waiting);
+  assert.match(collectText(card), /需要授权.*查看授权请求.*先暂停/s);
+  assert.doesNotMatch(collectText(card), /internal-command|暂时不用操作/);
+  (findPressableByText(card, "查看授权请求").props.onPress as () => void)();
+  assert.deepEqual(opened, ["worker"]);
+  assert.deepEqual(h.calls.controlRun, []);
+
+  const blocked = render({ ...ready, checkRuns: [] });
+  assert.match(collectText(blocked), /帮我修好并检查/);
+  assert.doesNotMatch(collectText(blocked), /保存成果|保存到本地并结束/);
+  (findPressableByText(render(ready), "保存成果").props.onPress as () => void)();
+  assert.deepEqual(h.calls.acceptRun, []);
+  const confirm = render(ready);
+  assert.match(collectText(confirm), /改动只保存在本地/);
+  assert.doesNotMatch(collectText(confirm), /工作树|保留分支|推送|合并/);
+  (findPressableByText(confirm, "保存到本地并结束").props.onPress as () => void)();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(h.calls.acceptRun, [{ runId: ready.id, expectedRevision: ready.revision, mode: "keep-branch",
+    cleanupWorktree: h.feedState.settings.cleanupWorktreeOnFinish }]);
 });

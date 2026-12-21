@@ -1,3 +1,4 @@
+import { localTime } from "../observatory/local-time";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -88,7 +89,7 @@ function HealthChart({theme,reports,days}: Pick<SummaryProps,"theme"|"reports"> 
   const columns = Array.from({length:days},(_,i) => {
     const date = new Date(now.getFullYear(),now.getMonth(),now.getDate()-days+1+i);
     const rows = reports.filter(r => new Date(r.at).toDateString() === date.toDateString());
-    return {date:date.getMonth()+1+"/"+date.getDate(), values:counts(rows), total:rows.length};
+    return {date:localTime(date, "day"), values:counts(rows), total:rows.length};
   });
   const peak = Math.max(1,...columns.map(d=>d.total));
   return <>

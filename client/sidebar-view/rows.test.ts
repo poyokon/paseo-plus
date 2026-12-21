@@ -37,15 +37,18 @@ function children(node: VNode): VNode[] {
 const title = "工厂｜多 Bot 长期助理 Phase 1：实体底座、多项目作用域与会话状态";
 const colors = {
   surface0: "#101010", surface1: "#202020", surface2: "#303030",
+  foregroundMuted: "#8e8e93",
   statusDanger: "#ff8888", statusWarning: "#ffcc55",
 };
 
 function createRow({
   active = false,
+  nested = true,
   indicator = "done",
   labels = ["软件工厂", "前端"],
   pendingStatus,
   onIgnorePending,
+  onCapture,
   showProjectName = false,
   projectDisplayName = "poyokon/paseo-plus",
   projectKey = "proj-1",
@@ -53,10 +56,12 @@ function createRow({
   botContext = null,
 }: {
   active?: boolean;
+  nested?: boolean;
   indicator?: PluginWorkspaceSnapshot["indicator"];
   labels?: string[];
   pendingStatus?: Parameters<typeof WorkspaceItemRow>[0]["pendingStatus"];
   onIgnorePending?: () => void;
+  onCapture?: Parameters<typeof WorkspaceItemRow>[0]["onCapture"];
   showProjectName?: boolean;
   projectDisplayName?: string;
   projectKey?: string;
@@ -99,8 +104,8 @@ function createRow({
   const render = () => {
     const root = row({
       active,
-      nested: true,
-      reference: {} as Parameters<typeof row>[0]["reference"],
+      nested,
+      reference: { kind: "workspace", id: "ws-1", hostId: "host-a", key: workspace.ref.key },
       navigation: {} as Parameters<typeof row>[0]["navigation"],
       theme: { colors } as Parameters<typeof row>[0]["theme"],
       compact: true,
@@ -111,20 +116,32 @@ function createRow({
       hostLabel: null,
       pendingStatus,
       onIgnorePending,
+      onCapture,
       botContext,
       onTogglePin() {},
       onRequestArchive() {},
     });
     const open = children(root).find((node) => node.type === "Pressable");
     assert.ok(open);
-    const [, content] = children(open);
+    const openChildren = children(open);
+    const dot = openChildren[0];
+    const botAvatar = openChildren.length === 3 ? openChildren[1] : undefined;
+    const content = openChildren.at(-1)!;
     const [heading, metaRow] = children(content);
     const [titleNode, group, urgent] = children(heading);
     const [pill, overflow] = group ? children(group) : [];
-    return { root, open, titleNode, group, urgent, pill, overflow, metaRow };
+    return { root, open, dot, botAvatar, titleNode, group, urgent, pill, overflow, metaRow };
   };
   return render;
 }
+
+test("capture action forwards the row host, workspace and editable title", () => {
+  const requests: string[][] = [];
+  const { root } = createRow({ onCapture: (ref, text) => requests.push([ref.hostId, ref.id, text]) })();
+  const button = children(root).flatMap(children).find(node => node.props.accessibilityLabel === "转入待办 " + title);
+  button?.props.onPress?.();
+  assert.deepEqual(requests, [["host-a", "ws-1", title]]);
+});
 
 test("workspace title yields space to the right-aligned label group and fixed overflow pill", () => {
   const { titleNode, group, pill, overflow, urgent, open } = createRow()();
@@ -212,41 +229,79 @@ test("pending rows announce their badge and offer an independent ignore action o
   }
 });
 
-test("status rows render compact Bot badge and omit raw dedicated Bot project IDs while keeping adopted repo names", () => {
-  const mingBadge = {
+test("status rows align status dots on the left rail and render a 30px frameless Bot avatar beside the dot", () => {
+  const mingGenerated = {
     name: "阿明",
-    avatar: { kind: "icon" as const, value: "Bot", accent: "#6366F1" },
+    avatar: { kind: "generated" as const, value: "be1cb49462984fa49b244fc529410ef3", accent: "#D96854" },
   };
   const dedicated = createRow({
+    nested: false,
     labels: [],
     showProjectName: true,
+    indicator: "running",
     projectKey: "proj-bot-ming",
     projectDisplayName: "bot_uuid_1234",
     botContext: {
-      resolveBot: () => mingBadge,
+      resolveBot: () => mingGenerated,
       projectDisplayNameByKey: new Map([["proj-bot-ming", "bots/阿明"]]),
     },
   })();
   assert.equal(dedicated.open.props.accessibilityLabel, `打开工作区 ${title}，Bot 阿明`);
+  assert.equal(typeof dedicated.dot.type, "function");
+  assert.ok(dedicated.botAvatar);
+  assert.equal(typeof dedicated.botAvatar.type, "function");
+  const avatarWrap = (dedicated.botAvatar.type as (props: unknown) => VNode)(dedicated.botAvatar.props);
+  assert.equal(avatarWrap.props.style?.width, 30);
+  assert.equal(avatarWrap.props.style?.height, 30);
+  const avatarChildren = children(avatarWrap);
+  assert.equal(avatarChildren.length, 1);
+  assert.equal(avatarChildren[0].type, "GeneratedAvatar");
+  assert.equal((avatarChildren[0].props as { size?: number }).size, 30);
   assert.ok(dedicated.metaRow);
   const dedicatedMetaChildren = children(dedicated.metaRow);
-  assert.equal(dedicatedMetaChildren.length, 1);
-  assert.equal(children(dedicatedMetaChildren[0])[1].props.children, "阿明");
+  assert.equal(dedicatedMetaChildren.length, 2);
+  assert.equal(dedicatedMetaChildren[0].type, "Text");
+  assert.equal(dedicatedMetaChildren[0].props.children, "阿明");
+  assert.equal(dedicatedMetaChildren[0].props.style?.color, colors.foregroundMuted);
+  assert.equal(dedicatedMetaChildren[1].props.children, "· 运行中");
 
+  const mingIcon = {
+    name: "阿明",
+    avatar: { kind: "icon" as const, value: "Bot", accent: "#6366F1" },
+  };
   const adopted = createRow({
+    nested: false,
+    active: true,
     labels: [],
     showProjectName: true,
     projectKey: "proj-repo",
     projectDisplayName: "poyokon/paseo-plus",
     branch: "main",
     botContext: {
-      resolveBot: () => mingBadge,
+      resolveBot: () => mingIcon,
       projectDisplayNameByKey: new Map(),
     },
   })();
+  assert.ok(adopted.botAvatar);
+  const adoptedWrap = (adopted.botAvatar.type as (props: unknown) => VNode)(adopted.botAvatar.props);
+  const [iconBox] = children(adoptedWrap);
+  assert.equal(iconBox.props.style?.width, 26);
+  assert.equal(iconBox.props.style?.height, 26);
   assert.ok(adopted.metaRow);
   const adoptedMetaChildren = children(adopted.metaRow);
   assert.equal(adoptedMetaChildren.length, 2);
-  assert.equal(children(adoptedMetaChildren[0])[1].props.children, "阿明");
+  assert.equal(adoptedMetaChildren[0].props.children, "阿明");
   assert.equal(adoptedMetaChildren[1].props.children, "· poyokon/paseo-plus · main");
+
+  const ordinary = createRow({
+    nested: false,
+    labels: [],
+    showProjectName: true,
+    botContext: {
+      resolveBot: () => null,
+      projectDisplayNameByKey: new Map(),
+    },
+  })();
+  assert.equal(typeof ordinary.dot.type, "function");
+  assert.equal(ordinary.botAvatar, undefined);
 });

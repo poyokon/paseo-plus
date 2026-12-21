@@ -54,6 +54,7 @@ import {
   type FactorySessionDetail,
   type FactorySettings,
   type FactorySlot,
+  isFactoryPermissionWaiting,
   type FactorySnapshot,
   type FactoryStartRunInput,
   type FactorySyncPrStatusInput,
@@ -114,6 +115,7 @@ export type FactoryActions = {
   deployStaging(input: FactoryDeployStagingInput): Promise<{ run: FactoryRun; deployment: FactoryPreview }>;
   refresh(): Promise<void>;
   openOverview(runId?: string): boolean;
+  openPermission(runId: string): boolean;
   clearActionError(): void;
 };
 
@@ -178,6 +180,7 @@ const emptyActions: FactoryActions = {
   async deployStaging() { return disconnectedError(); },
   async refresh() {},
   openOverview: () => false,
+  openPermission: () => false,
   clearActionError() {},
 };
 
@@ -271,10 +274,8 @@ export function createFactoryStore(
   const removed = new Map<string, string>();
   const busyCounts = new Map<string, number>();
   const revisionFloor = new Map<string, number>();
-  const optimisticRuns = new Map<string, { token: number; baseRevision: number; run: FactoryRun }>();
 
   let confirmedSnapshot: FactorySnapshot | null = null;
-  let optimisticSeq = 0;
   let initialized = false;
   let generation = 0;
   let refreshId = 0;
@@ -299,21 +300,6 @@ export function createFactoryStore(
     };
   }
 
-  function projectSnapshot(base: FactorySnapshot | null): FactorySnapshot | null {
-    if (!base) return null;
-    if (optimisticRuns.size === 0) return base;
-    let changed = false;
-    const projected = base.runs.map((run) => {
-      const optimistic = optimisticRuns.get(run.id);
-      if (optimistic && run.revision <= optimistic.baseRevision) {
-        changed = true;
-        return optimistic.run;
-      }
-      return run;
-    });
-    return changed ? { ...base, runs: projected.sort(newestRunsFirst) } : base;
-  }
-
   function recordConfirmedRevision(run: FactoryRun): boolean {
     const floor = revisionFloor.get(run.id);
     if (floor !== undefined && run.revision < floor) {
@@ -321,10 +307,6 @@ export function createFactoryStore(
     }
     if (floor === undefined || run.revision > floor) {
       revisionFloor.set(run.id, run.revision);
-    }
-    const optimistic = optimisticRuns.get(run.id);
-    if (optimistic && run.revision > optimistic.baseRevision) {
-      optimisticRuns.delete(run.id);
     }
     return true;
   }
@@ -341,6 +323,21 @@ export function createFactoryStore(
     } catch {
       return false;
     }
+  }
+
+  function openPermission(runId: string): boolean {
+    const current = confirmedSnapshot?.runs.find((item) => item.id === runId);
+    if (current && isFactoryPermissionWaiting(current) && current.activeAgentId && client.workspaceLayout) {
+      try {
+        client.workspaceLayout(current.workspaceId).open(
+          { panelId: "paseo/agent", params: { agentId: current.activeAgentId } },
+          { placement: { type: "focused" } },
+        );
+        return true;
+      } catch {
+      }
+    }
+    return openOverview(runId);
   }
 
   function clearActionError(): void {
@@ -409,7 +406,7 @@ export function createFactoryStore(
     const runs = mergeRuns(current?.runs ?? [], [run]);
     confirmedSnapshot = snapshotWithRuns(current, runs);
     publish({
-      snapshot: projectSnapshot(confirmedSnapshot),
+      snapshot: confirmedSnapshot,
       lastSyncedAt: new Date().toISOString(),
     });
   }
@@ -423,14 +420,13 @@ export function createFactoryStore(
       removed.set(id, removedAt);
       unconfirmed.delete(id);
       known.delete(id);
-      optimisticRuns.delete(id);
       revisionFloor.delete(id);
     }
     if (confirmedSnapshot) {
       const runs = confirmedSnapshot.runs.filter((run) => !ids.has(run.id));
       confirmedSnapshot = { ...confirmedSnapshot, runs };
       publish({
-        snapshot: projectSnapshot(confirmedSnapshot),
+        snapshot: confirmedSnapshot,
         lastSyncedAt: removedAt,
       });
     }
@@ -452,7 +448,6 @@ export function createFactoryStore(
       unconfirmed.clear();
       removed.clear();
       revisionFloor.clear();
-      optimisticRuns.clear();
       initialized = false;
     }
     const current = confirmedSnapshot;
@@ -480,7 +475,7 @@ export function createFactoryStore(
           older ||
           incomingIds.has(run.id) ||
           unconfirmed.has(run.id) ||
-          optimisticRuns.has(run.id) ||
+          isRunBusy(run.id) ||
           (snapshotUpdatedAt.length > 0 && run.updatedAt >= snapshotUpdatedAt),
       ) ?? [];
 
@@ -498,10 +493,9 @@ export function createFactoryStore(
     const runs = mergeRuns(previous, incoming);
     const baseSnapshot = older && current ? current : snapshot;
     confirmedSnapshot = { ...baseSnapshot, runs };
-    const nextSnapshot = projectSnapshot(confirmedSnapshot) ?? confirmedSnapshot;
 
     publish({
-      snapshot: nextSnapshot,
+      snapshot: confirmedSnapshot,
       lastSyncedAt: new Date().toISOString(),
       error: null,
       connectionState: live || (handle && failures === 0) ? "connected" : "reconnecting",
@@ -511,7 +505,7 @@ export function createFactoryStore(
       if (!known.has(run.id)) {
         known.add(run.id);
         if (initialized && run.status === "running") {
-          maybeAutoOpenPanel(run, nextSnapshot.settings);
+          maybeAutoOpenPanel(run, confirmedSnapshot.settings);
         }
       }
     }
@@ -552,46 +546,6 @@ export function createFactoryStore(
     }
   }
 
-  async function runOptimisticMutation(
-    runId: string,
-    fallbackError: string,
-    buildOptimistic: (base: FactoryRun, nowIso: string) => FactoryRun,
-    executor: () => Promise<FactoryRun>,
-  ): Promise<FactoryRun> {
-    assertWritable();
-    const base = confirmedSnapshot?.runs.find((item) => item.id === runId) ?? null;
-    const token = ++optimisticSeq;
-    if (base) {
-      const nowIso = new Date().toISOString();
-      optimisticRuns.set(runId, {
-        token,
-        baseRevision: base.revision,
-        run: buildOptimistic(base, nowIso),
-      });
-      publish({ snapshot: projectSnapshot(confirmedSnapshot) });
-    }
-    const clearOptimistic = () => {
-      if (optimisticRuns.get(runId)?.token === token) {
-        optimisticRuns.delete(runId);
-        return true;
-      }
-      return false;
-    };
-    try {
-      return await runAction([runId], fallbackError, async () => {
-        const confirmed = await executor();
-        clearOptimistic();
-        applyRun(confirmed);
-        return confirmed;
-      });
-    } catch (error) {
-      if (clearOptimistic()) {
-        publish({ snapshot: projectSnapshot(confirmedSnapshot) });
-      }
-      throw error;
-    }
-  }
-
   async function startRun(input: FactoryStartRunInput): Promise<FactoryRun> {
     assertWritable();
     if (feed.actionError !== null) {
@@ -612,74 +566,24 @@ export function createFactoryStore(
     }
   }
 
-  function appendConstraints(
-    existing: readonly string[],
-    additions: readonly (string | null | undefined)[],
-  ): string[] {
-    const seen = new Set(existing.map((item) => item.trim()).filter(Boolean));
-    const next = [...existing];
-    for (const item of additions) {
-      const trimmed = item?.trim() ?? "";
-      if (trimmed.length > 0 && !seen.has(trimmed)) {
-        seen.add(trimmed);
-        next.push(trimmed);
-      }
-    }
-    return next;
-  }
-
   async function approvePlan(input: FactoryApprovePlanInput): Promise<FactoryRun> {
-    return runOptimisticMutation(
-      input.runId,
-      "批准方案失败",
-      (base, nowIso) => {
-        const mergedAnswers = input.answers
-          ? { ...base.planAnswers, ...input.answers }
-          : base.planAnswers;
-        const trimmedNote = input.note?.trim() ?? "";
-        const answerConstraints = input.answers
-          ? Object.entries(input.answers)
-              .filter(([, value]) => value.trim().length > 0)
-              .map(([key, value]) => {
-                const question = base.plan?.questions.find((item) => item.id === key);
-                const label = question?.prompt.trim() || key;
-                return `${label}：${value.trim()}`;
-              })
-          : [];
-        return {
-          ...base,
-          phase: "build",
-          status: "running",
-          activeSlot: "builder",
-          planAnswers: mergedAnswers,
-          planNote: trimmedNote.length > 0 ? trimmedNote : base.planNote,
-          confirmedConstraints: appendConstraints(base.confirmedConstraints, [
-            ...answerConstraints,
-            trimmedNote,
-          ]),
-          lastError: null,
-          updatedAt: nowIso,
-        };
-      },
-      async () => (await client.rpc(factoryApprovePlanRpc, input)).run,
-    );
+    assertWritable();
+    assertCurrentAction(input);
+    return runAction([input.runId], "批准方案失败", async () => {
+      const { run } = await client.rpc(factoryApprovePlanRpc, input);
+      applyRun(run);
+      return run;
+    });
   }
 
   async function revisePlan(input: FactoryRevisePlanInput): Promise<FactoryRun> {
-    return runOptimisticMutation(
-      input.runId,
-      "提交调整意见失败",
-      (base, nowIso) => ({
-        ...base,
-        phase: "prepare",
-        status: "running",
-        activeSlot: "planner",
-        confirmedConstraints: appendConstraints(base.confirmedConstraints, [input.feedback]),
-        lastError: null,
-        updatedAt: nowIso,
-      }),
-      async () => (await client.rpc(factoryRevisePlanRpc, input)).run,
-    );
+    assertWritable();
+    assertCurrentAction(input);
+    return runAction([input.runId], "提交调整意见失败", async () => {
+      const { run } = await client.rpc(factoryRevisePlanRpc, input);
+      applyRun(run);
+      return run;
+    });
   }
 
   function assertCurrentAction(input: { runId: string; expectedRevision: number }) {
@@ -701,6 +605,8 @@ export function createFactoryStore(
   }
 
   async function requestChanges(input: FactoryRequestChangesParams): Promise<FactoryRun> {
+    assertWritable();
+    assertCurrentAction(input);
     return runAction([input.runId], "提交修改要求失败", async () => {
       const { run } = await client.rpc(factoryRequestChangesRpc, {
         ...input,
@@ -713,20 +619,13 @@ export function createFactoryStore(
   }
 
   async function discardRun(input: FactoryDiscardRunInput): Promise<FactoryRun> {
-    return runOptimisticMutation(
-      input.runId,
-      "放弃任务失败",
-      (base, nowIso) => ({
-        ...base,
-        phase: "canceled",
-        status: "canceled",
-        activeSlot: null,
-        lastError: null,
-        completedAt: nowIso,
-        updatedAt: nowIso,
-      }),
-      async () => (await client.rpc(factoryDiscardRunRpc, input)).run,
-    );
+    assertWritable();
+    assertCurrentAction(input);
+    return runAction([input.runId], "放弃任务失败", async () => {
+      const { run } = await client.rpc(factoryDiscardRunRpc, input);
+      applyRun(run);
+      return run;
+    });
   }
 
   async function controlRun(input: FactoryControlRunInput): Promise<FactoryRun> {
@@ -908,7 +807,6 @@ export function createFactoryStore(
     refreshId += 1;
     failures = 0;
     busyCounts.clear();
-    optimisticRuns.clear();
     revisionFloor.clear();
     startingCount = 0;
     feed = {
@@ -957,6 +855,7 @@ export function createFactoryStore(
     deployStaging,
     refresh,
     openOverview,
+    openPermission,
     clearActionError,
   };
 

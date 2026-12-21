@@ -1,5 +1,5 @@
 import { isFactoryWaitingRun, type FactoryBatchSkipReason, type FactoryRunSafety } from "../../shared/factory";
-import { getVerificationBlockReason, isCheckUnsuccessful, latestCheckRunsByCommand } from "../../shared/factory-evidence";
+import { getVerificationBlockReason, isCheckUnsuccessful, latestCheckRunsByCommand, UNKNOWN_TEST_EVIDENCE, getCheckIssue } from "../../shared/factory-evidence";
 import {
   FACTORY_PHASE_LABELS,
   FACTORY_RISK_LEVEL_LABELS,
@@ -7,9 +7,11 @@ import {
   FACTORY_SLOTS,
   FACTORY_SLOT_LABELS,
   FACTORY_STATUS_LABELS,
+  factoryCanPreserveChanges,
   factoryControlInterruption,
   factoryRecoveryNotice,
   isFactoryActiveStatus,
+  isFactoryPermissionWaiting,
   isFactoryTerminalPhase,
   isIndependentReviewerProfile,
   isMultiRepoRun,
@@ -411,6 +413,12 @@ export function additionalWorkbenchTechnicalIssue(
   return technicalIssue;
 }
 
+function plainIssue(value: string | null | undefined): string | undefined {
+  const text = readableWorkbenchIssue(value);
+  if (!text || /\b(?:HEAD|PR|git|HTTP|unverified|worktree|revision)\b|[a-z]+_[a-z]+|工作树|回执|对账|原岗位/i.test(text)) return undefined;
+  return text;
+}
+
 export function workbenchRunOverview(run: FactoryRun): {
   status: string;
   tone?: FactoryTone;
@@ -421,13 +429,16 @@ export function workbenchRunOverview(run: FactoryRun): {
   const delivery = deliveryPresentation(run);
   const preview = Boolean(conversationPreviews(run).primaryUrl);
   if (isTerminalRun(run)) return { status: run.status === "canceled" ? "已丢弃" : "已完成" };
+  if (isFactoryPermissionWaiting(run)) {
+    return { status: "需要授权", tone: "warning", impact: "这一步停下来了。请查看具体请求，再决定是否允许。" };
+  }
   if (canRecoverRemoteDelivery(run) || hasResumedLegacyDelivery(run)) {
     return { status: "合并状态未确认", impact: "现有合并请求的状态尚未确认，任务暂时无法收尾。" };
   }
   if (run.status === "failed" || run.status === "interrupted") {
     const step = run.phase === "prepare" ? "规划" : run.phase === "build" && run.activeSlot !== "reviewer" ? "实现" : "复核";
     const technicalIssue = workbenchTechnicalIssue(run.lastError);
-    const issue = readableWorkbenchIssue(technicalIssue);
+    const issue = plainIssue(technicalIssue);
     const httpStatus = technicalIssue?.match(/(?:HTTP(?: status)?|status(?: code)?|(?:server|API) returned)\s*[:：]?\s*(401|403|429|502|503|504)\b/i)?.[1];
     const serviceUnavailable = httpStatus === "502" || httpStatus === "503" || httpStatus === "504";
     const accessDenied = httpStatus === "401" || httpStatus === "403";
@@ -441,19 +452,20 @@ export function workbenchRunOverview(run: FactoryRun): {
       return {
         status: step + "失败",
         issue: missingDateColumn ? issue
-          : serviceUnavailable ? `上游服务暂时不可用（HTTP ${httpStatus}）。`
-          : accessDenied ? `上游服务拒绝访问（HTTP ${httpStatus}）。`
-          : httpStatus === "429" ? "上游服务限制了请求频率（HTTP 429）。"
+          : serviceUnavailable ? "服务暂时连不上。"
+          : accessDenied ? "当前账号没有访问权限。"
+          : httpStatus === "429" ? "请求太频繁，服务暂时不接受新任务。"
           : issue ?? (technicalIssue ? "下方详情中有失败原因。" : "记录中没有可显示的具体原因。"),
         impact,
         next: missingDateColumn ? "补齐日期列后重试。"
-          : serviceUnavailable || httpStatus === "429" ? "等待服务恢复后，由有权限的人员重试。"
-          : accessDenied ? "请有权限的人员核对连接授权。"
-          : "请任务负责人核对失败步骤和已有记录后决定是否重试。",
+          : serviceUnavailable || httpStatus === "429" ? "稍后可以再试一次。"
+          : accessDenied ? "请检查登录状态和账号权限。"
+          : undefined,
       };
     }
     return run.lastError?.trim()
-      ? { status: step + "中断", issue, impact: "任务停在当前步骤。" }
+      ? { status: step + "中断", issue, impact: factoryCanPreserveChanges(run)
+          ? "可以保留已有改动，从这里继续。" : "任务停在当前步骤。" }
       : { status: "已暂停" };
   }
   if (run.status === "running" || delivery?.active) {
@@ -463,8 +475,11 @@ export function workbenchRunOverview(run: FactoryRun): {
       : run.remoteActivity ? "正在准备交付"
       : run.phase === "prepare" ? "正在整理方案"
       : run.activeSlot === "reviewer" || run.phase === "review" ? "正在复核结果"
+      : run.events.at(-1)?.kind === "preview_started" ? "正在准备预览"
+      : ["check_started", "checks_started"].includes(run.events.at(-1)?.kind ?? "") ? "正在检查"
+      : run.reworkRound > 0 ? "正在修改"
       : "正在实现改动";
-    return { status };
+    return { status, tone: "info" };
   }
   if (run.phase === "prepare" && run.status === "needs_input") return { status: "等待确认方案" };
   if (run.phase === "review" && run.status === "ready") {
@@ -491,12 +506,30 @@ export function workbenchRunOverview(run: FactoryRun): {
         tone: readiness.tone,
         impact: ["暂不能交付。", previewImpact].filter(Boolean).join(" "),
         issue: [...(run.review?.blockers ?? []), ...(run.review?.unverified ?? [])]
-          .map(workbenchTechnicalIssue).map((item) => readableWorkbenchIssue(item) ?? item).find(Boolean),
+          .map(workbenchTechnicalIssue).map(plainIssue).find(Boolean),
       };
+    }
+    if (run.executionKind === "ops-local" && !run.checkRuns.length) {
+      return { status: readiness.label, tone: readiness.tone, impact: "报告已准备好，没有运行自动检查。" };
     }
     return { status: preview ? "可查看效果" : "复核完成", tone: readiness.tone };
   }
   return { status: "等待执行" };
+}
+
+export function reviewFixRequest(run: FactoryRun): string | null {
+  if (run.phase !== "review" || run.status !== "ready" || run.executionKind !== "git-code" ||
+      run.archivedAt || run.remoteActivity || run.recoveryPending || run.remoteDelivery?.length || hasPrEvidence(run) || deliveryPresentation(run) ||
+      !snapshotVerificationBlockReason(run)) return null;
+  return "请按原需求核对现有改动，修复检查或复核发现的问题，补跑缺少的检查并重新复核。保留现有授权范围，无法验证的项目如实说明。";
+}
+
+export function saveResultHint(run: FactoryRun, cleanup: boolean): string {
+  const isolated = run.worktreeIsolated || run.repos.some((repo) => repo.worktreeIsolated);
+  const effects = run.executionKind === "ops-local"
+    ? "结束任务并保存报告。"
+    : "结束任务，改动只保存在本地。" + (cleanup && isolated ? "会清理没有未保存改动的临时目录。" : "");
+  return effects + (conversationPreviews(run).primaryUrl ? "当前预览会关闭。" : "");
 }
 
 export function runControlActions(run: DeliveryState): ("pause" | "resume" | "retry")[] {
@@ -513,12 +546,21 @@ export function runControlActions(run: DeliveryState): ("pause" | "resume" | "re
 
 type VerificationRun = Parameters<typeof getVerificationBlockReason>[0];
 
+export function snapshotVerificationBlockReason(run: VerificationRun): string | null {
+  const changed = run.repos.filter((repo) => repo.isGitRepo && !repo.merged &&
+    ((repo.diffStats?.fileCount ?? 0) > 0 || repo.diffStats?.files.length || repo.prNumber || repo.prUrl || repo.prPlatform));
+  return getVerificationBlockReason(run, changed.map((repo) => repo.projectId));
+}
+
 export function reviewReadiness(run: VerificationRun): { label: string; tone: "danger" | "warning" | "success" } {
   const checks = latestCheckRunsByCommand(run.checkRuns);
   const reviewBlocked = run.review !== null &&
     (run.review.verdict !== "approved" || run.review.blockers.some((item) => item.trim()));
-  const checksFailed = checks.some(isCheckUnsuccessful);
+  const issues = checks.map(getCheckIssue);
+  const unknownTests = issues.includes(UNKNOWN_TEST_EVIDENCE);
+  const checksFailed = issues.some((issue) => issue !== null && issue !== UNKNOWN_TEST_EVIDENCE);
   const reasons = [
+    unknownTests ? UNKNOWN_TEST_EVIDENCE : null,
     reviewBlocked ? "复核发现问题" : !run.review ? "待独立复核" : null,
     checksFailed ? "自动检查未通过" : checks.length === 0 && run.executionKind === "git-code" ? "未跑自动检查" : null,
     run.review?.unverified.some((item) => item.trim()) ? "部分未验证" : null,
@@ -526,14 +568,14 @@ export function reviewReadiness(run: VerificationRun): { label: string; tone: "d
   if (reasons.length > 0) {
     return { label: reasons.join(" · "), tone: reviewBlocked || checksFailed ? "danger" : "warning" };
   }
-  if (getVerificationBlockReason(run)) return { label: "待核对", tone: "warning" };
-  if (checks.length === 0) return { label: "待核对归档", tone: "success" };
+  if (snapshotVerificationBlockReason(run)) return { label: "还有项目没检查", tone: "warning" };
+  if (checks.length === 0) return { label: "待核对归档", tone: "warning" };
   return { label: run.executionKind === "ops-local" ? "可以归档" : "可以验收", tone: "success" };
 }
 
 export function reviewReadyPresentation(run: VerificationRun & Partial<Pick<FactoryRun, "preview">>) {
   const readiness = reviewReadiness(run);
-  if (readiness.tone !== "success") return { ...readiness, kind: "blocked" as const };
+  if (snapshotVerificationBlockReason(run)) return { ...readiness, kind: "blocked" as const };
   if (run.preview?.status === "failed") {
     return { label: "预览失败", tone: "danger" as const, kind: "preview-failed" as const };
   }
@@ -545,13 +587,9 @@ export function reviewReadinessLabel(run: FactoryRun): string {
 }
 
 export function needsUserAttention(run: DeliveryState): boolean {
-  if (isTerminalRun(run) || deliveryPresentation(run)?.active) return false;
-  return (
-    run.status === "needs_input" ||
-    run.status === "ready" ||
-    run.status === "interrupted" ||
-    run.status === "failed"
-  );
+  if (isTerminalRun(run)) return false;
+  if (run.status === "running") return isFactoryPermissionWaiting(run);
+  return !deliveryPresentation(run)?.active;
 }
 
 export function isActiveRun(run: DeliveryState): boolean {
@@ -599,6 +637,7 @@ export function runTitle(run: Pick<FactoryRun, "id" | "title" | "requirement" | 
 export function runStatusBadge(
   run: FactoryRun,
 ): { label: string; tone: FactoryTone } {
+  if (isFactoryPermissionWaiting(run)) return { label: "需要授权", tone: "warning" };
   const delivery = deliveryPresentation(run);
   if (delivery) return {
     label: delivery.label,
@@ -769,10 +808,8 @@ export function primaryConversationAgentId(
   return null;
 }
 
-function inboxExceptionPriority(
-  run: FactoryRun,
-  stalled: boolean,
-): number {
+function inboxExceptionPriority(run: FactoryRun): number {
+  if (isFactoryPermissionWaiting(run)) return 0;
   if (run.status === "failed" || (run.review?.blockers.length ?? 0) > 0) return 0;
   if (
     (run.phase === "prepare" && run.status === "needs_input") ||
@@ -780,7 +817,7 @@ function inboxExceptionPriority(
   ) {
     return 1;
   }
-  if (run.status === "interrupted" || stalled) return 2;
+  if (run.status === "interrupted") return 2;
   return 3;
 }
 
@@ -791,8 +828,8 @@ export function isArchivedRun(run: Pick<FactoryRun, "archivedAt">): boolean {
 export function buildInboxBuckets(
   runs: readonly FactoryRun[],
   query = "",
-  nowMs = Date.now(),
-  stallThresholdMs = 180_000,
+  _nowMs?: number,
+  _stallThresholdMs?: number,
 ): InboxBuckets {
   const normalizedQuery = query.trim();
   const words = tokenizeQuery(normalizedQuery);
@@ -801,7 +838,6 @@ export function buildInboxBuckets(
   const inProgress: FactoryRun[] = [];
   const completed: FactoryRun[] = [];
   const archived: FactoryRun[] = [];
-  const stalledIds = new Set<string>();
 
   for (const run of runs) {
     if (!runMatchesWords(run, words)) continue;
@@ -813,12 +849,7 @@ export function buildInboxBuckets(
       completed.push(run);
       continue;
     }
-    const stalled = detectRunStall(run, nowMs, stallThresholdMs).stalled;
-    if (stalled) {
-      stalledIds.add(run.id);
-    }
-    const hasBlockers = (run.review?.blockers.length ?? 0) > 0;
-    if (needsUserAttention(run) || hasBlockers || stalled) {
+    if (needsUserAttention(run)) {
       exceptions.push(run);
     } else {
       inProgress.push(run);
@@ -827,8 +858,7 @@ export function buildInboxBuckets(
 
   exceptions.sort(
     (left, right) =>
-      inboxExceptionPriority(left, stalledIds.has(left.id)) -
-        inboxExceptionPriority(right, stalledIds.has(right.id)) ||
+      inboxExceptionPriority(left) - inboxExceptionPriority(right) ||
       newestRunsFirst(left, right),
   );
   inProgress.sort(newestRunsFirst);
@@ -1260,6 +1290,10 @@ export function buildAcceptanceSummary(run: FactoryRun): AcceptanceSummary {
       caveats.push("尚未完成复核把关");
     }
     headline = caveats.join(" · ");
+  } else if (run.phase === "review" && run.status === "ready" && snapshotVerificationBlockReason(run)) {
+    readinessTone = "partial";
+    readinessLabel = reviewReadinessLabel(run);
+    headline = "还有改动没有检查，暂不能交付。";
   } else {
     readinessTone = "ready";
     readinessLabel = "可以验收";
@@ -1306,6 +1340,7 @@ export function summarizeWorkspaceBadge(
   run: FactoryRun | null | undefined,
 ): WorkspaceBadgeSummary | null {
   if (!run || isTerminalRun(run)) return null;
+  if (isFactoryPermissionWaiting(run)) return { label: "需要授权", tone: "warning", icon: "ShieldCheck" };
   if (run.status === "failed") {
     return { label: "需要处理", tone: "danger", icon: "AlertTriangle" };
   }
@@ -1316,7 +1351,7 @@ export function summarizeWorkspaceBadge(
     return { label: "等你拍板", tone: "warning", icon: "ShieldCheck" };
   }
   if (run.phase === "review" && run.status === "ready") {
-    return { label: "可以验收", tone: "warning", icon: "ShieldCheck" };
+    return { ...runStatusBadge(run), icon: "ShieldCheck" };
   }
   if (run.phase === "build") {
     if (run.activeSlot === "reviewer") {
@@ -1734,7 +1769,7 @@ export function detectRunStall(
     };
   }
 
-  const waitingPermission = latestEvent?.kind === "permission_waiting";
+  const waitingPermission = isFactoryPermissionWaiting(run);
   const stalled = waitingPermission ? elapsedMs >= Math.min(thresholdMs, 30_000) : elapsedMs >= thresholdMs;
   if (!stalled) {
     return {
@@ -1747,8 +1782,8 @@ export function detectRunStall(
 
   const waitedMinutes = Math.max(1, Math.floor(elapsedMs / 60_000));
   const hint = waitingPermission
-    ? "正在等待权限确认，点「查看会话」处理，或先暂停这一步"
-    : `这一步已等待 ${waitedMinutes} 分钟，可以点「查看会话」看看进展，或暂停`;
+    ? "正在等待权限确认。"
+    : `${waitedMinutes} 分钟前收到上次进度，暂时不用操作。`;
 
   return {
     stalled: true,
@@ -1803,6 +1838,7 @@ export function buildAcceptanceProofBrief(
     if (run.review === null) {
       partialSegments.push("尚未完成把关");
     }
+    if (!summary.unverified.length && run.review) partialSegments.push(summary.readinessLabel);
     proofLine = partialSegments.join(" · ");
   } else {
     verdictLabel = "可以验收";
@@ -1999,7 +2035,11 @@ export function buildArtifactStats(
   }
 
   const deliveryProgress = deliveryPresentation(run);
-  if (deliveryProgress) {
+  if (isFactoryPermissionWaiting(run)) {
+    roleLabel = "需要授权";
+    dotTone = "warning";
+    stateLabel = "";
+  } else if (deliveryProgress) {
     roleLabel = deliveryProgress.label;
     if (deliveryProgress.active) dotTone = "info";
   }
@@ -2193,7 +2233,7 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
         reviewDetail = "已暂停";
       } else {
         reviewStatus = "active";
-        reviewDetail = "复核中";
+        reviewDetail = run.evidenceOnly ? "补证复核中" : "复核中";
       }
     } else {
       if (run.status === "failed") {
@@ -2216,7 +2256,7 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
     planDetail = "已完成";
     buildStatus = "done";
     buildDetail = run.reworkRound > 0 ? `已完成${reworkSuffix}` : "已完成";
-    if (run.status === "ready" && !reviewBlocked && getVerificationBlockReason(run)) {
+    if (run.status === "ready" && !reviewBlocked && snapshotVerificationBlockReason(run)) {
       const readiness = reviewReadiness(run);
       reviewStatus = readiness.tone === "danger" ? "error" : "waiting";
       reviewDetail = readiness.label;
@@ -2234,7 +2274,7 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
     } else if (currentDelivery?.active || run.status === "running") {
       deliverStatus = "active";
       deliverDetail = currentDelivery?.label ?? "交付中";
-    } else if (needsReconciliation || (run.status === "ready" && (currentDelivery || !getVerificationBlockReason(run)))) {
+    } else if (needsReconciliation || (run.status === "ready" && (currentDelivery || !snapshotVerificationBlockReason(run)))) {
       deliverStatus = "waiting";
       deliverDetail = currentDelivery?.label ?? (run.executionKind === "ops-local" ? reviewReadinessLabel(run) : "待验收");
     }
@@ -2285,30 +2325,7 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
 
   const completedStages = stages.filter((stage) => stage.status === "done").length;
 
-  let percent = 0;
-  if (phase === "done") {
-    percent = 100;
-  } else if (phase === "canceled") {
-    percent = Math.min(85, completedStages * 25);
-  } else if (phase === "prepare") {
-    percent = run.status === "needs_input" ? 25 : 12;
-  } else if (phase === "build") {
-    if (run.activeSlot === "reviewer") {
-      percent = 75;
-    } else {
-      percent = run.reworkRound > 0 ? 58 : 48;
-    }
-  } else if (phase === "review") {
-    if (run.status === "running") {
-      percent = 95;
-    } else if (run.delivery?.merged || run.delivery?.prState === "merged") {
-      percent = 95;
-    } else if (run.stopAt === "pr" && Boolean(run.delivery?.prNumber ?? run.prNumber ?? run.delivery?.prUrl ?? run.prUrl)) {
-      percent = 90;
-    } else {
-      percent = 88;
-    }
-  }
+  const percent = Math.round((completedStages / stages.length) * 100);
 
   let tone: FactoryTone = "info";
   let statusSummary = "执行中";
@@ -2367,6 +2384,11 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
   } else if (currentDelivery) {
     statusSummary = currentDelivery.label;
     if (currentDelivery.active) tone = "info";
+  }
+
+  if (isFactoryPermissionWaiting(run)) {
+    statusSummary = "需要授权";
+    tone = "warning";
   }
 
   return {

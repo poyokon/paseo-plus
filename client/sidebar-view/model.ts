@@ -6,6 +6,7 @@ import type {
 } from "@getpaseo/plugin";
 import {
   FACTORY_RUN_LABEL,
+  isFactoryPermissionWaiting,
   FACTORY_SLOT_LABEL,
   FACTORY_SLOTS,
   FACTORY_WORKSPACE_OWNER_KEY,
@@ -462,6 +463,9 @@ export function factoryPendingByWorkspace(runs: readonly FactoryPendingInput[]) 
     const workspaceId = factoryOriginWorkspace(run);
     if (!workspaceId || result.has(workspaceId)) continue;
     switch (run.status) {
+      case "running":
+        if (isFactoryPermissionWaiting(run)) result.set(workspaceId, { kind: "factory", label: "需要授权" });
+        break;
       case "needs_input": result.set(workspaceId, { kind: "factory", label: "待确认" }); break;
       case "ready": {
         const delivery = deliveryPresentation(run);

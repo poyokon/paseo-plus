@@ -10,6 +10,7 @@ import { useMemo, useState } from "react";
 import { Pressable, Text, View, type LayoutChangeEvent } from "react-native";
 import {
   FACTORY_SCREEN_ID,
+  isFactoryPermissionWaiting,
   isFactoryWaitingRun,
   type FactoryRunSafety,
   type FactoryRun,
@@ -38,7 +39,7 @@ import {
 } from "./session-detail";
 import { FactorySettingsScreen } from "./settings";
 import { FactoryStartModal } from "./start-modal";
-import { openFactoryPanel, useFactoryClock, useFactoryFeed, type FactoryFeed } from "./store";
+import { openFactoryPanel, useFactoryFeed, type FactoryFeed } from "./store";
 
 const DUAL_PANE_MIN_WIDTH = 840;
 const KANBAN_BOARD_MIN_WIDTH = 920;
@@ -305,7 +306,7 @@ function KanbanTaskCard({
           {onOpenChat ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="进入对话处理"
+              accessibilityLabel={isFactoryPermissionWaiting(run) ? "查看授权请求" : "进入对话处理"}
               onPress={(event) => {
                 event.stopPropagation?.();
                 try {
@@ -328,7 +329,9 @@ function KanbanTaskCard({
               })}
             >
               <Icon name="MessageSquare" size={11} color={t.foreground} />
-              <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "500" }}>对话</Text>
+              <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "500" }}>
+                {isFactoryPermissionWaiting(run) ? "查看授权请求" : "对话"}
+              </Text>
             </Pressable>
           ) : null}
         </View>
@@ -682,6 +685,7 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
   const t = createUiTokens(theme);
   const feed = useFactoryFeed();
 
+  const toast = useToast();
   const [containerWidth, setContainerWidth] = useState(0);
   const [query, setQuery] = useState("");
   const [cleanupInspection, setCleanupInspection] = useState<BatchCleanupInspection | null>(null);
@@ -705,10 +709,9 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
   }
 
   const readOnly = feed.connectionState !== "connected" || Boolean(feed.error);
-  const nowMs = useFactoryClock(feed.runs.some((run) => run.status === "running"));
   const board = useMemo(
-    () => buildKanbanColumns(feed.runs, query, nowMs),
-    [feed.runs, query, nowMs],
+    () => buildKanbanColumns(feed.runs, query),
+    [feed.runs, query],
   );
   const fallbackQueue = useMemo(
     () => ({
@@ -760,7 +763,7 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
   }
 
   function openRunChat(run: FactoryRun) {
-    const agentId = primaryConversationAgentId(run);
+    const agentId = isFactoryPermissionWaiting(run) ? run.activeAgentId : primaryConversationAgentId(run);
     if (agentId && navigation) {
       navigation.openAgent({ agentId, serverId: host.id });
       return;
@@ -775,7 +778,11 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
       if (archived && effectiveSelectedRunId && result.archivedIds.includes(effectiveSelectedRunId)) {
         setSelectedId(null);
       }
+      if (runIds.some((id) => !result.archivedIds.includes(id))) {
+        toast.error(archived ? "有任务未能归档，请刷新查看。" : "有任务未能恢复，请刷新查看。");
+      }
     } catch {
+      toast.error(archived ? "归档失败，请刷新后重试。" : "恢复失败，请刷新后重试。");
     }
   }
 

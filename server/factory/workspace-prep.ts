@@ -359,7 +359,7 @@ async function inspectGitRepositoryRoot(rootPath: string): Promise<VerifiedGitRe
   }
 }
 
-async function validateBaseBranch(projectRoot: string, rawBaseBranch: string): Promise<string> {
+export function assertBranchSyntax(rawBaseBranch: string): string {
   const baseBranch = rawBaseBranch.trim();
   if (!baseBranch) {
     return "";
@@ -374,6 +374,12 @@ async function validateBaseBranch(projectRoot: string, rawBaseBranch: string): P
   ) {
     throw new WorkspacePrepError("INVALID_BASE_BRANCH", `基线分支名称不合法：${baseBranch}`);
   }
+  return baseBranch;
+}
+
+async function validateBaseBranch(projectRoot: string, rawBaseBranch: string): Promise<string> {
+  const baseBranch = assertBranchSyntax(rawBaseBranch);
+  if (!baseBranch) return "";
   try {
     await runGit(projectRoot, ["check-ref-format", "--allow-onelevel", baseBranch]);
   } catch (error) {

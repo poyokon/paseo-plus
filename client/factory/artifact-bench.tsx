@@ -1,5 +1,4 @@
-import { getVerificationBlockReason } from "../../shared/factory-evidence";
-import { EMPTY_TEST_EVIDENCE, getCheckIssue } from "../../shared/factory-evidence";
+import { canSupplementEvidence, missingTestEvidence, getCheckIssue } from "../../shared/factory-evidence";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl } from "@getpaseo/plugin/client";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
@@ -11,6 +10,7 @@ import {
   factoryCanPreserveChanges,
   getRunRepos,
   isMultiRepoRun,
+  isFactoryPermissionWaiting,
   type FactoryDeliveryMode,
   type FactoryDiff,
   type FactoryDiffFile,
@@ -33,6 +33,9 @@ import {
   hasLegacyPrReceipt,
   hasResumedLegacyDelivery,
   reviewReadyPresentation,
+  reviewFixRequest,
+  saveResultHint,
+  snapshotVerificationBlockReason,
   runControlActions,
   workbenchRunOverview,
   additionalWorkbenchTechnicalIssue,
@@ -627,15 +630,18 @@ function calloutMetaForRun(
       icon: readiness.tone === "success" ? "CheckCircle2" : "AlertCircle",
       toneColorKey: readiness.tone,
       title: readiness.label,
-      detail: readiness.tone === "success" ? run.review?.summary || run.build?.summary || "" : "暂不能交付。",
+      detail: readiness.kind === "blocked" ? "暂不能交付。" : workbenchRunOverview(run).impact ?? run.review?.summary ?? "",
     };
+  }
+  if (isFactoryPermissionWaiting(run)) {
+    return { icon: "AlertCircle", toneColorKey: "warning", title: "需要授权", detail: "请查看具体请求，再决定是否允许。" };
   }
   if (stalled) {
     return {
       icon: "Clock",
-      toneColorKey: "warning",
-      title: `等待响应较久（${elapsedLabel || "3m+"}）`,
-      detail: "后台步骤暂无新回报，可进入对话查看权限和进度。",
+      toneColorKey: "muted",
+      title: `上次更新在 ${elapsedLabel} 前`,
+      detail: "暂时不用操作。",
     };
   }
   return {
@@ -806,6 +812,7 @@ export function FactoryArtifactBench({
   const diffRequestSeqRef = useRef(0);
   const runSessionSeqRef = useRef(0);
   const controlRunIdsRef = useRef(new Set<string>());
+  const [pendingControlIds, setPendingControlIds] = useState<ReadonlySet<string>>(new Set());
   const activeRunIdRef = useRef(run.id);
   activeRunIdRef.current = run.id;
 
@@ -903,7 +910,7 @@ export function FactoryArtifactBench({
     [sessions, run, feed.profiles, feed.slotBindings],
   );
   const conversationAgentId = showConversationLink ? primaryConversationAgentId(run) : null;
-  const busy = feed.busyRunIds.has(run.id) || controlRunIdsRef.current.has(run.id);
+  const busy = feed.busyRunIds.has(run.id) || pendingControlIds.has(run.id);
   const disabled = readOnly || busy;
   const isOpsLocal = deliveryPolicy.isNonGit;
   const hasIsolatedWorktree =
@@ -933,9 +940,7 @@ export function FactoryArtifactBench({
     willCleanupWorktree,
     hasIsolatedWorktree,
   );
-  const hasEmptyTestEvidence = !isOpsLocal && acceptance.failedChecks.some(
-    (check) => getCheckIssue(check) === EMPTY_TEST_EVIDENCE,
-  );
+  const hasEmptyTestEvidence = !isOpsLocal && acceptance.failedChecks.some(missingTestEvidence);
   const isBlockedMerge =
     isReadyAccept &&
     !isOpsLocal &&
@@ -943,7 +948,7 @@ export function FactoryArtifactBench({
     (effectiveDeliveryMode === "merge-local" || effectiveDeliveryMode === "push-pr");
 
   const strictDeliveryBlocked = (deliveryPolicy.stopAt !== null || effectiveDeliveryMode === "push-pr") &&
-    Boolean(getVerificationBlockReason(run));
+    Boolean(snapshotVerificationBlockReason(run));
   const acceptDisabled = disabled || hasEmptyTestEvidence || strictDeliveryBlocked ||
     (isBlockedMerge && !currentAllowBlockedAccept);
 
@@ -1119,14 +1124,21 @@ export function FactoryArtifactBench({
     }
   }
 
-  async function handleControl(action: "pause" | "resume" | "retry") {
-    if (!isCurrentRunSession() || disabled || !controlActions.includes(action) || controlRunIdsRef.current.has(run.id)) return;
-    controlRunIdsRef.current.add(run.id);
+  function setControlPending(pending: boolean) {
+    if (pending) controlRunIdsRef.current.add(run.id);
+    else controlRunIdsRef.current.delete(run.id);
+    setPendingControlIds(new Set(controlRunIdsRef.current));
+  }
+
+  async function handleControl(action: "pause" | "resume" | "retry", evidenceOnly = false) {
+    if (!isCurrentRunSession() || disabled || (evidenceOnly ? !canSupplementEvidence(run) : !controlActions.includes(action)) || controlRunIdsRef.current.has(run.id)) return;
+    setControlPending(true);
     try {
       const updated = await feed.controlRun({
         runId: run.id,
         expectedRevision: run.revision,
         action,
+        ...(evidenceOnly ? { evidenceOnly: true } : {}),
         ...(action === "resume" && factoryCanPreserveChanges(run)
           ? { preserveChanges: true } : {}),
       });
@@ -1139,7 +1151,7 @@ export function FactoryArtifactBench({
         toast.error(error instanceof Error ? error.message : "操作失败");
       }
     } finally {
-      controlRunIdsRef.current.delete(run.id);
+      setControlPending(false);
     }
   }
 
@@ -1299,11 +1311,34 @@ export function FactoryArtifactBench({
     : busy ? FACTORY_CONTINUE_WAITING
     : factoryCanPreserveChanges(run) ? "保留改动继续" : FACTORY_CONTINUE_LABEL;
   const canRecover = Boolean(recovery) && !readOnly;
-  const promoteDelivery = workbench && !readOnly && isReadyAccept && !reuseLegacyPr && !featuredPreview && !hasLinkedPr &&
-    !prUrl && !strictDeliveryBlocked && !hasEmptyTestEvidence;
-  const mainAction = featuredPreview ? { label: "看效果", press: () => void handleOpenUrl(featuredPreview) }
+  const waitingPermission = isFactoryPermissionWaiting(run);
+  const fixRequest = reviewFixRequest(run);
+  async function handleReviewFix() {
+    if (!isCurrentRunSession() || !fixRequest || disabled || controlRunIdsRef.current.has(run.id)) return;
+    setControlPending(true);
+    try {
+      const updated = await feed.requestChanges({ runId: run.id, expectedRevision: run.revision, feedback: fixRequest });
+      if (updated.id !== run.id || updated.requirementRevision <= run.requirementRevision) {
+        throw new Error("还没确认是否开始修改，请刷新后查看。");
+      }
+      if (isCurrentRunSession()) undo.flash("已提交修改要求", run.id);
+    } catch (error) {
+      if (isCurrentRunSession()) toast.error(error instanceof Error ? error.message : "提交失败");
+    } finally {
+      setControlPending(false);
+    }
+  }
+  const localSave = workbench && !reuseLegacyPr && deliveryPolicy.allowedModes.length === 1;
+  const promoteDelivery = workbench && !readOnly && isReadyAccept && !reuseLegacyPr && !featuredPreview &&
+    !hasLinkedPr && !prUrl && !run.recoveryPending && !run.remoteActivity && !snapshotVerificationBlockReason(run);
+  const mainAction = waitingPermission ? {
+      label: run.activeAgentId ? "查看授权请求" : "刷新状态",
+      press: () => run.activeAgentId ? onOpenAgent(run.activeAgentId) : void feed.refresh(),
+    }
+    : fixRequest && !readOnly ? { label: "帮我修好并检查", press: () => void handleReviewFix(), disabled }
+    : featuredPreview ? { label: "看效果", press: () => void handleOpenUrl(featuredPreview) }
     : prUrl ? { label: "查看合并请求", press: () => void handleOpenUrl(prUrl) }
-    : promoteDelivery ? { label: deliveryOpen ? "收起交付选项" : isOpsLocal ? "标记完成" : "采纳交付",
+    : promoteDelivery ? { label: deliveryOpen ? "收起选项" : isOpsLocal ? "保存报告" : localSave ? "保存成果" : "选择交付方式",
       press: () => setDeliveryOpen((open) => !open), disabled: busy, expanded: deliveryOpen }
     : recovery && canRecover ? { label: recoveryLabel, press: () => void handleControl(recovery), disabled }
     : null;
@@ -2139,7 +2174,7 @@ export function FactoryArtifactBench({
                 </View>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 0 }}>
                   <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-                    {issue === EMPTY_TEST_EVIDENCE ? `${issue} ` : ""}
+                    {missingTestEvidence(check) ? `${issue} ` : ""}
                     {passed && typeof check.passed === "number" ? `${check.passed}✓ ` : ""}
                     {formatDurationMs(check.durationMs)}
                   </Text>
@@ -2168,7 +2203,11 @@ export function FactoryArtifactBench({
             gap: space.sm,
           }}
         >
-          {!isOpsLocal && !reuseLegacyPr ? (
+          {canSupplementEvidence(run) && (
+            <ActionButton theme={theme} icon="RotateCcw" label="仅补证复核 · 停在预览"
+              disabled={disabled} onPress={() => void handleControl("retry", true)} />
+          )}
+          {!isOpsLocal && !reuseLegacyPr && !localSave ? (
             <View style={row}>
               {deliveryPolicy.allowedModes.map((mode) => {
                 const selected = effectiveDeliveryMode === mode;
@@ -2201,7 +2240,8 @@ export function FactoryArtifactBench({
           ) : null}
 
           <Text style={{ color: t.muted, fontSize: 12, lineHeight: 17 }}>
-            {reuseLegacyPr ? "核对原始回执后复用 PR，保留隔离工作树。" : deliveryBoundaryHint}
+            {localSave ? saveResultHint(run, feed.settings.cleanupWorktreeOnFinish)
+              : reuseLegacyPr ? "核对原始回执后复用 PR，保留隔离工作树。" : deliveryBoundaryHint}
           </Text>
 
           {isBlockedMerge ? (
@@ -2230,7 +2270,8 @@ export function FactoryArtifactBench({
               <ActionButton
                 theme={theme}
                 icon="Check"
-                label={promoteDelivery ? isOpsLocal ? "确认完成" : "确认交付"
+                label={localSave ? isOpsLocal ? "保存报告并结束" : "保存到本地并结束"
+                  : promoteDelivery ? "确认交付"
                   : reuseLegacyPr ? "复用原 PR" : isOpsLocal ? "标记完成" : "采纳交付"}
                 disabled={acceptDisabled}
                 onPress={() => void handleAccept()}
@@ -2389,28 +2430,39 @@ export function FactoryArtifactBench({
           <Text style={{ color: paused ? t.muted : t.danger, fontSize: font.body, lineHeight: 21 }}>{[overview.status, overview.impact].filter(Boolean).join(" · ")}</Text>
         ) : null}
         {overview.next ? <Text style={{ color: t.muted, fontSize: font.body, lineHeight: 21 }}>{overview.next}</Text> : null}
-        {!failure && (!result || overview.impact) ? (
+        {!failure && (!result || overview.impact || overview.tone) ? (
           <Text style={{ color: t.muted, fontSize: font.body, lineHeight: 21 }}>
             {overview.tone ? <Text style={{ color: t.statusTones[overview.tone] }}>{overview.status}</Text> : overview.status}
             {overview.impact ? ` · ${overview.impact}` : null}
           </Text>
         ) : null}
+        {busy ? <Text accessibilityLiveRegion="polite" style={{ color: t.muted, fontSize: font.body }}>处理中…</Text>
+          : stall.stalled && !waitingPermission ? <Text style={{ color: t.muted, fontSize: font.small }}>{stall.hint}</Text> : null}
         {result && !failure ? (
           <Text selectable style={{ color: t.foreground, fontSize: font.body, lineHeight: 22 }}>{result}</Text>
         ) : null}
       </View>
       {mainAction || conversationAgentId || onOpenWorkspace || hasMore ? (
         <View style={row}>
+          {!waitingPermission && run.slotExecution && (run.status === "interrupted" || run.status === "running") &&
+            (run.lastError?.includes("待处理请求") || run.events.at(-1)?.kind === "permission_waiting") &&
+            <QuietButton theme={theme} label="查看原岗位请求" onPress={() => onOpenAgent(run.slotExecution!.agentId)} />}
           {mainAction ? <MonoPrimaryButton theme={theme} label={mainAction.label} disabled={mainAction.disabled} expanded={mainAction.expanded} onPress={mainAction.press} /> : null}
-          {conversationAgentId || onOpenWorkspace ? (
-            <QuietButton theme={theme} label={conversationAgentId ? "对话" : "打开工作区"}
+          {waitingPermission && controlActions.includes("pause") && !readOnly ? (
+            <QuietButton theme={theme} label="先暂停" disabled={disabled} onPress={() => void handleControl("pause")} />
+          ) : fixRequest && featuredPreview ? (
+            <QuietButton theme={theme} label="看效果" onPress={() => void handleOpenUrl(featuredPreview)} />
+          ) : !waitingPermission && (conversationAgentId || onOpenWorkspace) ? (
+            <QuietButton theme={theme} label={conversationAgentId ? (featuredPreview ? "还要改一点" : "对话") : "打开工作区"}
               onPress={() => conversationAgentId ? onOpenAgent(conversationAgentId) : onOpenWorkspace?.()} />
           ) : null}
           {hasMore ? (
             <Pressable accessibilityRole="button" accessibilityState={{ expanded: moreOpen }}
               onPress={() => setMoreOpen((open) => !open)}
               style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: space.sm }}>
-              <Text style={{ color: t.muted, fontSize: font.body }}>{moreOpen ? "收起更多" : "更多"}</Text>
+              <Text style={{ color: t.muted, fontSize: font.body }}>
+                {moreOpen ? "收起更多" : featuredPreview && localSave && isReadyAccept && !fixRequest ? "保存成果与更多操作" : "更多"}
+              </Text>
             </Pressable>
           ) : null}
         </View>
@@ -2464,7 +2516,9 @@ export function FactoryArtifactBench({
           </View>
 
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
-            {conversationAgentId || onOpenWorkspace ? (
+            {waitingPermission && run.activeAgentId ? (
+              <MonoPrimaryButton theme={theme} label="查看授权请求" onPress={() => onOpenAgent(run.activeAgentId!)} />
+            ) : conversationAgentId || onOpenWorkspace ? (
               <QuietButton
                 theme={theme}
                 icon="MessageSquare"
@@ -2562,7 +2616,7 @@ export function FactoryArtifactBench({
         <>
           {workbench ? (
             <View style={row}>
-              {controlActions.includes("pause") ? (
+              {!waitingPermission && controlActions.includes("pause") ? (
                 <QuietButton theme={theme} label="暂停" disabled={disabled} onPress={() => void handleControl("pause")} />
               ) : null}
               {recovery && (featuredPreview || prUrl) ? (

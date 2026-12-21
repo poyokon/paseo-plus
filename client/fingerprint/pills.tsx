@@ -63,7 +63,7 @@ function FingerprintAgentPopoverBody({
   const overview = useFingerprintOverview();
   const current = agent && overview ? matchFingerprintTarget(overview.items, agent) : undefined;
   return current ? (
-    <ScrollView style={{ width: 350, maxHeight: 420 }}>
+    <ScrollView style={{ width: 350, maxWidth: "100%", maxHeight: 420 }}>
       <FingerprintTargetCard theme={theme} item={current} />
     </ScrollView>
   ) : null;
@@ -209,7 +209,7 @@ export function mountFingerprintPills(client: PluginClientContext): () => void {
       const overview = useFingerprintOverview();
       const current = matchFingerprintTarget(overview?.items ?? [], agents.get(id) ?? fallback);
       return current ? (
-        <ScrollView style={{ width: 350, maxHeight: 420 }}>
+        <ScrollView style={{ width: 350, maxWidth: "100%", maxHeight: 420 }}>
           <FingerprintTargetCard theme={theme} item={current} />
         </ScrollView>
       ) : null;

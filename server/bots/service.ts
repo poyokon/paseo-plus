@@ -188,7 +188,7 @@ async function refreshWorkspaceWithRetry(paseo: Paseo, workspaceId: string) {
   return paseo.workspaces.ref(workspaceId).refresh().catch(() => null);
 }
 
-async function hasOtherUnarchivedAgents(paseo: Paseo, workspaceId: string): Promise<boolean> {
+export async function hasOtherUnarchivedAgents(paseo: Paseo, workspaceId: string, exceptId?: string): Promise<boolean> {
   if (typeof paseo.agents.list !== "function") return true;
   const cursors = new Set<string>();
   let cursor: string | undefined;
@@ -199,7 +199,7 @@ async function hasOtherUnarchivedAgents(paseo: Paseo, workspaceId: string): Prom
         page: { limit: 100, cursor },
       });
       for (const { agent } of page.entries) {
-        if (agent.workspaceId === workspaceId && !agent.archivedAt) return true;
+        if (agent.id !== exceptId && agent.workspaceId === workspaceId && !agent.archivedAt) return true;
       }
       if (!page.pageInfo.hasMore) return false;
       const next = page.pageInfo.nextCursor;
@@ -1473,5 +1473,10 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     for (const stop of subscriptions) stop();
     await store.close();
   };
-  return Object.assign(cleanup, { bridge, isInspection, subscribe: store.subscribe.bind(store) });
+  return Object.assign(cleanup, { bridge, isInspection, subscribe: store.subscribe.bind(store),
+    closeTopic: async (id: string, agentId: string, paseo: Paseo) => {
+      await requireBotAccess?.({ paseo });
+      return service.closeThread({ id, agentId, archive: true }, paseo);
+    },
+  });
 }
