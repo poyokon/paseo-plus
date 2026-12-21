@@ -1040,10 +1040,37 @@ test("renameThread updates and clears thread title", async (t) => {
   );
 });
 
-test("agent.archive.after marks matching thread ended and promotes next open thread", async (t) => {
-  const { store, service, paseo } = await fixture(t);
+test("factory notifications follow successive automatic handoffs after reload without switching focus", async (t) => {
+  const { service, store, file, root, agents, paseo } = await fixture(t);
+  const bot = await service.create(draft);
+  const origin = await service.createThread({ id: bot.id, title: "A" }, paseo);
+  const focus = await service.createThread({ id: bot.id, title: "B" }, paseo);
+  await store.transaction(([record]) => { record.autonomy.autoHandoffMode = "auto_when_idle"; });
+  let target = origin.agentId;
+  for (let i = 0; i < 2; i++) {
+    Object.assign(agents.get(target)!, {
+      lastUsage: { contextWindowUsedTokens: 90, contextWindowMaxTokens: 100 },
+    });
+    await service.autoHandoff(target, paseo);
+    const [saved] = await store.read();
+    assert.equal(saved.activeAgentId, focus.agentId);
+    assert.equal(saved.activeWorkspaceId, focus.workspaceId);
+    const next = getOpenBotThreads(saved).find(thread => thread.agentId !== focus.agentId);
+    assert.ok(next);
+    assert.notEqual(next.agentId, target);
+    target = next.agentId;
+  }
+  const registration = registerBots({
+    addHook: () => () => {}, handle: () => {},
+  } as unknown as Parameters<typeof registerBots>[0], new BotStore(file, root));
+  t.after(registration);
+  const resolved = await registration.bridge.resolveTargetAgentForRun?.(bot.id, origin.agentId);
+  assert.equal(resolved?.agentId, target);
+});
+
+function registerArchiveHook(t: TestContext, store: InstanceType<typeof BotStore>) {
   type Server = Parameters<typeof registerBots>[0];
-  type ArchiveHook = (payload: { agent: { id: string; metadata: Record<string, unknown> } }) => Promise<void>;
+  type ArchiveHook = (payload: { agent: { id: string; metadata: Record<string, unknown> } }, context: { paseo: Paseo }) => Promise<void>;
   const hooks = new Map<string, ArchiveHook>();
   const server = {
     addHook: (name: string, hook: ArchiveHook) => { hooks.set(name, hook); return () => hooks.delete(name); },
@@ -1051,7 +1078,14 @@ test("agent.archive.after marks matching thread ended and promotes next open thr
   } as unknown as Server;
   const registration = registerBots(server, store);
   t.after(registration);
+  const archiveHook = hooks.get("agent.archive.after");
+  assert.ok(archiveHook);
+  return { registration, archiveHook };
+}
 
+test("agent.archive.after marks matching thread ended and promotes next open thread", async (t) => {
+  const { store, service, paseo } = await fixture(t);
+  const { registration, archiveHook } = registerArchiveHook(t, store);
   const bot = await service.create(draft);
   assert.equal((await registration.bridge.resolveBotById?.(bot.id))?.id, bot.id);
   assert.equal(await registration.bridge.resolveBotById?.("missing-bot"), undefined);
@@ -1061,14 +1095,40 @@ test("agent.archive.after marks matching thread ended and promotes next open thr
   assert.equal((await registration.bridge.resolveBotForAgent(a.agentId))?.id, bot.id);
   assert.equal((await registration.bridge.resolveTargetAgentForRun?.(bot.id, a.agentId))?.agentId, a.agentId);
 
-  const archiveHook = hooks.get("agent.archive.after");
-  assert.ok(archiveHook);
-  await archiveHook({ agent: { id: b.agentId, metadata: { [BOT_ID_METADATA_KEY]: bot.id } } });
+  await archiveHook({ agent: { id: b.agentId, metadata: { [BOT_ID_METADATA_KEY]: bot.id } } }, { paseo });
 
   const [saved] = await store.read();
   assert.ok(saved.threads.find((item) => item.agentId === b.agentId)?.endedAt);
   assert.equal(saved.activeAgentId, a.agentId);
   assert.equal((await registration.bridge.resolveTargetAgentForRun?.(bot.id, b.agentId))?.agentId, a.agentId);
+});
+
+test("agent.archive.after reclaims only unused dedicated workspaces outside the transaction", { timeout: 5000 }, async (t) => {
+  const { store, service, paseo, agents, archivedWorkspaces, onWorkspaceArchive } = await fixture(t);
+  const { archiveHook } = registerArchiveHook(t, store);
+  const bot = await service.create(botDraftSchema.parse(homeDraft));
+  const archive = async (id: string) => {
+    await paseo.agents.ref(id).archive();
+    await archiveHook({ agent: agents.get(id)! }, { paseo });
+  };
+  const last = await service.createThread({ id: bot.id }, paseo);
+  let endedAtArchive = false;
+  onWorkspaceArchive(async () => {
+    endedAtArchive = await store.transaction(([saved]) => Boolean(saved.threads[0].endedAt));
+  });
+  await archive(last.agentId);
+  assert.equal(endedAtArchive, true);
+  assert.deepEqual(archivedWorkspaces, [last.workspaceId]);
+
+  const shared = await service.createThread({ id: bot.id }, paseo);
+  await store.transaction(([saved]) => {
+    saved.threads.push({ agentId: "other-topic", workspaceId: shared.workspaceId, createdAt: saved.createdAt });
+  });
+  await archive(shared.agentId);
+  const occupied = await service.createThread({ id: bot.id }, paseo);
+  agents.set("ordinary", { id: "ordinary", workspaceId: occupied.workspaceId, status: "idle", metadata: {}, timeline: [] });
+  await archive(occupied.agentId);
+  assert.deepEqual(archivedWorkspaces, [last.workspaceId]);
 });
 
 test("ensure skips archived open threads and promotes a valid remaining thread before creating a new one", async (t) => {

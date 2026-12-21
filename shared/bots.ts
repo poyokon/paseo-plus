@@ -147,6 +147,7 @@ export const botThreadRefSchema = z.object({
   endedAt: timestamp.nullable().optional(),
   lastReadAt: timestamp.nullable().optional(),
   handoffFile: z.string().nullable().optional(),
+  successorAgentId: entityId.optional(),
   createdAt: timestamp,
 });
 export type BotThreadRef = z.infer<typeof botThreadRefSchema>;

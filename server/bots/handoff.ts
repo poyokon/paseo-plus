@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RpcInput } from "@getpaseo/plugin";
-import { BOT_HANDOFF_METADATA_KEY, BOT_ID_METADATA_KEY, botProviderModel, boundBotId,
+import { BOT_HANDOFF_METADATA_KEY, BOT_ID_METADATA_KEY, allowsBotProject, botProviderModel, boundBotId,
   isExcludedBotSession, type BotRecord, type handoffBotThreadRpc } from "../../shared/bots";
 import type { BotStore } from "./store";
 import { ensureProviderConfigured } from "./provider";
@@ -22,12 +22,29 @@ export function isBusyBotThread(agent: Agent) {
     Boolean(agent.activeTurn || agent.pendingPermissions?.length);
 }
 
+export function shouldAutoHandoff(bot: BotRecord, agent: Agent) {
+  const used = agent.lastUsage?.contextWindowUsedTokens;
+  const max = agent.lastUsage?.contextWindowMaxTokens;
+  return bot.autonomy.autoHandoffMode === "auto_when_idle" && !agent.archivedAt &&
+    agent.status === "idle" && !isBusyBotThread(agent) && used != null && max != null && max > 0 &&
+    used / max >= bot.autonomy.autoHandoffOnContextRatio;
+}
+
 export function redactHandoff(text: string) {
   return text
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, "[已脱敏私钥]")
     .replace(/\bBearer\s+[^\s"'\x60,;]+/gi, "Bearer [已脱敏]")
     .replace(/\b((?:[\w-]*token|[\w-]*api[_ -]?key|[\w-]*secret|authorization)["']?\s*[:=]\s*["']?)[^\s"'\x60,;]+/gi, "$1[已脱敏]")
     .replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w-]{12,}|github_pat_[\w-]{12,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g, "[已脱敏]");
+}
+
+export type WorkspaceScopeSnapshot = { projectId?: string | null; metadata?: Readonly<Record<string, unknown>> } | null;
+
+export function isWorkspacePermitted(bot: BotRecord, workspace: WorkspaceScopeSnapshot): boolean {
+  if (bot.scope.mode === "all_projects") return true;
+  if (!workspace) return false;
+  return workspace.metadata?.[BOT_ID_METADATA_KEY] === bot.id ||
+    allowsBotProject(bot.scope, workspace.projectId ?? null);
 }
 
 export interface HandoffWorkspaceContext {
@@ -74,6 +91,7 @@ export async function handoffBotThread(
         throw new Error("无法确认旧线程的 Bot 归属");
       }
       if (isBusyBotThread(agent)) throw new Error("旧线程正在处理消息或等待审批，请等待完成后再续命");
+      if (expectedAgentId && !shouldAutoHandoff(bot, agent)) throw new Error("自动续命条件已变更");
       return agent;
     }
     const agent = await refreshIdle();
@@ -132,6 +150,13 @@ export async function handoffBotThread(
     });
     createdId = created.id;
     await refreshIdle();
+    const workspace = await paseo.workspaces.ref(workspaceId).refresh();
+    if (!workspace || workspace.id !== workspaceId || workspace.archivingAt || workspace.background) {
+      throw new Error("无法确认续命工作区可用");
+    }
+    if (!isWorkspacePermitted(bot, workspace)) {
+      throw new Error("该会话所在项目不在当前 Bot 的允许范围内。");
+    }
     let old = bot.threads.find(({ agentId }) => agentId === previousId);
     if (!old) {
       old = { agentId: previousId, workspaceId: agent.workspaceId!, createdAt: bot.createdAt };
@@ -140,8 +165,11 @@ export async function handoffBotThread(
     old.provider ??= agent.provider;
     old.model ??= agent.model ?? undefined;
     old.endedAt = time;
-    bot.activeAgentId = created.id;
-    bot.activeWorkspaceId = workspaceId;
+    old.successorAgentId = created.id;
+    if (!expectedAgentId || bot.activeAgentId === previousId) {
+      bot.activeAgentId = created.id;
+      bot.activeWorkspaceId = workspaceId;
+    }
     bot.runtime = runtime;
     bot.updatedAt = time;
     bot.threads.push({

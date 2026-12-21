@@ -188,6 +188,32 @@ test("idle automatic handoff triggers once at the configured threshold", async (
   assert.notEqual((await f.store.read())[0].activeAgentId, "old");
 });
 
+test("automatic handoffs retry failed agents and serialize different background topics", async (t) => {
+  const f = await fixture(t);
+  const ids = ["background-a", "background-b"];
+  await f.store.transaction(([bot]) => {
+    bot.autonomy.autoHandoffMode = "auto_when_idle";
+    for (const id of ids) {
+      f.agents.set(id, { ...f.old, id });
+      bot.threads.push({ agentId: id, workspaceId: f.old.workspaceId, createdAt: bot.createdAt });
+    }
+  });
+  f.setOnCreate(async () => { throw new Error("transient failure"); });
+  await assert.rejects(f.service.autoHandoff(ids[0], f.paseo), /transient failure/);
+  f.setOnCreate(async () => {});
+  await Promise.all([...ids, ...ids].map(id => f.service.autoHandoff(id, f.paseo)));
+  const [saved] = await f.store.read();
+  assert.equal(f.created.length, 3);
+  assert.equal(saved.activeAgentId, f.old.id);
+  assert.equal(saved.activeWorkspaceId, f.old.workspaceId);
+  assert.equal(saved.threads.filter(thread => !thread.endedAt).length, 2);
+  for (const id of ids) {
+    const previous = saved.threads.find(thread => thread.agentId === id);
+    assert.ok(previous?.endedAt);
+    assert.ok(f.created.slice(1).some(agent => agent.agentId === previous.successorAgentId));
+  }
+});
+
 test("handoff rejects unconfigured target provider before writing handoff file or creating thread", async (t) => {
   const f = await fixture(t);
   f.setProvidersSnapshot(async () => ({ entries: [{ provider: "codex", status: "ready", enabled: true }] }));
@@ -374,6 +400,29 @@ test("shared handoff creates a fresh topic workspace under the shared Bot projec
   assert.equal(createdWs?.projectId, "shared-bot-proj");
   assert.equal(createdWs?.workspaceDirectory, botDir);
   assert.equal(typeof createdWs?.metadata?.[BOT_TOPIC_WORKSPACE_METADATA_KEY], "string");
+});
+
+test("handoff rolls back when the workspace becomes unavailable or unauthorized during creation", async (t) => {
+  for (const change of ["missing", "archiving", "background", "scope"]) {
+    const f = await fixture(t);
+    const workspace = { id: f.old.workspaceId, projectId: "allowed" };
+    f.workspaces.set(workspace.id, workspace);
+    await f.store.transaction(([bot]) => {
+      bot.scope = { mode: "selected_projects", projectIds: ["allowed"] };
+    });
+    f.setOnCreate(async () => {
+      if (change === "missing") f.workspaces.delete(workspace.id);
+      if (change === "archiving") Object.assign(workspace, { archivingAt: new Date().toISOString() });
+      if (change === "background") Object.assign(workspace, { background: true });
+      if (change === "scope") workspace.projectId = "outside";
+    });
+    await assert.rejects(f.service.handoff({ id: f.bot.id }, f.paseo),
+      change === "scope" ? /允许范围/ : /工作区可用/);
+    assert.equal((await f.store.read())[0].activeAgentId, f.old.id);
+    assert.deepEqual(f.archived, [f.created[0].agentId]);
+    assert.deepEqual(f.archivedWorkspaces, []);
+    assert.deepEqual(await readdir(await f.store.handoffsDir(f.bot.id)), []);
+  }
 });
 
 test("handoff releases the store during timeline reads and cleans up after a concurrent edit", { timeout: 5000 }, async (t) => {
