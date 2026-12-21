@@ -11,7 +11,7 @@ import {
   adoptBotAgentRpc, allowsBotProject, botProviderModel, botRecordSchema, boundBotId,
   closeBotThreadRpc, commitBotDraftRpc, createBotRpc, createBotThreadRpc, deleteBotRpc, ensureBotAgentRpc,
   findBotAgentRpc, getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, listBotsRpc, normalizeProviderId,
-  renameBotThreadRpc, selectBotThreadRpc,
+  pinBotThreadRpc, renameBotThreadRpc, selectBotThreadRpc,
   upsertBotScheduleRpc, deleteBotScheduleRpc, toggleBotScheduleRpc, runBotScheduleRpc,
   handoffBotThreadRpc, readBotHandoffRpc, updateBotRpc, watchBotsSubscription,
   type BotDraft, type BotRecord, type BotThreadRef,
@@ -955,6 +955,17 @@ export class BotService {
     });
   }
 
+  pinThread({ id, agentId, pinned }: RpcInput<typeof pinBotThreadRpc>) {
+    return this.store.transaction((bots) => {
+      const bot = findBot(bots, id);
+      const thread = bot.threads.find((entry) => entry.agentId === agentId && !entry.endedAt);
+      if (!thread) throw new Error("话题不存在或已结束");
+      thread.pinned = pinned;
+      bot.updatedAt = now();
+      return thread;
+    });
+  }
+
   renameThread({ id, agentId, title }: RpcInput<typeof renameBotThreadRpc>) {
     return this.store.transaction((bots) => {
       const bot = findBot(bots, id);
@@ -1330,6 +1341,10 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   server.handle(closeBotThreadRpc, async (input, context) => {
     await requireBotAccess?.(context);
     return service.closeThread(input, context.paseo);
+  });
+  server.handle(pinBotThreadRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    return service.pinThread(input);
   });
   server.handle(renameBotThreadRpc, async (input, context) => {
     await requireBotAccess?.(context);

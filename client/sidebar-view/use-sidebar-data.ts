@@ -5,7 +5,6 @@ import {
   useProjects,
   useSettings,
   useWorkspaces,
-  type AgentRef,
   type Group,
   type GroupKey,
   type PluginHostSummary,
@@ -26,7 +25,7 @@ import {
   resolveBotProjectDisplayName,
   resolveWorkspaceBot,
 } from "../bots/model";
-import { useBots, type Bots } from "../bots/store";
+import { useBotList } from "../bots/store";
 import { useFactoryFeed } from "../factory/store";
 import {
   DEFAULT_RECENT_WORKSPACE_LIMIT,
@@ -34,7 +33,6 @@ import {
   buildSidebarProjection,
   classifySidebarEmptyState,
   collectFolderKeys,
-  collectSurfacedBotTargets,
   comparePinnedWorkspaces,
   compareProjectsForMode,
   compareRecentWorkspaces,
@@ -77,7 +75,6 @@ export interface UseSidebarDataOptions {
   readonly collapsedProjects: readonly string[];
   readonly hideEmptyProjects: boolean;
   readonly emptySectionExpanded: boolean;
-  readonly botsSectionCollapsed: boolean;
   readonly hideBotThreads: boolean;
   readonly query: string;
   readonly selectedHostId: string | null;
@@ -95,8 +92,6 @@ export interface SidebarSectionDividers {
 }
 
 export interface SidebarDataResult {
-  readonly bots: Bots;
-  readonly botHostAgents: readonly AgentRef[];
   readonly ignorePending: (decision: SidebarDecision) => Promise<void>;
   readonly hosts: readonly PluginHostSummary[];
   readonly hostLabelsById: ReadonlyMap<string, string>;
@@ -134,7 +129,6 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
     collapsedProjects,
     hideEmptyProjects,
     emptySectionExpanded,
-    botsSectionCollapsed,
     hideBotThreads,
     query,
     selectedHostId,
@@ -142,7 +136,8 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
     optimistic,
   } = options;
 
-  const bots = useBots();
+  const { snapshot: botSnapshot } = useBotList();
+  const bots = botSnapshot ?? { bots: [], hostId: null };
   const {
     snapshot: factorySnapshot,
     connectionState: factoryConnectionState,
@@ -187,16 +182,6 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
     () => buildBotWorkspaceLookup(bots.bots, bots.hostId),
     [bots.bots, bots.hostId],
   );
-  const surfacedBotTargets = useMemo(
-    () =>
-      collectSurfacedBotTargets({
-        bots: bots.bots,
-        hostId: bots.hostId,
-        collapsed: botsSectionCollapsed,
-        hasError: Boolean(bots.error),
-      }),
-    [bots.bots, bots.hostId, botsSectionCollapsed, bots.error],
-  );
   const ownedByBot = (agent: { id: string; hostId: string }) =>
     hideBotThreads && agent.hostId === bots.hostId && botAgentIds.has(agent.id);
   const withBotWorkspaceSearchMeta = <
@@ -215,17 +200,11 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
       const keys: string[] = [];
       const wsKey = agent.workspace.key;
       const matchesHost = !hostFilter || hostFilter.includes(agent.hostId);
-      if (bots.hostId && agent.hostId === bots.hostId) {
-        keys.push("bot-host");
-      }
       if (isAgentUnread(agent)) {
         if (matchesHost) {
           keys.push(`unread:${wsKey}`);
         } else {
           keys.push(`other-unread:${wsKey}`);
-          if (!(bots.hostId && agent.hostId === bots.hostId && surfacedBotTargets.agentIds.has(agent.id))) {
-            keys.push(`other-unread-non-bot:${wsKey}`);
-          }
         }
       }
       if (isOpenFactoryRunAgent(agent)) {
@@ -250,12 +229,10 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
   });
 
   const {
-    botHostAgents,
     botThreadKeys,
     nonBotWorkspaceKeys,
     unreadAgentWorkspaceKeys,
     otherHostUnreadAgentWorkspaceKeys,
-    otherHostUnreadNonBotAgentWorkspaceKeys,
     ordinaryRunningAgentWorkspaceKeys,
     factoryRunningAgentGroupKeys,
     factoryAgentGroupKeys,
@@ -263,12 +240,10 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
     ordinaryAgentWorkspaceKeys,
     ordinaryAgentKeys,
   } = useMemo(() => {
-    let resolvedBotHostAgents: readonly AgentRef[] = [];
     const botThreads: string[] = [];
     const nonBotKeys = new Set<string>();
     const unreadKeys = new Set<string>();
     const otherUnreadKeys = new Set<string>();
-    const otherUnreadNonBotKeys = new Set<string>();
     const ordinaryRunningKeys = new Set<string>();
     const factoryRunningKeys: string[] = [];
     const factoryKeys: string[] = [];
@@ -278,9 +253,7 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
 
     for (const group of sidebarAgentGroups) {
       const { key } = group;
-      if (key === "bot-host") {
-        resolvedBotHostAgents = group.items;
-      } else if (key.startsWith("bot-thread:")) {
+      if (key.startsWith("bot-thread:")) {
         botThreads.push(key.slice("bot-thread:".length));
       } else if (key.startsWith("non-bot-thread:")) {
         nonBotKeys.add(key.slice("non-bot-thread:".length));
@@ -288,8 +261,6 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
         unreadKeys.add(key.slice("unread:".length));
       } else if (key.startsWith("other-unread:")) {
         otherUnreadKeys.add(key.slice("other-unread:".length));
-      } else if (key.startsWith("other-unread-non-bot:")) {
-        otherUnreadNonBotKeys.add(key.slice("other-unread-non-bot:".length));
       } else if (key.startsWith("ordinary-running:")) {
         ordinaryRunningKeys.add(key.slice("ordinary-running:".length));
       } else if (key.startsWith("factory-running:")) {
@@ -307,12 +278,10 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
     }
 
     return {
-      botHostAgents: resolvedBotHostAgents,
       botThreadKeys: botThreads,
       nonBotWorkspaceKeys: nonBotKeys,
       unreadAgentWorkspaceKeys: unreadKeys,
       otherHostUnreadAgentWorkspaceKeys: otherUnreadKeys,
-      otherHostUnreadNonBotAgentWorkspaceKeys: otherUnreadNonBotKeys,
       ordinaryRunningAgentWorkspaceKeys: ordinaryRunningKeys,
       factoryRunningAgentGroupKeys: factoryRunningKeys,
       factoryAgentGroupKeys: factoryKeys,
@@ -562,15 +531,11 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
       allUnreadWorkspaceKeys,
       visibleUnreadWorkspaceKeys: unreadWorkspaceKeys,
       surfacedPendingWorkspaceKeys: pendingKeys,
-      surfacedBotWorkspaceKeys: surfacedBotTargets.workspaceKeys,
-      unreadNonBotAgentWorkspaceKeys: otherHostUnreadNonBotAgentWorkspaceKeys,
     });
   }, [
     unreadWorkspaceKeys,
     otherHostUnreadWorkspaceKeys,
     pendingKeys,
-    surfacedBotTargets.workspaceKeys,
-    otherHostUnreadNonBotAgentWorkspaceKeys,
   ]);
 
   const visibleFactoryTaskWorkspaceKeys = useMemo(
@@ -905,8 +870,6 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
   );
 
   return {
-    bots,
-    botHostAgents,
     ignorePending: ignore,
     hosts,
     hostLabelsById,

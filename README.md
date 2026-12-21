@@ -36,6 +36,10 @@ To follow a task in the same chat, confirm your plan and tell the supervisor, �
 - **Milestone notifications**: Conversation milestone notices cover `needs_decision`, `ready_for_acceptance`, `blocked`, and `completed` events. Notices stay brief, deduplicate by `(originAgentId, runId, revision, event)`, redact credentials, local paths, and raw logs, and persist in a retryable queue to avoid duplicate delivery on recovery.
 - **Natural-language fallback on older hosts**: If a host does not render inline ```` ```factory ```` cards or support the declarative composer pill API (which falls back to the imperative composer pill API when available), users can still check status and control runs in natural language inside the supervisor conversation (via `factory_autopilot_status` and `factory_control` with `expectedRevision`) or use the Software Factory workspace board and sidebar overview.
 
+## Bots panel
+
+Open Bots below Token & Speed in the sidebar. Search by name or role, select a Bot and search its topics by title. Pinned topics appear above recent activity. On narrow screens, use the Bots back button to switch Bots. Select the large avatar to generate a preview and confirm to update only the avatar.
+
 ## White companion avatars
 
 Save an OpenAI API key under Settings → Plugins → Bots. The host stores it in a plaintext `avatar-api-key` file (mode 0600) under the plugin data directory. Only configuration status is returned. Without a saved key, the plugin checks `PASEO_PLUS_AVATAR_API_KEY` in the Paseo daemon environment. It falls back to `OPENAI_API_KEY`. In the Bot editor, optionally describe an accessory and generate a preview. Each generation sends the role title, accessory description and accent color to OpenAI Images (`gpt-image-2.6-flare`) and may incur charges. Keep sensitive information out of these fields.

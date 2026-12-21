@@ -180,7 +180,7 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
       <SettingsCard>
         <View style={{ paddingHorizontal: space.md, paddingTop: space.md, paddingBottom: space.xs }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small, lineHeight: 18 }}>
-            Bot 统一显示在侧边栏「Bots」分区中，点击后直接以原生会话打开。
+            从侧边栏「Bots」打开面板，选择 Bot 查看话题。点击话题可打开原生会话。
           </Text>
         </View>
         <SettingsInput

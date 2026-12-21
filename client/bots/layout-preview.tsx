@@ -112,7 +112,7 @@ function BotsLayoutPreview({ theme: hostTheme, compact }: { theme: PluginTheme; 
     hostId, layoutPreview: true, loading: false, error: null,
     create: unavailable, remove: unavailable, adopt: unavailable, handoff: unavailable,
     readHandoff: unavailable, findAgent: unavailable, commitDraft: unavailable, selectThread: unavailable,
-    closeThread: unavailable, renameThread: unavailable,
+    closeThread: unavailable, pinThread: unavailable, renameThread: unavailable,
     async update({ id, patch }) {
       const record = store.bots.find((bot) => bot.id === id);
       if (!record) return unavailable();

@@ -144,7 +144,7 @@ export function BotAgentPanel({ params, theme, host, navigation, openScreen, ope
             }} />
           <Button theme={theme} size="sm" variant="ghost" icon="LayoutGrid" label="管理台"
             accessibilityLabel="打开 Bot 管理台"
-            onPress={() => openScreen({ screenId: BOTS_SCREEN_ID })} />
+            onPress={() => openScreen({ screenId: BOTS_SCREEN_ID, params: { botId: bot.id } })} />
         </ScrollView>
       </View>
       {navigationError && <View style={{ paddingHorizontal: 10, paddingTop: 8 }}>
@@ -193,7 +193,7 @@ export function BotAgentPanel({ params, theme, host, navigation, openScreen, ope
         }} />}
     </> : <View style={{ padding: 14, gap: 10, alignItems: "flex-start" }}>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.body, lineHeight: 20 }}>
-        当前会话尚未绑定 Bot。收编后可配置固定人设、长期记忆与定时巡检，并在侧边栏 Bots 分区中统一管理。
+        当前会话尚未绑定 Bot。收编后可配置固定人设、长期记忆与定时巡检，并在Bots 面板中统一管理。
       </Text>
       <Button theme={theme} label="收编当前会话为 Bot" icon="Bot" disabled={store.hostId !== host.id}
         onPress={() => openScreen({ screenId: BOTS_SCREEN_ID, params: { action: "adopt", agentId: params.agentId } })} />

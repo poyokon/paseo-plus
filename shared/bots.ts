@@ -138,6 +138,7 @@ export const botScheduleSchema = botScheduleEditSchema.safeExtend({
 });
 export type BotSchedule = z.infer<typeof botScheduleSchema>;
 export const botThreadRefSchema = z.object({
+  pinned: z.boolean().optional(),
   agentId: entityId,
   workspaceId: entityId,
   provider: z.string().optional(),
@@ -254,6 +255,11 @@ export const closeBotThreadRpc = defineRpc({
   name: "bots.thread.close",
   input: byId.extend({ agentId: entityId, archive: z.boolean().optional() }),
   output: z.object({ closed: z.boolean(), activeAgentId: entityId.nullable(), activeWorkspaceId: entityId.nullable() }),
+});
+export const pinBotThreadRpc = defineRpc({
+  name: "bots.thread.pin",
+  input: byId.extend({ agentId: entityId, pinned: z.boolean() }),
+  output: botThreadRefSchema,
 });
 export const renameBotThreadRpc = defineRpc({
   name: "bots.thread.rename",
