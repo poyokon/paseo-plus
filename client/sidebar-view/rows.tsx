@@ -12,7 +12,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { SidebarGroupingMode } from "../../shared/sidebar-view";
-import { alphaHex, font, radius, space, statusInfoColor, stroke, readableTextColor } from "../ui/tokens";
+import { alphaHex, font, isDarkSurface, radius, space, statusInfoColor, stroke, readableTextColor } from "../ui/tokens";
 import {
   formatWorkspaceDiffStat,
   formatWorkspaceRowLabels,
@@ -457,6 +457,123 @@ export interface WorkspaceRowBotBadge {
   };
 }
 
+const BOT_LEAD_SLOT_SIZE = 34;
+
+function parseHexChannels(hex: string): [number, number, number] | null {
+  const full = alphaHex(hex, 1);
+  if (!/^#[0-9a-f]{8}$/i.test(full)) return null;
+  return [
+    parseInt(full.slice(1, 3), 16),
+    parseInt(full.slice(3, 5), 16),
+    parseInt(full.slice(5, 7), 16),
+  ];
+}
+
+function channelLuminance([r, g, b]: readonly [number, number, number]): number {
+  const toLinear = (v: number) => {
+    const n = v / 255;
+    return n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+function readableAccentTint(accent: string, surface: string): string {
+  const fg = parseHexChannels(accent);
+  const bg = parseHexChannels(surface);
+  if (!fg || !bg) return readableTextColor(accent, surface);
+  const bgLum = channelLuminance(bg);
+  const target = isDarkSurface(surface) ? 255 : 0;
+  for (let step = 0; step <= 20; step += 1) {
+    const ratio = step / 20;
+    const candidate: [number, number, number] = [
+      Math.round(fg[0] + (target - fg[0]) * ratio),
+      Math.round(fg[1] + (target - fg[1]) * ratio),
+      Math.round(fg[2] + (target - fg[2]) * ratio),
+    ];
+    const fgLum = channelLuminance(candidate);
+    const contrast = (Math.max(fgLum, bgLum) + 0.05) / (Math.min(fgLum, bgLum) + 0.05);
+    if (contrast >= 4.5) {
+      return `#${candidate.map((c) => c.toString(16).padStart(2, "0")).join("")}`;
+    }
+  }
+  return readableTextColor(accent, surface);
+}
+
+function BotLeadAvatar({
+  bot,
+  indicator,
+  surface,
+  colors,
+}: {
+  bot: WorkspaceRowBotBadge;
+  indicator: WorkspaceIndicator | null;
+  surface: string;
+  colors: PluginSidebarViewProps["theme"]["colors"];
+}) {
+  return (
+    <View
+      style={{
+        width: BOT_LEAD_SLOT_SIZE,
+        height: BOT_LEAD_SLOT_SIZE,
+        alignItems: "center",
+        justifyContent: "center",
+        position: "relative",
+        flexShrink: 0,
+      }}
+    >
+      {bot.avatar.kind === "generated" ? (
+        <GeneratedAvatar
+          id={bot.avatar.value}
+          size={BOT_LEAD_SLOT_SIZE}
+          accent={bot.avatar.accent}
+        />
+      ) : (
+        <View
+          style={{
+            width: 30,
+            height: 30,
+            borderRadius: 9,
+            borderWidth: stroke.thin,
+            borderColor: alphaHex(bot.avatar.accent, 0.55),
+            backgroundColor: alphaHex(bot.avatar.accent, 0.14),
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          {bot.avatar.kind === "icon" ? (
+            <Icon name={bot.avatar.value} size={16} color={bot.avatar.accent} />
+          ) : (
+            <Text
+              numberOfLines={1}
+              style={{
+                color: bot.avatar.accent,
+                fontSize: 14,
+                fontWeight: "700",
+              }}
+            >
+              {bot.avatar.value}
+            </Text>
+          )}
+        </View>
+      )}
+      {indicator ? (
+        <View
+          style={{
+            position: "absolute",
+            right: -1,
+            bottom: 0,
+            padding: 1.5,
+            borderRadius: 999,
+            backgroundColor: surface,
+          }}
+        >
+          <IndicatorDot indicator={indicator} colors={colors} size={8} />
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 export interface WorkspaceRowBotContext {
   readonly resolveBot: (workspace: {
     readonly ref: { readonly key: string };
@@ -464,6 +581,7 @@ export interface WorkspaceRowBotContext {
     readonly metadata?: Readonly<Record<string, unknown>> | null;
   }) => WorkspaceRowBotBadge | null;
   readonly projectDisplayNameByKey: ReadonlyMap<string, string>;
+  readonly hasBots?: boolean;
 }
 
 export const WorkspaceItemRow = memo(function WorkspaceItemRow({
@@ -600,6 +718,14 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   } as const;
   const leftPadding = nested ? 9 : 12;
   const actionButtonSize = compact ? 32 : 26;
+  const rowSurface = active
+    ? colors.surface2
+    : hitstopActive || rowHovered
+      ? colors.surface1
+      : colors.surface0;
+  const alignWithBotLead = showProjectName && !nested && Boolean(botContext?.hasBots);
+  const useBotLeadLayout = Boolean(botBadge) || alignWithBotLead;
+  const baseLeftPadding = useBotLeadLayout ? Math.max(8, leftPadding - 4) : leftPadding;
 
   return (
     <View
@@ -644,14 +770,35 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
           flexDirection: "row",
           alignItems: "center",
           minHeight: compact ? 44 : 34,
-          paddingLeft: impactRailColor ? Math.max(6, leftPadding - 3) : leftPadding,
+          paddingLeft: impactRailColor ? Math.max(5, baseLeftPadding - 3) : baseLeftPadding,
           paddingRight: 4,
           paddingVertical: compact ? space.sm : 6,
-          gap: 8,
+          gap: useBotLeadLayout ? 10 : 8,
           backgroundColor: pressed && !active ? colors.surface1 : "transparent",
         })}
       >
-        <IndicatorDot indicator={effectiveIndicator} colors={colors} size={8} />
+        {botBadge ? (
+          <BotLeadAvatar
+            bot={botBadge}
+            indicator={effectiveIndicator}
+            surface={rowSurface}
+            colors={colors}
+          />
+        ) : alignWithBotLead ? (
+          <View
+            style={{
+              width: BOT_LEAD_SLOT_SIZE,
+              height: BOT_LEAD_SLOT_SIZE,
+              alignItems: "center",
+              justifyContent: "center",
+              flexShrink: 0,
+            }}
+          >
+            <IndicatorDot indicator={effectiveIndicator} colors={colors} size={8} />
+          </View>
+        ) : (
+          <IndicatorDot indicator={effectiveIndicator} colors={colors} size={8} />
+        )}
         <View style={{ flex: 1, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Text
@@ -752,37 +899,18 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
               }}
             >
               {botBadge ? (
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                  <View style={{
-                    width: 14, height: 14, borderRadius: 4, borderWidth: 1,
-                    borderColor: alphaHex(botBadge.avatar.accent, 0.55),
-                    backgroundColor: alphaHex(botBadge.avatar.accent, 0.14),
-                    alignItems: "center", justifyContent: "center", flexShrink: 0,
-                  }}>
-                    {botBadge.avatar.kind === "generated" ? (
-                      <GeneratedAvatar id={botBadge.avatar.value} size={14} accent={botBadge.avatar.accent} />
-                    ) : botBadge.avatar.kind === "icon" ? (
-                      <Icon name={botBadge.avatar.value} size={9} color={botBadge.avatar.accent} />
-                    ) : (
-                      <Text numberOfLines={1} style={{
-                        color: botBadge.avatar.accent, fontSize: 8, fontWeight: "700",
-                      }}>
-                        {botBadge.avatar.value}
-                      </Text>
-                    )}
-                  </View>
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      color: colors.foregroundMuted,
-                      fontSize: font.small,
-                      fontWeight: "500",
-                      lineHeight: 16,
-                    }}
-                  >
-                    {botBadge.name}
-                  </Text>
-                </View>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: readableAccentTint(botBadge.avatar.accent, rowSurface),
+                    fontSize: font.small,
+                    fontWeight: "500",
+                    lineHeight: 16,
+                    flexShrink: 0,
+                  }}
+                >
+                  {botBadge.name}
+                </Text>
               ) : null}
               {metaText.length > 0 ? (
                 <Text
