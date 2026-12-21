@@ -2,17 +2,20 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
 import { lstat, readdir, realpath, rmdir, symlink, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { FACTORY_RUN_LABEL, isFactoryTerminalPhase, type FactoryCleanupReceipt, type FactoryRun } from "../../shared/factory";
 import {
-  executeWorktreeCleanup, inspectWorktree, listWorktrees, prepareWorktreeCleanup, type WorktreeRow,
+  cleanBranches, previewBranches, executeWorktreeCleanup, inspectWorktree, listWorktrees, prepareWorktreeCleanup, type WorktreeRow,
 } from "../../shared/worktrees";
 import { readPreparedDependencyLink, verifyIsolatedWorktree } from "../factory/workspace-prep";
 import { boundedProbe, FACTORY_WORKSPACE_BRANCH_KEY, FACTORY_WORKSPACE_OWNER_KEY, FACTORY_WORKSPACE_PROJECT_KEY, FACTORY_WORKSPACE_RUN_KEY } from "./cleanup-safety";
+import { createBranchCleanup, sameMerge } from "./branches";
+import { CREATION_KEY } from "./grants";
 import { getLocation } from "../location";
 import { isSupervisorSource, SUPERVISOR_AGENT } from "../../shared/supervisor-workspaces";
 import {
-  createRemoteEvidenceCache, git, protectedName, readCommand, registrations, remoteEvidence, unknownRemote,
+  confirmedMerge, createRemoteEvidenceCache, git, mapConcurrent, protectedName, resolveRemoteWithDeadline, retireBranch, readCommand, registrations, remoteEvidence, unknownRemote,
   type RemoteEvidence, type RemoteEvidenceCache,
 } from "./git";
 
@@ -140,6 +143,7 @@ type InspectOptions = {
   afterRemoval?: boolean;
   includeRemote?: boolean;
   skipMainWorkingFiles?: boolean;
+  autoArchive?: { requireSession: boolean };
   cache?: RemoteEvidenceCache;
   remoteDeadline?: number;
   onRemoteTimeout?: () => void;
@@ -190,47 +194,6 @@ async function listChildRepositories(root: string) {
   return repositories.sort((left, right) => left.localeCompare(right));
 }
 
-async function mapConcurrent<T, R>(items: readonly T[], limit: number, run: (item: T) => Promise<R>): Promise<R[]> {
-  if (items.length === 0) return [];
-  const results = new Array<R>(items.length);
-  let cursor = 0;
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    for (;;) {
-      const index = cursor;
-      cursor += 1;
-      if (index >= items.length) return;
-      results[index] = await run(items[index]!);
-    }
-  });
-  await Promise.all(workers);
-  return results;
-}
-
-async function resolveRemoteWithDeadline(
-  load: () => Promise<RemoteEvidence>,
-  deadline?: number,
-  onTimeout?: () => void,
-): Promise<RemoteEvidence> {
-  if (deadline === undefined) return load().catch(() => unknownRemote);
-  const remaining = deadline - Date.now();
-  if (remaining <= 0) {
-    onTimeout?.();
-    return unknownRemote;
-  }
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<RemoteEvidence>((resolve) => {
-    timer = setTimeout(() => {
-      onTimeout?.();
-      resolve(unknownRemote);
-    }, remaining);
-  });
-  try {
-    return await Promise.race([load().catch(() => unknownRemote), timeout]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
-}
-
 export function createWorktreeManager(
   readRuns: () => Promise<FactoryRun[]>,
   lookupRemote: RemoteLookup = (cwd, branch, head, cache, deliveryTarget) => remoteEvidence(cwd, branch, head, readCommand, cache, deliveryTarget),
@@ -240,14 +203,16 @@ export function createWorktreeManager(
   const confirmations = new Map<string, Confirmation>();
   let queue = Promise.resolve();
 
-  async function inventory(paseo: Paseo, projectFilter?: string): Promise<State> {
+  async function inventory(paseo: Paseo, projectFilter?: string, branchesOnly = false): Promise<State> {
     const [projectResult, entries, agentEntries, runs] = await Promise.all([
       paseo.projects.list(),
       allPages((cursor) => paseo.workspaces.list({ filter: { includeInternal: true, includeBackground: true }, page: { limit: 100, cursor } })),
-      allPages((cursor) => paseo.agents.list({ filter: { includeArchived: true, includeInternal: true, includeBackground: true }, page: { limit: 100, cursor } })),
+      branchesOnly ? [] : allPages((cursor) => paseo.agents.list({ filter: { includeArchived: true, includeInternal: true, includeBackground: true }, page: { limit: 100, cursor } })),
       readRuns().catch(() => null),
     ]);
-    const workspaces = await Promise.all(entries.map(async (value) => ({ value, path: await canonical(value.workspaceDirectory) })));
+    const workspaces = await Promise.all(entries.map(async (value) => ({
+      value, path: branchesOnly ? null : await canonical(value.workspaceDirectory),
+    })));
     const agents = await Promise.all(agentEntries.map(async ({ agent: value }) => ({ value, path: await canonical(value.cwd) })));
     const targets: Target[] = [];
     const warnings: string[] = runs ? [] : ["工厂任务状态未知"];
@@ -301,6 +266,39 @@ export function createWorktreeManager(
       warnings.push(...item.warnings);
     }
     return { targets, warnings, workspaces, agents, runs };
+  }
+
+  async function branchRepository(paseo: Paseo, id: string, projectId: string) {
+    const state = await inventory(paseo, projectId, true);
+    const main = state.targets.find((target) => target.main && target.id === id && target.registered && !target.residual);
+    if (!main || !state.runs || main.root !== main.path) throw new Error("无法确认项目或任务状态");
+    const identity = await directoryIdentity(main.root);
+    if (!identity) throw new Error("仓库路径异常");
+    const busy = new Set<string>();
+    for (const { value } of state.workspaces) {
+      if ((value.projectId === main.projectId || value.projectRootPath === main.root) &&
+          value.gitRuntime?.currentBranch) busy.add(value.gitRuntime.currentBranch);
+    }
+    for (const run of state.runs) {
+      if (isFactoryTerminalPhase(run.phase) && !run.activeSlot) continue;
+      for (const repo of [run, ...run.repos]) {
+        if (repo.projectId === main.projectId && repo.branch) busy.add(repo.branch);
+      }
+      for (const delivery of run.remoteDelivery ?? []) {
+        if (delivery.projectCwd === main.root && delivery.branch) busy.add(delivery.branch);
+      }
+    }
+    return { root: main.root, projectId: main.projectId, identity, busy };
+  }
+  const branches = createBranchCleanup(branchRepository, lookupRemote);
+
+  async function retireAfterArchive(paseo: Paseo, check: Check, permitted: () => Promise<boolean>) {
+    const { root, path, projectId, branch, head } = check.target;
+    if (!branch || !head || !confirmedMerge(check.remote, head) || !await absent(path)) return null;
+    const current = await lookupRemote(root, branch, head);
+    const fresh = await branchRepository(paseo, hash([projectId, root, root]), projectId);
+    if (fresh.busy.has(branch) || !sameMerge(check.remote, current, head) || !await absent(path) || !await permitted()) return null;
+    return retireBranch(root, branch, head);
   }
 
   async function inspect(paseo: Paseo, state: State, target: Target, options: InspectOptions = {}): Promise<Check> {
@@ -361,7 +359,9 @@ export function createWorktreeManager(
       item.workspaceId === owner?.id && item.projectId === target.projectId &&
       item.cwd === target.path && item.projectCwd === target.root && item.branch === target.branch && item.headSha === target.head);
     const shouldCheckFiles = validGit && !(options.skipMainWorkingFiles && target.main);
-    const shouldCheckRemote = options.existingRemote === undefined && options.includeRemote !== false &&
+    const readyForArchive = !options.autoArchive || (!blockers.length && (!options.autoArchive.requireSession ||
+      sessions.some((session) => session.workspaceId === owner?.id)));
+    const shouldCheckRemote = readyForArchive && options.existingRemote === undefined && options.includeRemote !== false &&
       validGit && !target.main && Boolean(target.branch) && Boolean(target.head);
     const [files, verified, remote, terminals, fingerprint] = await Promise.all([
       shouldCheckFiles ? workingFiles(target.path, context?.externalMerge || context?.retainBranch ? target.root : undefined).catch(() => null) : null,
@@ -407,16 +407,17 @@ export function createWorktreeManager(
       sessions: sessions.map((agent) => [agent.id, agent.workspaceId, agent.cwd, agent.status, agent.archivedAt, agent.activeTurn]),
       runs: relatedRuns.map((run) => [run.id, run.revision, run.updatedAt, run.phase, run.activeSlot]),
     });
-    const branchDeletable = Boolean(owned && remote.merge === "merged" && target.branch &&
+    const branchDeletable = Boolean(owned && target.head && confirmedMerge(remote, target.head) && target.branch &&
       ((factory && target.branch.startsWith("factory/")) || target.branch === owner?.worktreeSlug));
     return { row, target, remote, owner, stamp, branchDeletable, directoryIdentity: fingerprint };
   }
 
-  async function find(paseo: Paseo, id: string, projectId?: string, existingRemote?: Check["remote"]) {
+  async function find(paseo: Paseo, id: string, projectId?: string, existingRemote?: Check["remote"],
+    autoArchive?: InspectOptions["autoArchive"]) {
     const state = await inventory(paseo, projectId);
     const target = state.targets.find((item) => item.id === id);
     if (!target) throw new Error("Worktree 已不存在或项目已变更，请刷新");
-    return inspect(paseo, state, target, { existingRemote });
+    return inspect(paseo, state, target, { existingRemote, autoArchive });
   }
 
   async function scanList(paseo: Paseo, options: ListOptions = {}) {
@@ -589,29 +590,42 @@ export function createWorktreeManager(
         };
       }
     },
-    archiveSupervisor(paseo: Paseo, created: Workspace, prUrl: string, authorized: () => Promise<boolean>) {
+    previewBranches: branches.preview,
+    cleanBranches(paseo: Paseo, input: RpcInput<typeof cleanBranches>) {
+      const execution = queue.then(() => branches.execute(paseo, input));
+      queue = execution.then(() => undefined, () => undefined);
+      return execution;
+    },
+    archiveSupervisor(paseo: Paseo, created: Workspace, prUrl: string | null, authorized: () => Promise<boolean>,
+      deleteBranch: () => Promise<boolean> = async () => false, checkout = false) {
       const execution = queue.then(async () => {
         const path = created.workspaceDirectory;
         const branch = created.gitRuntime?.currentBranch;
         const caller = created.metadata?.[SUPERVISOR_AGENT];
         if (!path || !branch || !created.parentWorkspaceId || !caller || !isSupervisorSource(created.metadata)) return false;
         const id = hash([created.projectId, created.projectRootPath, path]);
+        const requireSession = checkout || !prUrl;
         const eligible = ({ owner, row, remote }: Check) =>
           owner?.id === created.id && owner.createdAt === created.createdAt &&
           owner.parentWorkspaceId === created.parentWorkspaceId && owner.metadata?.[SUPERVISOR_AGENT] === caller &&
           isSupervisorSource(owner.metadata) && !owner.background && !owner.internal && !owner.pinnedAt &&
           !owner.lastUserMessageAt && owner.gitRuntime?.currentBranch === branch &&
-          owner.githubRuntime?.pullRequest?.isMerged && owner.githubRuntime.pullRequest.url === prUrl &&
-          owner.githubRuntime.pullRequest.headRefName === branch && !owner.githubRuntime.error &&
+          owner.metadata?.[CREATION_KEY] === created.metadata?.[CREATION_KEY] &&
+          (!requireSession || row.sessions.length > 0) && !owner.githubRuntime?.error && (prUrl
+            ? owner.githubRuntime?.pullRequest?.isMerged && owner.githubRuntime.pullRequest.url === prUrl &&
+              owner.githubRuntime.pullRequest.headRefName === branch && remote.mergedPrHead === row.head && remote.pr === prUrl
+            : !owner.githubRuntime?.pullRequest) &&
           row.source === "paseo" && !row.blockers.length && row.branch === branch && row.path === path &&
-          row.merge === "merged" && remote.mergedPrHead === row.head && remote.pr === prUrl;
+          !!row.head && confirmedMerge(remote, row.head);
         if (!await authorized()) return false;
-        const check = await find(paseo, id, created.projectId);
+        const check = await find(paseo, id, created.projectId, undefined, { requireSession });
         if (!eligible(check)) return false;
         const fresh = await find(paseo, id, created.projectId, check.remote);
         if (!eligible(fresh) || fresh.stamp !== check.stamp || !await recheckGit(fresh) || !await authorized()) return false;
         const result = await paseo.workspaces.archive(created.id);
-        return result.workspaceId === created.id && !!result.archivedAt && !result.error;
+        if (result.workspaceId !== created.id || !result.archivedAt || result.error) return false;
+        if (!checkout && await deleteBranch()) await retireAfterArchive(paseo, fresh, deleteBranch).catch(() => null);
+        return true;
       });
       queue = execution.then(() => undefined, () => undefined);
       return execution;
@@ -684,7 +698,7 @@ export function createWorktreeManager(
               results.push({ id, path, status: "skipped", message: fresh.row.blockers.join("、") || "工作区或会话状态已变化，请重新确认" });
               continue;
             }
-            const { root, head, branch } = current.target;
+            const { root, branch } = current.target;
             if (!await recheckGit(fresh)) {
               results.push({ id, path, status: "skipped", message: "Git 注册或本地文件发生变化，请重新确认" });
               continue;
@@ -698,11 +712,8 @@ export function createWorktreeManager(
             await pruneEmptyParent(path, await resolveWorktreeRoot());
             let message = "已移除 Worktree 并归档工作区，会话历史已保留";
             if (deleteBranch && branch) {
-              const latestRemote = await lookupRemote(root, branch, head!).catch(() => unknownRemote);
-              const tip = await git(root, "rev-parse", "--verify", "refs/heads/" + branch).catch(() => "");
-              const deleted = tip.trim() === head && latestRemote.protected === false && latestRemote.merge === "merged" &&
-                await git(root, "branch", "-d", "--", branch).then(() => true).catch(() => false);
-              message += deleted ? "，已删除本地分支" : "，本地分支已保留";
+              const recovery = await retireAfterArchive(paseo, fresh, async () => fresh.branchDeletable).catch(() => null);
+              message += recovery ? "，已删除本地分支，可从 " + recovery + " 恢复" : "，本地分支已保留";
             }
             results.push({ id, path, status: "success", message });
           } catch {
@@ -720,6 +731,8 @@ export function createWorktreeManager(
 
 export function registerWorktrees(server: PluginServerContext, readRuns: () => Promise<FactoryRun[]>) {
   const manager = createWorktreeManager(readRuns);
+  server.handle(previewBranches, (input, { paseo }) => manager.previewBranches(paseo, input));
+  server.handle(cleanBranches, (input, { paseo }) => manager.cleanBranches(paseo, input));
   server.handle(listWorktrees, (input, { paseo }) => manager.list(paseo, { includeRemote: input.includeRemote }));
   server.handle(inspectWorktree, ({ id, measure }, { paseo }) => manager.detail(paseo, id, measure));
   server.handle(prepareWorktreeCleanup, (input, { paseo }) => manager.prepare(paseo, input));

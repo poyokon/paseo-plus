@@ -9,6 +9,7 @@ import {
 } from "../../shared/worktrees";
 import { Badge, Button, Card, Notice, SearchField, SegmentedControl, row } from "../ui/primitives";
 import { createUiTokens, font, space } from "../ui/tokens";
+import { BranchCleanup } from "./branches";
 import { LocationSettingsCard } from "./location-card";
 
 type Plan = z.output<typeof prepareWorktreeCleanup.output>;
@@ -166,6 +167,7 @@ function WorktreesContent({ host, theme }: PluginScreenProps) {
         </View>
         <Text selectable style={muted}>{item.path}</Text>
         <View style={row}>
+          {item.source === "main" && <BranchCleanup theme={theme} target={item} onResults={setResults} />}
           {isSafe(item) && <Button theme={theme} label={selected.includes(item.id) ? "已选" : "选择"} size="sm"
             selected={selected.includes(item.id)} onPress={() => setSelected((old) => old.includes(item.id)
               ? old.filter((id) => id !== item.id) : [...old, item.id])} />}
