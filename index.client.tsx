@@ -349,8 +349,9 @@ export default function contribute(client: PluginClientContext) {
     title: "Token 与速度",
     Component: LiveSpeedSidebarItem,
   });
+  const launcher = createBotLauncher(input => client.openScreen(input));
   const removeBotsSidebar = client.addSidebarHeaderItem({
-    id: BOTS_SCREEN_ID, title: "Bots", Component: BotsSidebarItem,
+    id: BOTS_SCREEN_ID, title: "Bots", Component: props => <BotsSidebarItem {...props} launcher={launcher} />,
   });
   const removeSupervisorSettings = client.addSettingsScreen({
     id: supervisorSettings.id, title: "工作区管理", icon: "GitBranch", Component: SupervisorSettingsScreen,
@@ -367,7 +368,6 @@ export default function contribute(client: PluginClientContext) {
       openScreen({ screenId: WORKTREES_SCREEN_ID });
     },
   });
-  const launcher = createBotLauncher(input => client.openScreen(input));
   const captureOpeners: CaptureOpeners = new Map();
   let pendingCapture: CaptureTarget | undefined;
   let request = 0;

@@ -84,6 +84,7 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
     workspaceRoot: string;
     projectMode: BotsSettingsValues["projectMode"];
   }>();
+  const saving = useRef(false);
   const workspaceInputRef = useRef<SettingsInputHandle | null>(null);
   const syncedRevisionRef = useRef<string | null>(null);
   const ignoringInputRef = useRef(false);
@@ -151,8 +152,9 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
   }
 
   async function save() {
-    if (settings.status !== "ready" || settings.saving) return;
+    if (settings.status !== "ready" || settings.saving || saving.current) return;
     const payload: BotsSettingsValues = {
+      ...settings.values,
       openMode: "native",
       projectMode,
       workspaceRoot,
@@ -168,6 +170,7 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
       return;
     }
     setError(null);
+    saving.current = true;
     try {
       const saveRevision = draft?.revision ?? settings.revision;
       if (await settings.save(parsed.data, saveRevision)) {
@@ -179,6 +182,8 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
       }
     } catch (failure) {
       setError(formatBotRpcError(failure, "保存 Bot 设置失败，请稍后重试。"));
+    } finally {
+      saving.current = false;
     }
   }
 
@@ -191,12 +196,32 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
     {errorMessage && <Notice theme={theme} tone="danger" message={errorMessage}>
       <Button theme={theme} label="重新加载" disabled={settings.saving} onPress={reload} />
     </Notice>}
+    <SettingsSection title="侧栏伙伴">
+      <SettingsCard>
+        <View style={{ padding: space.md, gap: space.sm }}>
+          <Text style={{ color: theme.colors.foreground }}>最多显示的伙伴数量</Text>
+          <SegmentedControl theme={theme} value={String(settings.values.companionLimit ?? 3)}
+            options={["1", "2", "3", "4", "5", "6"].map(n => [n, n] as const)}
+            disabled={settings.saving || isDirty} onChange={value => {
+              const companionLimit = Number(value);
+              if (saving.current || settings.saving || isDirty || companionLimit === (settings.values.companionLimit ?? 3)) return;
+              setError(null);
+              saving.current = true;
+              void settings.save({ ...settings.values, companionLimit }, settings.revision)
+                .then(ok => { if (!ok) setError("伙伴数量保存失败，请重新加载后重试。"); })
+                .catch(() => setError("无法保存伙伴数量。"))
+                .finally(() => { saving.current = false; });
+            }} />
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>优先展示置顶伙伴，未置顶时显示最近更新的伙伴。</Text>
+        </View>
+      </SettingsCard>
+    </SettingsSection>
     <AvatarKeySettings theme={theme} />
     <SettingsSection title="Bot 设置">
       <SettingsCard>
         <View style={{ paddingHorizontal: space.md, paddingTop: space.md, paddingBottom: space.xs }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small, lineHeight: 18 }}>
-            从侧边栏「Bots」打开面板，选择 Bot 查看话题。点击话题可打开原生会话。
+            从侧边栏「伙伴」打开面板，选择 Bot 查看话题。点击话题可打开原生会话。
           </Text>
         </View>
         <View style={{ paddingHorizontal: space.md, paddingVertical: space.sm, gap: space.xs }}>

@@ -8,6 +8,9 @@ export const botsSettings = defineSettings({
   scope: "host",
   version: 1,
   schema: z.object({
+    companionLimit: z.number().int().min(1).max(6).optional(),
+    companionsCollapsed: z.boolean().optional(),
+    companionOrder: z.array(z.string()).optional(),
     openMode: z.enum(["native", "chatroom"]).default("native"),
     projectMode: z.enum(["per_bot", "shared"]).default("shared"),
     workspaceRoot: z.string().trim().default(""),

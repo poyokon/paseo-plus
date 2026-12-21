@@ -56,7 +56,8 @@ export function BotsPanel({ theme, store, initialId, action, agentId, open, crea
   const [term, filter] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [editor, edit] = useState<Editor | null>(action === "create" || action === "adopt" ? { kind: action } : null);
+  const [editor, edit] = useState<Editor | null>(action === "edit" && initialId
+    ? { kind: "edit", id: initialId } : action === "create" || action === "adopt" ? { kind: action } : null);
   const { hostId, bots } = store;
   const signals = useTopicSignals(hostId, bots);
   const compact = width > 0 && width < 670;

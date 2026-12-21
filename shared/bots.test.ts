@@ -56,6 +56,14 @@ test("Bot settings default to native conversation and shared project placement",
   });
 });
 
+test("sidebar preferences accept old settings and enforce the companion range", () => {
+  const values = { companionLimit: 6, companionsCollapsed: true, companionOrder: ["a", "b"] };
+  assert.equal(botsSettings.schema.parse(values).companionsCollapsed, true);
+  for (const companionLimit of [0, 1.2, 7]) {
+    assert.equal(botsSettings.schema.safeParse({ companionLimit }).success, false);
+  }
+});
+
 test("multi-thread helpers, thread schema extensions, and RPC contracts", () => {
   assert.equal(BOT_MAX_OPEN_THREADS, 12);
   const date = "2026-12-18T10:00:00.000Z";

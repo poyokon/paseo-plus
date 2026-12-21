@@ -31,7 +31,7 @@ export function BotsScreen({ host, params, theme, navigation, launcher, openScre
       leave={() => openScreen({ screenId: "bots", params: { botId: draft.botId } })}
       open={navigation && (agentId => { launcher.leave(); navigation.openAgent({ agentId, serverId: host.id }); })} />;
   }
-  const key = JSON.stringify([host.id, params.botId, params.action, params.agentId]);
+  const key = JSON.stringify([host.id, params.botId, params.action, params.agentId, params.requestId]);
   return <BotsPanel key={key} theme={theme} store={store} initialId={params.botId}
     action={params.action} agentId={params.agentId} settings={() => openSettings("bots")}
     createTopic={launcher && (bot => launcher.openDraft(host.id, bot.id, bot.runtime))}
