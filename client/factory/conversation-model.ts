@@ -1,10 +1,11 @@
-import { EMPTY_TEST_EVIDENCE, getCheckIssue, getVerificationBlockReason } from "../../shared/factory-evidence";
-import type { FactoryRun } from "../../shared/factory";
+import { EMPTY_TEST_EVIDENCE, getCheckIssue } from "../../shared/factory-evidence";
+import { isFactoryPermissionWaiting, type FactoryRun } from "../../shared/factory";
 import {
   buildAcceptanceSummary,
   deliveryPresentation,
   runControlActions,
   reviewReadinessLabel,
+  snapshotVerificationBlockReason,
   isTerminalRun,
   isRunCanceled,
   isRunDone,
@@ -228,10 +229,10 @@ export function conversationCard(
     return card(status, [], deliverySummary, delivery?.detail, caveat, run.archivedAt ? "已归档" : null);
   }
 
+  if (isFactoryPermissionWaiting(run)) return card("需要授权", controls, "正在等待权限确认");
   if (delivery) return card(delivery.label, controls, delivery.detail);
 
   if (run.status === "running") {
-    const waitingPermission = latestEvent?.kind === "permission_waiting" ? "等待权限确认" : null;
     let status = "执行中";
     let stepDetail = "正在推进任务";
     if (run.phase === "prepare") {
@@ -258,7 +259,7 @@ export function conversationCard(
       status = "交付中";
       stepDetail = isOpsLocal ? "正在归档报告" : "正在执行交付";
     }
-    return card(status, controls, stepDetail, waitingPermission);
+    return card(status, controls, stepDetail);
   }
 
   if (run.status === "interrupted") {
@@ -322,7 +323,7 @@ export function conversationCard(
 
     return card(
       readiness,
-      getVerificationBlockReason(run) ? ["change"] : ["accept", "change"],
+      snapshotVerificationBlockReason(run) ? ["change"] : ["accept", "change"],
       `自动检查 ${evidence.verifiedChecks.length}/${evidence.totalChecks} 项通过`,
       evidence.advisories.length > 0
         ? `复核通过（附 ${evidence.advisories.length} 条建议）`
@@ -340,6 +341,7 @@ export function conversationSummary(runs: readonly FactoryRun[]): string {
     if (runs.length === 1) return conversationCard(runs[0]).status;
     return `${runs.length} 个已结束`;
   }
+  if (current.length === 1 && isFactoryPermissionWaiting(current[0])) return "需要授权";
   if (current.length === 1 && current[0].phase === "review") {
     const delivery = deliveryPresentation(current[0]);
     if (delivery) return delivery.label;

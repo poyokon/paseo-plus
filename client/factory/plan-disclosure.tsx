@@ -5,7 +5,8 @@ import type { FactoryPlan } from "../../shared/factory";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { createUiTokens, readableTextColor, font, space, stroke } from "../ui/tokens";
 
-export function FactoryPlanDisclosure({ theme, plan }: {
+export function FactoryPlanDisclosure({ theme, plan, summaryVisible = false }: {
+  summaryVisible?: boolean;
   theme: PluginHostProps["theme"];
   plan: FactoryPlan | null;
 }) {
@@ -34,7 +35,7 @@ export function FactoryPlanDisclosure({ theme, plan }: {
         }}>
           {plan ? (
             <>
-              <Text selectable style={body}>{plan.summary}</Text>
+              {!summaryVisible ? <Text selectable style={body}>{plan.summary}</Text> : null}
               <View style={{ gap: space.xs }}>
                 <Text accessibilityRole="header" style={{ ...body, fontWeight: "600" }}>执行步骤</Text>
                 {plan.steps.map((step, index) => (

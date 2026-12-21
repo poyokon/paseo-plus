@@ -1,4 +1,4 @@
-import { EMPTY_TEST_EVIDENCE, getCheckIssue } from "../../shared/factory-evidence";
+import { EMPTY_TEST_EVIDENCE, UNKNOWN_TEST_EVIDENCE, getCheckIssue } from "../../shared/factory-evidence";
 import { redactSecrets } from "../next-prompt/predictor";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -864,6 +864,7 @@ export function parseHostCheckOutput(
   durationMs: number,
   nowIso: string,
   cwd?: string,
+  kind?: FactoryCheckKind,
 ): ParsedCheckCounts {
   const clean = stripAnsi(rawOutput || "");
   const baseReport = parseStructuredTestOutput(clean, exitCode, "fast", durationMs, nowIso, null, null);
@@ -948,12 +949,14 @@ export function parseHostCheckOutput(
     }
   }
 
-  const issue = getCheckIssue({ exitCode, passed, failed });
+  const issue = getCheckIssue({ exitCode, passed, failed, kind });
   const countPrefix = passed !== undefined && failed !== undefined
     ? `${passed} passed, ${failed} failed${skipped ? `, ${skipped} skipped` : ""}`
     : null;
   let summary: string;
-  if (issue === EMPTY_TEST_EVIDENCE) {
+  if (issue === UNKNOWN_TEST_EVIDENCE) {
+    summary = issue;
+  } else if (issue === EMPTY_TEST_EVIDENCE) {
     summary = `${countPrefix} | ${issue}`;
   } else {
     const lines = sanitizeCheckSummary(clean, cwd).split("\n").map(line => line.trim()).filter(Boolean);
@@ -1173,7 +1176,7 @@ export async function runHostCheck(options: HostCheckOptions): Promise<FactoryCh
     );
   }
 
-  const parsed = parseHostCheckOutput(combinedText, finalExitCode, durationMs, finishedIso, options.cwd);
+  const parsed = parseHostCheckOutput(combinedText, finalExitCode, durationMs, finishedIso, options.cwd, kind);
 
   return FactoryCheckRunSchema.parse({
     id: checkId,

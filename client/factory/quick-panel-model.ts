@@ -9,7 +9,7 @@ import {
   type FactoryRun,
   type FactoryRunSafety,
 } from "../../shared/factory";
-import { getVerificationBlockReason, isCheckUnsuccessful, latestCheckRunsByCommand } from "../../shared/factory-evidence";
+import { isCheckUnsuccessful, latestCheckRunsByCommand } from "../../shared/factory-evidence";
 import type { FactoryPanelSpec } from "../../shared/factory-panel";
 import {
   FACTORY_CONTINUE_LABEL,
@@ -17,7 +17,11 @@ import {
   canRecoverRemoteDelivery,
   deliveryPresentation,
   isTerminalRun,
+  needsUserAttention,
   newestRunsFirst,
+  snapshotVerificationBlockReason,
+  workbenchRunOverview,
+  conversationPreviews,
   runStatusBadge,
   runTitle,
   safeUrl,
@@ -36,6 +40,8 @@ export type QuickPanelRowModel = {
   projectName: string;
   branchShort: string | null;
   statusLabel: string;
+  summary?: string;
+  previewUrl: string | null;
   statusTone: FactoryTone;
   origin: QuickPanelOriginBadge;
   checksLabel: string | null;
@@ -90,7 +96,7 @@ export function resolveQuickPanelRuns(
   }
 
   if (spec.view === "waiting") {
-    return { matched: runs.filter(isFactoryWaitingRun).sort(newestRunsFirst), missingRunIds: [] };
+    return { matched: runs.filter((run) => !run.archivedAt && needsUserAttention(run)).sort(newestRunsFirst), missingRunIds: [] };
   }
   if (spec.view === "review") {
     return {
@@ -179,10 +185,11 @@ export function buildQuickPanelRow(
   currentWorkspaceId: string,
   safety?: FactoryRunSafety,
 ): QuickPanelRowModel {
+  const overview = workbenchRunOverview(run);
   const statusBadge = runStatusBadge(run);
   const checks = summarizeRowChecks(run);
   const inReviewReady = !run.archivedAt && run.phase === "review" && run.status === "ready";
-  const verificationBlockReason = inReviewReady ? getVerificationBlockReason(run) : null;
+  const verificationBlockReason = inReviewReady ? snapshotVerificationBlockReason(run) : null;
   const isRemoteAuto = run.remoteActivity === "automatic";
   const canRecover = canRecoverRemoteDelivery(run);
   const receiptsByProject = new Map(run.delivery?.repos?.map((receipt) => [receipt.projectId, receipt]));
@@ -215,11 +222,11 @@ export function buildQuickPanelRow(
     !hasLinkedPr;
   const acceptMode: FactoryDeliveryMode =
     run.executionKind === "ops-local" ? "complete-report" : "keep-branch";
-  const acceptLabel = run.executionKind === "ops-local" ? "验收完成" : "验收保留分支";
+  const acceptLabel = run.executionKind === "ops-local" ? "保存报告并结束" : "保存到本地并结束";
 
   const needsPlanConfirm = !run.archivedAt && run.phase === "prepare" && run.status === "needs_input";
   const hasPlanQuestions = needsPlanConfirm && (run.plan?.questions?.length ?? 0) > 0;
-  const canApprovePlan = needsPlanConfirm && !run.recoveryPending && !hasPlanQuestions;
+  const canApprovePlan = needsPlanConfirm && Boolean(run.plan) && !run.recoveryPending && !hasPlanQuestions;
 
   const canResume =
     !run.archivedAt &&
@@ -257,8 +264,11 @@ export function buildQuickPanelRow(
     title: runTitle(run),
     projectName: run.projectName,
     branchShort: run.branch ? run.branch.replace(/^factory\//, "") : null,
-    statusLabel: statusBadge.label,
-    statusTone: statusBadge.tone,
+    statusLabel: overview.status,
+    statusTone: overview.tone ?? statusBadge.tone,
+    summary: overview.issue ?? overview.impact ?? (canApprovePlan ? run.plan?.summary
+      : canAccept || isTerminalRun(run) ? run.build?.summary?.trim() || run.review?.summary?.trim() : undefined),
+    previewUrl: conversationPreviews(run).primaryUrl,
     origin: describeQuickPanelOrigin(run, currentAgentId, currentWorkspaceId),
     checksLabel: checks.label,
     checksTone: checks.tone,
