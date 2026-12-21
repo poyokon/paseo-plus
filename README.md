@@ -97,6 +97,19 @@ npm ci --ignore-scripts
 npm run check
 ```
 
+For local iterations, preview the selection with `npm run test:changed -- --list`, then run `npm run test:changed`. The selector uses the merge base with the local `origin/main` reference (falling back to `main`) and includes staged, unstaged and untracked files. Pass `-- --base HEAD` for uncommitted work only or `-- --base <ref>` to select another baseline. It does not fetch.
+
+| Command | Scope |
+| --- | --- |
+| `npm run test:ui` | Client tests and the dashboard rendering suite |
+| `npm run test:factory-ui` | Factory screens and client models |
+| `npm run test:sidebar` | Sidebar views and state |
+| `npm run test:bots` | Bot client, server, contracts, draft UI and factory bridge |
+| `npm run test:shared` | Shared contracts and helpers |
+| `npm run test:git` | Files that exercise real Git repositories and worktrees |
+
+These groups run at most two test files in parallel and accept `-- --list`. Selection combines module rules with local imports, including consumers of shared code. Changes to dependencies, test infrastructure or unknown paths trigger the full test suite, as does a missing default baseline. A clean comparison runs no tests. Keep registering new files in `scripts.test` and run `npm run check` before a PR for type checking and the full suite.
+
 Repository layout:
 
 - `index.client.tsx` and `client/`: Cross-platform React Native UI contributions (desktop, web, iOS, Android). Must not import `server/` or `node:*` modules.
