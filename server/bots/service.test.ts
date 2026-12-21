@@ -948,9 +948,16 @@ test("selectThread switches active thread and rejects archived, closed, ended, o
   const b = await service.createThread({ id: bot.id, title: "B" }, paseo);
   assert.equal((await store.read())[0].activeAgentId, b.agentId);
 
+  agents.get(a.agentId)!.workspaceId = "different";
+  await assert.rejects(service.selectThread({ id: bot.id, agentId: a.agentId }, paseo), /工作区已变化/);
+  assert.equal((await store.read())[0].activeAgentId, b.agentId);
+  agents.get(a.agentId)!.workspaceId = a.workspaceId;
   const selected = await service.selectThread({ id: bot.id, agentId: a.agentId }, paseo);
   assert.deepEqual(selected, { agentId: a.agentId, workspaceId: a.workspaceId });
   assert.equal((await store.read())[0].activeAgentId, a.agentId);
+  agents.get(a.agentId)!.workspaceId = "different";
+  await assert.rejects(service.ensure(bot.id, paseo, true), /工作区已变化/);
+  agents.get(a.agentId)!.workspaceId = a.workspaceId;
 
   agents.get(b.agentId)!.archivedAt = new Date().toISOString();
   await assert.rejects(

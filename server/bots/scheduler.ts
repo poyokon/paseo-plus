@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout, clearTimeout } from "node:timers";
 import type { PluginHandlerContext, PluginNotifications, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import { nextBotCron } from "../../shared/bot-cron";
-import { BOT_ID_METADATA_KEY, allowsBotProject, botScheduleSchema, botScheduleEditSchema, isExcludedBotSession, type BotRecord, type BotSchedule } from "../../shared/bots";
+import { BOT_ID_METADATA_KEY, botBindingIssue, allowsBotProject, botScheduleSchema, botScheduleEditSchema, isExcludedBotSession, type BotRecord, type BotSchedule } from "../../shared/bots";
 import type { createBotAutonomy } from "./autonomy";
 import { isBusyBotThread } from "./handoff";
 import type { BotStore } from "./store";
@@ -239,7 +239,7 @@ export class BotScheduler {
       const valid = () => !this.disposed && Boolean(current?.enabled) &&
         current!.updatedAt === claim.rule.updatedAt && current!.pendingRun?.messageId === messageId &&
         bot?.activeAgentId === agentId && Boolean(agent) && !agent!.archivedAt && agent!.status !== "closed" &&
-        !isExcludedBotSession(agent!) && agent!.metadata?.[BOT_ID_METADATA_KEY] === id;
+        !botBindingIssue(bot!, agent!) && !isExcludedBotSession(agent!) && agent!.metadata?.[BOT_ID_METADATA_KEY] === id;
       let workspaceAllowed = true;
       if (valid() && bot!.scope.mode !== "all_projects") {
         const ws = agent!.workspaceId ? await paseo.workspaces?.ref(agent!.workspaceId)?.refresh() : null;

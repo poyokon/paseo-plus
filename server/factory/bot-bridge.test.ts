@@ -125,7 +125,7 @@ test("launch passes Bot origin into the run and automation blocks all external e
     paseo: { workspaces: { ref: (id: string) => ({ refresh: async () => ({ id, projectId: "project", metadata: { [BOT_ID_METADATA_KEY]: bot.id } }) }) } },
   } as unknown as AgentToolContext;
   const invoke = (tool: string, input: unknown) => tools.find(({ name }) => name === tool)!.execute(input, context);
-  const launch = { title: "Build", requirement: "Build", planSummary: "Plan", steps: ["Work"], acceptance: ["Check"] };
+  const launch = { executionKind: "ops-local", title: "Build", requirement: "Build", planSummary: "Plan", steps: ["Work"], acceptance: ["Check"] };
   autonomy.markAutomatedTurn("lead", { botId: bot.id, messageId: "notice" });
   for (const input of [launch, { ...launch, stopAt: "pr" }, { ...launch, stopAt: "merge" },
     { ...launch, stopAt: "preview", autoMergePr: true }]) {
@@ -136,6 +136,11 @@ test("launch passes Bot origin into the run and automation blocks all external e
   assert.equal((await invoke("factory_control", { runId: "new-run", expectedRevision: 1, action: "accept" })).isError, true);
   assert.deepEqual(launchCalls, []);
   assert.equal((await invoke("factory_launch_autopilot", { ...launch, stopAt: "preview" })).isError, undefined);
+  assert.deepEqual(launchCalls, [bot.id]);
+  Object.assign(context.agent, { currentModeId: "full-access" });
+  const mismatch = await invoke("factory_launch_autopilot", { ...launch, stopAt: "preview" });
+  assert.equal(mismatch.isError, true);
+  assert.match(mismatch.text ?? "", /权限与 Bot 配置不一致/);
   assert.deepEqual(launchCalls, [bot.id]);
 });
 
@@ -257,6 +262,7 @@ test("factory_launch_autopilot enforces Bot project scope across manual, automat
   for (const automated of [false, true]) {
     const h = setup({ bot: selectedBot, automated, workspace: "omit" });
     assert.equal((await h.run({ stopAt: "preview", projectIds: ["proj-a"] })).isError, undefined);
+    assert.equal((await h.run({ stopAt: "preview", projectId: "proj-b" })).text, denied);
     const badSingle = await h.run({ stopAt: "preview", projectIds: ["proj-b"] });
     assert.equal(badSingle.isError, true);
     assert.equal(badSingle.text, denied);
@@ -284,7 +290,7 @@ test("factory_launch_autopilot enforces Bot project scope across manual, automat
   assert.equal(noGroupHandler.launches.length, 0);
 
   assert.equal((await setup({ bot: selectedBot, workspace: { id: "ws-lead", projectId: "proj-a" } }).run({})).isError, undefined);
-  assert.equal((await setup({ bot: selectedBot, workspace: { id: "ws-lead", projectId: "outside", metadata: { [BOT_ID_METADATA_KEY]: selectedBot.id } } }).run({})).isError, undefined);
+  assert.equal((await setup({ bot: selectedBot, workspace: { id: "ws-lead", projectId: "outside", metadata: { [BOT_ID_METADATA_KEY]: selectedBot.id } } }).run({})).isError, true);
   const badWs = setup({ bot: selectedBot, workspace: { id: "ws-lead", projectId: "proj-b" } });
   const badWsRes = await badWs.run({});
   assert.equal(badWsRes.isError, true);
@@ -304,7 +310,8 @@ test("factory_launch_autopilot enforces Bot project scope across manual, automat
   const homeByGroup = await homeExt.run({ projectGroupId: "grp-ok" });
   assert.equal(homeByGroup.isError, true);
   assert.equal(homeByGroup.text, denied);
-  assert.equal((await homeExt.run({})).isError, undefined);
+  assert.equal((await homeExt.run({})).isError, true);
+  assert.equal((await homeExt.run({ executionKind: "ops-local" })).isError, undefined);
   assert.equal(homeExt.launches.length, 1);
   const homeUnowned = setup({ bot: homeBot, workspace: { id: "ws-lead", projectId: "proj-a" } });
   const homeUnownedRes = await homeUnowned.run({});
@@ -315,7 +322,9 @@ test("factory_launch_autopilot enforces Bot project scope across manual, automat
   const allBot: BotRecord = { ...draft, activeAgentId: "lead", activeWorkspaceId: "ws-lead", scope: { mode: "all_projects", projectIds: [] } };
   const allHost = setup({ bot: allBot, workspace: "omit" });
   assert.equal((await allHost.run({ projectIds: ["any-proj"] })).isError, undefined);
-  assert.equal((await allHost.run({})).isError, undefined);
+  assert.equal((await allHost.run({})).isError, true);
+  assert.equal((await allHost.run({ projectId: "any-proj" })).isError, undefined);
+  assert.equal((await allHost.run({ projectId: "a", projectIds: ["b"] })).isError, true);
   assert.equal(allHost.launches.length, 2);
 
   const humanHost = setup({ workspace: "omit" });

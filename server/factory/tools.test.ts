@@ -1136,12 +1136,15 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
     for (const prTitle of ["", " --body", "feat: bad\n", "fix: bad\rtitle", "fix: bad\u0000title", "fix: bad\u2028title", "x".repeat(201)]) {
       assert.equal(launchTool.input.safeParse({ ...launchInput, prTitle }).success, false);
     }
+    assert.equal(launchTool.input.safeParse({ ...launchInput, projectID: "mistyped" }).success, false);
+    assert.equal(launchTool.input.safeParse({ ...launchInput, projectIds: [] }).success, false);
     const launchRes = await launchTool.execute(
-      launchTool.input.parse(launchInput),
+      launchTool.input.parse({ ...launchInput, projectId: "target-project" }),
       makeToolContext("lead-chat-99", "ws-1"),
     );
     assert.equal(launchRes.isError, undefined);
     assert.equal(launchCalls.length, 1);
+    assert.deepEqual(launchCalls[0]?.projectIds, ["target-project"]);
     assert.equal(launchCalls[0]?.title, "添加健康检查");
     assert.equal(launchCalls[0]?.approvedPlan.complexity, "complex");
     assert.equal(launchCalls[0]?.approvedPlan.taskKind, "general");

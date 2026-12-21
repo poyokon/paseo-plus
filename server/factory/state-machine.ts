@@ -1,4 +1,4 @@
-import { EMPTY_TEST_EVIDENCE, getCheckIssue } from "../../shared/factory-evidence";
+import { EMPTY_TEST_EVIDENCE, getCheckIssue, getVerificationBlockReason } from "../../shared/factory-evidence";
 import {
   FACTORY_MAX_REWORK,
   FactoryRunSchema,
@@ -840,6 +840,7 @@ export function recordReview(
       unverified: [...next.review.unverified, NO_CHECK_RUNS_UNVERIFIED_NOTE],
     };
   }
+  const gap = getVerificationBlockReason(next);
   const hitCap = result.verdict === "rework" && result.blockers.length > 0;
   appendEvent(
     next,
@@ -847,6 +848,7 @@ export function recordReview(
     hitCap ? "review_cap_reached" : "review_ready",
     hitCap
       ? `已达自动返工上限（${run.reworkRound}/${run.maxRework}），转交人工验收裁决：${result.summary}`
+      : gap ? `复核已结束，验证未通过：${gap}`.slice(0, 450)
       : `独立复核通过，等待验收交付：${result.summary}`,
     nowIso,
   );
