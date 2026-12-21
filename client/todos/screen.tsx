@@ -6,7 +6,7 @@ import { BOTS_PREVIEW_SERVER_ID, type BotRecord } from "../../shared/bots";
 import { deleteTodo, TODOS_SCREEN_ID, updateTodo, watchTodos, type Todo, type TodoSnapshot } from "../../shared/todos";
 import type { BotLauncher } from "../bots/launch";
 import { useBotList } from "../bots/store";
-import { todoExcerpt, todoText } from "../../shared/todo-text";
+import { todoExcerpt } from "../../shared/todo-text";
 import { Card } from "../observatory/charts";
 import { hue, Segmented } from "../observatory/kit";
 import { localTime } from "../observatory/local-time";
@@ -53,7 +53,7 @@ function TodoRow({ theme, todo, edit, bots, active, navigation, host, resume, co
   const toast = useToast();
   const t = createUiTokens(theme);
   const { id, title, status, pinned, source, note } = todo;
-  const summary = todo.summary !== todo.excerpt ? todoText(todo.summary).trim() : "";
+  const summary = todo.summary !== todo.excerpt ? todoExcerpt(todo.summary).trim() : "";
   const excerpt = todoExcerpt(todo.excerpt);
   const preview = summary || note || excerpt;
   const done = status === "done";

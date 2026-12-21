@@ -33,11 +33,12 @@ function AgentChoice({ reference, theme, selected, choose }: {
   return <Button theme={theme} size="sm" label={agent?.title || reference.id} selected={selected} onPress={choose} />;
 }
 
-function ProjectChoice({ reference, theme, selected, choose }: {
+function ProjectChoice({ reference, theme, selected, choose, disabled }: {
+  disabled: boolean;
   reference: ProjectRef; theme: PluginTheme; selected: boolean; choose(): void;
 }) {
   const project = useProject(reference);
-  return project && <Button theme={theme} size="sm" label={project.displayName} selected={selected} onPress={choose} />;
+  return project && <Button theme={theme} size="sm" disabled={disabled} label={project.displayName} selected={selected} onPress={choose} />;
 }
 
 function useSave(close: () => void) {
@@ -130,13 +131,13 @@ export function TodoEditor({ theme, hostId, todo, bots, close, onCreated }: Dial
       <TextInput accessibilityLabel="断点摘要" value={summary} editable={!busy} onChangeText={setSummary} multiline maxLength={6000}
         style={[fieldStyle(theme), { minHeight: 90 }]} placeholder="断点摘要（可选）" placeholderTextColor={theme.colors.foregroundMuted} />
       {!todo && <View style={{ gap: space.sm }}>
-        <SegmentedControl theme={theme} value={kind} options={[["manual", "不关联"], ["bot", "关联 Bot"], ["workspace", "关联项目"]]}
+        <SegmentedControl disabled={busy} theme={theme} value={kind} options={[["manual", "不关联"], ["bot", "关联 Bot"], ["workspace", "关联项目"]]}
           onChange={value => { setKind(value); setLink(undefined); }} />
         {kind === "bot" && <View style={row}>{bots.length ? bots.map(b =>
-          <Button theme={theme} key={b.id} size="sm" selected={link === b.id} label={b.name} onPress={() => setLink(b.id)} />)
+          <Button disabled={busy} theme={theme} key={b.id} size="sm" selected={link === b.id} label={b.name} onPress={() => setLink(b.id)} />)
           : <Notice theme={theme} message="暂无可用 Bot" />}</View>}
         {kind === "workspace" && <View style={row}>{projects.length ? projects.map(p =>
-          <ProjectChoice theme={theme} key={p.key} reference={p} selected={link === p.id} choose={() => setLink(p.id)} />)
+          <ProjectChoice disabled={busy} theme={theme} key={p.key} reference={p} selected={link === p.id} choose={() => setLink(p.id)} />)
           : <Notice theme={theme} message="暂无可用项目" />}</View>}
       </View>}
       {!!error && <Notice theme={theme} tone="danger" message={error} />}

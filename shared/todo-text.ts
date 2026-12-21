@@ -1,4 +1,4 @@
-import { closesFence, openingFence, parseJsonWithRepair, segmentMarkdownFences } from "./markdown-fence";
+import { closesFence, fenceContent, openingFence, parseJsonWithRepair, segmentMarkdownFences } from "./markdown-fence";
 
 function cardText(code: string, kind: string) {
   const lines: string[] = [];
@@ -37,12 +37,17 @@ export function todoExcerpt(text: string) {
   let lines: string[] = [];
   let user = false;
   let fence: ReturnType<typeof openingFence>;
+  let exited: typeof fence;
   function flush() {
     const block = lines.join("\n");
     parts.push(user ? block : todoText(block));
     lines = [];
   }
-  for (const line of text.split("\n")) {
+  for (const line of text.replace(/\r\n?/g, "\n").split("\n")) {
+    if (fence?.containers.length && fenceContent(line, fence) === undefined) {
+      exited = { ...fence, containers: [] };
+      fence = undefined;
+    }
     if (fence) {
       if (closesFence(line, fence)) fence = undefined;
     } else {
@@ -51,7 +56,13 @@ export function todoExcerpt(text: string) {
         if (lines.length) flush();
         user = role[1] === "用户";
       }
-      fence = openingFence(role ? line.slice(role[0].length) : line);
+      if (role) exited = undefined;
+      if (exited && closesFence(line, exited)) {
+        exited = undefined;
+      } else {
+        fence = openingFence(role ? line.slice(role[0].length) : line);
+        if (fence || !line.trim()) exited = undefined;
+      }
     }
     lines.push(line);
   }

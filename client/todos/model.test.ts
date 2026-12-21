@@ -59,6 +59,28 @@ test("mixed transcript keeps user examples and searches only visible assistant c
   assert.deepEqual(filterTodos([{ ...todo, summary: card }], "all", "all", "options"), []);
 });
 
+for (const prefix of ["用户：参考\n> ~~~reply\n> 样例\n", "用户：参考\n- ~~~ts\n  样例", "用户：参考\n- ~~~ts\n样例\n~~~"]) {
+  test("container exit resumes assistant card parsing " + JSON.stringify(prefix), () => {
+    const excerpt = prefix + '\n助手：~~~choices\n{"options":[{"label":"重试","value":"wire"}]}\n~~~';
+    const item = { ...todo, excerpt, summary: "" };
+    assert.ok(continuation(item).includes(prefix));
+    assert.match(continuation(item), /重试/);
+    assert.doesNotMatch(continuation(item), /options|wire/);
+    assert.deepEqual(filterTodos([item], "all", "all", "wire"), []);
+  });
+}
+
+for (const eol of ["\r\n", "\r"]) {
+  test("quoted role remains user text with " + JSON.stringify(eol), () => {
+    const lines = ["用户：请检查", "~~~markdown", "助手：示例", "```reply", "样例", "```", "~~~"];
+    for (const edited of [false, true]) {
+      const item = { ...todo, excerpt: edited ? "" : lines.join(eol), summary: edited ? lines.join(eol) + eol + "修改" : "" };
+      assert.ok(continuation(item).includes(lines.join("\n")));
+      assert.deepEqual(filterTodos([item], "all", "all", "样例"), [item]);
+    }
+  });
+}
+
 test("resume opens a separate populated draft, preserving the previous unsent draft", () => {
   const launcher = createBotLauncher(() => {});
   const bot = { id: "b", runtime: { provider: "codex", model: "m" } };

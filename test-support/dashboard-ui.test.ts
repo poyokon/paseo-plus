@@ -105,7 +105,7 @@ test("renders todos in " + (compact ? "compact" : "wide") + (night ? " dark" : "
     useWorkspaces: () => active ? [{ id: "w" }] : [],
     useSubscription: (_: unknown, __: unknown, set: (value: unknown) => void) => { set({ todos: [todo] }); return {}; },
     useRpc: (contract: unknown) => async (input: unknown) => {
-      if (contract === todoContracts.updateTodo) return {};
+      if (contract === todoContracts.updateTodo || contract === todoContracts.createTodo) return {};
       assert.equal(contract, todoContracts.captureTodo);
       captures.push(input);
       return { archived: true };
@@ -180,6 +180,17 @@ test("renders todos in " + (compact ? "compact" : "wide") + (night ? " dark" : "
   const update = press("保存");
   assert.equal(field("断点摘要").props.editable, false);
   await update;
+  tree = renderer.rerender();
+  press("新建待办");
+  (field("待办标题").props.onChangeText as (s: string) => void)("关联");
+  tree = renderer.rerender();
+  press("关联 Bot");
+  press("助手甲");
+  const creating = press("保存");
+  for (const label of ["关联项目", "助手甲"]) {
+    assert.ok(findPressables(tree, label).some(button => button.props.disabled === true), label);
+  }
+  await creating;
   renderer.render(renderer.reactRuntime.jsx("View", {}));
   tree = renderer.render(renderer.reactRuntime.jsx(TodosScreen, {
     theme, host, layout: { compact }, params: { agentId: "a", workspaceId: "w" },
@@ -203,7 +214,12 @@ test("renders todos in " + (compact ? "compact" : "wide") + (night ? " dark" : "
   assert.deepEqual(captures, []);
   const saving = press("存入待办");
   assert.match(collectText(tree), /正在提炼断点/);
+  openers.get(composer)({ ...target, title: "第二次捕获" });
+  tree = renderer.rerender();
   await saving;
+  tree = renderer.rerender();
+  assert.equal(field("待办标题").props.value, "第二次捕获");
+  press("取消");
   assert.deepEqual(captures, [{ ...target, title: "改名", archiveSource: true }]);
   assert.equal(collectText(renderer.rerender()), "");
   renderer.render(renderer.reactRuntime.jsx("View", {}));
