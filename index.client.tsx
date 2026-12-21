@@ -394,8 +394,10 @@ export default function contribute(client: PluginClientContext) {
       onSubmit({ agent, workspace, args, openScreen, composers }) {
         const target = { agentId: agent.id, workspaceId: workspace.id, hostId: agent.hostId,
           title: agent.title || workspace.title || "未命名会话", note: args.trim() };
-        const open = captureOpeners.get(composers({ agentId: agent.id })[0]);
-        if (open) return open(target);
+        for (const composer of composers({ agentId: agent.id })) {
+          const open = captureOpeners.get(composer);
+          if (open) return open(target);
+        }
         pendingCapture = target;
         openScreen({ screenId: TODOS_SCREEN_ID, params: { capture: String(++request) } });
       },

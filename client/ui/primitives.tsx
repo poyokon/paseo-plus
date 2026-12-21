@@ -114,12 +114,13 @@ export function StatusDot({ theme, tone = "muted", size = 8 }: Themed & {
   }} />;
 }
 
-export function SegmentedControl<T extends string>({ theme, options, value, onChange }: Themed & {
+export function SegmentedControl<T extends string>({ theme, options, value, onChange, disabled }: Themed & {
+  disabled?: boolean;
   options: readonly (readonly [T, string])[]; value: T; onChange(value: T): void;
 }) {
   return <View style={{ ...row, gap: space.xs, maxWidth: "100%", backgroundColor: theme.colors.surface1, borderRadius: radius.medium }}>
     {options.map(([id, label]) => <Button key={id} theme={theme} label={label} size="sm"
-      variant="ghost" selected={value === id} onPress={() => onChange(id)} />)}
+      variant="ghost" disabled={disabled} selected={value === id} onPress={() => onChange(id)} />)}
   </View>;
 }
 

@@ -43,6 +43,44 @@ test("legacy context drops incomplete cards, preserves ordinary code and extract
   assert.doesNotMatch(prompt, /choices|wire|reply|sections|截断/);
 });
 
+test("mixed transcript keeps user examples and searches only visible assistant content", () => {
+  const user = ["用户：请检查", "```reply", "助手：示例", "```", "~~~choices", "原样保留", "~~~"].join("\n");
+  const card = '助手：```choices\n{"options":[{"label":"重试","value":"wire"}]}\n```';
+  const excerpt = [user, card, "用户：补充说明"].join("\n");
+  for (const summary of ["", excerpt]) {
+    const item = { ...todo, excerpt, summary };
+    const prompt = continuation(item);
+    assert.ok(prompt.includes(user));
+    assert.match(prompt, /重试.*用户：补充说明/s);
+    assert.doesNotMatch(prompt, /wire|options|不完整/);
+    for (const query of ["重试", "原样保留"]) assert.deepEqual(filterTodos([item], "all", "all", query), [item]);
+    for (const query of ["wire", "options"]) assert.deepEqual(filterTodos([item], "all", "all", query), []);
+  }
+  assert.deepEqual(filterTodos([{ ...todo, summary: card }], "all", "all", "options"), []);
+});
+
+for (const prefix of ["用户：参考\n> ~~~reply\n> 样例\n", "用户：参考\n- ~~~ts\n  样例", "用户：参考\n- ~~~ts\n样例\n~~~"]) {
+  test("container exit resumes assistant card parsing " + JSON.stringify(prefix), () => {
+    const excerpt = prefix + '\n助手：~~~choices\n{"options":[{"label":"重试","value":"wire"}]}\n~~~';
+    const item = { ...todo, excerpt, summary: "" };
+    assert.ok(continuation(item).includes(prefix));
+    assert.match(continuation(item), /重试/);
+    assert.doesNotMatch(continuation(item), /options|wire/);
+    assert.deepEqual(filterTodos([item], "all", "all", "wire"), []);
+  });
+}
+
+for (const eol of ["\r\n", "\r"]) {
+  test("quoted role remains user text with " + JSON.stringify(eol), () => {
+    const lines = ["用户：请检查", "~~~markdown", "助手：示例", "```reply", "样例", "```", "~~~"];
+    for (const edited of [false, true]) {
+      const item = { ...todo, excerpt: edited ? "" : lines.join(eol), summary: edited ? lines.join(eol) + eol + "修改" : "" };
+      assert.ok(continuation(item).includes(lines.join("\n")));
+      assert.deepEqual(filterTodos([item], "all", "all", "样例"), [item]);
+    }
+  });
+}
+
 test("resume opens a separate populated draft, preserving the previous unsent draft", () => {
   const launcher = createBotLauncher(() => {});
   const bot = { id: "b", runtime: { provider: "codex", model: "m" } };
