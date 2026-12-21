@@ -29,6 +29,7 @@ export interface SidebarRowSharedProps {
   readonly onIgnorePendingDecision: (decision: SidebarDecision) => void;
   readonly onTogglePin: (ref: WorkspaceRef, currentPinned: boolean) => void;
   readonly onRequestArchive: (ref: WorkspaceRef, title: string) => void;
+  readonly onCapture: (ref: WorkspaceRef, title: string) => void;
   readonly navigation: PluginSidebarViewProps["navigation"];
   readonly theme: PluginSidebarViewProps["theme"];
   readonly compact: boolean;
@@ -145,6 +146,7 @@ export function CollapsibleWorkspaceSection({
                   }
                   onTogglePin={shared.onTogglePin}
                   onRequestArchive={shared.onRequestArchive}
+                  onCapture={shared.onCapture}
                 />
               );
             })
@@ -365,6 +367,7 @@ export function PinnedWorkspacesSection({
             compact={compact}
             onTogglePin={shared.onTogglePin}
             onRequestArchive={shared.onRequestArchive}
+            onCapture={shared.onCapture}
           />
         ))}
 
@@ -499,6 +502,7 @@ export function ProjectFolderNode({
                         compact={compact}
                         onTogglePin={shared.onTogglePin}
                         onRequestArchive={shared.onRequestArchive}
+                        onCapture={shared.onCapture}
                       />
                     ))}
                   </View>

@@ -536,6 +536,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   onIgnorePending,
   onTogglePin,
   onRequestArchive,
+  onCapture,
 }: {
   reference: WorkspaceRef;
   active: boolean;
@@ -554,6 +555,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   onIgnorePending?: () => void;
   onTogglePin?: (ref: WorkspaceRef, currentPinned: boolean) => void;
   onRequestArchive?: (ref: WorkspaceRef, title: string) => void;
+  onCapture?: (ref: WorkspaceRef, title: string) => void;
 }) {
   const workspace = useWorkspace(reference);
   const [rowHovered, setRowHovered] = useState(false);
@@ -901,6 +903,17 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
           />
         </Pressable> : null}
 
+        {onCapture && <Pressable accessibilityRole="button" accessibilityLabel={`转入待办 ${title}`}
+          disabled={isArchiving} onPress={() => onCapture(reference, title)}
+          onHoverIn={() => setRowHovered(true)} onHoverOut={() => setRowHovered(false)}
+          style={({ pressed }) => ({
+            width: actionButtonSize, height: actionButtonSize, borderRadius: radius.medium,
+            alignItems: "center", justifyContent: "center",
+            backgroundColor: pressed ? colors.surface2 : "transparent",
+            opacity: isArchiving ? 0.35 : rowHovered || active || compact ? 0.85 : 0.48,
+          })}>
+          <Icon name="ListChecks" size={14} color={colors.foregroundMuted} />
+        </Pressable>}
         {onRequestArchive ? <Pressable
           accessibilityRole="button"
           accessibilityLabel={`归档工作区 ${title}`}

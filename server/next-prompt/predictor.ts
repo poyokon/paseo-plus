@@ -200,7 +200,7 @@ function hasUserMessage(turn: TimelineEntry[]): boolean {
   return turn.some(({ item }) => item.type === "user_message");
 }
 
-function extractMessages(turns: TimelineEntry[][]): ConversationMessage[] {
+function extractMessages(turns: TimelineEntry[][], redact = redactSecrets): ConversationMessage[] {
   const messages = turns.flatMap((turn) => {
     const items: ConversationMessage[] = [];
     for (const { item } of turn) {
@@ -216,7 +216,7 @@ function extractMessages(turns: TimelineEntry[][]): ConversationMessage[] {
 
   let remaining = CONTEXT_LIMIT;
   return messages.map(({ role, text }, index) => {
-    const safeText = clip(redactSecrets(text).trim(), Math.floor(remaining / (messages.length - index)));
+    const safeText = clip(redact(text).trim(), Math.floor(remaining / (messages.length - index)));
     remaining -= safeText.length;
     return { role, text: safeText };
   }).filter(({ text }) => text.length > 0);
@@ -228,6 +228,7 @@ export async function readRecentConversation(
   signal: AbortSignal,
   expectedTurnId?: string,
   observeUser?: (turnId: string, text: string) => void,
+  redact = redactSecrets,
 ): Promise<{ agent: TimelinePage["agent"]; messages: ConversationMessage[]; latestTurnHasAssistant: boolean; hasChoices?: boolean } | null> {
   signal.throwIfAborted();
   const timeline = paseo.agents.ref(agentId).timeline;
@@ -262,7 +263,7 @@ export async function readRecentConversation(
   const nearestUserTurn = tailTurns.some(hasUserMessage) ? undefined : turns.slice(0, -2).findLast(hasUserMessage);
   return {
     agent,
-    messages: extractMessages(nearestUserTurn ? [nearestUserTurn, ...tailTurns] : tailTurns),
+    messages: extractMessages(nearestUserTurn ? [nearestUserTurn, ...tailTurns] : tailTurns, redact),
     ...(hasChoices ? { hasChoices: true } : {}),
     latestTurnHasAssistant: extractMessages(tailTurns.slice(-1)).some(({ role }) => role === "assistant"),
   };
