@@ -193,6 +193,7 @@ import {
   progressDetailForSlot,
 } from "./runner-prompts";
 import {
+  MAX_BUSY_WINDOWS,
   holdForRecovery as holdForRecoveryHelper,
   inspectRecoveryAgents as inspectRecoveryAgentsHelper,
   isReconcileCandidate as isReconcileCandidateHelper,
@@ -1504,7 +1505,7 @@ export class FactoryRunner {
           })
         : () => {};
     try {
-      const deadline = Date.now() + 3 * this.turnTimeoutMs;
+      const deadline = Date.now() + (this.recoveredAgents.has(runId) ? 1 : 3) * this.turnTimeoutMs;
       while (isCurrent() && !signal.aborted) {
         const observed = await this.raceWithAbort(bounded(() => agent.refresh()), signal);
         if (!isCurrent() || observed.aborted || signal.aborted) return;
@@ -1523,7 +1524,7 @@ export class FactoryRunner {
           const timer = setTimeout(() => {
             wake = null;
             resolve();
-          }, 1_000);
+          }, Math.min(1_000, Math.max(0, deadline - Date.now())));
           wake = () => {
             clearTimeout(timer);
             resolve();
@@ -1570,12 +1571,13 @@ export class FactoryRunner {
           const progressed = check && check.id !== previousCheck && (!issue || issue === UNKNOWN_TEST_EVIDENCE);
           if (progressed) consecutiveBusyTimeouts = 0;
           previousCheck = check?.id;
-          if (++busyWindows >= 12) {
-            return { status: "error", error: "岗位连续等待已达 12 个窗口，请检查原会话的进度再重试。" };
+          if (++busyWindows >= MAX_BUSY_WINDOWS) {
+            return { status: "error", timedOut: true, error: `岗位连续等待已达 ${MAX_BUSY_WINDOWS} 个窗口，请检查原会话的进度再重试。` };
           }
           if (!progressed && ++consecutiveBusyTimeouts === 3) {
             return {
               status: "error",
+              timedOut: true,
               error: `「${FACTORY_SLOT_LABELS[slot]}」岗位连续 ${consecutiveBusyTimeouts} 次等待超时，会话仍忙碌。请先检查原会话，再手动重试。`,
             };
           }
