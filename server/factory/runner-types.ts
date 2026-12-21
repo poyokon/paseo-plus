@@ -33,7 +33,7 @@ import type {
 
 export type AgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
 export type AgentSnapshot = NonNullable<Awaited<ReturnType<AgentHandle["refresh"]>>>["agent"];
-export type TurnOutcome = { status: "idle" | "error"; error: string | null };
+export type TurnOutcome = { timedOut?: boolean; status: "idle" | "error"; error: string | null };
 
 export type RaceResult<T> = { aborted: true } | { aborted: false; value: T };
 

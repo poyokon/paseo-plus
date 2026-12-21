@@ -13148,14 +13148,19 @@ async function recoveryFixture(t: TestContext, originalSlot: "builder" | "planne
     model: "gpt-5-codex", effectiveThinkingOptionId: "medium", lastUsage: { inputTokens: 51, outputTokens: 17 },
     pendingPermissions: state === "permission" ? [{ id: "permission", name: "test" }] : [],
   });
+  let idleAfterRefresh = false;
+  let wait: (() => Promise<TurnOutcome>) | undefined;
   const handle = {
     id: agentId,
     refresh: async () => {
       await observationGate;
-      return state === "unknown" ? null : { agent: snapshot() };
+      const result = state === "unknown" ? null : { agent: snapshot() };
+      if (idleAfterRefresh) state = "idle";
+      return result;
     },
     queue: { list: async () => ({ items: queued ? [{ id: "queued" }] : [] }) },
     waitForFinish: async () => {
+      if (wait) return wait();
       if (state === "permission") return { status: "permission" };
       await turnEnded.promise;
       return { status: "idle" };
@@ -13207,6 +13212,8 @@ async function recoveryFixture(t: TestContext, originalSlot: "builder" | "planne
 
   return {
     original, dir, path, file, fake, boot, submit, turnEnded,
+    finishAfterRefresh: () => { idleAfterRefresh = true; },
+    setWait: (next: typeof wait) => { wait = next; },
     state: (next: typeof state) => { state = next; },
     owner: (next: string) => { owner = next; },
     queue: (next: boolean) => { queued = next; },
@@ -13413,6 +13420,77 @@ test("reload resumes a persisted recovery checkpoint while leaving a manually pa
   assert.equal(f.fake.sentPrompts.length, 0);
 });
 
+for (const scenario of ["progress", "stalled", "offline"] as const) {
+  test(`recovered writer survives the first timeout and reconciles ${scenario}`, async (t) => {
+    const f = await recoveryFixture(t);
+    const runner = f.boot(50);
+    const id = f.original.id;
+    let windows = 0;
+    f.setWait(async () => {
+      windows++;
+      if (windows === 1) await delay(75);
+      if (scenario === "offline") f.state("unknown");
+      if (scenario === "progress" && windows === 3) {
+        const live = runner["runs"].get(id)!;
+        live.checkRuns.push({
+          id: "completed-check", command: "npm test", kind: "test", exitCode: 0, summary: "passed",
+          durationMs: 1, at: live.updatedAt, source: "local-host", logUrl: null,
+        });
+      }
+      if (windows === 4) {
+        await writeFile(f.file, "original changes");
+        assert.ok(!(await f.submit(runner)).isError);
+        f.state("idle");
+      }
+      return { status: "timeout" };
+    });
+    await runner.observeHost(f.fake.paseo);
+    await runner.waitForIdle(id);
+    const run = (await runner.getRun(id))!;
+    if (scenario === "progress") {
+      assert.equal(run.status, "ready");
+      assert.equal(windows, 4);
+      assert.equal(run.slotExecution, null);
+      assert.equal(run.recoveryPending, false);
+      assert.equal(run.events.filter(e => e.kind === "execution_drained").length, 1);
+      assert.deepEqual(f.fake.sentPrompts.map(p => p.slot), ["reviewer"]);
+    } else {
+      assert.equal(run.status, "interrupted");
+      assert.equal(run.recoveryPending, true);
+      assert.equal(run.slotExecution?.id, f.original.slotExecution?.id);
+      assert.equal(windows, scenario === "offline" ? 1 : 3);
+      assert.match(run.lastError ?? "", scenario === "offline" ? /无法确认岗位状态/ : /连续 3 次等待超时/);
+      assert.equal(f.fake.sentPrompts.length, 0);
+    }
+  });
+}
+
+for (const finishes of [true, false]) {
+  test(`recovered receipt at final busy timeout requires confirmed idle (finishes=${finishes})`, async (t) => {
+    const f = await recoveryFixture(t);
+    const runner = f.boot();
+    let windows = 0;
+    f.setWait(async () => {
+      if (++windows === 3) {
+        await writeFile(f.file, "original changes");
+        assert.ok(!(await f.submit(runner)).isError);
+        if (finishes) f.finishAfterRefresh();
+      }
+      return { status: "timeout" };
+    });
+    await runner.observeHost(f.fake.paseo);
+    await runner.waitForIdle(f.original.id);
+    const run = (await runner.getRun(f.original.id))!;
+    assert.equal(windows, 3);
+    assert.equal(run.status, finishes ? "ready" : "interrupted");
+    assert.equal(run.recoveryPending, !finishes);
+    assert.equal(run.events.filter(e => e.kind === "build_submitted").length, 1);
+    assert.equal(run.events.some(e => e.kind === "execution_drained"), finishes);
+    assert.deepEqual(f.fake.sentPrompts.map(p => p.slot), finishes ? ["reviewer"] : []);
+    if (!finishes) assert.equal(run.slotExecution?.received, true);
+  });
+}
+
 test("recovered permission wait stops at its deadline without dispatching a replacement", async (t) => {
   const f = await recoveryFixture(t);
   f.state("permission");
@@ -13424,7 +13502,7 @@ test("recovered permission wait stops at its deadline without dispatching a repl
   const held = (await runner.getRun(f.original.id))!;
   assert.equal(held.status, "interrupted");
   assert.ok(held.events.some((e) => e.kind === "permission_waiting"));
-  assert.match(held.lastError ?? "", /检查原会话及权限/);
+  assert.match(held.lastError ?? "", /岗位权限等待超时/);
   assert.equal(f.fake.sentPrompts.length, 0);
 });
 

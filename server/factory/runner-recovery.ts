@@ -415,6 +415,8 @@ export async function recoverExecution(
   }
 }
 
+export const MAX_BUSY_WINDOWS = 12;
+
 export async function waitForRecoveredExecution(
   host: RecoveryHost,
   run: FactoryRun,
@@ -424,7 +426,8 @@ export async function waitForRecoveredExecution(
   const isCurrent = () => !host.closed && host.currentTurnToken(run.id) === tracker.turnToken;
   const controller = new AbortController();
   host.turnAborts.set(run.id, controller);
-  const deadline = AbortSignal.any([controller.signal, AbortSignal.timeout(host.turnTimeoutMs)]);
+  const budget = AbortSignal.timeout(Math.min(2_147_483_647, (MAX_BUSY_WINDOWS + 1) * (host.turnTimeoutMs + 1000)));
+  const deadline = AbortSignal.any([controller.signal, budget]);
   try {
     let result: TurnOutcome | null;
     try {
@@ -432,7 +435,9 @@ export async function waitForRecoveredExecution(
         host.awaitAgentTurn(run, tracker.slot, agent, deadline, isCurrent),
         deadline,
       );
-      result = wait.aborted ? null : wait.value;
+      result = wait.aborted
+        ? { status: "error", timedOut: true, error: "恢复等待达到总时限，请检查原岗位进度和待处理权限" }
+        : wait.value;
     } catch (error) {
       result = { status: "error", error: formatError(error) };
     }
@@ -440,15 +445,22 @@ export async function waitForRecoveredExecution(
     return await host.enqueue(run.id, async () => {
       if (!isCurrent()) return false;
       const latest = host.requireRun(run.id);
-      if (result?.status === "idle" && tracker.received) {
+      if (controller.signal.aborted || latest.slotExecution?.id !== run.slotExecution?.id) return false;
+      let reason = result?.error ?? "原岗位已结束但缺少本轮回执，请检查原会话后继续";
+      if ((result?.status === "idle" || result?.timedOut) && tracker.received) {
         const inspected = await host
           .raceWithAbort(
             inspectExecutionRecovery(host, latest, host.lastPaseo!),
             host.shutdownAbort.signal,
             { ms: host.reconcileTimeoutMs, message: "确认原岗位结束超时" },
           )
-          .catch(() => null);
-        if (inspected && !inspected.aborted && !inspected.value.active) {
+          .catch((error) => {
+            reason = formatError(error);
+            return null;
+          });
+        if (!isCurrent() || controller.signal.aborted) return false;
+        if (inspected && !inspected.aborted && inspected.value.receipt && !inspected.value.active &&
+            inspected.value.originalIdle && !inspected.value.completed?.lastError) {
           const drained = recordProgress(
             latest,
             "host",
@@ -460,20 +472,19 @@ export async function waitForRecoveredExecution(
           await host.commitRun({ ...drained, slotExecution: null, recoveryPending: false });
           return latest.status === "running" || latest.status === "ready";
         }
+        if (inspected && !inspected.aborted) {
+          reason = inspected.value.completed?.lastError ?? result?.error ?? "已收到回执，但未确认原岗位空闲，请检查原会话";
+        }
       }
-      await host.commitRun(
-        holdForRecovery(
-          host,
-          latest,
-          result?.error ?? "原岗位尚未确认完成，请检查原会话及权限，再继续",
-        ),
-      );
+      await host.commitRun(holdForRecovery(host, latest, reason));
       return false;
     });
   } finally {
     controller.abort();
-    host.recoveredAgents.delete(run.id);
-    if (host.pendingSubmissions.get(run.id) === tracker) host.pendingSubmissions.delete(run.id);
+    if (host.pendingSubmissions.get(run.id) === tracker) {
+      host.recoveredAgents.delete(run.id);
+      host.pendingSubmissions.delete(run.id);
+    }
     if (host.turnAborts.get(run.id) === controller) host.turnAborts.delete(run.id);
   }
 }
