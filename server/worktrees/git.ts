@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { z } from "zod";
@@ -5,10 +6,11 @@ import { parseRemotePlatform, isProtectedBranchName, type DeliveryCommandRunner 
 
 const exec = promisify(execFile);
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
-export const readCommand: DeliveryCommandRunner = (command, args, cwd) => exec(command, [...args], {
+const commandOptions = (cwd: string) => ({
   cwd, timeout: 12_000, maxBuffer: 8 * 1024 * 1024,
-  env: { ...env, LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", GH_PROMPT_DISABLED: "1" },
+  env: { ...env, LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", GH_PROMPT_DISABLED: "1" },
 });
+export const readCommand: DeliveryCommandRunner = (command, args, cwd) => exec(command, [...args], commandOptions(cwd));
 export async function git(cwd: string, ...args: string[]) {
   return (await readCommand("git", ["--no-pager", ...args], cwd)).stdout;
 }
@@ -46,6 +48,7 @@ export type RemoteEvidence = {
   unpublished: boolean | null;
   protected: boolean | null;
   identity?: string;
+  sourceClear?: boolean;
 };
 export const unknownRemote: RemoteEvidence = { merge: "unknown", pr: null, unpublished: null, protected: null };
 
@@ -108,15 +111,9 @@ export async function remoteEvidence(
       ),
     github
       ? api("/pulls?state=all&head=" + encodeURIComponent(slug.split("/")[0] + ":" + branch) + "&per_page=100", true)
-        .then((value) => z.array(z.array(z.unknown())).parse(value).flat().flatMap((entry) => {
-          const parsed = pull.safeParse(entry);
-          return parsed.success ? [parsed.data] : [];
-        })).catch(() => null)
+        .then((value) => z.array(z.array(pull)).parse(value).flat()).catch(() => null)
       : api(`/pulls/${escapedTarget}/${escaped}`)
-        .then((value) => {
-          const parsed = pull.safeParse(value);
-          return parsed.success ? [parsed.data] : [];
-        }).catch((error) => missing(error) ? [] : null),
+        .then((value) => [pull.parse(value)]).catch((error) => missing(error) ? [] : null),
   ]);
   result.protected = isDefault || protections === true || (branchResult && branchResult.protected) === true
     ? true : protections === false && branchResult !== null ? false : null;
@@ -134,10 +131,91 @@ export async function remoteEvidence(
   if (merged || mergedByAncestry) result.merge = "merged";
   else if (exact?.length) result.merge = "unmerged";
   const remoteHead = branchResult ? branchResult.commit.sha ?? branchResult.commit.id : null;
+  result.sourceClear = (branchResult === false || remoteHead === head) && !!pulls &&
+    !pulls.some((item) => item.head.ref === branch && item.state.toLowerCase() !== "closed" && !item.merged_at);
   if (remoteHead === head || result.merge === "merged") result.unpublished = false;
   else if (remoteHead) {
     result.unpublished = await git(cwd, "merge-base", "--is-ancestor", head, remoteHead)
       .then(() => false).catch((error) => error?.code === 1 ? true : null);
   } else if (branchResult === false) result.unpublished = true;
   return result;
+}
+
+export async function mapConcurrent<T, R>(items: readonly T[], limit: number, run: (item: T) => Promise<R>): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const index = cursor;
+      cursor += 1;
+      if (index >= items.length) return;
+      results[index] = await run(items[index]!);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+export async function resolveRemoteWithDeadline(
+  load: () => Promise<RemoteEvidence>,
+  deadline?: number,
+  onTimeout?: () => void,
+): Promise<RemoteEvidence> {
+  if (deadline === undefined) return load().catch(() => unknownRemote);
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) {
+    onTimeout?.();
+    return unknownRemote;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<RemoteEvidence>((resolve) => {
+    timer = setTimeout(() => {
+      onTimeout?.();
+      resolve(unknownRemote);
+    }, remaining);
+  });
+  try {
+    return await Promise.race([load().catch(() => unknownRemote), timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export async function localBranches(root: string) {
+  const refs = await git(root, "for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)%00%(upstream)%00%(worktreepath)%00", "refs/heads");
+  const fields = refs.split("\0");
+  const branches = [];
+  for (let i = 0; i + 4 < fields.length; i += 5) {
+    const ref = fields[i].trimStart();
+    if (!ref.startsWith("refs/heads/")) throw new Error("本地分支列表异常");
+    const name = ref.slice(11);
+    const upstream = fields[i + 3];
+    branches.push({
+      name, head: sha.parse(fields[i + 1]), occupied: !!fields[i + 4],
+      blocked: protectedName(name) || /^(backup|archive|wip)(\/|$)/i.test(name) || !!fields[i + 2] ||
+        !!upstream && upstream !== "refs/remotes/origin/" + name,
+    });
+  }
+  return branches;
+}
+
+export function confirmedMerge(remote: RemoteEvidence, head: string) {
+  return !!remote.identity && remote.protected === false && remote.sourceClear === true &&
+    remote.merge === "merged" && remote.unpublished === false &&
+    (!remote.mergedPrHead || remote.mergedPrHead === head);
+}
+
+export async function retireBranch(root: string, branch: string, head: string) {
+  const ref = "refs/heads/" + branch;
+  await git(root, "check-ref-format", ref);
+  const attached = registrations(await git(root, "worktree", "list", "--porcelain", "-z"));
+  if (!attached.length || attached.some((item) => item.branch === branch)) return null;
+  const current = (await localBranches(root)).find((item) => item.name === branch);
+  if (!current || current.blocked || current.occupied || current.head !== head) return null;
+  const recovery = "refs/archive/paseo-plus/" + randomUUID() + "/" + branch;
+  const child = exec("git", ["update-ref", "--no-deref", "--stdin"], commandOptions(root));
+  child.child.stdin?.on("error", () => {}).end("create " + recovery + " " + head + "\ndelete " + ref + " " + head + "\n");
+  await child;
+  return recovery;
 }

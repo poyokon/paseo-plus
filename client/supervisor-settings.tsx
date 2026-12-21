@@ -40,7 +40,7 @@ export function SupervisorSettingsScreen({ theme, layout }: PluginSurfaceProps) 
       setSaving(false);
     }
   }
-  const toggle = (key: "autoName" | "showInRecent" | "remindAfterMerge" | "autoArchive", label: string, hint: string) => (
+  const toggle = (key: "autoName" | "showInRecent" | "remindAfterMerge" | "autoArchive" | "archiveClosedTasks" | "deleteMergedBranch", label: string, hint: string) => (
     <SettingsSwitch label={label} hint={hint} value={values[key]} disabled={saving}
       onValueChange={(next) => edit({ [key]: next })} />
   );
@@ -70,9 +70,13 @@ export function SupervisorSettingsScreen({ theme, layout }: PluginSurfaceProps) 
       <SettingsSection title="合并后">
         <SettingsCard>
           {toggle("remindAfterMerge", "提醒清理", "主机报告 PR 已合并时提醒一次。自动归档成功后不再提醒。")}
-          {toggle("autoArchive", "自动归档并移除工作树", "仅限开启后新建的工作区。须核实合并提交、文件和会话状态。保留本地分支。")}
-          {values.autoArchive ? <Notice theme={theme} tone="warning"
-            message="保存即授权移除符合条件的工作树。关闭此选项或重载插件后，已有工作区须手动归档。" /> : null}
+          {toggle("autoArchive", "自动归档并移除工作树", "仅限开启后由主管创建的工作树。须核实归属、合并结果、文件和会话状态。")}
+          {values.autoArchive && <>
+            {toggle("archiveClosedTasks", "收尾已关闭的开发与评审任务", "所有会话关闭后，也检查检出已有分支的工作树和没有关联 PR 的任务。仅清理代码已合入默认分支的工作树。")}
+            {toggle("deleteMergedBranch", "同时删除已合并的新建分支", "仅限主管新建的分支。评审检出的已有分支始终保留。")}
+            <Notice theme={theme} tone="warning"
+              message="保存即授权移除符合条件的工作树。重载后会重新核验创建记录。关闭自动归档会撤销已有许可。新增权限仅对以后创建的工作树生效。" />
+          </>}
         </SettingsCard>
       </SettingsSection>
       {stale || settings.saveError ? (

@@ -20,13 +20,13 @@ const loader = registerHooks({
 });
 const { createWorktreeManager } = await import("./service");
 const { createRemoteEvidenceCache, git, remoteEvidence, unknownRemote } = await import("./git");
-const { executeWorktreeCleanup, listWorktrees, prepareWorktreeCleanup } = await import("../../shared/worktrees");
+const { cleanBranches, previewBranches, executeWorktreeCleanup, listWorktrees, prepareWorktreeCleanup } = await import("../../shared/worktrees");
 loader.deregister();
 
 type Paseo = PluginHandlerContext["paseo"];
 type Workspace = Awaited<ReturnType<Paseo["workspaces"]["list"]>>["entries"][number];
 type Agent = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][number]["agent"];
-const merged: RemoteEvidence = { merge: "merged", pr: "https://github.com/test/example/pull/1", protected: false, unpublished: false };
+const merged: RemoteEvidence = { identity: "github.com/test/example", sourceClear: true, merge: "merged", pr: "https://github.com/test/example/pull/1", protected: false, unpublished: false };
 const command = promisify(execFile);
 
 async function fixture(t: TestContext) {
@@ -107,6 +107,8 @@ test("cleanup RPC inputs reject caller-provided paths, force, branch and forged 
   assert.equal(prepareWorktreeCleanup.input.safeParse({ ids: [f.root], force: true, batch: false, deleteBranch: true }).success, false);
   assert.equal(executeWorktreeCleanup.input.safeParse({ token: "forged", branch: "main" }).success, false);
   assert.throws(() => f.execute("3ad53e18-075a-412d-8f78-997885db9ecb"), /确认已失效/);
+  assert.equal(previewBranches.input.safeParse({ repositoryId: "a".repeat(64), projectId: "project", cwd: f.root }).success, false);
+  assert.equal(cleanBranches.input.safeParse({ token: "3ad53e18-075a-412d-8f78-997885db9ecb", ids: ["b".repeat(64)], branch: "main" }).success, false);
 });
 
 test("server refuses protected, external, locked, untracked, ignored, unpublished and occupied trees", async (t) => {
@@ -223,7 +225,12 @@ test("remote evidence recognizes a squash PR only for the exact head and same re
             : [];
       return { stdout: JSON.stringify(body), stderr: "" };
     };
-    assert.equal((await remoteEvidence(f.root, "topic", head, mock)).merge, "merged");
+    const verified = await remoteEvidence(f.root, "topic", head, mock);
+    assert.equal(verified.merge, "merged");
+    assert.equal(verified.sourceClear, true);
+    Object.assign(pr, { state: "open", merged_at: null });
+    assert.equal((await remoteEvidence(f.root, "topic", head, mock)).sourceClear, false);
+    Object.assign(pr, { state: "closed", merged_at: "yesterday" });
     assert.equal((await remoteEvidence(f.root, "topic", "b".repeat(40), mock)).unpublished, true);
     pr.head.repo.full_name = "other/example";
     assert.equal((await remoteEvidence(f.root, "topic", head, mock)).merge, "unknown");
@@ -443,6 +450,7 @@ test("supervisor archive requires an exact merged PR, unchanged ownership and fr
     f.manager.archiveSupervisor(f.paseo, created, merged.pr!, authorized);
   assert.equal(await run(), false);
   f.setEvidence({ ...merged, mergedPrHead: head });
+  assert.equal(await f.manager.archiveSupervisor(f.paseo, created, merged.pr!, async () => true, async () => true, true), false);
   workspace.pinnedAt = "pinned";
   assert.equal(await run(), false);
   workspace.pinnedAt = null;
@@ -467,4 +475,128 @@ test("supervisor archive requires an exact merged PR, unchanged ownership and fr
   assert.deepEqual(f.archive, [workspace.id]);
   assert.equal((await git(f.root, "rev-parse", "refs/heads/" + branch)).trim(), head);
   assert.ok(await lstat(path));
+});
+
+test("branch preview is read-only and only confirmed, unoccupied, unchanged heads can be retired", async (t) => {
+  const f = await fixture(t);
+  const repositoryId = (await f.get(f.root)).id;
+  const preview = () => f.manager.previewBranches(f.paseo, { repositoryId, projectId: "project", page: 0 });
+  for (const name of ["backup/pre", "protected/topic", "fix/selected", "fix/keep", "review/late", "feat/changed"]) {
+    await git(f.root, "branch", name);
+  }
+  await f.add("fix/already-used");
+  const initial = await preview();
+  assert.ok(initial.token);
+  assert.equal(initial.items.some((item) => item.branch === "fix/already-used"), false);
+  const refused = initial.items.filter((item) => item.reason);
+  assert.deepEqual(refused.map((item) => item.branch), ["backup/pre", "protected/topic"]);
+  await assert.rejects(f.manager.cleanBranches(f.paseo, { token: initial.token, ids: [refused[0].id] }), /失效/);
+  const plan = await preview();
+  assert.ok(plan.token);
+  const head = (await git(f.root, "rev-parse", "fix/selected")).trim();
+  await git(f.root, "worktree", "add", "-q", join(f.base, "late"), "review/late");
+  await git(f.root, "commit", "--allow-empty", "-qm", "next");
+  await git(f.root, "branch", "-f", "feat/changed", "HEAD");
+  const ids = plan.items.filter((item) => !item.reason && item.branch !== "fix/keep").map((item) => item.id);
+  const request = { token: plan.token, ids };
+  const { results } = await f.manager.cleanBranches(f.paseo, request);
+  assert.deepEqual(results.map((item) => item.status), ["skipped", "success", "skipped"]);
+  await assert.rejects(f.manager.cleanBranches(f.paseo, request), /失效/);
+  await assert.rejects(git(f.root, "rev-parse", "--verify", "refs/heads/fix/selected"));
+  const recovery = results[1].message.match(/refs\/archive\/\S+/)?.[0];
+  assert.ok(recovery);
+  assert.equal((await git(f.root, "rev-parse", recovery)).trim(), head);
+  for (const branch of ["backup/pre", "fix/keep", "review/late", "feat/changed"]) {
+    assert.ok(await git(f.root, "rev-parse", "--verify", "refs/heads/" + branch));
+  }
+  assert.deepEqual(f.archive, []);
+});
+
+test("branch cleanup rejects stale remote evidence, active runs and unknown protection", async (t) => {
+  const f = await fixture(t);
+  const repositoryId = (await f.get(f.root)).id;
+  await git(f.root, "branch", "factory/topic");
+  const preview = () => f.manager.previewBranches(f.paseo, { repositoryId, projectId: "project", page: 0 });
+  for (const change of [{ identity: "other" }, { sourceClear: false }, { protected: null }, { protected: true },
+    { merge: "unknown" as const }, { unpublished: true }, { mergedPrHead: "0".repeat(40) }]) {
+    f.setEvidence(merged);
+    const plan = await preview();
+    assert.ok(plan.token);
+    f.setEvidence({ ...merged, ...change });
+    const result = await f.manager.cleanBranches(f.paseo, { token: plan.token, ids: [plan.items[0].id] });
+    assert.equal(result.results[0].status, "skipped");
+    if (!("identity" in change)) assert.equal((await preview()).token, null);
+  }
+  f.setEvidence(merged);
+  f.runs.push({ projectId: "project", phase: "review", branch: "factory/topic", repos: [] } as unknown as FactoryRun);
+  assert.equal((await preview()).token, null);
+  assert.ok(await git(f.root, "rev-parse", "--verify", "refs/heads/factory/topic"));
+});
+
+test("squash cleanup retires the exact PR head only after removal with clear remote evidence", async (t) => {
+  const f = await fixture(t);
+  const { workspace, path, branch } = await f.add("feat/squashed");
+  await git(path, "commit", "--allow-empty", "-qm", "squashed");
+  const head = (await git(path, "rev-parse", "HEAD")).trim();
+  await assert.rejects(git(f.root, "merge-base", "--is-ancestor", head, "main"));
+  f.setEvidence({ ...merged, mergedPrHead: head });
+  workspace.metadata = { "paseo-plus.workspaceSource": "supervisor", "paseo-plus.supervisorAgentId": "creator" };
+  workspace.parentWorkspaceId = "parent";
+  workspace.createdAt = "created";
+  workspace.githubRuntime = { pullRequest: {
+    headRefName: branch, baseRefName: "main", title: "PR", url: merged.pr!, isMerged: true, state: "MERGED",
+  } };
+  const host = { ...f.paseo, workspaces: { ...f.paseo.workspaces, archive: async (id: string) => {
+    await git(f.root, "worktree", "remove", "--", path);
+    return f.paseo.workspaces.archive(id);
+  } } };
+  const run = () => f.manager.archiveSupervisor(host, structuredClone(workspace), merged.pr!, async () => true, async () => true);
+  f.setEvidence({ ...merged, mergedPrHead: head, sourceClear: false });
+  assert.equal(await run(), false);
+  f.setEvidence({ ...merged, mergedPrHead: head });
+  assert.equal(await run(), true);
+  assert.deepEqual(f.archive, [workspace.id]);
+  await assert.rejects(git(f.root, "rev-parse", "--verify", "refs/heads/" + branch));
+  assert.equal((await git(f.root, "for-each-ref", "--format=%(objectname)", "refs/archive")).trim(), head);
+});
+
+test("completed task cleanup requires closed sessions and confirmed merge even without a host PR", async (t) => {
+  const f = await fixture(t);
+  const { workspace, path, branch } = await f.add("review/topic");
+  workspace.metadata = { "paseo-plus.workspaceSource": "supervisor", "paseo-plus.supervisorAgentId": "creator" };
+  workspace.parentWorkspaceId = "parent";
+  workspace.createdAt = "created";
+  const run = () => f.manager.archiveSupervisor(f.paseo, structuredClone(workspace), null, async () => true);
+  assert.equal(await run(), false);
+  f.agents.push({ id: "agent", workspaceId: workspace.id, cwd: path, status: "idle" } as Agent);
+  assert.equal(await run(), false);
+  f.agents[0].status = "closed";
+  f.setEvidence({ ...merged, merge: "unmerged" });
+  assert.equal(await run(), false);
+  f.setEvidence({ ...merged, pr: null });
+  assert.equal(await run(), true);
+  assert.ok(await git(f.root, "rev-parse", "--verify", "refs/heads/" + branch));
+});
+
+test("archive does not retire a checkout or a branch whose deletion grant was revoked during final verification", async (t) => {
+  for (const checkout of [true, false]) {
+    const f = await fixture(t);
+    const { workspace, branch, path } = await f.add("review/retained");
+    const head = (await git(path, "rev-parse", "HEAD")).trim();
+    workspace.metadata = { "paseo-plus.workspaceSource": "supervisor", "paseo-plus.supervisorAgentId": "creator" };
+    workspace.parentWorkspaceId = "parent";
+    workspace.createdAt = "created";
+    f.agents.push({ id: "closed", cwd: path, status: "closed", workspaceId: workspace.id } as Agent);
+    f.setEvidence({ ...merged, pr: null });
+    const host = { ...f.paseo, workspaces: { ...f.paseo.workspaces, archive: async (id: string) => {
+      await git(f.root, "worktree", "remove", "--", path);
+      return f.paseo.workspaces.archive(id);
+    } } };
+    let attempts = 0;
+    const ok = await f.manager.archiveSupervisor(host, structuredClone(workspace), null, async () => true,
+      async () => ++attempts === 1, checkout);
+    assert.equal(ok, true);
+    assert.equal(attempts, checkout ? 0 : 2);
+    assert.equal((await git(f.root, "rev-parse", "refs/heads/" + branch)).trim(), head);
+  }
 });
