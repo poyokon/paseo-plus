@@ -6,7 +6,7 @@ import { BOTS_PREVIEW_SERVER_ID, type BotRecord } from "../../shared/bots";
 import { deleteTodo, TODOS_SCREEN_ID, updateTodo, watchTodos, type Todo, type TodoSnapshot } from "../../shared/todos";
 import type { BotLauncher } from "../bots/launch";
 import { useBotList } from "../bots/store";
-import { todoText } from "../../shared/todo-text";
+import { todoExcerpt, todoText } from "../../shared/todo-text";
 import { Card } from "../observatory/charts";
 import { hue, Segmented } from "../observatory/kit";
 import { localTime } from "../observatory/local-time";
@@ -54,7 +54,7 @@ function TodoRow({ theme, todo, edit, bots, active, navigation, host, resume, co
   const t = createUiTokens(theme);
   const { id, title, status, pinned, source, note } = todo;
   const summary = todo.summary !== todo.excerpt ? todoText(todo.summary).trim() : "";
-  const excerpt = todoText(todo.excerpt);
+  const excerpt = todoExcerpt(todo.excerpt);
   const preview = summary || note || excerpt;
   const done = status === "done";
   const fail = () => toast.error("操作失败，请检查待办状态后重试。");
@@ -129,6 +129,7 @@ export function TodosScreen({ theme: hostTheme, host, layout, navigation, params
   const [demo, setDemo] = useState<keyof typeof previewThemes>("light");
   const preview = host.id === BOTS_PREVIEW_SERVER_ID;
   const theme = readableSurfaceTheme(preview ? previewThemes[demo] : hostTheme);
+  const dialogTheme = preview ? readableSurfaceTheme(hostTheme) : theme;
   const [state, setState] = useState<StateFilter>("open");
   const [kind, setKind] = useState<SourceFilter>("all");
   const [query, search] = useState("");
@@ -175,15 +176,15 @@ export function TodosScreen({ theme: hostTheme, host, layout, navigation, params
       {visible.map(todo => <TodoRow key={todo.id} theme={theme} todo={todo} bots={bots} edit={() => edit(todo)}
         active={active} host={host} navigation={navigation} copy={() => copy(todo)} resume={bot => resumeDraft(launcher, host.id, bot, todo)} />)}
     </View>
-    {editor && <TodoEditor theme={theme} hostId={host.id} bots={bots} todo={editor === "new" ? undefined : editor}
+    {editor && <TodoEditor theme={dialogTheme} hostId={host.id} bots={bots} todo={editor === "new" ? undefined : editor}
       close={() => edit(undefined)} onCreated={reset} />}
     {!!manualCopy && <Modal open title="复制续接提示词" onOpenChange={open => { if (!open) showPrompt(""); }}>
       <Modal.Content>
-        <Notice theme={theme} message="剪贴板不可用，请选中下方提示词复制。" />
-        <Text selectable style={{ color: t.foreground, lineHeight: 22 }}>{manualCopy}</Text>
+        <Notice theme={dialogTheme} message="剪贴板不可用，请选中下方提示词复制。" />
+        <Text selectable style={{ color: dialogTheme.colors.foreground, lineHeight: 22 }}>{manualCopy}</Text>
       </Modal.Content>
     </Modal>}
-    {capture && <CaptureDialog theme={theme} target={pending ?? { hostId: host.id, agentId: params.agentId, workspaceId: params.workspaceId,
+    {capture && <CaptureDialog theme={dialogTheme} target={pending ?? { hostId: host.id, agentId: params.agentId, workspaceId: params.workspaceId,
       title: agent?.title || "未命名会话" }} close={() => setCapture(false)} />}
   </ScrollView>;
 }

@@ -94,23 +94,27 @@ test("renders todos in " + (compact ? "compact" : "wide") + (night ? " dark" : "
   const theme = night ? dark : light;
   const stamp = "2026-12-21T18:03:00Z";
   const source = { kind: "workspace", workspaceId: "w", projectName: "项目" };
-  const excerpt = '助手：```reply\n{"title":"历史记录","sections":[{"body":"两行\\n内容"}]}\n```';
+  const excerpt = '用户：请检查\n```reply\n样例\n```\n助手：```reply\n{"title":"历史记录","sections":[{"body":"两行\\n内容"}]}\n```';
   const todo = todoContracts.todoSchema.parse({ id: "t", title: "回归", source, status: "open", pinned: true,
     summary: "当前进展：通过\n下一步：复查", note: "重点检查", excerpt, createdAt: stamp, updatedAt: stamp });
   const jumps: unknown[] = [], copies: string[] = [], drafts: unknown[][] = [], captures: unknown[] = [];
   let active = true;
   const composer = { context: "agent" };
   Object.assign(modules["@getpaseo/plugin/client"]!, {
-    useAgent: () => null, useAgents: () => [], useComposer: () => composer,
+    useAgent: () => null, useAgents: () => [], useProjects: () => [], useComposer: () => composer,
     useWorkspaces: () => active ? [{ id: "w" }] : [],
     useSubscription: (_: unknown, __: unknown, set: (value: unknown) => void) => { set({ todos: [todo] }); return {}; },
     useRpc: (contract: unknown) => async (input: unknown) => {
+      if (contract === todoContracts.updateTodo) return {};
       assert.equal(contract, todoContracts.captureTodo);
       captures.push(input);
       return { archived: true };
     },
   });
-  Object.assign(modules["@getpaseo/plugin/client/ui"]!, { copyText: async (value: string) => { copies.push(value); } });
+  Object.assign(modules["@getpaseo/plugin/client/ui"]!, { copyText: async (value: string) => {
+    if (!active && host.id === bots.BOTS_PREVIEW_SERVER_ID) throw new Error("clipboard unavailable");
+    copies.push(value);
+  } });
   Object.assign(modules["react-native"]!, { Switch: "Switch" });
   Object.assign(modules, {
     "../../shared/bots": bots, "../../shared/todos": todoContracts, "../../shared/todo-text": todoText,
@@ -150,7 +154,8 @@ test("renders todos in " + (compact ? "compact" : "wide") + (night ? " dark" : "
   assert.doesNotMatch(collectText(tree), /历史记录/);
   press("脱敏原文摘录");
   assert.match(collectText(tree), /历史记录.*两行\n内容/s);
-  assert.doesNotMatch(collectText(tree), /```|sections/);
+  assert.match(collectText(tree), /```reply\n样例\n```/);
+  assert.doesNotMatch(collectText(tree), /不完整|sections/);
   press("收起");
   press("详情");
   assert.doesNotMatch(collectText(tree), /历史记录/);
@@ -160,9 +165,34 @@ test("renders todos in " + (compact ? "compact" : "wide") + (night ? " dark" : "
   press("复制续接提示词");
   assert.equal(drafts[0][3], copies[0]);
   assert.match(copies[0], /复查/);
+  host.id = bots.BOTS_PREVIEW_SERVER_ID;
+  tree = renderer.rerender();
+  if (!night) press("深色示例");
+  const foreground = ui.readableSurfaceTheme(theme).colors.foreground;
+  press("复制续接提示词");
+  await Promise.resolve();
+  tree = renderer.rerender();
+  const fallback = findAll(tree, n => n.props.selectable === true && collectText(n).includes("请继续处理待办"))[0];
+  assert.equal((fallback.props.style as { color: string }).color, foreground);
+  press("编辑");
+  const field = (label: string) => findAll(tree, n => n.props.accessibilityLabel === label)[0];
+  assert.equal((field("待办标题").props.style as { color: string }).color, foreground);
+  const update = press("保存");
+  assert.equal(field("断点摘要").props.editable, false);
+  await update;
+  renderer.render(renderer.reactRuntime.jsx("View", {}));
+  tree = renderer.render(renderer.reactRuntime.jsx(TodosScreen, {
+    theme, host, layout: { compact }, params: { agentId: "a", workspaceId: "w" },
+  }));
+  if (!night) press("深色示例");
+  assert.equal((field("待办标题").props.style as { color: string }).color, foreground);
   const openers = new Map();
   renderer.render(renderer.reactRuntime.jsx(dialogs.CaptureAnchor, { theme, openers }));
   const target = { title: "会话标题", note: "初始备注", agentId: "a", workspaceId: "w", hostId: host.id };
+  openers.get(composer)({ ...target, note: "长".repeat(4001), title: "旧标题" });
+  tree = renderer.rerender();
+  assert.match(collectText(tree), /缩短至 4000/);
+  assert.equal(findPressables(tree, "存入待办")[0].props.disabled, true);
   openers.get(composer)(target);
   tree = renderer.rerender();
   const fields = findAll(tree, n => n.type === "TextInput");

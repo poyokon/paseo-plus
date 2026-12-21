@@ -43,6 +43,22 @@ test("legacy context drops incomplete cards, preserves ordinary code and extract
   assert.doesNotMatch(prompt, /choices|wire|reply|sections|截断/);
 });
 
+test("mixed transcript keeps user examples and searches only visible assistant content", () => {
+  const user = ["用户：请检查", "```reply", "助手：示例", "```", "~~~choices", "原样保留", "~~~"].join("\n");
+  const card = '助手：```choices\n{"options":[{"label":"重试","value":"wire"}]}\n```';
+  const excerpt = [user, card, "用户：补充说明"].join("\n");
+  for (const summary of ["", excerpt]) {
+    const item = { ...todo, excerpt, summary };
+    const prompt = continuation(item);
+    assert.ok(prompt.includes(user));
+    assert.match(prompt, /重试.*用户：补充说明/s);
+    assert.doesNotMatch(prompt, /wire|options|不完整/);
+    for (const query of ["重试", "原样保留"]) assert.deepEqual(filterTodos([item], "all", "all", query), [item]);
+    for (const query of ["wire", "options"]) assert.deepEqual(filterTodos([item], "all", "all", query), []);
+  }
+  assert.deepEqual(filterTodos([{ ...todo, summary: card }], "all", "all", "options"), []);
+});
+
 test("resume opens a separate populated draft, preserving the previous unsent draft", () => {
   const launcher = createBotLauncher(() => {});
   const bot = { id: "b", runtime: { provider: "codex", model: "m" } };

@@ -14,13 +14,16 @@ export type CaptureOpeners = Map<PluginComposer, (target: CaptureTarget) => void
 
 export function CaptureAnchor({ theme, openers }: { theme: PluginTheme; openers: CaptureOpeners }) {
   const composer = useComposer();
-  const [target, setTarget] = useState<CaptureTarget>();
+  const sequence = useRef(0);
+  const [request, setRequest] = useState<{ id: number; target: CaptureTarget }>();
   useLayoutEffect(() => {
     if (composer.context !== "agent") return;
-    openers.set(composer, setTarget);
-    return () => { if (openers.get(composer) === setTarget) openers.delete(composer); };
+    const open = (target: CaptureTarget) => setRequest({ id: ++sequence.current, target });
+    openers.set(composer, open);
+    return () => { if (openers.get(composer) === open) openers.delete(composer); };
   }, [composer, openers]);
-  return target ? <CaptureDialog theme={theme} target={target} close={() => setTarget(undefined)} /> : null;
+  return request ? <CaptureDialog key={request.id} theme={theme} target={request.target}
+    close={() => setRequest(current => current === request ? undefined : current)} /> : null;
 }
 
 function AgentChoice({ reference, theme, selected, choose }: {
@@ -124,7 +127,7 @@ export function TodoEditor({ theme, hostId, todo, bots, close, onCreated }: Dial
   return <Modal open title={todo ? "编辑待办" : "新建待办"} onOpenChange={open => { if (!open) cancel(); }}>
     <Modal.Content>
       <Fields {...{ theme, title, setTitle, note, setNote, busy }} />
-      <TextInput accessibilityLabel="断点摘要" value={summary} onChangeText={setSummary} multiline maxLength={6000}
+      <TextInput accessibilityLabel="断点摘要" value={summary} editable={!busy} onChangeText={setSummary} multiline maxLength={6000}
         style={[fieldStyle(theme), { minHeight: 90 }]} placeholder="断点摘要（可选）" placeholderTextColor={theme.colors.foregroundMuted} />
       {!todo && <View style={{ gap: space.sm }}>
         <SegmentedControl theme={theme} value={kind} options={[["manual", "不关联"], ["bot", "关联 Bot"], ["workspace", "关联项目"]]}

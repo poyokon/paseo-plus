@@ -1835,7 +1835,7 @@ test("Workbench surfaces the conversation action and /factory slash command star
   assert.ok(todoCmd && todoScreen);
   const command = { agent: { id: "a", hostId: "h", title: "原标题" }, workspace: { id: "w" }, args: "  复查  " };
   const expected = { title: "原标题", hostId: "h", agentId: "a", workspaceId: "w", note: "复查" };
-  await todoCmd.onSubmit({ ...command, composers: () => [composer], openScreen: assert.fail, rpc: assert.fail });
+  await todoCmd.onSubmit({ ...command, composers: () => [{}, composer], openScreen: assert.fail, rpc: assert.fail });
   assert.deepEqual(opened, [expected]);
   const screens: { screenId: string; params: Record<string, string> }[] = [];
   await todoCmd.onSubmit({ ...command, composers: () => [], rpc: assert.fail, openScreen: (value: typeof screens[number]) => screens.push(value) });
