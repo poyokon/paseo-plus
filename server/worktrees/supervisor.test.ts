@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
@@ -6,6 +9,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { SupervisorSettings } from "../../shared/supervisor-workspaces";
 
 const loader = registerLocalTs();
+const { createGrantStore } = await import("./grants");
 const { registerSupervisorWorkspaces } = await import("./supervisor");
 const {
   isSupervisorSource, showSupervisorInRecent, supervisorSchema, supervisorTitle, WORKSPACE_SOURCE, SUPERVISOR_AGENT,
@@ -17,6 +21,7 @@ const defaults = supervisorSchema.parse({});
 test("defaults separate naming, visibility, reminders and opt-in cleanup", () => {
   assert.deepEqual(defaults, {
     autoName: true, prefix: "主管｜", label: "主管创建", showInRecent: true, remindAfterMerge: true, autoArchive: false,
+    archiveClosedTasks: false, deleteMergedBranch: false,
   });
   assert.equal(supervisorTitle("主管｜主管｜查找", defaults), "主管｜查找");
   assert.equal(supervisorTitle("主管｜查找", { ...defaults, prefix: "任务｜" }), "任务｜查找");
@@ -34,9 +39,9 @@ test("defaults separate naming, visibility, reminders and opt-in cleanup", () =>
   }
 });
 
-function harness(options: Partial<SupervisorSettings> = {}) {
-  const config = { status: "ready", values: { ...defaults, ...options } };
-  const calls = { notices: 0, archives: 0, released: 0, streams: 0, labels: [] as string[] };
+function harness(options: Partial<SupervisorSettings> = {}, grants = createGrantStore()) {
+  const config = { status: "ready", revision: "v1", values: { ...defaults, ...options } };
+  const calls = { deleteBranch: false, notices: 0, archives: 0, released: 0, streams: 0, labels: [] as string[] };
   const hooks = new Map<string, (payload: unknown, context: unknown) => Promise<typeof request | undefined>>();
   let change = (_state: unknown) => {};
   let update = (_message: unknown) => {};
@@ -58,7 +63,7 @@ function harness(options: Partial<SupervisorSettings> = {}) {
   const actor = { id: "caller", workspaceId: "parent", metadata: {} as Record<string, string> };
   const pr = { isMerged: false, headRefName: "feature", url: "https://github.com/test/example/pull/1" };
   const ws = {
-    id: "child", parentWorkspaceId: "parent", projectId: "project", workspaceDirectory: "tree",
+    id: "child", parentWorkspaceId: "parent", projectId: "project", projectRootPath: "root", workspaceDirectory: "tree",
     workspaceKind: "worktree", createdAt: "today", title: "查找", status: "done",
     gitRuntime: { currentBranch: "feature", isPaseoOwnedWorktree: true },
     githubRuntime: { pullRequest: pr }, metadata: request.metadata,
@@ -83,11 +88,14 @@ function harness(options: Partial<SupervisorSettings> = {}) {
       },
     },
   };
-  const stop = registerSupervisorWorkspaces(server, async (_p, _w, _url, authorized) => {
+  let blocked = false;
+  const stop = registerSupervisorWorkspaces(server, async (_p, _w, _url, authorized, remove) => {
     if (!await authorized()) return false;
+    if (blocked) return false;
+    calls.deleteBranch = !!await remove?.();
     calls.archives++;
     return true;
-  });
+  }, grants);
   const call = (name: string, input: unknown) => hooks.get(name)!(input, { paseo });
   const emit = () => update({ type: "workspace_update", payload: { kind: "upsert", workspace: ws } });
   async function create() {
@@ -101,7 +109,10 @@ function harness(options: Partial<SupervisorSettings> = {}) {
     config.values.autoArchive = enabled;
     change(config);
   }
-  return { actor, calls, create, call, emit, hooks, pr, request, stop, toggle, ws };
+  return { actor, calls, create, call, emit, hooks, pr, request, stop, toggle, ws, config,
+    block(value: boolean) { blocked = value; },
+    async restore() { await grants.ready; stop.observe(paseo as never); await tick(); },
+  };
 }
 
 test("only marked child worktrees get native labels and a single merged-PR reminder", async () => {
@@ -163,6 +174,66 @@ test("cleanup requires opt-in at creation, verified caller, new branch and conti
     await tick();
     assert.equal(h.calls.archives, scenario === "new" ? 1 : 0, scenario);
     assert.equal(h.calls.notices, scenario === "new" ? 0 : 1, scenario);
+    await h.stop();
+  }
+});
+
+test("restores only verified creation records across reloads and persists revocation", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "worktree-grants-"));
+  t.after(() => rm(dir, { recursive: true }));
+  const file = join(dir, "grants.json");
+  const options = { autoArchive: true, deleteMergedBranch: true };
+  const first = harness(options, createGrantStore(file));
+  await first.create();
+  await first.stop();
+  const data = await readFile(file, "utf8");
+  assert.doesNotMatch(data, /caller|feature|github|supervisorCreation/);
+  for (const scenario of ["changed-parent", "missing-key", "disabled", "different-settings", "corrupt", "valid"]) {
+    await writeFile(file, scenario === "corrupt" ? "{" : data);
+    const next = harness(options, createGrantStore(file));
+    next.ws.metadata = structuredClone(first.ws.metadata);
+    if (scenario === "changed-parent") next.ws.parentWorkspaceId = "other";
+    if (scenario === "missing-key") delete next.ws.metadata["paseo-plus.supervisorCreation"];
+    if (scenario === "different-settings") next.config.revision = "v2";
+    if (scenario === "disabled") next.toggle(false);
+    next.pr.isMerged = true;
+    await next.restore();
+    await next.stop();
+    assert.equal(next.calls.archives, scenario === "valid" ? 1 : 0, scenario);
+    assert.equal(next.calls.deleteBranch, scenario === "valid");
+    if (["disabled", "valid", "different-settings"].includes(scenario)) {
+      assert.deepEqual(JSON.parse(await readFile(file, "utf8")), []);
+    }
+  }
+});
+
+test("checkout review requires opt-in and only archives the worktree after the last session closes", async () => {
+  const h = harness({ autoArchive: true, archiveClosedTasks: true, deleteMergedBranch: true });
+  Object.assign(h.request.source, { action: "checkout", refName: "feature" });
+  h.block(true);
+  await h.create();
+  h.pr.isMerged = true;
+  h.emit();
+  await tick();
+  assert.equal(h.calls.archives, 0);
+  assert.equal(h.calls.notices, 1);
+  h.block(false);
+  await h.call("agent.close.after", { agent: { workspaceId: h.ws.id } });
+  await tick();
+  assert.equal(h.calls.archives, 1);
+  assert.equal(h.calls.deleteBranch, false);
+  await h.stop();
+});
+
+test("completed tasks without PRs require opt-in at creation and ignore a pending or mismatched PR", async () => {
+  for (const scenario of ["default", "closed", "open", "different-pr"]) {
+    const h = harness({ autoArchive: true, archiveClosedTasks: scenario !== "default" });
+    if (scenario === "different-pr") {
+      Object.assign(h.request.source, { action: "checkout", githubPrNumber: 12 });
+      Object.assign(h.pr, { number: 14, isMerged: true });
+    } else if (scenario !== "open") Object.assign(h.ws, { githubRuntime: null });
+    await h.create();
+    assert.equal(h.calls.archives, scenario === "closed" ? 1 : 0, scenario);
     await h.stop();
   }
 });

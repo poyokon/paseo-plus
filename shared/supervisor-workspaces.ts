@@ -13,6 +13,8 @@ export const supervisorSchema = z.object({
   showInRecent: z.boolean().default(true),
   remindAfterMerge: z.boolean().default(true),
   autoArchive: z.boolean().default(false),
+  archiveClosedTasks: z.boolean().default(false),
+  deleteMergedBranch: z.boolean().default(false),
 });
 export type SupervisorSettings = z.infer<typeof supervisorSchema>;
 export const supervisorSettings = defineSettings({
