@@ -60,6 +60,10 @@ test("workspace management previews draft edits, rejects stale saves and preserv
   tree = renderer.rerender();
   change("自动归档并移除工作树", true);
   assert.match(collectText(tree), /保存即授权/);
+  assert.equal(control("收尾已关闭的开发与评审任务").value, false);
+  assert.equal(control("同时删除已合并的新建分支").value, false);
+  change("同时删除已合并的新建分支", true);
+  assert.equal(control("同时删除已合并的新建分支").value, true);
   settings.revision = "two";
   tree = renderer.rerender();
   assert.equal(control("保存设置").disabled, true);

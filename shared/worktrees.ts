@@ -38,3 +38,17 @@ export const executeWorktreeCleanup = defineRpc({
     id, path: z.string(), status: z.enum(["success", "skipped", "failed"]), message: z.string(),
   })) }),
 });
+
+export const previewBranches = defineRpc({
+  name: "worktrees.preview-branches",
+  input: z.object({ repositoryId: id, projectId: z.string().min(1), page: z.number().int().nonnegative().default(0) }).strict(),
+  output: z.object({
+    token: z.string().uuid().nullable(), hasMore: z.boolean(),
+    items: z.array(z.object({ id, branch: z.string(), head: z.string(), pr: nullable, reason: nullable })),
+  }),
+});
+export const cleanBranches = defineRpc({
+  name: "worktrees.clean-branches",
+  input: z.object({ token: z.string().uuid(), ids: z.array(id).min(1).max(20) }).strict(),
+  output: executeWorktreeCleanup.output,
+});
