@@ -108,7 +108,10 @@ async function setup(t: TestContext, theme = light, width = 375) {
   const otherButton = {};
   let includeSidebar = false;
   let companions = false;
-  const prefs = { status: "ready", values: shared.botsSettings.schema.parse({}), revision: "test",
+  let settingsPage = false;
+  const errors: string[] = [];
+  const reloads: string[] = [];
+  const prefs = { status: "ready", values: shared.botsSettings.schema.parse({}), revision: "test", async reload() { reloads.push("reload"); },
     async save(values: typeof shared.DEFAULT_BOTS_SETTINGS) { this.values = values; return true; } };
   let inputReady = true;
   const keyboard = new Set<KeyListener>();
@@ -160,14 +163,14 @@ async function setup(t: TestContext, theme = light, width = 375) {
   }
   const host = { id: "test-host" };
   const allBots = [bot];
-  const liveAgents: { id: string; hostId: string; title: string; status: string; workspaceId: string; attentionReason?: string; requiresAttention?: boolean; currentModeId?: string }[] = [];
+  const liveAgents: { id: string; hostId: string; title: string; status: string; workspaceId: string; attentionReason?: string; requiresAttention?: boolean; currentModeId?: string; lastActivityAt?: string; background?: boolean }[] = [];
   const probes = { lists: 0, individual: 0 };
   const store = {
     hostId: host.id as string | null, get bots() { return allBots; }, loading: false, error: null,
-    async update({ id, patch }: { id: string; patch: { avatar: typeof bot.avatar } }) {
+    async update({ id, patch }: { id: string; patch: { avatar?: typeof bot.avatar; pinned?: boolean } }) {
       assert.equal(id, bot.id);
-      assert.deepEqual(Object.keys(patch), ["avatar"]);
-      bot.avatar = patch.avatar;
+      if (patch.avatar) bot.avatar = patch.avatar;
+      if (patch.pinned !== undefined) bot.pinned = patch.pinned;
       return bot;
     },
     selectThread: async ({ agentId }: { agentId: string }) => ({ agentId }),
@@ -215,17 +218,23 @@ async function setup(t: TestContext, theme = light, width = 375) {
     "react-native": { ...widgets(["Image", "ScrollView", "Text", "View", "Pressable", "ActivityIndicator", "KeyboardAvoidingView", "Switch"]),
       Platform: { OS: "web" }, useWindowDimensions: () => ({ width, height: 812 }) },
     "@getpaseo/plugin/client/ui": {
-      ...widgets(["Combobox", "Icon", "TextInput", "ScrollView", "SettingsCard", "SettingsSelect"]),
+      ...widgets(["Combobox", "Icon", "TextInput", "ScrollView", "SettingsCard", "SettingsSelect", "SettingsSection", "SettingsInput"]),
       Modal: Object.assign(widget("Modal"), { Content: widget("ModalContent") }),
-      useToast: () => ({ show() {} }),
+      useToast: () => ({ show() {}, error(message: string) { errors.push(message); } }),
     },
     "@getpaseo/plugin/client": {
+      useProjects: () => [], useWorkspaces: () => [], useProject: () => null, useWorkspace: () => null,
       useSettings: () => prefs,
       useAgents: (query: { orderBy?: unknown; hosts: string[]; where(agent: typeof liveAgents[number]): boolean; groupBy(agent: typeof liveAgents[number]): unknown }) => {
         probes.lists++;
         assert.deepEqual(query.hosts, query.orderBy ? [host.id] : store.hostId ? [store.hostId] : []);
         const buckets = new Map<string, { key: string; items: { id: string }[] }>();
-        const rows = liveAgents.filter(a => query.where(a)).map(agent => {
+        const matches = liveAgents.filter(a => query.where(a));
+        if (query.orderBy) {
+          assert.deepEqual(query.orderBy, ["lastActivityAt", "desc"]);
+          matches.sort((a, b) => (b.lastActivityAt ?? "").localeCompare(a.lastActivityAt ?? ""));
+        }
+        const rows = matches.map(agent => {
           const result = query.groupBy(agent);
           if (Array.isArray(result)) for (const key of result) {
             if (!buckets.has(key)) buckets.set(key, { key, items: [] });
@@ -261,6 +270,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
     },
     "@tanstack/react-query": { useQuery, useQueryClient: () => ({ setQueryData() {} }) },
     "../../shared/bots": shared, "./tokens": tokens, "../ui/tokens": tokens,
+    "../ui/settings-page": { SettingsFeedback: widget("SettingsFeedback") },
     "./store": { useBots: () => store }, "./model": model,
     "./layout-preview": { useBotsPreviewHost: () => false },
     "../factory/model": { formatCompactTime: () => "" },
@@ -284,6 +294,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
   load("./draft", "../client/bots/draft.tsx");
   const { BotsSidebarItem } = load("./panel-header", "../client/bots/panel-header.tsx");
   load("./panel", "../client/bots/panel.tsx");
+  const { BotsSettingsScreen } = load("./settings-screen", "../client/bots/settings-screen.tsx");
   const { BotsScreen } = load("./screen", "../client/bots/screen.tsx");
   load("../web", "../client/web.ts");
   load("./topic-picker", "../client/bots/topic-picker.tsx");
@@ -291,7 +302,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
   const openScreen = (next: { params?: Record<string, string> }) => navigate(next.params, "screen",
     webDocument.activeElement === managementButton ? managementButton : body);
   const launcher = launch.createBotLauncher(openScreen as Parameters<typeof launch.createBotLauncher>[0]);
-  const screenProps = { host, theme, layout: { compact: width <= 375 }, launcher, openScreen: launcher.openScreen, openSettings() {},
+  const screenProps = { host, theme, layout: { compact: width <= 375, platform: "web" }, launcher, openScreen: launcher.openScreen, openSettings() {},
       composers: ({ agentId }: { agentId: string }) => native && native.agent.id === agentId ? composerSnapshot : [],
       navigation: { openAgent(target: typeof opened[number]) { opened.push(target); navigate(); } },
   };
@@ -300,7 +311,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
       companions && { type: BotsSidebarItem, key: "companions", props: screenProps },
       includeSidebar && { type: BotsSection, key: "sidebar",
         props: { theme, store, openScreen: launcher.openScreen } },
-      { key: null, type: mode === "screen" ? BotsScreen : mode === "new-workspace" ? BotShortcuts : BotComposer,
+      { key: null, type: settingsPage ? BotsSettingsScreen : mode === "screen" ? BotsScreen : mode === "new-workspace" ? BotShortcuts : BotComposer,
         props: { ...screenProps, params } },
     ] },
   });
@@ -333,6 +344,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
   };
   return {
     launcher, provider, host, bot, service, requests, opened, verified, probes, allBots, liveAgents, store,
+    prefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
     companions() { companions = true; },
     gate, attach, navigate, render, button, press, input, change, select, draft,
     openDraft() {
@@ -459,8 +471,10 @@ test("companion shortcuts route recent and pending topics separately and preserv
   const h = await setup(t, dark, 1024);
   h.companions();
   h.press("折叠伙伴");
+  await Promise.resolve();
   assert.equal(h.button("打开伙伴 " + h.bot.name), undefined);
   h.press("展开伙伴");
+  await Promise.resolve();
   h.press("打开伙伴 " + h.bot.name);
   assert.ok(h.draft());
   assert.equal(h.requests.length, 0);
@@ -480,6 +494,161 @@ test("companion shortcuts route recent and pending topics separately and preserv
   assert.equal(h.opened.at(-1)?.agentId, "latest");
   h.store.hostId = "other";
   assert.equal(h.button("打开伙伴 " + h.bot.name), undefined);
+});
+
+async function companionFixture(t: TestContext) {
+  const h = await setup(t, dark, 220);
+  h.companions();
+  const add = (id: string, status: string, time: string) => {
+    h.bot.threads.push({ agentId: id, createdAt: new Date().toISOString(), workspaceId: "ws" });
+    const agent = { id, hostId: h.host.id, workspaceId: "ws", title: id, status, lastActivityAt: time };
+    h.liveAgents.push(agent);
+    return h.liveAgents.at(-1)!;
+  };
+  const label = "打开伙伴 " + h.bot.name;
+  const sidebar = () => findAll(h.render(), n => n.props.testID === "bots-companions")[0];
+  return { ...h, add, label, sidebar };
+}
+
+test("companion open recovers after lost subscription and ignores stale results and navigation", async t => {
+  const h = await companionFixture(t);
+  h.add("one", "idle", "1");
+  const gate = h.gate();
+  h.store.selectThread = async () => { await gate.promise; return { agentId: "one" }; };
+  h.press(h.label);
+  h.store.hostId = null;
+  h.render();
+  gate.release();
+  await new Promise(resolve => setImmediate(resolve));
+  h.store.hostId = h.host.id;
+  assert.equal(h.button(h.label).props.disabled, false);
+  assert.deepEqual(h.opened, []);
+  h.store.selectThread = async () => ({ agentId: "other" });
+  h.press(h.label);
+  await Promise.resolve();
+  assert.match(h.errors[0], /归属/);
+  h.store.selectThread = async () => ({ agentId: "one" });
+  h.press(h.label);
+  h.launcher.leave();
+  await Promise.resolve();
+  h.render();
+  h.press(h.label);
+  h.navigate({ agentId: "another" });
+  h.navigate();
+  await Promise.resolve();
+  h.render();
+  assert.deepEqual(h.opened, []);
+  assert.equal(h.errors.length, 1);
+});
+
+test("companion priorities skip excluded and mismatched agents, sort by activity and fall back to panel", async t => {
+  const h = await companionFixture(t);
+  h.add("offline", "idle", "0");
+  h.liveAgents.length = 0;
+  h.press(h.label);
+  assert.equal(h.getParams().botId, h.bot.id);
+  h.add("running", "running", "1");
+  const unread = h.add("unread", "idle", "2");
+  unread.requiresAttention = true;
+  const failed = h.add("failed", "error", "3");
+  const waiting = h.add("permission", "idle", "4");
+  waiting.attentionReason = "permission";
+  h.add("latest", "idle", "5");
+  h.add("invalid", "error", "6").workspaceId = "other";
+  h.add("hidden", "error", "7").background = true;
+  h.add("unsafe", "error", "8").currentModeId = "full-access";
+  const check = async (label: string, id: string) => {
+    h.press(label);
+    await Promise.resolve();
+    h.render();
+    assert.equal(h.opened.at(-1)?.agentId, id);
+  };
+  await check(h.label, "latest");
+  await check(h.bot.name + " 待审批 · 1", "permission");
+  waiting.attentionReason = undefined;
+  await check(h.bot.name + " 异常 · 1", "failed");
+  failed.status = "idle";
+  await check(h.bot.name + " 1 未读", "unread");
+  unread.requiresAttention = false;
+  await check(h.bot.name + " 运行中", "running");
+});
+
+test("companion settings reject duplicate saves, report false and preserve other values", async t => {
+  const h = await setup(t);
+  h.companions();
+  let calls = 0;
+  const save = h.prefs.save.bind(h.prefs);
+  h.prefs.save = async () => { calls++; return false; };
+  const collapse = h.button("折叠伙伴").props.onPress as Action;
+  collapse(); collapse();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal(h.errors.length, 1);
+  assert.equal(h.reloads.length, 1);
+  h.settings();
+  h.press("3");
+  assert.equal(calls, 1);
+  const change = h.button("4").props.onPress as Action;
+  change(); change();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2);
+  assert.ok(h.button("重新加载"));
+  h.prefs.save = save;
+  h.prefs.values.companionOrder = [h.bot.id];
+  const before = { ...h.prefs.values };
+  h.press("5");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.prefs.values, { ...before, companionLimit: 5 });
+  assert.equal(h.button("重新加载"), undefined);
+});
+
+test("compact companion rows stack name and status, announce unread and detach web context menus", async t => {
+  const h = await companionFixture(t);
+  h.add("idle", "idle", "1").requiresAttention = true;
+  assert.ok(h.button("查看全部伙伴，1 个话题需要关注"));
+  const row = findAll(h.render(), n => n.type === "View" && typeof n.props.ref === "function" &&
+    findAll(n, child => child.props.accessibilityLabel === h.label).length > 0)[0];
+  assert.equal(style(row).flexWrap, "nowrap");
+  assert.equal(findAll(row, n => n.type === "Avatar")[0].props.surface, dark.colors.surface0);
+  const stack = findAll(row, n => n.type === "View" && style(n)?.flex === 1 && style(n)?.minWidth === 0)[0];
+  assert.notEqual(style(stack).flexDirection, "row");
+  const targets = findAll(stack, n => n.type === "Pressable");
+  assert.equal(targets.length, 2);
+  assert.equal(style(targets[1]).flexWrap, "nowrap");
+  const element = new EventTarget();
+  const detach = (row.props.ref as (element: EventTarget) => () => void)(element);
+  assert.equal(element.dispatchEvent(new Event("contextmenu", { cancelable: true })), false);
+  assert.match(collectText(h.sidebar()), /置顶/);
+  detach();
+  assert.equal(element.dispatchEvent(new Event("contextmenu", { cancelable: true })), true);
+  (h.button(h.label).props.onLongPress as Action)();
+  assert.doesNotMatch(collectText(h.sidebar()), /置顶/);
+  h.prefs.status = "invalid";
+  h.press("设置不可用，重新加载");
+  assert.equal(h.reloads.length, 1);
+});
+
+test("companion menu pin, reorder and repeated edit/create actions", async t => {
+  const h = await companionFixture(t);
+  const more = h.bot.name + " 更多操作";
+  h.press(more);
+  h.press("置顶");
+  assert.equal(h.bot.pinned, true);
+  h.press(more);
+  assert.equal(h.button("移到首位"), undefined);
+  h.allBots.push({ ...h.bot, id: "another", name: "Another" });
+  h.prefs.values.companionOrder = ["another", h.bot.id];
+  h.press("移到首位");
+  await Promise.resolve();
+  assert.deepEqual(h.prefs.values.companionOrder, [h.bot.id, "another"]);
+  for (const action of ["编辑", "编辑", "新建伙伴", "新建伙伴"]) {
+    if (action === "编辑") h.press(more);
+    h.press(action);
+    assert.doesNotMatch(collectText(h.sidebar()), /取消置顶/);
+    assert.equal(h.getParams().action, action === "编辑" ? "edit" : "create");
+    h.press("取消");
+    assert.equal(h.button("取消"), undefined);
+  }
 });
 
 test("Bots panel projects 100 topics in one host-scoped query and drops stale signals", async t => {
