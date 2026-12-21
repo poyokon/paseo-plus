@@ -28,7 +28,19 @@ test("appends persona, scope and authorization boundaries once", async () => {
   const result = await appendBotPrompt({ ...request, appendSystemPrompt: ["existing"] }, read);
   assert.ok(result?.appendSystemPrompt);
   assert.equal(result.appendSystemPrompt[0], "existing");
-  for (const fragment of [BOT_PROMPT_MARKER, "Review code", "Direct", "project-one", "push", "delete_worktree", "deploy"]) {
+  for (const fragment of [
+    BOT_PROMPT_MARKER,
+    "Review code",
+    "Direct",
+    "project-one",
+    "bot-workspaces",
+    "复制项目源码副本",
+    "临时文件",
+    "系统临时目录",
+    "push",
+    "delete_worktree",
+    "deploy",
+  ]) {
     assert.ok(result.appendSystemPrompt[1].includes(fragment));
   }
   assert.equal(await appendBotPrompt(result, read), undefined);
