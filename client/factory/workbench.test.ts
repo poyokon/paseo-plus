@@ -1687,11 +1687,16 @@ test("Workbench surfaces the conversation action and /factory slash command star
       return () => lifecycle.push("remove " + name);
     };
   const botEntries = new Set<string>();
+  const composer = {};
+  const opened: unknown[] = [];
+  let todoScreen: ((props: unknown) => VNode) | undefined;
   const registerEntry = ({ id }: { id: string }) => {
     if (id.startsWith("bot-")) botEntries.add(id);
     return () => botEntries.delete(id);
   };
   const entryModules: Record<string, unknown> = {
+    "react/jsx-runtime": h.renderer.reactRuntime,
+    "./shared/todos": { TODOS_SCREEN_ID: "todos" },
     "./client/bots/sidebar-section": { BOTS_SCREEN_ID: "bots" },
     "./client/bots/panel-header": { BotsSidebarItem: () => null },
     "./client/bots/layout-preview": { BotsPreviewSidebarItem: () => null },
@@ -1742,13 +1747,23 @@ test("Workbench surfaces the conversation action and /factory slash command star
   const headerIds: string[] = [];
   const dispose = contribute({
     addWorkspacePanel: noop,
-    addScreen: noop,
+    addScreen: ({ id, Component }: { id: string; Component: (props: unknown) => VNode }) => {
+      if (id === "todos") todoScreen = Component;
+      return noop();
+    },
     addSidebarHeaderItem: ({ id }: { id: string }) => { headerIds.push(id); return () => {}; },
     addWorkspaceRowBadgeItem: noop,
     addSettingsScreen: noop,
     addCommandCenterItem: noop,
     addNewWorkspaceItem: registerEntry,
-    addComposerItem: registerEntry,
+    addComposerItem: (entry: { id: string; Component: (props: unknown) => VNode }) => {
+      if (entry.id === "todo-capture") {
+        const { openers } = entry.Component({ theme: baseTheme }).props;
+        assert.ok(openers instanceof Map);
+        openers.set(composer, (target: unknown) => opened.push(target));
+      }
+      return registerEntry(entry);
+    },
     addAgentPanel: noop,
     addSidebarView: noop,
     addTimelineTransformer: noop,
@@ -1775,6 +1790,21 @@ test("Workbench surfaces the conversation action and /factory slash command star
 
   assert.deepEqual(headerIds.slice(headerIds.indexOf("live-speed"), headerIds.indexOf("live-speed") + 2), ["live-speed", "bots"]);
   const factoryCmd = registeredSlashCommands.find((cmd) => cmd.name === "factory");
+  const todoCmd = registeredSlashCommands.find(cmd => cmd.name === "todo");
+  assert.ok(todoCmd && todoScreen);
+  const command = { agent: { id: "a", hostId: "h", title: "原标题" }, workspace: { id: "w" }, args: "  复查  " };
+  const expected = { title: "原标题", hostId: "h", agentId: "a", workspaceId: "w", note: "复查" };
+  await todoCmd.onSubmit({ ...command, composers: () => [composer], openScreen: assert.fail, rpc: assert.fail });
+  assert.deepEqual(opened, [expected]);
+  const screens: { screenId: string; params: Record<string, string> }[] = [];
+  await todoCmd.onSubmit({ ...command, composers: () => [], rpc: assert.fail, openScreen: (value: typeof screens[number]) => screens.push(value) });
+  assert.equal(screens[0].screenId, "todos");
+  assert.doesNotMatch(JSON.stringify(screens), /复查|原标题/);
+  const props = { host: { id: "h" }, params: screens[0].params };
+  const modal = todoScreen(props);
+  assert.deepEqual(modal.props.initialCapture, expected);
+  (modal.props.clearCapture as () => void)();
+  assert.equal(todoScreen(props).props.initialCapture, undefined);
   assert.ok(factoryCmd, "Expected /factory slash command registration in index.client.tsx");
   assert.equal(factoryCmd.context, "workspace");
 

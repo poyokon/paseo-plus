@@ -53,6 +53,34 @@ if (!fs.existsSync(serverIdPath)) {
   fs.writeFileSync(serverIdPath, "srv_paseopreview\n", { encoding: "utf8", mode: 0o600 });
 }
 
+const todosPath = path.join(dataDir, "todos.json");
+if (process.env.PREVIEW_MODE === "true" && !fs.existsSync(todosPath)) {
+  const stamp = minutes => new Date(Date.now() - minutes * 60000).toISOString();
+  const sample = (id, minutes, title, note, fields = {}) => ({
+    id, title, note, createdAt: stamp(minutes), updatedAt: stamp(minutes), pinned: false,
+    status: "open", source: { kind: "manual" }, summary: "", excerpt: "", ...fields,
+  });
+  const legacy = ["助手：```reply", JSON.stringify({
+    title: "回归结果", summary: "宽屏检查通过",
+    sections: [{ title: "后续验证", items: ["深色模式", "窄屏换行"] }],
+  }), "```", "```choices", JSON.stringify({ options: [{ label: "继续验证" }, { label: "暂缓" }] }), "```"].join("\n");
+  const todos = [
+    sample("dashboard", 3, "核对观测台的移动端布局", "优先复查 375px 宽度", {
+      pinned: true, source: { kind: "workspace", projectId: "demo", projectName: "Paseo Plus", branch: "feat/dashboard", workspaceId: "archived-example" },
+      summary: "当前进展：已统一统计卡片样式，宽屏检查通过。\n下一步：检查小屏换行和深色对比度。", excerpt: legacy,
+    }),
+    sample("release", 24, "整理本周发布说明", "汇总体验修复，补充升级提醒。"),
+    sample("search", 135, "复核搜索与筛选组合", "", {
+      source: { kind: "workspace", projectId: "demo", projectName: "工作台" },
+      summary: "助手：```reply\n" + JSON.stringify({ title: "已完成搜索索引更新", sections: [
+        { title: "下一步", body: "按来源和状态交叉筛选，确认置顶顺序。", items: ["中文关键词", "空结果重置", "已完成列表"] },
+      ] }) + "\n```", excerpt: "用户：请核对几种组合筛选。\n" + legacy,
+    }),
+    sample("guide", 1600, "更新机器人使用指南", "示例已补齐。", { status: "done" }),
+  ];
+  fs.writeFileSync(todosPath, JSON.stringify({ version: 1, todos }), { flag: "wx", mode: 0o600 });
+}
+
 const targets = [
   { backend: "antigravity-cli", model: "demo-pro-alpha", effort: "low", enabled: true, sessionProvider: "" },
   { backend: "antigravity-cli", model: "demo-fast-beta", effort: "low", enabled: true, sessionProvider: "" },

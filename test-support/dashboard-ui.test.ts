@@ -21,7 +21,12 @@ const palette = await import("../client/live-speed/palette");
 const time = await import("../client/observatory/local-time");
 const fingerprint = await import("../shared/fingerprint");
 const uptime = await import("../client/fingerprint/uptime");
-const { sampleFingerprint } = await import("../client/observatory/preview");
+const examples = await import("../client/observatory/preview");
+const { sampleFingerprint } = examples;
+const todoModel = await import("../client/todos/model");
+const todoContracts = await import("../shared/todos");
+const todoText = await import("../shared/todo-text");
+const bots = await import("../shared/bots");
 loader.deregister();
 
 const light: PluginHostProps["theme"] = { colors: {
@@ -45,8 +50,7 @@ test("navigation keeps the legacy entry and fingerprint deep link", () => {
   assert.deepEqual(layout.dashboardTabs.map(tab => tab.label), ["看板", "Token", "明细", "横评", "智能分析", "会话指纹"]);
 });
 
-for (const compact of [false,true]) for (const night of [false,true])
-test("renders execution and Token panels in " + (compact ? "compact" : "wide") + (night ? " dark" : " light"), () => {
+function dashboardRenderer(compact: boolean) {
   const renderer = createRenderer();
   const modules: Record<string, unknown> = {
     react: { ...renderer.react, memo: (component: unknown) => component, useEffect: () => {} },
@@ -80,6 +84,105 @@ test("renders execution and Token panels in " + (compact ? "compact" : "wide") +
     useToast: () => ({show() {}, error:assert.fail}), TextInput:"TextInput",
     Modal:Object.assign(({open,children}:{open:boolean;children:unknown}) => open ? children : null,{Content:"Content"}),
   });
+  return { renderer, modules, load };
+}
+
+for (const compact of [false,true]) for (const night of [false,true])
+test("renders todos in " + (compact ? "compact" : "wide") + (night ? " dark" : " light"), async () => {
+  const { renderer, modules, load } = dashboardRenderer(compact);
+  const host = { id: "host" };
+  const theme = night ? dark : light;
+  const stamp = "2026-12-21T18:03:00Z";
+  const source = { kind: "workspace", workspaceId: "w", projectName: "项目" };
+  const excerpt = '助手：```reply\n{"title":"历史记录","sections":[{"body":"两行\\n内容"}]}\n```';
+  const todo = todoContracts.todoSchema.parse({ id: "t", title: "回归", source, status: "open", pinned: true,
+    summary: "当前进展：通过\n下一步：复查", note: "重点检查", excerpt, createdAt: stamp, updatedAt: stamp });
+  const jumps: unknown[] = [], copies: string[] = [], drafts: unknown[][] = [], captures: unknown[] = [];
+  let active = true;
+  const composer = { context: "agent" };
+  Object.assign(modules["@getpaseo/plugin/client"]!, {
+    useAgent: () => null, useAgents: () => [], useComposer: () => composer,
+    useWorkspaces: () => active ? [{ id: "w" }] : [],
+    useSubscription: (_: unknown, __: unknown, set: (value: unknown) => void) => { set({ todos: [todo] }); return {}; },
+    useRpc: (contract: unknown) => async (input: unknown) => {
+      assert.equal(contract, todoContracts.captureTodo);
+      captures.push(input);
+      return { archived: true };
+    },
+  });
+  Object.assign(modules["@getpaseo/plugin/client/ui"]!, { copyText: async (value: string) => { copies.push(value); } });
+  Object.assign(modules["react-native"]!, { Switch: "Switch" });
+  Object.assign(modules, {
+    "../../shared/bots": bots, "../../shared/todos": todoContracts, "../../shared/todo-text": todoText,
+    "../observatory/preview": examples, "../ui/primitives": load("ui/primitives"), "./model": todoModel,
+    "../bots/store": { useBotList: () => ({ snapshot: { hostId: host.id, bots: [{ id: "b", name: "助手甲", runtime: {} }] } }) },
+  });
+  const dialogs = load("todos/dialogs");
+  modules["./dialogs"] = dialogs;
+  modules["./overview"] = load("todos/overview");
+  const { TodosScreen } = load("todos/screen");
+  renderer.render(renderer.reactRuntime.jsx(TodosScreen, {
+    theme, host, params: {}, layout: { compact }, launcher: { openDraft: (...args: unknown[]) => drafts.push(args) },
+    navigation: { openWorkspace: (target: unknown) => jumps.push(target) },
+  }));
+  let tree = renderer.rerender();
+  const press = (label: string) => {
+    const button = findPressables(tree, label)[0];
+    assert.ok(button, label);
+    const result = (button.props.onPress as () => unknown)();
+    tree = renderer.rerender();
+    return result;
+  };
+  const body = collectText(tree);
+  assert.match(body, /待办事项.*新建待办.*今日新增.*当前进展：通过.*下一步：复查.*备注.*重点检查/s);
+  assert.ok(body.includes(time.localTime(stamp)));
+  assert.doesNotMatch(body, /2026-|T18:|历史记录|脱敏原文|原会话已归档/);
+  assert.ok(findAll(tree, n => n.props.numberOfLines === 3 && collectText(n).includes("复查")).length);
+  assert.equal(findAll(tree, n => Array.isArray(n.props.style) && n.props.style[1]?.borderLeftWidth === 3).length, 1);
+  press("继续处理");
+  assert.deepEqual(jumps, [{ workspaceId: "w", serverId: "host" }]);
+  active = false;
+  tree = renderer.rerender();
+  assert.match(collectText(tree), /原会话已归档/);
+  assert.equal(findPressables(tree, "继续处理").length, 0);
+  press("详情");
+  assert.match(collectText(tree), /断点摘要.*脱敏原文摘录/s);
+  assert.doesNotMatch(collectText(tree), /历史记录/);
+  press("脱敏原文摘录");
+  assert.match(collectText(tree), /历史记录.*两行\n内容/s);
+  assert.doesNotMatch(collectText(tree), /```|sections/);
+  press("收起");
+  press("详情");
+  assert.doesNotMatch(collectText(tree), /历史记录/);
+  press("选 Bot 续接");
+  press("助手甲");
+  assert.equal(copies.length, 0);
+  press("复制续接提示词");
+  assert.equal(drafts[0][3], copies[0]);
+  assert.match(copies[0], /复查/);
+  const openers = new Map();
+  renderer.render(renderer.reactRuntime.jsx(dialogs.CaptureAnchor, { theme, openers }));
+  const target = { title: "会话标题", note: "初始备注", agentId: "a", workspaceId: "w", hostId: host.id };
+  openers.get(composer)(target);
+  tree = renderer.rerender();
+  const fields = findAll(tree, n => n.type === "TextInput");
+  assert.deepEqual(fields.map(n => n.props.value), ["会话标题", "初始备注"]);
+  (fields[0].props.onChangeText as (v: string) => void)("改名");
+  (findAll(tree, n => n.type === "Switch")[0].props.onValueChange as (v: boolean) => void)(true);
+  tree = renderer.rerender();
+  assert.deepEqual(captures, []);
+  const saving = press("存入待办");
+  assert.match(collectText(tree), /正在提炼断点/);
+  await saving;
+  assert.deepEqual(captures, [{ ...target, title: "改名", archiveSource: true }]);
+  assert.equal(collectText(renderer.rerender()), "");
+  renderer.render(renderer.reactRuntime.jsx("View", {}));
+  assert.equal(openers.size, 0);
+});
+
+for (const compact of [false,true]) for (const night of [false,true])
+test("renders execution and Token panels in " + (compact ? "compact" : "wide") + (night ? " dark" : " light"), () => {
+  const { renderer, modules, load } = dashboardRenderer(compact);
   const { FingerprintOverviewTab, FingerprintTargetCard } = load("fingerprint/overview-tab");
   const sampleAt = Date.parse("2026-12-21T09:46:12Z");
   const demo = sampleFingerprint(sampleAt);

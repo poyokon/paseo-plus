@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useAgent, useAgents, useProject, useProjects, useRpc, type AgentRef, type ProjectRef } from "@getpaseo/plugin/client";
+import { useAgent, useAgents, useComposer, useProject, useProjects, useRpc, type AgentRef, type PluginComposer, type ProjectRef } from "@getpaseo/plugin/client";
 import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Switch, Text, View } from "react-native";
 import type { BotRecord } from "../../shared/bots";
 import { captureTodo, createTodo, updateTodo, type Todo } from "../../shared/todos";
@@ -9,7 +9,19 @@ import { Button, Notice, SegmentedControl, row } from "../ui/primitives";
 import { fieldStyle, font, space } from "../ui/tokens";
 
 type DialogProps = { theme: PluginTheme; hostId: string; close(): void };
-export type CaptureTarget = { workspaceId: string; hostId: string; title: string; agentId?: string };
+export type CaptureTarget = { workspaceId: string; hostId: string; title: string; agentId?: string; note?: string };
+export type CaptureOpeners = Map<PluginComposer, (target: CaptureTarget) => void>;
+
+export function CaptureAnchor({ theme, openers }: { theme: PluginTheme; openers: CaptureOpeners }) {
+  const composer = useComposer();
+  const [target, setTarget] = useState<CaptureTarget>();
+  useLayoutEffect(() => {
+    if (composer.context !== "agent") return;
+    openers.set(composer, setTarget);
+    return () => { if (openers.get(composer) === setTarget) openers.delete(composer); };
+  }, [composer, openers]);
+  return target ? <CaptureDialog theme={theme} target={target} close={() => setTarget(undefined)} /> : null;
+}
 
 function AgentChoice({ reference, theme, selected, choose }: {
   reference: AgentRef; theme: PluginTheme; selected: boolean; choose(): void;
@@ -47,21 +59,21 @@ function useSave(close: () => void) {
   return { busy, error, save, cancel: () => { if (!lock.current) close(); } };
 }
 
-function Fields({ theme, title, note, setTitle, setNote }: {
-  theme: PluginTheme; title: string; note: string; setTitle(value: string): void; setNote(value: string): void;
+function Fields({ theme, title, note, setTitle, setNote, busy }: {
+  theme: PluginTheme; title: string; note: string; busy: boolean; setTitle(value: string): void; setNote(value: string): void;
 }) {
   const style = fieldStyle(theme);
   return <>
-    <TextInput accessibilityLabel="待办标题" placeholder="待办标题" value={title} onChangeText={setTitle}
+    <TextInput accessibilityLabel="待办标题" placeholder="待办标题" value={title} onChangeText={setTitle} editable={!busy}
       style={style} maxLength={240} placeholderTextColor={theme.colors.foregroundMuted} />
-    <TextInput accessibilityLabel="备注" placeholder="备注或下一步（可选）" value={note} onChangeText={setNote}
+    <TextInput accessibilityLabel="备注" placeholder="备注或下一步（可选）" value={note} onChangeText={setNote} editable={!busy}
       style={[style, { minHeight: 76 }]} multiline maxLength={4000} placeholderTextColor={theme.colors.foregroundMuted} />
   </>;
 }
 
 export function CaptureDialog({ theme, target, close }: Omit<DialogProps, "hostId"> & { target: CaptureTarget }) {
   const [title, setTitle] = useState(target.title.slice(0, 240));
-  const [note, setNote] = useState("");
+  const [note, setNote] = useState(target.note ?? "");
   const [archiveSource, setArchive] = useState(false);
   const [selected, select] = useState(target.agentId);
   const agents = useAgents({ hosts: [target.hostId], where: a => a.workspaceId === target.workspaceId && !a.background });
@@ -76,7 +88,8 @@ export function CaptureDialog({ theme, target, close }: Omit<DialogProps, "hostI
         {agents.map(a => <AgentChoice key={a.key} theme={theme} reference={a} selected={selected === a.id} choose={() => select(a.id)} />)}
       </View>}
       {!target.agentId && !agents.length && <Notice theme={theme} message="工作区中未找到可转入的会话。" />}
-      <Fields {...{ theme, title, setTitle, note, setNote }} />
+      <Fields {...{ theme, title, setTitle, note, setNote, busy }} />
+      {note.length > 4000 && <Notice theme={theme} tone="danger" message="请将备注缩短至 4000 字以内。" />}
       <View style={{ ...row, justifyContent: "space-between" }}>
         <Text style={{ color: theme.colors.foreground, fontSize: font.body }}>存入后归档原会话</Text>
         <Switch accessibilityLabel="存入后归档原会话" value={archiveSource} onValueChange={setArchive} disabled={busy} />
@@ -88,7 +101,7 @@ export function CaptureDialog({ theme, target, close }: Omit<DialogProps, "hostI
       <View style={{ ...row, justifyContent: "flex-end" }}>
         <Button theme={theme} label="取消" onPress={cancel} disabled={busy} />
         <Button theme={theme} label={busy ? "正在提炼断点…" : "存入待办"} busy={busy} variant="primary"
-          disabled={busy || !agentId || !title.trim()} onPress={() => agentId && save(async () => {
+          disabled={busy || !agentId || !title.trim() || note.length > 4000} onPress={() => agentId && save(async () => {
             const result = await capture({ agentId, workspaceId: target.workspaceId, hostId: target.hostId, title, note, archiveSource });
             toast.show(result.warning ? "已存入待办。" + result.warning : result.archived ? "已存入待办并归档" : "已存入待办",
               { variant: result.warning ? "warning" : "success" });
@@ -110,7 +123,7 @@ export function TodoEditor({ theme, hostId, todo, bots, close, onCreated }: Dial
   const { busy, error, save, cancel } = useSave(close);
   return <Modal open title={todo ? "编辑待办" : "新建待办"} onOpenChange={open => { if (!open) cancel(); }}>
     <Modal.Content>
-      <Fields {...{ theme, title, setTitle, note, setNote }} />
+      <Fields {...{ theme, title, setTitle, note, setNote, busy }} />
       <TextInput accessibilityLabel="断点摘要" value={summary} onChangeText={setSummary} multiline maxLength={6000}
         style={[fieldStyle(theme), { minHeight: 90 }]} placeholder="断点摘要（可选）" placeholderTextColor={theme.colors.foregroundMuted} />
       {!todo && <View style={{ gap: space.sm }}>

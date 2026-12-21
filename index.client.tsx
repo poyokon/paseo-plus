@@ -50,7 +50,8 @@ import { supervisorSettings } from "./shared/supervisor-workspaces";
 import { WORKTREES_SCREEN_ID } from "./shared/worktrees";
 import { GroupedSidebarView } from "./client/sidebar-view/view";
 import { TodosScreen, TodosSidebarItem } from "./client/todos/screen";
-import { captureTodo, TODOS_SCREEN_ID } from "./shared/todos";
+import { CaptureAnchor, type CaptureOpeners, type CaptureTarget } from "./client/todos/dialogs";
+import { TODOS_SCREEN_ID } from "./shared/todos";
 import { autoReviewSettings } from "./shared/auto-review";
 import { AUTO_TITLE_SETTINGS_ID, renameAgentTitleRpc } from "./shared/auto-title";
 import {
@@ -367,10 +368,17 @@ export default function contribute(client: PluginClientContext) {
     },
   });
   const launcher = createBotLauncher(input => client.openScreen(input));
+  const captureOpeners: CaptureOpeners = new Map();
+  let pendingCapture: CaptureTarget | undefined;
+  let request = 0;
   const removeTodos = [
+    client.addComposerItem({ id: "todo-capture", Component: props =>
+      <CaptureAnchor theme={props.theme} openers={captureOpeners} /> }),
     client.addSidebarHeaderItem({ id: TODOS_SCREEN_ID, title: "待办", Component: TodosSidebarItem }),
     client.addScreen({ id: TODOS_SCREEN_ID, title: "待办事项", Component: props =>
-      <TodosScreen key={JSON.stringify([props.host.id, props.params.agentId])} {...props} launcher={launcher} /> }),
+      <TodosScreen key={JSON.stringify([props.host.id, props.params.agentId, props.params.capture])} {...props} launcher={launcher}
+        initialCapture={props.params.capture === String(request) && pendingCapture?.hostId === props.host.id ? pendingCapture : undefined}
+        clearCapture={() => { if (props.params.capture === String(request)) pendingCapture = undefined; }} /> }),
     client.addCommandCenterItem({
       id: "todos-open", title: "打开待办事项", context: "global", icon: "ListChecks",
       onSelect: ({ openScreen }) => openScreen({ screenId: TODOS_SCREEN_ID }),
@@ -383,9 +391,13 @@ export default function contribute(client: PluginClientContext) {
     }),
     client.addSlashCommand({
       name: "todo", context: "agent", description: "保存会话断点到待办", argumentHint: "[备注]",
-      async onSubmit({ rpc, agent, workspace, args, openScreen }) {
-        await rpc(captureTodo, { agentId: agent.id, workspaceId: workspace.id, hostId: agent.hostId, note: args.trim() });
-        openScreen({ screenId: TODOS_SCREEN_ID });
+      onSubmit({ agent, workspace, args, openScreen, composers }) {
+        const target = { agentId: agent.id, workspaceId: workspace.id, hostId: agent.hostId,
+          title: agent.title || workspace.title || "未命名会话", note: args.trim() };
+        const open = captureOpeners.get(composers({ agentId: agent.id })[0]);
+        if (open) return open(target);
+        pendingCapture = target;
+        openScreen({ screenId: TODOS_SCREEN_ID, params: { capture: String(++request) } });
       },
     }),
   ];
