@@ -2,6 +2,7 @@ import { createBotLauncher } from "./client/bots/launch";
 import { BotComposer, BotShortcuts } from "./client/bots/quick-start";
 import { BotAgentPanel } from "./client/bots/agent-panel";
 import { BotsSettingsScreen } from "./client/bots/settings-screen";
+import { BotsSidebarItem } from "./client/bots/panel-header";
 import { BotsScreen } from "./client/bots/screen";
 import { BotsPreviewSidebarItem } from "./client/bots/layout-preview";
 import { BOTS_SCREEN_ID } from "./client/bots/sidebar-section";
@@ -344,6 +345,9 @@ export default function contribute(client: PluginClientContext) {
     title: "Token 与速度",
     Component: LiveSpeedSidebarItem,
   });
+  const removeBotsSidebar = client.addSidebarHeaderItem({
+    id: BOTS_SCREEN_ID, title: "Bots", Component: BotsSidebarItem,
+  });
   const removeSupervisorSettings = client.addSettingsScreen({
     id: supervisorSettings.id, title: "工作区管理", icon: "GitBranch", Component: SupervisorSettingsScreen,
   });
@@ -397,7 +401,7 @@ export default function contribute(client: PluginClientContext) {
     id: SIDEBAR_VIEW_ID,
     title: "分组折叠项目视图",
     description: "按名称前缀或目录路径多级递归分组折叠，提供未读、待处理、运行中、工厂任务、工厂执行中、最近与置顶分区，支持快捷归档与实时搜索。",
-    Component: (props) => <FactoryGroupedSidebarView {...props} openBotDraft={launcher.openDraft} openScreen={openBotsScreen} />,
+    Component: FactoryGroupedSidebarView,
   });
   const removeBotsPreview = client.addSidebarHeaderItem({
     id: "bots-layout-preview", title: "Bots 预览示例", Component: BotsPreviewSidebarItem,
@@ -569,6 +573,7 @@ export default function contribute(client: PluginClientContext) {
     removeBotProfile();
     removeBotComposer();
     removeBotShortcuts();
+    removeBotsSidebar();
     removeBotsScreen();
     removeBotsSettings();
     removeBotsPreview();

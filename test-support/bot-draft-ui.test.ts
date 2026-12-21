@@ -158,6 +158,12 @@ async function setup(t: TestContext, theme = light, width = 375) {
   const host = { id: "test-host" };
   const store = {
     hostId: host.id, get bots() { return [bot]; }, loading: false, error: null,
+    async update({ id, patch }: { id: string; patch: { avatar: typeof bot.avatar } }) {
+      assert.equal(id, bot.id);
+      assert.deepEqual(Object.keys(patch), ["avatar"]);
+      bot.avatar = patch.avatar;
+      return bot;
+    },
     findAgent: async () => { throw new Error("Unexpected quick-start send"); },
     commitDraft(input: Commit) {
       requests.push(input);
@@ -199,7 +205,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
   const widgets = (names: string[]) => Object.fromEntries(names.map(name => [name, widget(name)]));
   const mods: Record<string, unknown> = {
     react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
-    "react-native": { ...widgets(["ScrollView", "Text", "View", "Pressable", "ActivityIndicator", "KeyboardAvoidingView", "Switch"]),
+    "react-native": { ...widgets(["Image", "ScrollView", "Text", "View", "Pressable", "ActivityIndicator", "KeyboardAvoidingView", "Switch"]),
       Platform: { OS: "web" }, useWindowDimensions: () => ({ width, height: 812 }) },
     "@getpaseo/plugin/client/ui": {
       ...widgets(["Combobox", "Icon", "TextInput", "ScrollView", "SettingsCard", "SettingsSelect"]),
@@ -207,6 +213,12 @@ async function setup(t: TestContext, theme = light, width = 375) {
       useToast: () => ({ show() {} }),
     },
     "@getpaseo/plugin/client": {
+      useRpc: (contract: { name: string }) => async () => {
+        if (contract.name === "bots.avatar.generate") return { id: "b".repeat(32) };
+        if (contract.name === "bots.avatar.preview") return { state: "ready", image: "fixture" };
+        if (contract.name === "bots.avatar.apply") return { id: "b".repeat(32) };
+        throw new Error("Unexpected RPC");
+      },
       useComposer: () => composer, useComposers: () => composerSnapshot, useNewWorkspace: () => ({ host }),
       usePaseo: () => ({
         providers: {
@@ -225,7 +237,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
         } },
       }),
     },
-    "@tanstack/react-query": { useQuery },
+    "@tanstack/react-query": { useQuery, useQueryClient: () => ({ setQueryData() {} }) },
     "../../shared/bots": shared, "./tokens": tokens, "../ui/tokens": tokens,
     "./store": { useBots: () => store }, "./model": model,
     "./layout-preview": { useBotsPreviewHost: () => false },
@@ -248,6 +260,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
   load("./avatar-strip", "../client/bots/avatar-strip.tsx");
   const { BotsSection } = load("./sidebar-section", "../client/bots/sidebar-section.tsx");
   load("./draft", "../client/bots/draft.tsx");
+  load("./panel", "../client/bots/panel.tsx");
   const { BotsScreen } = load("./screen", "../client/bots/screen.tsx");
   load("../web", "../client/web.ts");
   load("./topic-picker", "../client/bots/topic-picker.tsx");
@@ -388,6 +401,48 @@ function observeBusy(h: Awaited<ReturnType<typeof setup>>, label: string, expect
 function style(node: VNode) {
   return node.props.style as Record<string, unknown>;
 }
+
+test("panel avatar preview only updates the avatar after explicit confirmation", async t => {
+  const h = await setup(t, light, 1000);
+  const before = h.bot.avatar;
+  h.press(`为 ${h.bot.name} 生成头像`);
+  const modal = findAll(h.render(), node => node.type === "Modal")[0];
+  const generate = findAll(modal, node => node.type === "Pressable" && collectText(node).trim() === "AI 生成头像")[0];
+  (generate.props.onPress as Action)();
+  const preview = await until(() => findAll(h.render(), node => node.type === "Image")[0]);
+  assert.equal(h.bot.avatar, before);
+  assert.equal(h.button("使用并保存").props.disabled, true);
+  (preview.props.onLoad as Action)();
+  h.press("使用并保存");
+  await until(() => h.bot.avatar.kind === "generated" ? true : undefined);
+  assert.deepEqual(h.bot.avatar, { ...before, kind: "generated", value: "b".repeat(32) });
+});
+
+test("Bots panel searches topics, changes layout and opens only the requested thread", async t => {
+  const h = await setup(t, dark, 1024);
+  const topic = { agentId: "example", title: "检查自动命名", workspaceId: "ws", createdAt: new Date().toISOString() };
+  h.bot.threads.push(topic, { ...topic, agentId: "second", title: "置顶示例", pinned: true });
+  const layout = (width: number) => {
+    const root = findAll(h.render(), n => n.type === "View" && !!n.props.onLayout)[0];
+    (root.props.onLayout as Action)({ nativeEvent: { layout: { width } } });
+  };
+  layout(1024);
+  const text = collectText(h.render());
+  assert.ok(text.indexOf("置顶示例") < text.indexOf("检查自动命名"));
+  assert.ok(h.button(`为 ${h.bot.name} 生成头像`));
+  assert.ok(h.button("取消置顶话题 置顶示例"));
+  const field = findAll(h.render(), node => node.type === "TextInput" && node.props.accessibilityLabel === "搜索话题")[0];
+  (field.props.onChangeText as Action)("自动命名");
+  assert.equal(h.button("打开话题 置顶示例"), undefined);
+  assert.ok(h.button("打开话题 检查自动命名"));
+  layout(350);
+  const item = findAll(h.render(), node => node.type === "Pressable" && String(node.props.accessibilityLabel).startsWith("选择 "))[0];
+  assert.ok(item);
+  (item.props.onPress as Action)();
+  assert.deepEqual(h.opened, []);
+  h.press("打开话题 检查自动命名");
+  assert.deepEqual(h.opened, [{ agentId: topic.agentId, serverId: h.host.id }]);
+});
 
 for (const width of [1440, 375]) {
   test(`sidebar management back restores the draft selection at ${width}px without stealing Tab focus`, async t => {

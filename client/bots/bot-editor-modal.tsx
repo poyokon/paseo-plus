@@ -572,8 +572,8 @@ function mapValidationIssues(issues: readonly { path: readonly PropertyKey[]; me
   return { fields, hasAdvanced, banner };
 }
 
-function CompanionPicker({ theme, role, accent, busy, onApply }: Theme & {
-  role: string; accent: string; busy: boolean; onApply(id: string): void;
+export function CompanionPicker({ theme, role, accent, busy, direct, onApply }: Theme & {
+  role: string; accent: string; busy: boolean; direct?: boolean; onApply(id: string): void | Promise<void>;
 }) {
   const generate = useRpc(generateAvatarRpc);
   const preview = useRpc(previewAvatarRpc);
@@ -600,7 +600,7 @@ function CompanionPicker({ theme, role, accent, busy, onApply }: Theme & {
       if (usePreview && data?.state === "ready") {
         await apply({ id: job });
         cache.setQueryData(["bot-avatar", job], { image: data.image });
-        onApply(job);
+        await onApply(job);
         setJob("");
       } else {
         setJob((await generate({ role, detail, accent })).id);
@@ -615,14 +615,14 @@ function CompanionPicker({ theme, role, accent, busy, onApply }: Theme & {
   return <View style={{ gap: space.xs }}>
     <BotField theme={theme} label="白色伙伴 · 配件（可选）" value={detail} onChangeText={setDetail}
       editable={!disabled} maxLength={160} placeholder="例如深蓝耳机、嫩芽圆眼镜或黄色围巾"
-      hint="生成时会将角色、配件和配色发送给 OpenAI，可能产生费用。使用后保存 Bot 才会生效。" />
+      hint={"生成时会将角色、配件和配色发送给 OpenAI，可能产生费用。" + (direct ? "预览后可直接保存。" : "使用后保存 Bot 才会生效。")} />
     {data?.state === "ready" && <Image key={job} accessibilityLabel="白色伙伴头像预览"
       source={{ uri: "data:image/webp;base64," + data.image }} style={{ width: 128, height: 128 }}
       onLoad={() => setLoaded(job)} onError={() => setError("无法显示头像，请重新生成。")} />}
     <View style={row}>
       <Button theme={theme} label={waiting ? "生成中…" : job ? "重新生成" : "AI 生成头像"}
         size="sm" busy={waiting || working} disabled={disabled} onPress={() => void request(false)} />
-      {data?.state === "ready" && <Button theme={theme} variant="primary" label="使用此头像"
+      {data?.state === "ready" && <Button theme={theme} variant="primary" label={direct ? "使用并保存" : "使用此头像"}
         size="sm" disabled={disabled || loaded !== job} onPress={() => void request(true)} />}
       {result.isError && <Button theme={theme} size="sm" label="重新读取" onPress={() => void result.refetch()} />}
     </View>
