@@ -12,7 +12,7 @@ import { Ping } from "../live-speed/live-rate";
 
 export type SessionScopeTarget = "running" | "approval" | "unread" | "idle";
 const dayLabel = (day: string) => `${Number(day.slice(5, 7))}/${Number(day.slice(8, 10))}`;
-const longDay = (day: string) => t("{value1}月{value2}日 {value3}", { value1: Number(day.slice(5, 7)), value2: Number(day.slice(8, 10)), value3: weekdayNames[(new Date(`${day}T00:00:00.000Z`).getUTCDay() + 6) % 7] });
+const longDay = (day: string) => t("{value1}月{value2}日 {value3}", { value1: Number(day.slice(5, 7)), value2: Number(day.slice(8, 10)), value3: weekdayNames[(new Date(`${day}T12:00:00`).getDay() + 6) % 7] });
 const greeting = (hour: number) => hour < 5 ? "夜深了" : hour < 11 ? "早上好" : hour < 13 ? "中午好" : hour < 18 ? "下午好" : "晚上好";
 
 export interface Tile { key: string; label: string; icon: string; colors: readonly [Hue, Hue]; value: string; sub?: string; current: number; previous: number; invert?: boolean; spark: number[]; ring?: number | null }

@@ -19,10 +19,11 @@ const loader = registerHooks({
     return next(specifier, context);
   },
 });
-const [storeModule, sharedModule, uptimeModule] = await Promise.all([
+const [storeModule, sharedModule, uptimeModule, timeModule] = await Promise.all([
   import("./store"),
   import("../../shared/fingerprint"),
   import("./uptime"),
+  import("../observatory/local-time"),
 ]).finally(() => loader.deregister());
 const { connectFingerprintStore, getFingerprintOverview } = storeModule;
 
@@ -271,6 +272,28 @@ test("settings helpers pick the next unused catalog model and clamp effort", () 
   assert.equal(third.model, "c-1");
 });
 
+test("probe stamps follow the device across midnight, DST and unsupported Intl zones", () => {
+  const { localTime, addDays } = timeModule;
+  const before = process.env.TZ;
+  const at = Date.parse("2026-12-20T16:06:12Z");
+  try {
+    process.env.TZ = "Asia/Singapore";
+    assert.equal(uptimeModule.formatProbeTime(at), "12/21 00:06");
+    assert.equal(localTime(at, "detail"), "12/21 00:06:12");
+    assert.equal(localTime(at, "detail", "Invalid/Zone"), "12/21 00:06:12");
+    assert.equal(localTime(at, "date"), "2026/12/21");
+    process.env.TZ = "America/New_York";
+    assert.equal(uptimeModule.formatProbeTime(at), "12/20 11:06");
+    assert.equal(localTime("2026-03-08T06:59:00Z"), "03/08 01:59");
+    assert.equal(localTime("2026-03-08T07:00:00Z"), "03/08 03:00");
+    assert.equal(addDays("2026-03-08", 1), "2026-03-09");
+    assert.equal(localTime(Number.NaN), "—");
+  } finally {
+    if (before === undefined) delete process.env.TZ;
+    else process.env.TZ = before;
+  }
+});
+
 test("uptime helpers pad slots oldest-first, compute rates, and summarize enabled targets", () => {
   const { buildUptimeSlots, computeUptimeRate, formatUptimeRate, statusTone, summarizeOverview } = uptimeModule;
   const makeResult = (status: ProbeResult["status"], at: number): ProbeResult => ({
@@ -327,6 +350,13 @@ test("uptime helpers pad slots oldest-first, compute rates, and summarize enable
   assert.equal(allOk.uptimeRate, 100);
   assert.equal(allOk.normalCount, 2);
   assert.equal(allOk.activeCount, 2);
+  assert.equal(allOk.latestAt, 20);
+  assert.equal(allOk.sampleCount, 2);
+  const partial = summarizeOverview([makeItem("new", "uncalibrated", []),
+    makeItem("failed", "error", [makeResult("error", 1)]), makeItem("running", "running", [])]);
+  assert.equal(partial.errorCount, 1);
+  assert.equal(partial.uncalibratedCount, 1);
+  assert.equal(partial.calibratedCount, 2);
 
   const withDrift = summarizeOverview([
     makeItem("a", "warn", [makeResult("warn", 10)]),

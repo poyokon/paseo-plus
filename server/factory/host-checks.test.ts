@@ -247,6 +247,9 @@ test("parseHostCheckOutput accurately parses node --test, vitest, jest, pytest, 
   assert.equal(goParsed.failed, 1);
   assert.equal(goParsed.skipped, 1);
 
+  const unknownTests = parseHostCheckOutput("custom output", 0, 80, now, undefined, "test");
+  assert.equal(unknownTests.passed, undefined);
+  assert.equal(unknownTests.summary, "未能确认测试数量");
   const tscParsed = parseHostCheckOutput("", 0, 80, now);
   assert.equal(tscParsed.passed, undefined);
   assert.equal(tscParsed.failed, undefined);

@@ -2408,6 +2408,10 @@ for (const scenario of ["busy", "submitted", "recovered", "permission", "closed"
       }
     }
     assert.equal(result.events.some((event) => event.kind === "permission_waiting"), scenario === "permission");
+    if (scenario === "permission") {
+      const events = result.events.map((event) => event.kind);
+      assert.ok(events.indexOf("permission_cleared") > events.indexOf("permission_waiting"));
+    }
     if (scenario === "busy") {
       assert.ok(result.slotExecution);
       const { update, switches } = await updaterFixture(dir, [join(dir, "factory-runs.json")]);

@@ -1,3 +1,4 @@
+import type { FingerprintOverview, FingerprintTargetSummary, ProbeResult } from "../../shared/fingerprint";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { addStatsMetrics, emptyStatsMetrics, type StatsSnapshot } from "../../shared/observatory-stats";
 import { quotaTone, type QuotaSnapshot, type QuotaWindow } from "../../shared/quota";
@@ -18,6 +19,27 @@ export const previewThemes: Record<"light" | "dark", PluginTheme> = {
 
 
 const hour = 3600000;
+
+export function sampleFingerprint(now: number): FingerprintOverview {
+  const examples: [string, FingerprintTargetSummary["target"]["backend"], ProbeResult["status"] | "uncalibrated"][] = [
+    ["GPT Alpha", "codex-cli", "normal"], ["Claude Beta", "antigravity-cli", "warn"],
+    ["Gemini Gamma", "antigravity-cli", "drift"], ["Qwen Delta", "openai-compatible", "error"],
+    ["DeepSeek Nova", "openai-compatible", "uncalibrated"], ["GPT Orion", "codex-cli", "normal"],
+  ];
+  return { items: examples.map(([model, backend, status], index) => {
+    const target = { model, backend, effort: index % 2 ? "medium" as const : "high" as const, enabled: true, sessionProvider: "" };
+    if (status === "uncalibrated") return { target, status, baselineCount: 0, threshold: null, history: [] };
+    const history = Array.from({ length: index === 5 ? 14 : 35 }, (_, i): ProbeResult => {
+      const state = i === 0 ? status : i === 1 && status === "drift" ? "warn"
+        : (i + index * 5) % 23 === 0 ? "error" : (i + index * 3) % 13 === 0 ? "warn" : "normal";
+      return { at: now - index * 60000 - i * hour, status: state, closestTarget: null,
+        distance: state === "error" ? null : state === "normal" ? 0.12 + i % 7 * 0.013 : 0.47 + index * 0.03,
+        error: state === "error" ? "backend" : null };
+    });
+    return { target, status, baselineCount: 5, threshold: 0.36, history };
+  }) };
+}
+
 function sampleWindow(now: number, hours: number, used: number, summary = true): QuotaWindow {
   const durationMs = hours * hour;
   const start = now - durationMs / 2;

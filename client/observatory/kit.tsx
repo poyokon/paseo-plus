@@ -1,3 +1,4 @@
+import { localTime } from "./local-time";
 import { t } from "../../shared/stats-text";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
@@ -202,12 +203,10 @@ export function relativeTime(value: string | number | Date | null | undefined, n
   if (seconds < 45) return "刚刚";
   if (seconds < 3600) return t("{count} 分钟前", { count: Math.max(1, Math.round(seconds / 60)) });
   const today = new Date(now), sameDay = (a: Date, b: Date) => a.toDateString() === b.toDateString();
-  const clock = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  const clock = localTime(date, "clock");
   if (sameDay(date, today)) return seconds < 6 * 3600 ? t("{count} 小时前", { count: Math.round(seconds / 3600) }) : t("今天 {time}", { time: clock });
-  const yesterday = new Date(now - 86_400_000);
+  const yesterday = new Date(now);
+  yesterday.setDate(today.getDate() - 1);
   if (sameDay(date, yesterday)) return t("昨天 {time}", { time: clock });
-  const month = "1|2|3|4|5|6|7|8|9|10|11|12".split("|")[date.getMonth()] ?? String(date.getMonth() + 1);
-  return date.getFullYear() === today.getFullYear()
-    ? t("{month}月{day}日", { month, day: date.getDate() })
-    : t("{year}年{month}月{day}日", { year: date.getFullYear(), month, day: date.getDate() });
+  return localTime(date, date.getFullYear() === today.getFullYear() ? "stamp" : "date");
 }

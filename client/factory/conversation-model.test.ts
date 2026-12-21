@@ -326,7 +326,8 @@ test("conversationCard handles running, interrupted, failed, and prepare needs_i
     }),
   );
   assert.equal(running.title, "第一行需求标题");
-  assert.equal(running.needsAttention, false);
+  assert.equal(running.needsAttention, true);
+  assert.equal(running.status, "需要授权");
   assert.equal(running.terminal, false);
   assert.deepEqual(running.actions, ["pause", "details"]);
   assert.match(running.detail, /等待权限确认/);

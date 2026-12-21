@@ -10,14 +10,23 @@ function parseTimestamp(iso: string | null | undefined): number {
 
 export const EMPTY_TEST_EVIDENCE = "未执行有效测试";
 
-export function getCheckIssue(check: Pick<FactoryCheckRun, "exitCode" | "passed" | "failed">): string | null {
+export const UNKNOWN_TEST_EVIDENCE = "未能确认测试数量";
+
+export function getCheckIssue(check: Pick<FactoryCheckRun, "exitCode" | "passed" | "failed"> &
+  Partial<Pick<FactoryCheckRun, "kind">>): string | null {
   if (typeof check.failed === "number" && check.failed > 0) {
     return `failed ${check.failed}, exit ${check.exitCode}`;
   }
   if (check.exitCode !== 0) {
     return `exit ${check.exitCode}`;
   }
-  return check.passed === 0 && check.failed === 0 ? EMPTY_TEST_EVIDENCE : null;
+  if (check.passed === 0 && (check.failed === 0 || check.kind === "test")) return EMPTY_TEST_EVIDENCE;
+  return check.kind === "test" && check.passed === undefined ? UNKNOWN_TEST_EVIDENCE : null;
+}
+
+export function missingTestEvidence(check: FactoryCheckRun): boolean {
+  const issue = getCheckIssue(check);
+  return issue === EMPTY_TEST_EVIDENCE || issue === UNKNOWN_TEST_EVIDENCE;
 }
 
 export function isCheckUnsuccessful(check: FactoryCheckRun): boolean {

@@ -1,3 +1,4 @@
+import { localTime } from "./local-time";
 import { t } from "../../shared/stats-text";
 import type { ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -41,18 +42,18 @@ export function IconDisk({ theme, icon, colors, size = 28 }: { theme: PluginThem
 
 export function StatsHeader({ onRefresh, loading, theme, compact, stats, range, onRange, extra, generatedAt, info, infoTitle = "关于统计" }: {
   theme: PluginTheme; compact: boolean; stats?: StatsSnapshot; range: StatsRange; onRange: (range: StatsRange) => void; extra?: ReactNode;
-  onRefresh: () => void; loading: boolean; generatedAt?: string; info?: readonly string[]; infoTitle?: string;
+  onRefresh: () => void; loading: boolean; generatedAt?: string | number; info?: readonly string[]; infoTitle?: string;
 }) {
   const updated = generatedAt ?? stats?.generatedAt;
   return <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? 3 : space.sm, flexWrap: "wrap" }}>
     <Segmented theme={theme} size="sm" value={range} onChange={onRange} accessibilityLabel="统计范围" options={rangeOptions} />
     <IconButton theme={theme} icon="RefreshCw" size="sm" label={loading ? "刷新中" : "刷新"} disabled={loading} onPress={onRefresh} />
     <Spacer />
-    {updated ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSize.meta }}>{compact ? new Date(updated).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : t("更新于 {value1}", { value1: relativeTime(updated) })}</Text> : null}
+    {updated ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSize.meta }}>{compact ? localTime(updated, "clock") : t("更新于 {value1}", { value1: relativeTime(updated) })}</Text> : null}
     <InfoButton theme={theme} title={infoTitle} lines={info ?? [
       "会话数来自 Paseo 的全部会话（含已归档），按创建时间计入你所在时区的日期。",
-      stats?.observedSince ? t("轮次、时长、并发从 {value1} 起由插件观测。", { value1: new Date(stats.observedSince).toLocaleDateString("zh-CN") }) : "轮次、时长、并发由插件开始观测后累计。",
-      stats?.contentSince ? t("消息、工具调用和代码行数从 {value1} 起统计，只看每轮新增的时间线内容。", { value1: new Date(stats.contentSince).toLocaleDateString("zh-CN") }) : "消息、工具调用和代码行数会在下一轮对话结束后开始统计。",
+      stats?.observedSince ? t("轮次、时长、并发从 {value1} 起由插件观测。", { value1: localTime(stats.observedSince, "date") }) : "轮次、时长、并发由插件开始观测后累计。",
+      stats?.contentSince ? t("消息、工具调用和代码行数从 {value1} 起统计，只看每轮新增的时间线内容。", { value1: localTime(stats.contentSince, "date") }) : "消息、工具调用和代码行数会在下一轮对话结束后开始统计。",
       "代码行数按编辑工具的 diff 估算（新增 / 删除行），不是 git 提交统计。",
       "成功率 = 完成 ÷（完成 + 失败）；被你中断或取消的轮次不计入。",
       "环比取上一等长周期。执行记录保留 92 天，90 天环比及年度轮次仅涵盖已保留的记录。",

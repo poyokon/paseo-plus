@@ -1,3 +1,4 @@
+import { addDays, localTime, localTimeZone } from "../observatory/local-time";
 import { GlassPill } from "../observatory/stats-common";
 import { gradient, type Hue } from "../observatory/kit";
 import { Ping } from "./live-rate";
@@ -45,7 +46,6 @@ const TREND_MODES = [
   { key: "speed", label: "↓ 速率" },
 ] as const;
 
-const DAY_MS = 86_400_000;
 const CONTROL_HEIGHT = Platform.OS === "android" ? 48 : 44;
 
 function tokenPalette(theme: PluginTheme) {
@@ -65,22 +65,6 @@ function percent(value: number | null): string {
 
 function rate(value: number | null): string {
   return value === null ? "—" : `${formatRate(value)} tok/s`;
-}
-
-function localStamp(at: number, { timeZone, utcOffsetMinutes }: TokenStatsSnapshot, dateOnly = false): string {
-  const options = {
-    year: "numeric", month: "2-digit", day: "2-digit",
-    ...(dateOnly ? {} : { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }),
-  } as const satisfies Intl.DateTimeFormatOptions;
-  if (timeZone) {
-    try {
-      return new Intl.DateTimeFormat("zh-CN", { ...options, timeZone }).format(at);
-    } catch {
-      // An unsupported zone can still use the offset supplied in the snapshot.
-    }
-  }
-  return new Intl.DateTimeFormat("zh-CN", { ...options, timeZone: "UTC" })
-    .format(at + utcOffsetMinutes * 60_000);
 }
 
 function minor(theme: PluginTheme) {
@@ -190,11 +174,11 @@ type Kpi = {
 function recentDays(tokenStats: TokenStatsSnapshot) {
   const days = Number.parseInt(tokenStats.range, 10);
   const count = Number.isFinite(days) ? Math.min(14, Math.max(1, days)) : 14;
-  const end = Date.parse(`${tokenStats.to}T00:00:00Z`);
+  const end = Date.parse(`${tokenStats.to}T12:00:00`);
   if (!Number.isFinite(end)) return tokenStats.daily.slice(-count);
   const byDay = new Map(tokenStats.daily.map((day) => [day.day, day]));
   return Array.from({ length: count }, (_, index) => {
-    const day = new Date(end - (count - 1 - index) * DAY_MS).toISOString().slice(0, 10);
+    const day = addDays(tokenStats.to, index + 1 - count);
     return byDay.get(day);
   });
 }
@@ -427,7 +411,7 @@ export function BreakdownCard({ theme, title, icon, color: accentHue, rows, kind
         const subtitle = [
           vendor,
           `${row.sessions.toLocaleString()} 个会话`,
-          row.lastAt === null ? null : `最近 ${new Date(row.lastAt).toLocaleDateString("zh-CN")}`,
+          row.lastAt === null ? null : `最近 ${localTime(row.lastAt)}`,
         ].filter(Boolean).join(" · ");
 
         return (
@@ -492,7 +476,7 @@ export function TopSessionsCard({ theme, tokenStats, onOpenAgent }: StatsProps &
         const title = session.title || `${providerDisplayName(session.source)} 会话`;
         const subtitle = [
           session.project || "未知项目", session.model || "未知模型",
-          `子代理调用 ${session.subagentCalls.toLocaleString()} 次`, localStamp(session.lastAt, tokenStats),
+          `子代理调用 ${session.subagentCalls.toLocaleString()} 次`, localTime(session.lastAt),
         ].join(" · ");
         const content = (
           <>
@@ -542,13 +526,13 @@ export function HoursAndRecordsCard({ theme, tokenStats }: StatsProps) {
       title: "最快单次调用", icon: "Zap", hues: ["cyan", "blue"] as const,
       value: rate(records.fastest?.tps ?? null),
       detail: records.fastest && [
-        records.fastest.model, `↓ ${formatTokens(records.fastest.output)} Token`, localStamp(records.fastest.at, tokenStats),
+        records.fastest.model, `↓ ${formatTokens(records.fastest.output)} Token`, localTime(records.fastest.at),
       ].filter(Boolean).join(" · "),
     },
     {
       title: "最长单次输出", icon: "FileText", hues: ["pink", "fuchsia"] as const,
       value: records.biggest ? `↓ ${formatTokens(records.biggest.output)} Token` : "—",
-      detail: records.biggest && [records.biggest.model, localStamp(records.biggest.at, tokenStats)].filter(Boolean).join(" · "),
+      detail: records.biggest && [records.biggest.model, localTime(records.biggest.at)].filter(Boolean).join(" · "),
     },
   ];
   const columns = hours.map((value, index) => ({
@@ -560,7 +544,7 @@ export function HoursAndRecordsCard({ theme, tokenStats }: StatsProps) {
   return (
     <Card theme={theme} title="24 小时分布与纪录" icon="Clock" color="violet">
       <Text style={minor(theme)}>
-        所选范围 · 本地小时{tokenStats.timeZone ? `（${tokenStats.timeZone}）` : ""}
+        所选范围 · 本地小时（{localTimeZone() ?? "设备时区"}）
         {peakIndex !== undefined ? ` · 峰值 ${hour(peakIndex)}–${hour(peakIndex + 1)} · ${formatTokens(peak)} Token` : ""}
       </Text>
       <StackedColumns theme={theme} height={104} highlight={peakIndex}
@@ -643,7 +627,7 @@ export function CoverageFooter({ theme, tokenStats }: StatsProps) {
   const sources = [
     ...(empty ? ["未在本机扫描到可用日志目录或文件"] : [...rootCounts].map(([label, files]) => `${label} ${files.toLocaleString("zh-CN")} 个日志`)),
     failedRoots ? `${failedRoots} 个日志目录读取失败` : null,
-    earliestAt === null ? null : `最早 ${localStamp(earliestAt, tokenStats, true)}`,
+    earliestAt === null ? null : `最早 ${localTime(earliestAt, "date")}`,
     `Paseo 会话占 ${percent(tokenStats.paseoShare)}`,
   ].filter(Boolean).join(" · ");
   return (

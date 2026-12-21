@@ -1,9 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { compileFunction } from "node:vm";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
-import ts from "typescript";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import type { FactoryCheckRun, FactoryRun, FactoryRunSafety, FactorySnapshot } from "../../shared/factory";
 import type { FactoryQuickPanelProps } from "./quick-panel";
@@ -15,20 +12,11 @@ const factoryEvidence = await import("../../shared/factory-evidence");
 const factoryModel = await import("./model");
 const quickPanelModel = await import("./quick-panel-model");
 const uiTokens = await import("../ui/tokens");
+const { compileTsx, createRenderer, findPressables, collectText } = await import("../../test-support/tsx-renderer");
 loader.deregister();
 
-type ModLoader = (exports: Record<string, unknown>, req: (id: string) => unknown) => unknown;
-const compileTsx = (rel: string): ModLoader =>
-  compileFunction(
-    ts.transpileModule(readFileSync(new URL(rel, import.meta.url), "utf8"), {
-      fileName: rel,
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
-    }).outputText,
-    ["exports", "require"],
-  ) as ModLoader;
-
-const loadPrimitives = compileTsx("../ui/primitives.tsx");
-const loadQuickPanel = compileTsx("./quick-panel.tsx");
+const loadPrimitives = compileTsx(new URL("../ui/primitives.tsx", import.meta.url));
+const loadQuickPanel = compileTsx(new URL("./quick-panel.tsx", import.meta.url));
 
 const theme: PluginHostProps["theme"] = {
   colors: {
@@ -37,88 +25,6 @@ const theme: PluginHostProps["theme"] = {
     statusWarning: "#F59E0B", statusSuccess: "#10B981", statusDanger: "#EF4444",
   },
 };
-
-type VNode = { type: unknown; props: Record<string, unknown>; key: string | null };
-type HookBucket = { states: unknown[]; memos: { deps?: readonly unknown[]; value: unknown }[]; refs: { current: unknown }[] };
-const FRAGMENT = Symbol("Fragment");
-const isVNode = (v: unknown): v is VNode => typeof v === "object" && v !== null && "type" in v && "props" in v;
-
-function createRenderer() {
-  const buckets = new Map<string, HookBucket>();
-  let path = "root", sIdx = 0, mIdx = 0, rIdx = 0, rootEl: VNode | null = null;
-  const bucket = (p: string) => buckets.get(p) ?? (buckets.set(p, { states: [], memos: [], refs: [] }), buckets.get(p)!);
-  const mkEl = (type: unknown, props: Record<string, unknown>, key?: string | number): VNode => ({
-    type, props: props ?? {}, key: key !== undefined ? String(key) : null,
-  });
-  const reactRuntime = { Fragment: FRAGMENT, jsx: mkEl, jsxs: mkEl };
-  const react = {
-    Fragment: FRAGMENT,
-    useState<T>(init: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
-      const b = bucket(path), i = sIdx++;
-      if (!(i in b.states)) b.states[i] = typeof init === "function" ? (init as () => T)() : init;
-      return [b.states[i] as T, (n) => { b.states[i] = typeof n === "function" ? (n as (p: T) => T)(b.states[i] as T) : n; }];
-    },
-    useMemo<T>(fn: () => T, deps?: readonly unknown[]): T {
-      const b = bucket(path), i = mIdx++, c = b.memos[i];
-      if (c?.deps && deps && c.deps.length === deps.length && c.deps.every((v, k) => Object.is(v, deps[k]))) return c.value as T;
-      const value = fn();
-      b.memos[i] = { deps, value };
-      return value;
-    },
-    useRef<T>(init: T): { current: T } {
-      const b = bucket(path), i = rIdx++;
-      if (!(i in b.refs)) b.refs[i] = { current: init };
-      return b.refs[i] as { current: T };
-    },
-  };
-
-  function expand(node: unknown, cur: string, used: Set<string>): unknown {
-    if (node == null || typeof node !== "object") return node;
-    if (Array.isArray(node)) return node.map((c, i) => expand(c, `${cur}[${i}]`, used));
-    if (!isVNode(node)) return node;
-    const next = `${cur}/${node.key !== null ? `k:${node.key}` : typeof node.type === "function" ? node.type.name || "fn" : String(node.type)}`;
-    if (node.type === FRAGMENT) return expand(node.props.children, next, used);
-    if (typeof node.type === "function") {
-      used.add(next);
-      const saved = [path, sIdx, mIdx, rIdx] as const;
-      path = next; sIdx = mIdx = rIdx = 0;
-      try { return expand((node.type as (p: Record<string, unknown>) => unknown)(node.props), `${next}>`, used); }
-      finally { [path, sIdx, mIdx, rIdx] = saved; }
-    }
-    const props = { ...node.props };
-    if ("children" in props) props.children = expand(props.children, `${next}.c`, used);
-    return { type: node.type, props, key: node.key };
-  }
-
-  function render(el: VNode): unknown {
-    rootEl = el;
-    const used = new Set<string>();
-    const tree = expand(el, "root", used);
-    for (const k of buckets.keys()) if (!used.has(k)) buckets.delete(k);
-    return tree;
-  }
-  return { react, reactRuntime, render, rerender: () => render(rootEl!) };
-}
-
-function collectText(node: unknown): string {
-  if (node == null || typeof node === "boolean") return "";
-  if (typeof node === "string" || typeof node === "number") return String(node);
-  if (Array.isArray(node)) return node.map(collectText).join(" ");
-  if (!isVNode(node)) return "";
-  return [node.props.label, node.props.message, collectText(node.props.children)]
-    .filter((v): v is string => typeof v === "string" && v.length > 0).join(" ");
-}
-
-function findPressables(node: unknown, match: string | RegExp, out: VNode[] = []): VNode[] {
-  if (Array.isArray(node)) { for (const c of node) findPressables(c, match, out); return out; }
-  if (!isVNode(node)) return out;
-  if (node.type === "Pressable") {
-    const label = `${collectText(node)} ${typeof node.props.accessibilityLabel === "string" ? node.props.accessibilityLabel : ""}`;
-    if (typeof match === "string" ? label.includes(match) : match.test(label)) out.push(node);
-  }
-  if ("children" in node.props) findPressables(node.props.children, match, out);
-  return out;
-}
 
 const makeCheck = (overrides: Partial<FactoryCheckRun> = {}): FactoryCheckRun => ({
   id: "chk-1", command: "npm test", kind: "test", exitCode: 0, passed: 4, failed: 0, skipped: 0,
@@ -159,6 +65,7 @@ function mountPanel(
 ) {
   const r = createRenderer();
   const openedOverviews: Array<string | undefined> = [];
+  const openedPermissions: string[] = [];
   const feed = {
     snapshot: options.snapshot === undefined
       ? { runs, profiles: [], slotBindings: { planner: null, builder: null, reviewer: null }, settings: sharedFactory.DEFAULT_FACTORY_SETTINGS }
@@ -168,6 +75,7 @@ function mountPanel(
     error: options.error ?? null,
     isRunBusy: options.isRunBusy ?? (() => false),
     refresh: async () => {},
+    openPermission: (id: string) => { openedPermissions.push(id); return true; },
     openOverview: (id?: string) => { openedOverviews.push(id); return true; },
     acceptRun: options.acceptRun ?? (async () => runs[0]!),
     approvePlan: options.approvePlan ?? (async () => runs[0]!),
@@ -206,7 +114,12 @@ function mountPanel(
     props: { agentId: "human-1", workspaceId: "ws-human", spec, theme },
     key: null,
   });
-  return { tree, rerender: r.rerender, feed, openedOverviews };
+  const details = () => {
+    const [toggle] = findPressables(r.rerender(), "更多操作");
+    if (toggle) (toggle.props.onPress as () => void)();
+    return r.rerender();
+  };
+  return { tree, details, rerender: r.rerender, feed, openedOverviews, openedPermissions };
 }
 
 const flushAsync = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -239,9 +152,11 @@ test("renders cross-session, Bot, and board runs with origin badges and lets use
   assert.match(text, /Bot 待验收任务/);
   assert.match(text, /Bot 任务/);
   assert.match(text, /看板任务/);
-  assert.match(text, /暂不可直接验收/);
+  assert.match(text, /自动检查未通过/);
+  assert.doesNotMatch(text, /工作树|npm test|批量放弃|验收保留分支/);
+  assert.match(collectText(mounted.details()), /暂不可直接验收/);
 
-  const acceptButtons = findPressables(mounted.tree, "验收保留分支");
+  const acceptButtons = findPressables(mounted.tree, "保存到本地并结束");
   assert.equal(acceptButtons.length, 1, "only verified run should offer direct accept button");
   await (acceptButtons[0]!.props.onPress as () => Promise<void>)();
   await flushAsync();
@@ -249,7 +164,7 @@ test("renders cross-session, Bot, and board runs with origin badges and lets use
     { runId: "run-bot", expectedRevision: 7, mode: "keep-branch" },
   ]);
   const after = mounted.rerender();
-  assert.match(collectText(after), /已验收「Bot 待验收任务」/);
+  assert.match(collectText(after), /「Bot 待验收任务」已保存，任务已结束/);
 });
 
 test("supports plan approval without questions, hints for plan questions, and single discard with dirty skip feedback", async () => {
@@ -286,17 +201,18 @@ test("supports plan approval without questions, hints for plan questions, and si
     }),
   });
 
-  assert.match(collectText(mounted.tree), /含待回答问题/);
+  assert.match(collectText(mounted.tree), /有问题需要你回答/);
   const approveBtns = findPressables(mounted.tree, "批准方案");
   assert.equal(approveBtns.length, 1);
   await (approveBtns[0]!.props.onPress as () => Promise<void>)();
   await flushAsync();
   assert.deepEqual(approved, [{ runId: "run-plan-ok", expectedRevision: 2, answers: {} }]);
 
-  const discardBtns = findPressables(mounted.tree, /^ 放弃 |^放弃$/);
+  const discardBtns = findPressables(mounted.details(), /^ 放弃 |^放弃$/);
   assert.ok(discardBtns.length >= 2);
   await (discardBtns[1]!.props.onPress as () => Promise<void>)();
   await flushAsync();
+  await press(mounted.rerender(), "立即执行");
   const afterDiscard = mounted.rerender();
   assert.match(collectText(afterDiscard), /已跳过「有问题待答」/);
 });
@@ -320,7 +236,7 @@ test("batch waiting cleanup inspects worktrees, pre-selects only clean runs, and
     },
   });
 
-  const inspectBtn = findPressables(mounted.tree, "检查并批量放弃")[0]!;
+  const inspectBtn = findPressables(mounted.details(), "检查并批量放弃")[0]!;
   await (inspectBtn.props.onPress as () => Promise<void>)();
   assert.deepEqual(inspected, [["run-clean", "run-dirty"]]);
 
@@ -347,7 +263,7 @@ test("terminal view batches archive and read-only connection state disables muta
     },
   });
 
-  const batchArchiveBtn = findPressables(mounted.tree, "批量归档终态 (1)")[0]!;
+  const batchArchiveBtn = findPressables(mounted.details(), "批量归档终态 (1)")[0]!;
   await (batchArchiveBtn.props.onPress as () => Promise<void>)();
   assert.deepEqual(archived, [{ runIds: ["run-done"], archived: true }]);
 
@@ -358,8 +274,8 @@ test("terminal view batches archive and read-only connection state disables muta
       throw new Error("should not execute while read-only");
     },
   });
-  assert.match(collectText(disconnected.tree), /只读/);
-  const disabledArchiveBtn = findPressables(disconnected.tree, "批量归档终态 (1)")[0]!;
+  assert.match(collectText(disconnected.details()), /只读/);
+  const disabledArchiveBtn = findPressables(disconnected.details(), "批量归档终态 (1)")[0]!;
   assert.equal(disabledArchiveBtn.props.disabled, true);
 });
 
@@ -405,9 +321,9 @@ test("linked PRs replace direct acceptance with refresh and applicable external 
       },
     });
 
-    assert.equal(findPressables(mounted.tree, "验收保留分支").length, 0);
-    assert.equal(findPressables(mounted.tree, "确认外部已关闭").length, merged ? 0 : 1);
-    await press(mounted.tree, "刷新 PR");
+    assert.equal(findPressables(mounted.details(), "保存到本地并结束").length, 0);
+    assert.equal(findPressables(mounted.details(), "确认外部已关闭").length, merged ? 0 : 1);
+    await press(mounted.details(), "刷新合并状态");
     assert.match(collectText(mounted.rerender()), /PR #42 状态已刷新/);
     await press(mounted.rerender(), merged ? "确认外部已合并" : "确认外部已关闭");
     assert.match(collectText(mounted.rerender()), merged ? /已确认外部合并/ : /已确认外部关闭/);
@@ -430,12 +346,13 @@ test("remote head drift offers PR recovery and direct discard that preserves the
     syncPrStatus: async () => { throw new Error("远端无法访问"); },
   });
 
-  assert.equal(findPressables(mounted.tree, "验收保留分支").length, 0);
-  assert.equal(findPressables(mounted.tree, "确认外部已合并").length, 1);
-  assert.equal(findPressables(mounted.tree, "确认外部已关闭").length, 1);
-  await press(mounted.tree, "刷新 PR");
+  assert.equal(findPressables(mounted.details(), "保存到本地并结束").length, 0);
+  assert.equal(findPressables(mounted.details(), "确认外部已合并").length, 1);
+  assert.equal(findPressables(mounted.details(), "确认外部已关闭").length, 1);
+  await press(mounted.details(), "刷新合并状态");
   assert.match(collectText(mounted.rerender()), /远端无法访问/);
   await press(mounted.rerender(), "强制丢弃");
+  await press(mounted.rerender(), "立即执行");
   assert.deepEqual(calls, [{ runId: run.id, expectedRevision: run.revision, cleanupWorktree: false }]);
   assert.match(collectText(mounted.rerender()), /已丢弃「示例任务」（保留工作树）/);
 });
@@ -454,8 +371,10 @@ test("a single batch discard skipped for active_remote_step can be retried as di
     },
   });
 
-  await press(mounted.tree, /^ 放弃 |^放弃$/);
+  await press(mounted.details(), /^ 放弃 |^放弃$/);
+  await press(mounted.rerender(), "立即执行");
   await press(mounted.rerender(), "强制丢弃");
+  await press(mounted.rerender(), "立即执行");
   assert.deepEqual(calls, [
     { runIds: [run.id] },
     { runId: run.id, expectedRevision: run.revision, cleanupWorktree: false },
@@ -472,8 +391,8 @@ test("PR actions and direct discard are disabled when the feed is read-only or t
       closeExternalPr: async (input) => { calls.push(input); return run; },
       discardRun: async (input) => { calls.push(input); return run; },
     });
-    for (const label of ["刷新 PR", "确认外部已合并", "确认外部已关闭", "强制丢弃"]) {
-      const [button] = findPressables(mounted.tree, label);
+    for (const label of ["刷新合并状态", "确认外部已合并", "确认外部已关闭", "强制丢弃"]) {
+      const [button] = findPressables(mounted.details(), label);
       assert.equal(button?.props.disabled, true, label);
       (button!.props.onPress as () => void)();
     }
@@ -550,11 +469,13 @@ test("single discard skipped for dirty_worktree switches to explicit confirm but
     },
   });
 
-  await press(mounted.tree, /^ 放弃 |^放弃$/);
+  await press(mounted.details(), /^ 放弃 |^放弃$/);
+  await press(mounted.rerender(), "立即执行");
   const afterSkip = mounted.rerender();
   assert.match(collectText(afterSkip), /确认放弃（保留改动）/);
 
   await press(afterSkip, "确认放弃（保留改动）");
+  await press(mounted.rerender(), "立即执行");
   assert.deepEqual(calls, [
     { runIds: [dirtyRun.id] },
     { runIds: [dirtyRun.id], allowDirtyWorktree: true },
@@ -580,7 +501,7 @@ test("batch cleanup opt-in allows selecting dirty runs while keeping clean defau
     },
   });
 
-  await press(mounted.tree, "检查并批量放弃");
+  await press(mounted.details(), "检查并批量放弃");
   const afterInspect = mounted.rerender();
   const dirtyCheckboxBefore = findPressables(afterInspect, /脏改动卡/)[0]!;
   assert.equal(dirtyCheckboxBefore.props.disabled, true);
@@ -601,4 +522,44 @@ test("batch cleanup opt-in allows selecting dirty runs while keeping clean defau
   const afterReOptIn = mounted.rerender();
   await press(afterReOptIn, "确认放弃并归档 (2)");
   assert.deepEqual(discarded, [{ runIds: [cleanRun.id, dirtyRun.id], allowDirtyWorktree: true }]);
+});
+
+test("permission waits appear in waiting without becoming discardable or exposing the raw command", async () => {
+  const run = makeRun({ status: "running", phase: "build", activeSlot: "builder", activeAgentId: "b",
+    events: [{ id: "p", kind: "permission_waiting", slot: "builder", phase: "build", at: "2026-12-20", detail: "private-command" }] });
+  const panel = mountPanel([run], { view: "waiting" });
+  assert.match(collectText(panel.tree), /需要授权/);
+  assert.doesNotMatch(collectText(panel.tree), /private-command|放弃|批准方案|保存到本地并结束/);
+  assert.equal(quickPanelModel.buildQuickPanelRow(run, "", "").canDiscard, false);
+  await press(panel.tree, "查看授权请求");
+  assert.deepEqual(panel.openedPermissions, [run.id]);
+  assert.doesNotMatch(collectText(panel.details()), /放弃|private-command/);
+});
+
+test("single discard is local for three seconds and cancels on undo, a newer version, disconnect or collapse", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const action of ["undo", "revision", "disconnect", "collapse", "commit"]) {
+    const run = makeRun({ phase: "build", status: "interrupted" });
+    const calls: unknown[] = [];
+    const panel = mountPanel([run], { view: "waiting" }, {
+      discardRuns: async (input) => {
+        calls.push(input);
+        return { discardedIds: [run.id], skippedIds: [], skipped: [], runs: [] };
+      },
+    });
+    assert.doesNotMatch(collectText(panel.tree), /放弃/);
+    await press(panel.details(), /^ 放弃 |^放弃$/);
+    const armed = panel.rerender();
+    assert.match(collectText(armed), /3 秒后放弃任务/);
+    t.mock.timers.tick(2999);
+    assert.deepEqual(calls, []);
+    if (action === "undo") await press(armed, "撤销");
+    if (action === "revision") panel.feed.runs = [{ ...run, revision: run.revision + 1 }];
+    if (action === "disconnect") panel.feed.connectionState = "reconnecting";
+    if (action === "collapse") await press(armed, "收起更多");
+    panel.rerender();
+    t.mock.timers.tick(1);
+    await flushAsync();
+    assert.deepEqual(calls, action === "commit" ? [{ runIds: [run.id] }] : [], action);
+  }
 });

@@ -1,20 +1,13 @@
 import {
-  FINGERPRINT_HISTORY_LIMIT,
   type FingerprintTargetSummary,
   type ProbeResult,
 } from "../../shared/fingerprint";
+import { localTime } from "../observatory/local-time";
 import type { Tone } from "../ui/tokens";
 
 export type UptimeSlot = ProbeResult | null;
 
-export interface OverviewSummary {
-  tone: Tone;
-  title: string;
-  detail: string;
-  normalCount: number;
-  activeCount: number;
-  uptimeRate: number | null;
-}
+export const OVERVIEW_SLOT_COUNT = 35;
 
 export function buildUptimeSlots(history: readonly ProbeResult[], slotCount: number): UptimeSlot[] {
   const count = Math.max(0, Math.floor(slotCount));
@@ -46,51 +39,38 @@ export function statusTone(status: FingerprintTargetSummary["status"] | ProbeRes
 }
 
 export function formatProbeTime(at: number): string {
-  return new Date(at).toLocaleString(undefined, {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
+  return localTime(at);
 }
 
-export function summarizeOverview(items: readonly FingerprintTargetSummary[]): OverviewSummary {
-  const active = items.filter((item) => item.target.enabled);
-  if (active.length === 0) {
-    return {
-      tone: "muted",
-      title: "暂无启用的监控目标",
-      detail: "在插件设置的「会话指纹」中添加或启用目标",
-      normalCount: 0,
-      activeCount: 0,
-      uptimeRate: null,
-    };
-  }
-  let normalCount = 0;
-  let warnCount = 0;
-  let driftCount = 0;
-  let errorCount = 0;
-  let runningCount = 0;
-  let uncalibratedCount = 0;
-  const combinedHistory: ProbeResult[] = [];
+export function summarizeOverview(items: readonly FingerprintTargetSummary[]) {
+  const active = items.filter(item => item.target.enabled);
+  const counts = { normal: 0, warn: 0, drift: 0, error: 0, running: 0, uncalibrated: 0 };
+  const recent: ProbeResult[] = [];
+  let sampleCount = 0;
+  let latestAt: number | null = null;
   for (const item of active) {
-    combinedHistory.push(...item.history.slice(0, FINGERPRINT_HISTORY_LIMIT));
-    if (item.status === "normal") normalCount++;
-    else if (item.status === "warn") warnCount++;
-    else if (item.status === "drift") driftCount++;
-    else if (item.status === "error") errorCount++;
-    else if (item.status === "running") runningCount++;
-    else uncalibratedCount++;
+    counts[item.status]++;
+    sampleCount += item.history.length;
+    recent.push(...item.history.slice(0, OVERVIEW_SLOT_COUNT));
+    for (const result of item.history) {
+      if (latestAt === null || result.at > latestAt) latestAt = result.at;
+    }
   }
-  const uptimeRate = computeUptimeRate(combinedHistory, combinedHistory.length);
-  const rateSuffix = uptimeRate === null ? "" : ` · 近期正常率 ${formatUptimeRate(uptimeRate)}`;
-  const detail = `${normalCount}/${active.length} 正常${rateSuffix}`;
-  if (driftCount > 0) return { tone: "danger", title: `${driftCount} 个目标确认偏离`, detail, normalCount, activeCount: active.length, uptimeRate };
-  if (warnCount > 0) return { tone: "warning", title: `${warnCount} 个目标单次偏离`, detail, normalCount, activeCount: active.length, uptimeRate };
-  if (errorCount > 0) return { tone: "muted", title: `${errorCount} 个目标探测失败`, detail, normalCount, activeCount: active.length, uptimeRate };
-  if (runningCount > 0) return { tone: "info", title: `${runningCount} 个目标探测中`, detail, normalCount, activeCount: active.length, uptimeRate };
-  if (uncalibratedCount === active.length) return { tone: "muted", title: "等待录制基准", detail: `0/${active.length} 已校准`, normalCount, activeCount: active.length, uptimeRate };
-  if (uncalibratedCount > 0) return { tone: "muted", title: `${uncalibratedCount} 个目标未录基准`, detail, normalCount, activeCount: active.length, uptimeRate };
-  return { tone: "success", title: "全部正常", detail, normalCount, activeCount: active.length, uptimeRate };
+  const summary = (tone: Tone, title: string) => ({
+    tone, title, normalCount: counts.normal, activeCount: active.length, totalCount: items.length,
+    calibratedCount: items.filter(item => item.baselineCount > 0).length,
+    warnCount: counts.warn, driftCount: counts.drift, errorCount: counts.error,
+    uncalibratedCount: counts.uncalibrated, sampleCount, latestAt,
+    uptimeRate: computeUptimeRate(recent, recent.length),
+  });
+  if (!active.length) return summary("muted", "暂无启用的监控目标");
+  if (counts.drift) return summary("danger", `${counts.drift} 个目标确认偏离`);
+  if (counts.warn) return summary("warning", `${counts.warn} 个目标单次偏离`);
+  if (counts.error) return summary("muted", `${counts.error} 个目标探测失败`);
+  if (counts.running) return summary("info", `${counts.running} 个目标探测中`);
+  if (counts.uncalibrated === active.length) return summary("muted", "等待录制基准");
+  if (counts.uncalibrated) return summary("muted", `${counts.uncalibrated} 个目标未录基准`);
+  return summary("success", "全部正常");
 }
+
+export type OverviewSummary = ReturnType<typeof summarizeOverview>;

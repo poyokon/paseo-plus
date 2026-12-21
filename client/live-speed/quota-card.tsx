@@ -1,3 +1,4 @@
+import { localTime } from "../observatory/local-time";
 import { t } from "../../shared/stats-text";
 import { Ping } from "./live-rate";
 import { Badge, IconButton, aria, gradient, hue, isDarkTheme, relativeTime, radius, withAlpha, type Hue } from "../observatory/kit";
@@ -35,7 +36,7 @@ function when(at: number, now: number) {
   if (d.toDateString() === new Date(now).toDateString()) return formatClock(at);
   const tomorrow = new Date(now);
   tomorrow.setDate(tomorrow.getDate() + 1);
-  return (d.toDateString() === tomorrow.toDateString() ? "明天" : (d.getMonth()+1)+"月"+d.getDate()+"日") + " " + formatClock(at);
+  return (d.toDateString() === tomorrow.toDateString() ? "明天" : localTime(d, "day")) + " " + formatClock(at);
 }
 
 function prediction(q: QuotaWindow, now: number) {

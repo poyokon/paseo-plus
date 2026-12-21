@@ -1,3 +1,4 @@
+import { addDays } from "./local-time";
 import { weekdayNames } from "../../shared/stats-view";
 import { t } from "../../shared/stats-text";
 import { memo, useRef, useMemo, useState, type ReactNode } from "react";
@@ -120,9 +121,6 @@ export function TrendChart({ theme, points, color, lineColor, forecast = [], hei
   </View>;
 }
 
-const dayMs = 86_400_000;
-const addDays = (day: string, days: number) => new Date(Date.parse(`${day}T00:00:00.000Z`) + days * dayMs).toISOString().slice(0, 10);
-
 function tiers(values: readonly number[]): number[] {
   const sorted = values.filter(value => value > 0).sort((a, b) => a - b);
   if (!sorted.length) return [1, 1, 1];
@@ -237,7 +235,7 @@ export function Card({ theme, title, icon, color, trailing, children, padded = t
 }) {
   const { colors } = theme, dark = isDarkTheme(theme);
   return <View style={[{ borderRadius: 16, borderWidth: hairline, borderColor: color ? withAlpha(hue(theme, color), dark ? 0.28 : 0.22) : colors.border, backgroundColor: dark ? colors.surface1 : colors.surface0, overflow: "hidden" }, style]}>
-    {color ? <View style={[{ height: 3 }, gradient(theme, [color, color === "pink" ? "violet" : color === "violet" ? "blue" : color === "blue" ? "cyan" : color === "green" ? "lime" : color === "amber" ? "orange" : "pink"], { angle: 90 })]} /> : null}
+    {color ? <View style={[{ height: 3 }, gradient(theme, [color, color === "gray" ? "#94A3B8" : color === "pink" ? "violet" : color === "violet" ? "blue" : color === "blue" ? "cyan" : color === "green" ? "lime" : color === "amber" ? "orange" : "pink"], { angle: 90 })]} /> : null}
     <View style={{ padding: padded ? space.lg : 0, gap: space.md }}>
 
       {title ? <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm, minHeight: 24, paddingHorizontal: padded ? 0 : space.lg, paddingTop: padded ? 0 : space.lg }}>

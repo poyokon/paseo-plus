@@ -10,10 +10,7 @@ import { Button, Card, Notice, row } from "../ui/primitives";
 import { createUiTokens, font, space, stroke } from "../ui/tokens";
 import { FactoryArtifactBench } from "./artifact-bench";
 import { buildRunSessions, pickWorkspaceRun, runTitle } from "./model";
-import {
-  FactorySessionDetailView,
-  RunSessionSwitcherBar,
-} from "./session-detail";
+import { FactorySessionDetailView } from "./session-detail";
 import { FactoryStartModal } from "./start-modal";
 import { factoryPanelRunId, useFactoryFeed } from "./store";
 
@@ -100,7 +97,7 @@ function FactoryPanelContent(
         ) : run ? (
           <>
             <View style={{ ...row, justifyContent: "space-between" }}>
-              <Text
+              {activeSession ? <Text
                 numberOfLines={1}
                 style={{
                   color: t.foreground,
@@ -111,7 +108,7 @@ function FactoryPanelContent(
                 }}
               >
                 {runTitle(run)}
-              </Text>
+              </Text> : null}
               <View style={row}>
                 <Button
                   theme={theme}
@@ -135,16 +132,6 @@ function FactoryPanelContent(
               </View>
             </View>
 
-            {runSessions.length > 0 && !activeSession ? (
-              <RunSessionSwitcherBar
-                theme={theme}
-                sessions={runSessions}
-                selectedAgentId={null}
-                onSelectOverview={() => setSelectedSessionAgentId(null)}
-                onSelectSession={(agentId) => setSelectedSessionAgentId(agentId)}
-              />
-            ) : null}
-
             {activeSession ? (
               <FactorySessionDetailView
                 key={`${run.id}:${activeSession.agentId}`}
@@ -159,6 +146,7 @@ function FactoryPanelContent(
               />
             ) : (
               <FactoryArtifactBench
+                workbench
                 key={run.id}
                 theme={theme}
                 run={run}

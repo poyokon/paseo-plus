@@ -1,3 +1,4 @@
+import { localTime } from "../observatory/local-time";
 import { useRef, useState } from "react";
 import { Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -121,7 +122,7 @@ export function InsightsPanel({theme,preview,wide,host,openAgent,top}: Props) {
         onChange={value => setDays(value === "7 天" ? 7 : 30)} />
       <Spacer />
       <View style={row}>
-        <Text style={{color:c.foregroundMuted,fontSize:12}}>更新于 {new Date(preview ? Date.now() : snapshot.dataUpdatedAt).toLocaleTimeString("zh-CN")}</Text>
+        <Text style={{color:c.foregroundMuted,fontSize:12}}>更新于 {localTime(preview ? Date.now() : snapshot.dataUpdatedAt, "detail")}</Text>
         <InfoButton theme={theme} title="关于总览" lines={["「7 天」「30 天」是本机时区的自然日：从 6 天（或 29 天）前的本地零点到现在，每份报告记在它完成那天。","待处理仅统计仍存在的发现。分析用量为当前报告及最新建议返回的输入与输出 Token，未上报时记为零。","完整复盘最多读取最近 2000 条轨迹并抽取 60 条；增量跟进仅分析上次之后的新活动。最多保存 64 个任务。"]} />
         <IconButton theme={theme} icon="Settings" label="分析设置" onPress={settings} />
       </View>
