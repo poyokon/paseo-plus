@@ -806,8 +806,9 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
     () => ({
       resolveBot: (ws) => resolveWorkspaceBot(ws, botLookup, bots.hostId),
       projectDisplayNameByKey,
+      hasBots: botLookup.byId.size > 0 && !hideBotThreads,
     }),
-    [botLookup, bots.hostId, projectDisplayNameByKey],
+    [botLookup, bots.hostId, projectDisplayNameByKey, hideBotThreads],
   );
 
   const projection = useMemo(
