@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
+import { readdir, readFile } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import { parseRemotePlatform, isProtectedBranchName, type DeliveryCommandRunner } from "../factory/delivery";
@@ -182,8 +184,51 @@ export async function resolveRemoteWithDeadline(
   }
 }
 
+async function operationBranches(root: string) {
+  const common = (await git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")).replace(/\n$/, "");
+  if (!isAbsolute(common)) throw new Error("无法确认 Git 公共目录");
+  const busy = new Set<string>();
+  async function inspect(dir: string, files: string[]) {
+    if (files.includes("BISECT_START")) {
+      const start = (await readFile(join(dir, "BISECT_START"), "utf8")).trimEnd();
+      if (!start || /[\r\n\0]/.test(start)) throw new Error("二分查找起点不明");
+      busy.add(start);
+      busy.add("refs/heads/" + start);
+    }
+    for (const kind of ["rebase-apply", "rebase-merge"]) {
+      if (!files.includes(kind)) continue;
+      const state = join(dir, kind);
+      const head = (await readFile(join(state, "head-name"), "utf8")).trimEnd();
+      if (!head.startsWith("refs/heads/") || /[\r\n\0]/.test(head)) throw new Error("变基起点不明");
+      busy.add(head);
+      if ((await readdir(state)).includes("update-refs")) {
+        const updates = await readFile(join(state, "update-refs"), "utf8");
+        for (const line of updates.split(/\r?\n/)) {
+          if (line.startsWith("refs/heads/")) busy.add(line);
+          else if (line && !sha.safeParse(line).success) throw new Error("变基引用不明");
+        }
+      }
+    }
+  }
+  const files = await readdir(common);
+  await inspect(common, files);
+  if (files.includes("worktrees")) {
+    const linked = join(common, "worktrees");
+    const dirs = await readdir(linked, { withFileTypes: true });
+    await mapConcurrent(dirs, 4, async (dir) => {
+      if (!dir.isDirectory()) throw new Error("工作树登记异常");
+      const path = join(linked, dir.name);
+      await inspect(path, await readdir(path));
+    });
+  }
+  return busy;
+}
+
 export async function localBranches(root: string) {
   const refs = await git(root, "for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)%00%(upstream)%00%(worktreepath)%00", "refs/heads");
+  const busy = await operationBranches(root).catch(() => {
+    throw new Error("无法确认工作树是否正在变基或二分查找，请稍后重试");
+  });
   const fields = refs.split("\0");
   const branches = [];
   for (let i = 0; i + 4 < fields.length; i += 5) {
@@ -192,7 +237,7 @@ export async function localBranches(root: string) {
     const name = ref.slice(11);
     const upstream = fields[i + 3];
     branches.push({
-      name, head: sha.parse(fields[i + 1]), occupied: !!fields[i + 4],
+      name, head: sha.parse(fields[i + 1]), occupied: !!fields[i + 4] || busy.has(ref),
       blocked: protectedName(name) || /^(backup|archive|wip)(\/|$)/i.test(name) || !!fields[i + 2] ||
         !!upstream && upstream !== "refs/remotes/origin/" + name,
     });

@@ -600,3 +600,57 @@ test("archive does not retire a checkout or a branch whose deletion grant was re
     assert.equal((await git(f.root, "rev-parse", "refs/heads/" + branch)).trim(), head);
   }
 });
+
+for (const operation of ["rebase", "rebase-apply", "bisect"] as const) {
+  test(`branch preview and final retirement respect a detached worktree during ${operation}`, async (t) => {
+    const f = await fixture(t);
+    const name = "fix/topic";
+    const repositoryId = (await f.get(f.root)).id;
+    const preview = () => f.manager.previewBranches(f.paseo, { repositoryId, projectId: "project", page: 0 });
+    const file = join(f.root, "note");
+    await git(f.root, "switch", "-qc", name);
+    await writeFile(file, "topic\n");
+    await git(f.root, "add", "note");
+    await git(f.root, "commit", "-qm", "topic");
+    await git(f.root, "commit", "--allow-empty", "-qm", "second");
+    const head = (await git(f.root, "rev-parse", "HEAD")).trim();
+    await git(f.root, "switch", "-q", "main");
+    await git(f.root, "merge", "--ff-only", name);
+    await git(f.root, "switch", "-qc", "other", "HEAD~2");
+    await writeFile(file, "other\n");
+    await git(f.root, "add", "note");
+    await git(f.root, "commit", "-qm", "other");
+    const names = [name];
+    if (operation === "rebase") {
+      await git(f.root, "branch", "review/stack", head);
+      names.push("review/stack");
+    }
+    await git(f.root, "branch", "fix/unrelated", "main~2");
+    const plan = await preview();
+    const selected = plan.items.filter((item) => names.includes(item.branch) && !item.reason);
+    assert.ok(plan.token);
+    assert.equal(selected.length, names.length);
+    const cwd = operation === "bisect" ? f.root : join(f.base, "linked");
+    if (operation !== "bisect") {
+      await git(f.root, "worktree", "add", "-q", cwd, name);
+      await assert.rejects(git(cwd, "rebase", operation === "rebase" ? "--update-refs" : "--apply", "other"));
+    } else {
+      await git(cwd, "switch", "-q", name);
+      await git(cwd, "bisect", "start", "HEAD", "HEAD~2");
+    }
+    assert.equal((await git(cwd, "branch", "--show-current")).trim(), "");
+    const during = await preview();
+    assert.ok(!during.items.some((item) => names.includes(item.branch) && !item.reason));
+    assert.ok(during.items.some((item) => item.branch === "fix/unrelated" && !item.reason));
+    const { results } = await f.manager.cleanBranches(f.paseo, { token: plan.token, ids: selected.map((item) => item.id) });
+    assert.deepEqual(results.map((result) => result.status), names.map(() => "skipped"));
+    for (const branch of names) {
+      assert.equal((await git(f.root, "rev-parse", "refs/heads/" + branch)).trim(), head);
+    }
+    assert.equal((await git(f.root, "for-each-ref", "refs/archive")).trim(), "");
+    if (operation !== "bisect") await git(cwd, "rebase", "--abort");
+    else await git(cwd, "bisect", "reset");
+    assert.equal((await git(cwd, "branch", "--show-current")).trim(), name);
+    assert.equal((await git(cwd, "rev-parse", "HEAD")).trim(), head);
+  });
+}
