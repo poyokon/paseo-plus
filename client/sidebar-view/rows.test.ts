@@ -37,6 +37,7 @@ function children(node: VNode): VNode[] {
 const title = "工厂｜多 Bot 长期助理 Phase 1：实体底座、多项目作用域与会话状态";
 const colors = {
   surface0: "#101010", surface1: "#202020", surface2: "#303030",
+  foregroundMuted: "#8e8e93",
   statusDanger: "#ff8888", statusWarning: "#ffcc55",
 };
 
@@ -247,6 +248,7 @@ test("status rows render 34px leading Bot avatar with corner indicator and align
   assert.equal(dedicatedMetaChildren.length, 2);
   assert.equal(dedicatedMetaChildren[0].type, "Text");
   assert.equal(dedicatedMetaChildren[0].props.children, "阿明");
+  assert.equal(dedicatedMetaChildren[0].props.style?.color, colors.foregroundMuted);
   assert.equal(dedicatedMetaChildren[1].props.children, "· 运行中");
 
   const mingIcon = {
