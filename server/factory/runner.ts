@@ -1,3 +1,4 @@
+import { checkMvp, effectivePlan, projectScope } from "./scope";
 import { setTimeout as setPrPollTimeout, clearTimeout as clearPrPollTimeout } from "node:timers";
 import { BOT_ID_METADATA_KEY, botBindingIssue, allowsBotProject, isActiveBotAgent, isExcludedBotSession, type BotRecord } from "../../shared/bots";
 import type { FactoryBotsBridge } from "../bots/autonomy";
@@ -138,7 +139,7 @@ import {
   recordPlan,
   recordPrOpened,
   recordPreview,
-  recordProgress,
+  recordProgress, recordItemProgress,
   recordReview,
   recordStagingDeployment,
   requestChangesFromReview,
@@ -255,7 +256,36 @@ function matchesReview(run: FactoryRun, agent: AgentSnapshot) {
     getRunRepos(run).some(repo => repo.worktreeIsolated && repo.workspaceId === agent.workspaceId && repo.cwd === agent.cwd);
 }
 
+function previewLibraryRuns() {
+  const at = new Date().toISOString();
+  const goal = "读者能从检索到完成借阅";
+  const acceptance = ["按书名找到可借图书", "借阅后库存减少", "读者能在个人借阅记录中查看书名、借出日期和应还日期", "归还后图书可再次借阅"];
+  return (["running", "canceled", "done"] as const).map(status => {
+    const running = status === "running";
+    const canceled = status === "canceled";
+    const id = canceled ? "preview-library" : `preview-library-${status}`;
+    return FactoryRunSchema.parse({
+      id, title: "合成示例 · 图书借阅清单" + (running ? " · 登记" : canceled ? "" : " · 归还"), requirement: goal,
+      projectId: "preview-library", projectName: "图书馆示例", workspaceId: id,
+      workspaceName: "合成示例", cwd: "/preview-library", worktreeIsolated: false, executionKind: "ops-local",
+      phase: running ? "build" : status, status, createdAt: at, updatedAt: at, completedAt: running ? null : at,
+      plan: {
+        goal, summary: goal, steps: ["检索图书", "登记借阅", "归还图书"], acceptance,
+        nonGoals: ["预约排队", "跨馆调拨"], stopConditions: ["借阅闭环通过后停止"],
+        items: acceptance.map((criterion, index) => ({
+          id: "M" + (index + 1), criterion,
+          state: status === "done" || index === 0 ? "verified" : index === 1 ? "ready" : "pending",
+        })),
+      },
+    });
+  });
+}
+
 export class FactoryRunner {
+  private readonly previewSample = process.env.PREVIEW_MODE === "true"
+    ? process.env.PASEO_FACTORY_PREVIEW_SAMPLE : undefined;
+  private readonly previewSamples = this.previewSample === "library" || this.previewSample === "library-with-card"
+    ? previewLibraryRuns() : [];
   private readonly store: FactoryStore;
   private readonly hostChecks: HostChecksManager;
   private readonly verifyWorkspace: typeof verifyFactoryWorkspace;
@@ -424,6 +454,7 @@ export class FactoryRunner {
           const settings = await this.readSettings();
           return settings.dockerEnvironments;
         },
+        onProjectMvp: async id => (await this.readSettings(true)).projectMvps?.find(mvp => mvp.projectId === id),
         onListProjectGroups: async () => {
           const settings = await this.readSettings();
           return settings.projectGroups;
@@ -918,13 +949,14 @@ export class FactoryRunner {
     }
   }
 
-  private async readSettings(): Promise<FactorySettings> {
+  private async readSettings(required = false): Promise<FactorySettings> {
     if (this.cachedSettings) return this.cachedSettings;
     try {
       const loaded = await this.readSettingsImpl();
       this.cachedSettings ??= loaded;
       return this.cachedSettings;
-    } catch {
+    } catch (error) {
+      if (required) throw error;
       return DEFAULT_FACTORY_SETTINGS;
     }
   }
@@ -2152,8 +2184,9 @@ export class FactoryRunner {
       activePaseo ? readProfiles(activePaseo).then((items) => items.map(toProfileInfo)).catch(() => []) : [],
     ]);
     return FactorySnapshotSchema.parse({
+      ...(this.previewSample === "library-with-card" ? { conversationSample: true } : {}),
       hostId,
-      runs: [...this.runs.values()],
+      runs: [...this.runs.values(), ...this.previewSamples.filter(sample => !this.runs.has(sample.id))],
       profiles,
       slotBindings: resolveSlotBindings(profiles, settings.slotProfileIds),
       settings,
@@ -2291,7 +2324,7 @@ export class FactoryRunner {
         ?.slice(0, 80) ||
       "factory-task";
 
-    const settings = await this.readSettings();
+    const settings = await this.readSettings(true);
     this.assertOpen();
     const group = input.projectGroupId ? resolveProjectGroup(settings, input.projectGroupId) : null;
     if (input.projectGroupId && !group) {
@@ -2421,6 +2454,10 @@ export class FactoryRunner {
         }
       }
     }
+    const targetIds = specs.map((spec, index) => probes[index]?.projectId ?? spec.projectId ?? "");
+    const contexts = projectScope(settings.projectMvps, targetIds);
+    checkMvp(contexts, [input.requirement]);
+    if (approvedPlan) effectivePlan(approvedPlan, contexts);
     const usedAliases: string[] = [];
     const aliases = probes.map((probe, idx) => {
       const alias = normalizeRepoAlias(specs[idx]?.alias ?? probe.projectName, usedAliases);
@@ -2582,6 +2619,7 @@ export class FactoryRunner {
           autoMergePr: input.autoMergePr ?? settings.autoMergePr,
           stopAt,
           approvedPlan,
+          projectMvps: settings.projectMvps,
           previewEnvId: previewEnv?.id ?? null,
           previewEnvName: previewEnv?.name ?? null,
           stagingEnvId: stagingEnv?.id ?? null,
@@ -2658,6 +2696,10 @@ export class FactoryRunner {
       );
     }
 
+    if (input.action === "change" && this.bots?.autonomy.getAutomatedTurn(input.originAgentId) &&
+        /^(新增|取消|替代)[：:\s]/mu.test(input.feedback ?? "")) {
+      throw new Error("自动轮次不能变更批准范围，请用户明确授权");
+    }
     switch (input.action) {
       case "pause":
       case "resume":
@@ -4239,6 +4281,18 @@ export class FactoryRunner {
     if (decision?.readOnly || decision?.modeId?.trim().toLowerCase() === "plan" || decision?.advisory) {
       throw new Error("只读岗位禁止执行宿主检查或预览");
     }
+    if (input.progress) {
+      if (binding.slot !== "builder" || input.command || input.withPreview || input.repoId)
+        throw new Error("请由开发岗单独报告当前项进度");
+      return this.enqueue(binding.runId, async () => {
+        const current = this.requireRun(binding.runId);
+        this.assertSlotCallbackActive(agentId, binding, current, "builder", caller);
+        const next = recordItemProgress(current, input.progress, this.now());
+        await this.commitRun(next);
+        const pending = next.plan?.items?.find(item => item.state === "pending");
+        return { exitCode: 0, summary: pending ? "当前项 " + pending.id : "全部待复核，请验证后提交开发报告" };
+      });
+    }
     const { checkRun, run } = await this.runChecksInternal(
       {
         runId: binding.runId,
@@ -4269,6 +4323,7 @@ export class FactoryRunner {
 
   private async collectDiffStatsSafe(
     run: FactoryRun,
+    observedFiles?: string[],
   ): Promise<{ aggregate: FactoryDiffStats | null; byRepo?: Record<string, FactoryDiffStats | null> }> {
     const meta = this.worktreeMeta.get(run.id);
     if (run.executionKind === "ops-local" || (meta && !meta.isGitRepo)) {
@@ -4283,6 +4338,7 @@ export class FactoryRunner {
         let insertions = 0;
         let deletions = 0;
         for (const file of diff.files) {
+          observedFiles?.push(file.path);
           insertions += file.insertions;
           deletions += file.deletions;
         }
@@ -4318,6 +4374,7 @@ export class FactoryRunner {
         let ins = 0;
         let del = 0;
         for (const file of diff.files) {
+          observedFiles?.push(repo.alias + "/" + file.path);
           ins += file.insertions;
           del += file.deletions;
         }
@@ -4431,13 +4488,19 @@ export class FactoryRunner {
     const saved = await this.enqueue(binding.runId, async () => {
       const current = this.requireRun(binding.runId);
       this.assertSlotCallbackActive(agentId, binding, current, "reviewer", caller);
-      const { aggregate, byRepo } = await this.collectDiffStatsSafe(current);
+      const observedFiles: string[] = [];
+      const { aggregate, byRepo } = await this.collectDiffStatsSafe(current, observedFiles);
+      if (input.verdict === "approved" && current.plan?.items && current.executionKind === "git-code" &&
+          (!aggregate || (byRepo && current.repos.some(repo => repo.isGitRepo && !byRepo[repo.projectId])))) {
+        throw new Error("未能核对完整差异，禁止批准");
+      }
       const commitEvidence = await this.collectCommitEvidence(current, input.commitSha);
       this.assertSlotCallbackActive(agentId, binding, this.requireRun(binding.runId), "reviewer", caller);
       let next = recordReview(
         current,
         {
           verdict: input.verdict,
+          ...(input.coverage ? { coverage: input.coverage } : {}),
           ...(input.failureKind ? { failureKind: input.failureKind } : {}),
           summary: input.summary,
           blockers: input.blockers,
@@ -4449,6 +4512,7 @@ export class FactoryRunner {
           at: this.now(),
         },
         this.now(),
+        observedFiles,
       );
       if (aggregate) {
         next = recordDiffStats(next, aggregate, this.now(), byRepo);

@@ -2512,7 +2512,7 @@ export function FactoryArtifactBench({
       )}
 
       {promoteDelivery && deliveryOpen ? acceptActions : null}
-      <FactoryPlanDisclosure key={run.id} theme={theme} plan={run.plan} />
+      <FactoryPlanDisclosure key={run.id} theme={theme} run={run} />
 
       {!workbench ? (
         <>

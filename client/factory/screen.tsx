@@ -17,6 +17,7 @@ import {
 import { Button, ConfirmBar, Notice, SearchField, StatusDot } from "../ui/primitives";
 import { alphaHex, createUiTokens, readableTextColor, readableSurfaceTheme, font, radius, space, stroke } from "../ui/tokens";
 import { FactoryArtifactBench } from "./artifact-bench";
+import { ConversationSample } from "./conversation-sample";
 import {
   batchCleanupRows,
   batchSkipLabel,
@@ -692,6 +693,7 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
   const [collapsedCols, setCollapsedCols] = useState<Partial<Record<KanbanColumnKey, boolean>>>({});
   const [startOpen, setStartOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [sampleOpen, setSampleOpen] = useState(false);
 
   if (params.runId !== lastParamRunId) {
     setLastParamRunId(params.runId);
@@ -889,6 +891,11 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
     </View>
   );
 
+  const showSample = feed.snapshot?.conversationSample === true && !props.staticPreview;
+  if (showSample && sampleOpen) {
+    return <ConversationSample theme={theme} onBack={() => setSampleOpen(false)} />;
+  }
+
   const toolbarSummary = [
     board.columns[0].runs.length > 0 ? `进行中 ${board.columns[0].runs.length}` : null,
     board.columns[1].runs.length > 0 ? `待处理 ${board.columns[1].runs.length}` : null,
@@ -961,6 +968,11 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
         </View> : null}
       </View>
 
+      {showSample ? (
+        <View style={{ alignSelf: "center", paddingVertical: space.xs }}>
+          <Button theme={theme} size="sm" icon="Layers" label="会话卡片示例" onPress={() => setSampleOpen(true)} />
+        </View>
+      ) : null}
       {feed.error ? (
         <View style={{ paddingHorizontal: space.lg, paddingTop: space.sm }}>
           <Notice theme={theme} tone="warning" message={`连接异常：${feed.error}`}>

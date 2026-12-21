@@ -13,7 +13,7 @@ import {
   type FactoryDelivery,
   type FactoryRun,
 } from "../../shared/factory";
-import { Badge, Button, Card, Notice, StatusDot, row } from "../ui/primitives";
+import { Badge, Button, Card, Notice, row } from "../ui/primitives";
 import { alphaHex, createUiTokens, readableTextColor, readableSurfaceTheme, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
 import {
   conversationCard,
@@ -24,7 +24,6 @@ import {
   factoryControlFeedback,
   HUMAN_DELIVERY_LABELS,
   HUMAN_EXECUTION_KIND_LABELS,
-  buildAcceptanceProofBrief,
   buildAcceptanceSummary,
   buildArtifactStats,
   conversationPreviews,
@@ -50,7 +49,6 @@ import {
   describeLocalBranchCleanup,
 } from "./model";
 import { FactoryPlanDisclosure } from "./plan-disclosure";
-import { CompactProgressBar } from "./session-detail";
 import { useFactoryClock, useFactoryFeed, type FactoryFeed } from "./store";
 
 export type ConversationCardProps = {
@@ -99,13 +97,48 @@ function toneColor(t: ReturnType<typeof createUiTokens>, tone: FactoryTone): str
   return t.statusTones[tone];
 }
 
-function stageIconName(stage: RunProgressStage): string {
-  if (stage.status === "done") return "CheckCircle2";
-  if (stage.status === "active") return "Loader";
-  if (stage.status === "waiting") return "Clock";
-  if (stage.status === "error") return "AlertTriangle";
-  if (stage.status === "canceled") return "XCircle";
-  return "Circle";
+function SuccessMark({ tokens, size }: { tokens: ReturnType<typeof createUiTokens>; size: number }) {
+  return (
+    <View style={{ width: size, height: size, borderRadius: size / 2, alignItems: "center",
+      justifyContent: "center", backgroundColor: tokens.success }}>
+      <Icon name="Check" color={readableTextColor(tokens.surface1, tokens.success)} size={size - 4} />
+    </View>
+  );
+}
+
+function StageTrack({ stages, theme }: {
+  stages: RunProgressStage[];
+  theme: PluginHostProps["theme"];
+}) {
+  const t = createUiTokens(theme);
+  return (
+    <View style={{ flexDirection: "row", paddingVertical: space.xs }}>
+      {stages.map((stage, index) => {
+        const label = stage.key === "build" ? "开发" : stage.label;
+        const done = stage.status === "done";
+        const color = toneColor(t, stage.tone);
+        const link = (connected: boolean, complete: boolean) => (
+          <View style={{ flex: 1, height: 1, backgroundColor: !connected ? "transparent" : complete ? t.success : alphaHex(t.muted, 0.4) }} />
+        );
+        return (
+          <View key={stage.key} accessible accessibilityLabel={`${label} · ${stage.detailLabel}`}
+            style={{ flex: 1, alignItems: "center", gap: space.xs }}>
+            <View style={{ flexDirection: "row", width: "100%", alignItems: "center", gap: 3 }}>
+              {link(index > 0, stages[index - 1]?.status === "done")}
+              {done ? (
+                <SuccessMark tokens={t} size={18} />
+              ) : (
+                <Icon name={stage.status === "error" ? "AlertTriangle" : stage.status === "canceled" ? "XCircle"
+                  : stage.status === "active" ? "CircleDot" : "Circle"} size={18} color={color} />
+              )}
+              {link(index < stages.length - 1, done)}
+            </View>
+            <Text style={{ fontSize: font.small, color: done ? t.foreground : readableTextColor(color, t.surface1) }}>{label}</Text>
+          </View>
+        );
+      })}
+    </View>
+  );
 }
 
 function isRunMerged(run: FactoryRun): boolean {
@@ -352,6 +385,7 @@ function ConversationCardContent({
   const [changesFeedback, setChangesFeedback] = useState("");
   const [selectedAdvisories, setSelectedAdvisories] = useState<string[]>([]);
   const [clearedDraft, setClearedDraft] = useState<{ feedback: string; advisories: string[] } | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [evidenceOpen, setEvidenceOpen] = useState(false);
   const [allChecksOpen, setAllChecksOpen] = useState(false);
   const [pendingAction, setPendingAction] = useState<CardActionKey | null>(null);
@@ -373,7 +407,6 @@ function ConversationCardContent({
   const overview = workbenchRunOverview(activeRun);
   const progress = buildRunProgress(activeRun);
   const stats = buildArtifactStats(activeRun, nowMs, acceptance);
-  const proofBrief = buildAcceptanceProofBrief(activeRun, acceptance);
   const hasFailedCheck = stats.checksFailed > 0;
   const stall = detectRunStall(activeRun, nowMs);
   const planBrief = activeRun.plan
@@ -390,6 +423,7 @@ function ConversationCardContent({
   const lifecycleDisabled = actionsDisabled || Boolean(activeRun.remoteActivity);
 
   useLayoutEffect(() => {
+    setMoreOpen(false);
     setPendingDestructive(null);
     return () => {
       if (destructiveTimer.current !== null) {
@@ -464,20 +498,6 @@ function ConversationCardContent({
     acceptance.blockers.length > 0 ||
     activeRun.review?.verdict === "rework";
   const isReviewReady = activeRun.phase === "review" && activeRun.status === "ready";
-  const verdictBadgeTone: FactoryTone = isReviewReady
-    ? delivery ? progress.tone : reviewReadiness(activeRun).tone
-    : verdictBlocked
-    ? "danger"
-    : activeRun.phase === "review" && !canAcceptSafe
-      ? "warning"
-      : proofBrief.proofTone === "ready"
-        ? "success"
-        : proofBrief.proofTone === "blocked"
-          ? "danger"
-          : "warning";
-  const useCardVerdict = isReviewReady || verdictBlocked || (activeRun.phase === "review" && !canAcceptSafe);
-  const verdictBadgeLabel = useCardVerdict ? cardModel.status : proofBrief.verdictLabel;
-  const verdictProofLine = useCardVerdict ? cardModel.detail : proofBrief.proofLine;
   const failedOrPaused = activeRun.status === "failed" || activeRun.status === "interrupted";
   const distinctTechnicalIssue = failedOrPaused
     ? additionalWorkbenchTechnicalIssue(activeRun.lastError, overview.issue)
@@ -493,7 +513,7 @@ function ConversationCardContent({
         : hasFailedCheck && !isTerminal ? "danger" as const
       : rawStatusBadge.tone,
   };
-  const progressSubtitle = isReviewReady ? null : latestProgressLabel(activeRun);
+  const progressSubtitle = activeRun.status === "running" ? latestProgressLabel(activeRun) : null;
 
   const projectLabel = runProjectDisplayLabel(activeRun);
   const branchShort = activeRun.branch ? activeRun.branch.replace(/^factory\//, "") : null;
@@ -522,15 +542,11 @@ function ConversationCardContent({
 
   const metaParts = [
     projectLabel,
-    HUMAN_EXECUTION_KIND_LABELS[activeRun.executionKind],
-    activeRun.stopAt ? FACTORY_STOP_AT_LABELS[activeRun.stopAt] : null,
-    activeRun.requirementRevision > 1 ? `需求 v${activeRun.requirementRevision}` : null,
+    `需求 v${activeRun.requirementRevision}`,
     stats.teamPulse.elapsedLabel || null,
   ].filter((part): part is string => Boolean(part));
 
   const evidenceCounts = [
-    stats.fileCount > 0 ? `${stats.fileCount} 文件` : null,
-    stats.totalChecks > 0 ? `${stats.totalChecks} 检查` : null,
     acceptance.unverified.length > 0 ? `${acceptance.unverified.length} 未验` : null,
     acceptance.advisories.length > 0 ? `${acceptance.advisories.length} 建议` : null,
   ].filter((part): part is string => Boolean(part));
@@ -555,6 +571,10 @@ function ConversationCardContent({
     fallbackError: string,
     task: () => Promise<unknown>,
   ): Promise<boolean> {
+    if (feed.onSampleAction) {
+      feed.onSampleAction();
+      return false;
+    }
     if (!mountedRef.current || actionsDisabled || inFlightRef.current) {
       return false;
     }
@@ -647,6 +667,7 @@ function ConversationCardContent({
   }
 
   function armDestructive(action: DestructiveAction) {
+    if (feed.onSampleAction) return feed.onSampleAction();
     if (lifecycleDisabled || inFlightRef.current || destructiveTimer.current !== null) return;
     const timer = setTimeout(() => finishDestructive(action, timer, true), DESTRUCTIVE_UNDO_MS);
     destructiveTimer.current = timer;
@@ -655,6 +676,7 @@ function ConversationCardContent({
   }
 
   async function handleOpenUrl(rawUrl: string | null) {
+    if (feed.onSampleAction) return feed.onSampleAction();
     const safe = safeUrl(rawUrl);
     if (!safe) return;
     try {
@@ -831,90 +853,53 @@ function ConversationCardContent({
     feed.clearActionError();
   }
 
-  const cardTone: FactoryTone = isReviewReady ? progress.tone
-    : activeRun.status === "failed" || acceptance.blockers.length > 0 || hasFailedCheck
-      ? "danger"
-      : activeRun.phase === "done"
-        ? "success"
-        : activeRun.status === "needs_input" ||
-            activeRun.status === "ready" ||
-            activeRun.status === "interrupted"
-          ? "warning"
-          : activeRun.status === "running"
-            ? "info"
-            : "muted";
+  const waitingAcceptance = canAcceptSafe && !isOpsLocal && activeRun.preview?.status !== "failed";
+  const divider = alphaHex(t.foreground, t.dark ? 0.15 : 0.18);
+  const section = { borderTopWidth: stroke.thin, borderTopColor: divider, paddingTop: space.md, gap: space.sm };
+  const hasChecklist = Boolean(activeRun.plan?.items?.length);
+  const outline = { borderWidth: stroke.thin, borderColor: alphaHex(t.foreground, 0.26),
+    borderRadius: radius.medium, maxWidth: "100%" as const };
+  const previewButton = primaryPreviewUrl ? (
+    <View style={outline}>
+      <Button theme={theme} size="sm" variant="secondary" icon="ExternalLink" label="打开预览"
+        accessibilityLabel="打开预览地址" onPress={() => void handleOpenUrl(primaryPreviewUrl)} />
+    </View>
+  ) : null;
+  const acceptGreen = t.dark ? "#238653" : "#197746";
+  const acceptTheme = { ...theme, colors: { ...theme.colors, accent: acceptGreen,
+    accentForeground: readableTextColor("#ffffff", acceptGreen) } };
 
   return (
-    <View ref={bindRootRef}>
-      <Card
-        theme={theme}
-        compact
-        tone={cardTone}
-        color={cardTone === "info" ? t.statusInfo : undefined}
-        style={{
-          marginVertical: space.xs,
-          borderWidth: stroke.thin,
-          borderColor: t.border,
-        }}
-      >
-      <View
-        style={{
-          ...row,
-          alignItems: "flex-start",
-          justifyContent: "space-between",
-          gap: space.sm,
-        }}
-      >
-        <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 250, minWidth: 0, gap: 3 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, minWidth: 0 }}>
-            <StatusDot theme={theme} tone={statusBadge.tone} size={7} />
-            <Text
-              numberOfLines={2}
-              textBreakStrategy="balanced"
-              style={{
-                color: t.foreground,
-                fontSize: font.body,
-                fontWeight: "700",
-                flex: 1,
-                minWidth: 0,
-                ...(Platform.OS === "web" ? { textWrap: "balance" } : {}),
-              }}
-            >
-              {runTitle(activeRun)}
-            </Text>
-          </View>
-          <Text
-            style={{
-              color: t.muted,
-              fontSize: font.small,
-              fontVariant: ["tabular-nums"],
-            }}
-          >
+    <View ref={bindRootRef} style={{ marginVertical: space.xs, padding: space.lg, gap: space.md,
+      minWidth: 0, maxWidth: "100%", borderRadius: radius.large, backgroundColor: t.surface1,
+      borderWidth: stroke.thin, borderColor: divider }}>
+      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm }}>
+        <View style={{ paddingTop: 2 }}><Icon name="Layers" size={19} color={t.success} /></View>
+        <View style={{ flex: 1, minWidth: 0, gap: space.xs }}>
+          <Text accessibilityRole="header" style={{ color: t.foreground, fontSize: font.title,
+            lineHeight: 22, fontWeight: "700", ...(Platform.OS === "web" ? { textWrap: "balance" } : {}) }}>
+            {runTitle(activeRun)}
+          </Text>
+          <Text style={{ color: t.muted, fontSize: font.small, lineHeight: 18, fontVariant: ["tabular-nums"] }}>
             {metaParts.join(" · ")}
           </Text>
         </View>
-
-        <View style={{ ...row, alignItems: "center", gap: space.xs, flexShrink: 0, maxWidth: "100%" }}>
-          <View style={{ maxWidth: "100%", flexShrink: 1 }}>
-            <Badge
-              theme={theme}
-              tone={statusBadge.tone}
-              color={statusBadge.tone === "info" ? t.statusInfo : undefined}
-              label={statusBadge.label}
-            />
-          </View>
-          <Button
-            theme={theme}
-            variant="ghost"
-            icon="ExternalLink"
-            label="工作台"
-            accessibilityLabel="在软件工厂工作台中查看任务"
-            onPress={() => {
-              feed.openOverview(activeRun.id);
-            }}
-          />
+        <View style={{ alignItems: "flex-end", maxWidth: "42%" }}>
+          {waitingAcceptance ? (
+            <View style={{ ...row, gap: space.xs, paddingVertical: 3, paddingHorizontal: space.sm,
+              borderWidth: stroke.thin, borderRadius: radius.small, borderColor: alphaHex(t.warning, 0.7) }}>
+              <Icon name="Clock" size={13} color={t.warning} />
+              <Text style={{ color: t.warning, fontSize: font.small, fontWeight: "600" }}>待验收</Text>
+            </View>
+          ) : (
+            <Badge theme={theme} tone={statusBadge.tone} color={toneColor(t, statusBadge.tone)}
+              label={canAcceptSafe && isOpsLocal && !overview.impact ? cardModel.status : statusBadge.label} />
+          )}
+          <Button theme={theme} size="sm" variant="ghost" icon="ExternalLink" label="工作台"
+            accessibilityLabel="在软件工厂工作台中查看任务" onPress={() => feed.openOverview(activeRun.id)} />
         </View>
       </View>
+      <StageTrack stages={progress.stages} theme={theme} />
 
       {(failedOrPaused || isReviewReady) && (overview.issue || overview.impact || overview.next) ? (
         <View style={{ gap: space.xs }}>
@@ -928,7 +913,11 @@ function ConversationCardContent({
         <Text style={{ color: t.foreground, fontSize: font.body }}>{resultSummary}</Text>
       ) : null}
 
-      <FactoryPlanDisclosure theme={theme} plan={activeRun.plan} />
+      {hasChecklist ? (
+        <View style={section}>
+          <FactoryPlanDisclosure key={waitingAcceptance ? "ready" : "list"} theme={theme} run={activeRun} view="conversation-list" />
+        </View>
+      ) : null}
 
       {readOnly && !staticPreview ? (
         <Notice
@@ -1021,132 +1010,44 @@ function ConversationCardContent({
         </CompactSection>
       ) : null}
 
-      {!automaticRunning && !isTerminal && !failedOrPaused ? <CompactSection theme={theme}>
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: space.sm,
-          }}
-        >
-          <Text
-            numberOfLines={isReviewReady ? undefined : 1}
-            style={{
-              color: isReviewReady ? readableTextColor(toneColor(t, progress.tone), t.surface0) : t.foreground,
-              fontSize: font.small,
-              fontWeight: "600",
-              flex: 1,
-              minWidth: 0,
-            }}
-          >
-            {[progress.label, progressSubtitle].filter(Boolean).join(" · ")}
-          </Text>
-          <Text
-            style={{
-              color: t.muted,
-              fontSize: font.small,
-              fontWeight: "600",
-              fontVariant: ["tabular-nums"],
-            }}
-          >
-            {`${progress.percent}%`}
-          </Text>
-        </View>
-
-        <DispatchHistory key={activeRun.id} run={activeRun} theme={theme} />
-        <CompactProgressBar
-          theme={theme}
-          percent={progress.percent}
-          tone={progress.tone}
-          height={4}
-        />
-
-        <View style={{ ...row, gap: space.xs }}>
-          {progress.stages.map((stage) => {
-            const color = toneColor(t, stage.tone);
-            return (
-              <View
-                key={stage.key}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                  paddingHorizontal: space.sm,
-                  paddingVertical: 3,
-                  borderRadius: radius.small,
-                  borderWidth: stroke.thin,
-                  borderColor:
-                    stage.status === "active" ||
-                    stage.status === "waiting" ||
-                    stage.status === "error"
-                      ? alphaHex(color, 0.45)
-                      : t.border,
-                  backgroundColor: t.surface1,
-                }}
-              >
-                <Icon name={stageIconName(stage)} size={12} color={color} />
-                <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>
-                  {stage.label}
-                </Text>
-                <Text style={{ color: readableTextColor(color, t.surface1), fontSize: 11 }}>
-                  {stage.detailLabel}
+      <View style={section}>
+        <View style={{ ...row, justifyContent: "space-between" }}>
+          <View style={{ ...row, flexShrink: 1 }}>
+            {stats.totalChecks > 0 ? (
+              <View style={row}>
+                {hasFailedCheck ? <Icon name="AlertTriangle" size={16} color={t.danger} />
+                  : <SuccessMark tokens={t} size={16} />}
+                <Text style={{ color: hasFailedCheck ? t.danger : t.foreground, fontSize: font.body, fontWeight: "600" }}>
+                  {hasFailedCheck ? `检查 ${stats.checkBadgeLabel}` : stats.totalTestsPassed
+                    ? `${stats.totalTestsPassed.toLocaleString("en-US")} 项测试通过` : `${stats.checksPassed} 项检查通过`}
                 </Text>
               </View>
-            );
-          })}
+            ) : showPendingEvidence && !isOpsLocal ? <Text style={{ color: t.muted, fontSize: font.small }}>未跑检查</Text> : null}
+            {!isOpsLocal && (stats.fileCount > 0 || activeRun.diffStats || showPendingEvidence) ? (
+              <View style={{ ...row, borderLeftWidth: stats.totalChecks ? stroke.thin : 0, borderLeftColor: divider,
+                paddingLeft: stats.totalChecks ? space.md : 0 }}>
+                <Text style={{ color: t.foreground, fontSize: font.body }}>
+                  {stats.fileCount || activeRun.diffStats ? `${stats.fileCount} 个文件` : activeRun.build ? "0 文件改动" : "待产出改动"}
+                </Text>
+                {activeRun.diffStats ? <>
+                  <Text style={{ color: t.success, fontSize: font.body }}>+{stats.insertions}</Text>
+                  <Text style={{ color: t.danger, fontSize: font.body }}>−{stats.deletions}</Text>
+                </> : null}
+              </View>
+            ) : null}
+            {isReviewReady && activeRun.preview?.status === "failed" && cardModel.status !== statusBadge.label ?
+              <Badge theme={theme} tone={delivery ? progress.tone : reviewReadiness(activeRun).tone} label={cardModel.status} /> : null}
+          </View>
+          <Pressable accessibilityRole="button" accessibilityState={{ expanded: evidenceOpen }}
+            onPress={() => { setEvidenceOpen(!evidenceOpen); setAllChecksOpen(false); }}
+            style={{ flexDirection: "row", alignItems: "center", minHeight: 32, gap: space.xs, marginLeft: "auto" }}>
+            <Text style={{ color: hasFailedCheck ? t.danger : t.muted, fontSize: font.small }}>
+              {evidenceOpen ? "收起技术详情" : hasFailedCheck ? `查看失败原因（${failedChecks.length}）` : "技术详情"}
+            </Text>
+            <Icon name={evidenceOpen ? "ChevronUp" : "ChevronDown"} size={15} color={t.muted} />
+          </Pressable>
         </View>
-      </CompactSection> : null}
-
-      {showPendingEvidence || hasEvidenceDetails || primaryPreviewUrl || prLinks.size > 0 ? <View style={{ gap: space.xs }}>
-        <View style={{ ...row, justifyContent: "space-between" }}>
-          {stats.fileCount > 0 || stats.totalChecks > 0 || showPendingEvidence || activeRun.review ? <View style={{ ...row, gap: space.xs, flexGrow: 1, flexShrink: 1, minWidth: 0 }}>
-            {!isOpsLocal && (stats.fileCount > 0 || showPendingEvidence) ? (
-              <Badge
-                theme={theme}
-                tone={stats.fileCount > 0 ? "info" : "muted"}
-                color={stats.fileCount > 0 ? t.statusInfo : undefined}
-                label={
-                  stats.fileCount > 0
-                    ? `${stats.fileCount} 文件 (+${stats.insertions}/-${stats.deletions})`
-                    : activeRun.build
-                      ? "0 文件改动"
-                      : "待产出改动"
-                }
-              />
-            ) : isOpsLocal && showPendingEvidence ? (
-              <Badge theme={theme} tone="muted" label="本地运维/调研" />
-            ) : null}
-            {stats.totalChecks > 0 || (showPendingEvidence && !(isReviewReady && isOpsLocal)) ? <Badge
-              theme={theme}
-              tone={stats.checkBadgeTone}
-              label={
-                stats.totalChecks > 0
-                  ? `检查 ${stats.checkBadgeLabel}`
-                  : "未跑检查"
-              }
-            /> : null}
-            {activeRun.review || (!failedOrPaused && activeRun.phase === "review") ? (
-              <Badge
-                theme={theme}
-                tone={verdictBadgeTone}
-                label={verdictBadgeLabel}
-              />
-            ) : null}
-          </View> : null}
-
-          <View style={{ ...row, gap: space.xs, flexShrink: 1, maxWidth: "100%" }}>
-            {primaryPreviewUrl ? (
-              <Button
-                theme={theme}
-                size="sm"
-                variant="secondary"
-                icon="ExternalLink"
-                label="预览"
-                accessibilityLabel="打开预览地址"
-                onPress={() => void handleOpenUrl(primaryPreviewUrl)}
-              />
-            ) : null}
+        {prLinks.size ? <View style={row}>
             {[...prLinks].map(([url, label]) => (
               <Button
                 key={url}
@@ -1159,29 +1060,11 @@ function ConversationCardContent({
                 onPress={() => void handleOpenUrl(url)}
               />
             ))}
-            {hasEvidenceDetails ? (
-              <Button
-                theme={theme}
-                variant="ghost"
-                icon={evidenceOpen ? "ChevronUp" : "ChevronDown"}
-                label={
-                  evidenceOpen ? "收起证据" :
-                    hasFailedCheck ? `查看失败原因（${failedChecks.length}）` : "证据明细"
-                }
-                tone={!evidenceOpen && hasFailedCheck ? "danger" : undefined}
-                expanded={evidenceOpen}
-                onPress={() => {
-                  setEvidenceOpen(!evidenceOpen);
-                  setAllChecksOpen(false);
-                }}
-              />
-            ) : null}
-          </View>
-        </View>
+        </View> : null}
 
-        {activeRun.review || (!failedOrPaused && activeRun.phase === "review") ? (
+        {isReviewReady && isOpsLocal && canAcceptSafe ? (
           <Text style={{ color: t.muted, fontSize: font.small, lineHeight: 18 }}>
-            {verdictProofLine}
+            {cardModel.detail}
           </Text>
         ) : null}
 
@@ -1211,11 +1094,21 @@ function ConversationCardContent({
           </Text>
         ) : null}
 
+        {evidenceOpen ? (
+          <View style={{ gap: space.xs }}>
+            <Text style={{ color: t.muted, fontSize: font.small }}>
+              {[HUMAN_EXECUTION_KIND_LABELS[activeRun.executionKind], activeRun.stopAt ? FACTORY_STOP_AT_LABELS[activeRun.stopAt] : null,
+                progressSubtitle].filter(Boolean).join(" · ")}
+            </Text>
+            <FactoryPlanDisclosure theme={theme} run={activeRun} view="details" />
+            <DispatchHistory key={activeRun.id} run={activeRun} theme={theme} />
+          </View>
+        ) : null}
         {hasEvidenceDetails && evidenceOpen ? (
           <View
             style={{
               borderTopWidth: stroke.thin,
-              borderTopColor: t.border,
+              borderTopColor: divider,
               paddingTop: space.sm,
               gap: space.sm,
             }}
@@ -1431,7 +1324,7 @@ function ConversationCardContent({
             ) : null}
           </View>
         ) : null}
-      </View> : null}
+      </View>
 
       {acceptance.blockers.length > 0 ? (
         <CompactSection theme={theme} tone="danger">
@@ -1739,6 +1632,12 @@ function ConversationCardContent({
             </View>
           ) : null}
 
+          <Text style={{ color: t.muted, fontSize: 12 }}>
+            范围变更每行一项，如「新增：验收条件」「取消 M2」「替代 M1 新条件」「替代 目标 新目标」。普通反馈用于修复。
+          </Text>
+          {activeRun.confirmedConstraints.map((constraint, index) => (
+            <Text key={index} selectable style={{ color: t.muted }}>C{index + 1} · {constraint}</Text>
+          ))}
           <TextInput
             accessibilityLabel={canReworkInReview ? "返工反馈说明" : "运行中变更说明"}
             value={changesFeedback}
@@ -1803,13 +1702,13 @@ function ConversationCardContent({
         <View
           style={{
             borderTopWidth: stroke.thin,
-            borderTopColor: t.border,
-            paddingTop: space.sm,
-            gap: space.xs,
+            borderTopColor: divider,
+            paddingTop: space.md,
+            gap: space.sm,
           }}
         >
           {canAcceptSafe ? (
-            <Text style={{ color: t.muted, fontSize: 11 }}>
+            <Text style={{ color: t.muted, fontSize: font.small, lineHeight: 18 }}>
               {safeMode === "complete-report"
                 ? hasPreviewForRun
                   ? "验收后将结束任务、归档报告并保留目录，同时释放当前预览。"
@@ -1824,49 +1723,33 @@ function ConversationCardContent({
             </Text>
           ) : null}
 
-          <View style={row}>
-            {canAcceptSafe ? (
-              <Button
-                theme={theme}
-                size="sm"
-                variant={acceptance.blockers.length > 0 ? "secondary" : "primary"}
-                icon="Check"
-                busy={pendingAction === "accept"}
-                disabled={actionsDisabled}
-                label={
-                  pendingAction === "accept"
-                    ? "验收中…"
-                    : safeMode === "complete-report"
-                      ? "验收并归档报告"
-                      : "验收（仅保留分支）"
-                }
-                onPress={() => void handleSafeAccept()}
-              />
-            ) : null}
-
+          <View style={{ ...row, justifyContent: "flex-end" }}>
+            {previewButton ? <View style={{ marginRight: "auto", maxWidth: "100%" }}>{previewButton}</View> : null}
             {canRequestChanges ? (
-              <Button
-                theme={theme}
-                size="sm"
-                variant={
-                  canReworkInReview && acceptance.blockers.length > 0
-                    ? "primary"
-                    : "secondary"
-                }
-                icon="RotateCcw"
-                expanded={changesOpen}
-                disabled={actionsDisabled}
-                label={
-                  changesOpen
-                    ? canReworkInReview
-                      ? "收起返工"
-                      : "收起变更"
-                    : canReworkInReview
-                      ? "反馈返工"
-                      : "变更需求"
-                }
-                onPress={() => setChangesOpen((prev) => !prev)}
-              />
+              <View style={outline}>
+                <Button
+                  theme={theme}
+                  size="sm"
+                  variant={
+                    canReworkInReview && acceptance.blockers.length > 0
+                      ? "primary"
+                      : "secondary"
+                  }
+                  icon="RotateCcw"
+                  expanded={changesOpen}
+                  disabled={actionsDisabled}
+                  label={
+                    changesOpen
+                      ? canReworkInReview
+                        ? "收起返工"
+                        : "收起变更"
+                      : canReworkInReview
+                        ? "反馈返工"
+                        : "变更需求"
+                  }
+                  onPress={() => setChangesOpen((prev) => !prev)}
+                />
+              </View>
             ) : null}
 
             {canRevisePlan && !canApprovePlan ? (
@@ -1921,7 +1804,37 @@ function ConversationCardContent({
                 onPress={() => void handleControl("retry")}
               />
             ) : null}
+            <View style={{ ...row, maxWidth: "100%", justifyContent: "flex-end" }}>
+              {canAcceptSafe ? (
+                <Button
+                  theme={acceptTheme}
+                  size="sm"
+                  variant={acceptance.blockers.length > 0 ? "secondary" : "primary"}
+                  icon="Check"
+                  busy={pendingAction === "accept"}
+                  disabled={actionsDisabled}
+                  label={
+                    pendingAction === "accept"
+                      ? "验收中…"
+                      : safeMode === "complete-report"
+                        ? "验收并归档报告"
+                        : "验收（仅保留分支）"
+                  }
+                  onPress={() => void handleSafeAccept()}
+                />
+              ) : null}
+              <View style={outline}>
+                <Button theme={theme} size="sm" label="" icon="Ellipsis" accessibilityLabel="更多操作"
+                  disabled={lifecycleDisabled} expanded={moreOpen} onPress={() => setMoreOpen(value => !value)} />
+              </View>
+            </View>
           </View>
+          {moreOpen ? (
+            <View style={{ alignSelf: "flex-end" }}>
+              <Button theme={theme} size="sm" variant="danger" label="丢弃"
+                disabled={lifecycleDisabled || pendingDestructive !== null} onPress={() => armDestructive("discard")} />
+            </View>
+          ) : null}
         </View>
       ) : isTerminal && (activeRun.delivery || activeRun.completedAt) ? (
         <View
@@ -1968,18 +1881,16 @@ function ConversationCardContent({
           ) : null}
         </View>
       ) : null}
-      {!staticPreview ? <View style={row}>
-        {isTerminal ? (
+      {staticPreview || isTerminal ? <View style={row}>
+        {previewButton}
+        {!staticPreview ? (
           <>
             <Button theme={theme} size="sm" variant="secondary" label={activeRun.archivedAt ? "恢复归档" : "归档"}
               disabled={lifecycleDisabled} onPress={() => void handleToggleArchive()} />
             <Button theme={theme} size="sm" variant="danger" label="删除记录"
               disabled={lifecycleDisabled || pendingDestructive !== null} onPress={() => armDestructive("delete")} />
           </>
-        ) : (
-          <Button theme={theme} size="sm" variant="danger" label="丢弃"
-            disabled={lifecycleDisabled || pendingDestructive !== null} onPress={() => armDestructive("discard")} />
-        )}
+        ) : null}
       </View> : null}
       {pendingDestructive && destructiveTimer.current !== null ? (
         <CompactSection theme={theme} tone="warning">
@@ -1995,7 +1906,6 @@ function ConversationCardContent({
         </CompactSection>
       ) : null}
       {hitstop ? <Text style={{ color: t.success, fontSize: font.small }}>{hitstop}</Text> : null}
-      </Card>
     </View>
   );
 }

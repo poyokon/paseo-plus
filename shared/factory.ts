@@ -224,6 +224,16 @@ export const FactoryProjectGroupSchema = z.object({
 });
 export type FactoryProjectGroup = z.infer<typeof FactoryProjectGroupSchema>;
 
+const scopeText = z.string().trim().min(1).max(4000);
+export const FactoryProjectMvpSchema = z.object({
+  projectId: z.string().trim().min(1),
+  loop: scopeText,
+  milestones: z.array(scopeText),
+  deferred: z.array(scopeText),
+  budget: scopeText.optional(),
+});
+export type FactoryProjectMvp = z.infer<typeof FactoryProjectMvpSchema>;
+
 export const FactorySettingsSchema = z.object({
   adaptiveRouting: z.boolean().default(true),
   criticalAdvisor: z.boolean().default(false),
@@ -244,6 +254,7 @@ export const FactorySettingsSchema = z.object({
     .max(FACTORY_WORKSPACE_LABEL_MAX_LENGTH)
     .default(DEFAULT_FACTORY_WORKSPACE_LABEL),
   dockerEnvironments: z.array(FactoryDockerEnvSchema).default([]),
+  projectMvps: z.array(FactoryProjectMvpSchema).optional(),
   projectGroups: z.array(FactoryProjectGroupSchema).default([]),
 });
 export type FactorySettings = z.infer<typeof FactorySettingsSchema>;
@@ -426,6 +437,7 @@ export function migrateFactorySettings(values: unknown, fromVersion: number): Fa
         : undefined,
     dockerEnvironments,
     projectGroups,
+    projectMvps: FactorySettingsSchema.shape.projectMvps.safeParse(values.projectMvps).data,
   });
 }
 
@@ -488,7 +500,37 @@ export const FactoryDispatchSchema = z.object({
 });
 export type FactoryDispatch = z.infer<typeof FactoryDispatchSchema>;
 
+export const FactoryScopeFields = {
+  goal: scopeText.optional(),
+  nonGoals: z.array(scopeText).optional(),
+  stopConditions: z.array(scopeText).optional(),
+};
+export const FactoryItemProgressSchema = z.object({
+  id: scopeText,
+  detail: scopeText,
+  ready: z.boolean(),
+}).strict();
+export const FactoryCoverageSchema = z.object({
+  items: z.array(z.object({
+    id: scopeText,
+    evidence: scopeText,
+    files: z.array(scopeText),
+    passed: z.boolean(),
+  }).strict()),
+  outsideScope: z.array(scopeText),
+}).strict();
 export const FactoryPlanSchema = z.object({
+  ...FactoryScopeFields,
+  items: z.array(z.object({
+    id: scopeText,
+    criterion: scopeText,
+    state: z.enum(["pending", "ready", "verified"]),
+    detail: scopeText.optional(),
+  })).optional(),
+  nextItem: z.number().int().positive().optional(),
+  history: z.array(z.object({
+    revision: z.number().int(), change: z.string(), previous: strings,
+  })).optional(),
   taskKind: FactoryTaskKindSchema.optional(),
   complexity: FactoryComplexitySchema.optional(),
   summary: z.string().min(1),
@@ -559,6 +601,7 @@ export const FactoryReviewScopeNotesSchema = z.array(z.object({
 export type FactoryReviewScopeNotes = z.infer<typeof FactoryReviewScopeNotesSchema>;
 
 export const FactoryReviewReportSchema = z.object({
+  coverage: FactoryCoverageSchema.optional(),
   failureKind: FactoryFailureKindSchema.optional(),
   verdict: FactoryReviewVerdictSchema,
   summary: z.string().min(1),
@@ -785,6 +828,8 @@ export const FactoryRunSchema = z.object({
   requirementRevision: z.number().int().positive().default(1),
   phase: FactoryPhaseSchema,
   status: FactoryStatusSchema,
+  projectMvps: z.array(FactoryProjectMvpSchema).optional(),
+  recoveryLimits: strings.optional(),
   plan: FactoryPlanSchema.nullable().default(null),
   planAnswers: z.record(z.string(), z.string()).default({}),
   planNote: nullableString.default(null),
@@ -865,6 +910,7 @@ export function factoryRecoveryNotice(
 }
 
 export const FactorySnapshotSchema = z.object({
+  conversationSample: z.literal(true).optional(),
   hostId: z.string().trim().min(1).nullable().optional(),
   runs: z.array(FactoryRunSchema),
   profiles: z.array(FactoryProfileInfoSchema),

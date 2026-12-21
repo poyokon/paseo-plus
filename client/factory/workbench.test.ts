@@ -37,6 +37,7 @@ const loadArtifactBench = compileTsx("./artifact-bench.tsx");
 const loadStartModal = compileTsx("./start-modal.tsx");
 const loadSettings = compileTsx("./settings.tsx");
 const loadScreen = compileTsx("./screen.tsx");
+const loadConversationSample = compileTsx("./conversation-sample.tsx");
 const loadPanel = compileTsx("./panel.tsx");
 const loadBadge = compileTsx("./workspace-badge.tsx");
 const loadClientEntry = compileTsx("../../index.client.tsx");
@@ -217,6 +218,7 @@ function makeProject(project: MockProject): PluginProjectSnapshot & { id: string
 }
 
 type MockEnvOptions = {
+  conversationSample?: true;
   runs?: FactoryRun[];
   batchCleanup?: boolean;
   profiles?: FactoryProfileInfo[];
@@ -315,6 +317,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
   const feed = {
     get snapshot(): FactorySnapshot {
       return {
+        conversationSample: options.conversationSample,
         runs: feedState.runs,
         profiles: feedState.profiles,
         slotBindings: feedState.slotBindings,
@@ -640,6 +643,26 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
   const settingsMod = loadMod(loadSettings);
   baseModules["./settings"] = settingsMod;
 
+  let sample: FactoryRun | undefined;
+  baseModules["./conversation-sample"] = loadMod(loadConversationSample, {
+    "./store": {
+      conversationSampleStore: (run: FactoryRun) => { sample = run; },
+      FactoryStoreProvider: ({ children }: { children: unknown }) => children,
+    },
+    "./conversation-card": {
+      ConversationCard: ({ runId, agentId, workspaceId }: Record<string, string>) => {
+        assert.equal(sample?.id, runId);
+        assert.equal(sample?.originAgentId, agentId);
+        assert.equal(sample?.originWorkspaceId, workspaceId);
+        assert.equal(sample?.status, "ready");
+        assert.equal(sample?.plan?.items?.filter(item => item.state === "verified").length, 4);
+        assert.deepEqual(sample?.diffStats?.files.map(file => file.path), sample?.build?.changedFiles);
+        assert.equal(sample?.diffStats?.insertions, 182);
+        assert.equal(sample?.diffStats?.deletions, 23);
+        return sample?.title;
+      },
+    },
+  });
   const screenMod = loadMod(loadScreen);
   const panelMod = loadMod(loadPanel);
   const badgeMod = loadMod(loadBadge);
@@ -686,6 +709,24 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     }),
   };
 }
+
+test("Only Preview opens the isolated conversation sample and returns to the original list", () => {
+  for (const conversationSample of [undefined, true] as const) {
+    const h = createWorkbenchHarness({ conversationSample });
+    const render = () => h.renderer.render({
+      type: h.screenMod.FactoryScreen as (props: Record<string, unknown>) => unknown,
+      key: null, props: h.screenProps(),
+    });
+    const tree = render();
+    assert.equal(collectText(tree).includes("会话卡片示例"), Boolean(conversationSample));
+    if (!conversationSample) continue;
+    (findPressableByText(tree, "会话卡片示例").props.onPress as () => void)();
+    const card = render();
+    assert.match(collectText(card), /图书馆 MVP/);
+    (findPressableByText(card, "返回工厂").props.onPress as () => void)();
+    assert.doesNotMatch(collectText(render()), /图书馆 MVP/);
+  }
+});
 
 test("Start modal allows both Git and non-Git directory projects with on-demand worktree notice and disappearance guard", async () => {
   const h = createWorkbenchHarness();
@@ -3567,4 +3608,60 @@ test("FactoryStartModal hides Bot workspace projects while keeping normal repos 
   assert.match(text, /petauron\/dev\/telegram-bot/);
   assert.doesNotMatch(text, /bots\/阿明/);
   assert.doesNotMatch(text, /bot-workspaces/);
+});
+
+test("任务清单首屏展示目标、待复核、当前、剩余和排除项", () => {
+  const plan = sharedFactory.FactoryPlanSchema.parse({
+    goal: "完成借阅", summary: "登记借阅", steps: ["借阅"], acceptance: ["检索", "登记", "查询"],
+    items: [
+      { id: "M1", criterion: "检索", state: "ready" }, { id: "M2", criterion: "登记", state: "pending" },
+      { id: "M3", criterion: "查询", state: "pending" },
+    ], nonGoals: ["预约"],
+  });
+  const run = makeRun("library", { phase: "build", status: "running", plan });
+  const h = createWorkbenchHarness({ runs: [run] });
+  const tree = h.renderer.render({
+    type: h.artifactBenchMod.FactoryArtifactBench, key: run.id,
+    props: { theme: baseTheme, run, readOnly: true, workbench: true, onOpenAgent() {} },
+  });
+  const text = collectText(tree);
+  for (const label of ["完成借阅", "待复核", "M2", "当前", "剩余", "排除项", "预约"]) assert.ok(text.includes(label), label);
+});
+
+test("清单按逐项验收计数，只有执行中的开发项高亮，折叠保留剩余项和规划", () => {
+  const plan = sharedFactory.FactoryPlanSchema.parse({
+    goal: "完成借阅", summary: "登记借阅", steps: ["借阅"], acceptance: ["检索", "登记", "查询", "归还"],
+    items: [
+      { id: "M1", criterion: "检索", state: "verified" },
+      { id: "M2", criterion: "登记", state: "ready" },
+      { id: "M3", criterion: "查询", state: "pending" },
+      { id: "M4", criterion: "归还", state: "pending" },
+    ], nonGoals: ["预约"],
+  });
+  for (const [phase, status] of [
+    ["build", "running"], ["build", "interrupted"], ["build", "failed"], ["review", "running"],
+    ["prepare", "needs_input"], ["canceled", "canceled"], ["done", "done"], ["canceled", "running"], ["build", "canceled"],
+  ] as const) {
+    const run = makeRun("library", { phase, status, plan });
+    const h = createWorkbenchHarness({ runs: [run] });
+    const tree = h.renderer.render({
+      type: h.artifactBenchMod.FactoryArtifactBench, key: run.id,
+      props: { theme: baseTheme, run, readOnly: true, workbench: true, onOpenAgent() {} },
+    });
+    const copy = collectText(tree);
+    const active = phase === "build" && status === "running";
+    assert.match(copy, /已验收 1\/4 · 剩余 3 项/);
+    assert.match(copy, /M1 · 已验收.*M2 · 待复核.*M4 · 未开始/);
+    assert.match(copy, active ? /M3 · 当前/ : /M3 · 未开始/);
+    assert.equal(copy.match(/M\d+ · 当前/g)?.length ?? 0, active ? 1 : 0);
+    const icons = findAll(tree, node => node.type === "Icon").map(node => node.props.name);
+    assert.ok(icons.includes("Lock"));
+    assert.equal(icons.includes("CircleDot"), active);
+    (findPressableByText(tree, "收起已验收").props.onPress as () => void)();
+    const collapsed = h.renderer.rerender();
+    assert.doesNotMatch(collectText(collapsed), /M1 · 已验收/);
+    assert.match(collectText(collapsed), /展开已验收.*M2 · 待复核.*排除项.*查看规划/);
+    (findPressableByText(collapsed, "展开已验收").props.onPress as () => void)();
+    assert.match(collectText(h.renderer.rerender()), /M1 · 已验收/);
+  }
 });

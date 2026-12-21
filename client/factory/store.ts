@@ -118,6 +118,7 @@ export type FactoryActions = {
 };
 
 export type FactoryFeed = FactoryActions & {
+  onSampleAction?: () => void;
   snapshot: FactorySnapshot | null;
   runs: readonly FactoryRun[];
   profiles: readonly FactoryProfileInfo[];
@@ -200,6 +201,17 @@ const emptyFeed: FactoryFeed = {
 
 const readEmpty = () => emptyFeed;
 const subscribeEmpty = () => () => {};
+
+export function conversationSampleStore(run: FactoryRun, onSampleAction: () => void): FactoryStore {
+  const feed: FactoryFeed = {
+    ...emptyFeed, connectionState: "connected", runs: [run], onSampleAction,
+    openOverview: () => { onSampleAction(); return false; },
+  };
+  return {
+    read: () => feed, subscribe: subscribeEmpty, dispose() {}, actions: emptyActions,
+    applyRun: feed.applyRun, removeRuns: feed.removeRuns,
+  };
+}
 
 function toErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message.trim().length > 0) {
