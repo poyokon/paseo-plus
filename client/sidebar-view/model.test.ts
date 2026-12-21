@@ -1730,6 +1730,13 @@ test("factory pending follows the origin workspace and clears on running, archiv
     assert.equal(matchesWorkspaceQuery(workspace, ["待处理"]), false);
   }
   assert.equal(model.factoryPendingByWorkspace([{ ...run, status: "running" }]).size, 0);
+  const waiting = { ...run, status: "running" as const, events: [
+    { id: "p", phase: run.phase, slot: "reviewer" as const, at: "2026-12-21", kind: "permission_waiting", detail: "" },
+  ] };
+  assert.equal(model.factoryPendingByWorkspace([waiting]).get("origin")?.label, "需要授权");
+  assert.equal(model.factoryPendingByWorkspace([{ ...waiting, events: [
+    ...waiting.events, { ...waiting.events[0]!, id: "c", kind: "permission_cleared" },
+  ] }]).size, 0);
   assert.equal(model.factoryPendingByWorkspace([{ ...run, status: "ready", phase: "done" }]).size, 0);
   assert.equal(model.factoryPendingByWorkspace([{ ...run, status: "interrupted", archivedAt: "now" }]).size, 0);
   assert.ok(model.factoryPendingByWorkspace([{ ...run, status: "ready", originWorkspaceId: null }]).has("worker"));

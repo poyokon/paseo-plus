@@ -1278,6 +1278,14 @@ export type FactoryBatchSkip = z.infer<typeof FactoryBatchSkipSchema>;
 export type FactoryWorktreeSafety = z.infer<typeof FactoryWorktreeSafetySchema>;
 export type FactoryRunSafety = z.infer<typeof FactoryRunSafetySchema>;
 
+export function isFactoryPermissionWaiting(
+  run: Pick<FactoryRun, "status" | "phase"> & Partial<Pick<FactoryRun, "events">>,
+): boolean {
+  const latest = run.events?.at(-1);
+  return run.status === "running" && !isFactoryTerminalPhase(run.phase) &&
+    latest?.phase === run.phase && latest.kind === "permission_waiting";
+}
+
 export function isFactoryWaitingRun(run: Pick<FactoryRun, "archivedAt" | "phase" | "status">): boolean {
   return !run.archivedAt && !isFactoryTerminalPhase(run.phase) && isFactoryActiveStatus(run.status) && run.status !== "running";
 }
