@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
@@ -363,6 +364,10 @@ test("retries unsupported JSON mode and sends the configured key only in the hea
     assert.equal(request.url, "http://127.0.0.1:18080/v1/chat/completions");
     assert.deepEqual(request.options?.headers, { "Content-Type": "application/json", Authorization: "Bearer " + apiKey });
     assert.doesNotMatch(String(request.options?.body), /arbitrary-unprefixed-key|sample-secret/);
+    const [system, user] = JSON.parse(String(request.options?.body)).messages;
+    assert.equal(JSON.parse(user.content).gitRemote, "unknown");
+    assert.match(system.content, /gitRemote is "none", never suggest git push, pushing to a remote, or opening a remote pull request/);
+    assert.match(system.content, /gitRemote is "unknown", do not suggest git push or pushing to a remote unless the conversation explicitly mentions a remote repository, a remote branch, or a pull request/);
   }
   assert.deepEqual(JSON.parse(String(requests[0].options?.body)).response_format, { type: "json_object" });
   assert.equal(JSON.parse(String(requests[1].options?.body)).response_format, undefined);
@@ -405,7 +410,7 @@ function startPlugin(paseo: Paseo, settings = DEFAULT_NEXT_PROMPT_SETTINGS, agen
   const agent = { id: agentId, workspaceId: "workspace", background: false, parentAgentId: null };
   return {
     cleanup,
-    refresh: (options: { auto?: boolean; enqueue?: boolean; turnId?: string | null } = {}) => handlers.get(refreshNextPromptRpc.name)!(
+    refresh: (options: { workspaceId?: string | null; auto?: boolean; enqueue?: boolean; turnId?: string | null } = {}) => handlers.get(refreshNextPromptRpc.name)!(
       refreshNextPromptRpc.input.parse({ agentId: agent.id, ...options }), context,
     ),
     dismiss: () => handlers.get(dismissNextPromptRpc.name)!({ agentId: agent.id }, context),
@@ -490,6 +495,86 @@ const conversation = [
 const directAutomaticSettings = {
   ...DEFAULT_NEXT_PROMPT_SETTINGS, autoPredictOnTurnEnd: true, backend: "openai-compatible", onlyPredictFocusedAgent: false,
 } as const;
+
+function workspacePrediction(t: TestContext, refresh: (id: string) => Promise<{ workspaceDirectory?: string } | null>) {
+  const paseo = fakePaseo(async () => page(conversation));
+  Object.assign(paseo, { workspaces: { ref: (id: string) => ({ refresh: () => refresh(id) }) } });
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) => {
+    requests.push(String(options.body));
+    return chatResponse();
+  });
+  const plugin = startPlugin(paseo, directAutomaticSettings);
+  t.after(plugin.cleanup);
+  return {
+    plugin, requests,
+    async predict(options?: Parameters<typeof plugin.refresh>[0]) {
+      const count = requests.length;
+      assert.deepEqual(await plugin.refresh(options), { ok: true, error: null });
+      assert.equal(requests.length, count + 1);
+      return JSON.parse(JSON.parse(requests[count]).messages[1].content).gitRemote;
+    },
+  };
+}
+
+test("manual and automatic predictions send only the current workspace Git remote state", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "next-prompt-git-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const { predict, requests } = workspacePrediction(t, async id => id === "workspace" ? { workspaceDirectory: cwd } : null);
+  assert.equal(await predict(), "unknown");
+  execFileSync("git", ["init", "-q"], { cwd });
+  assert.equal(await predict(), "none");
+  execFileSync("git", ["remote", "add", "private-alias", "https://example.invalid/private-repo.git"], { cwd });
+  assert.equal(await predict({ auto: true, turnId: "current" }), "configured");
+  assert.equal(await predict({ workspaceId: null }), "unknown");
+  assert.equal(await predict({ workspaceId: "missing" }), "unknown");
+  for (const request of requests) assert.doesNotMatch(request, /private-alias|example\.invalid|private-repo|next-prompt-git-/);
+});
+
+test("missing directories and failed workspace or Git reads do not block predictions", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "next-prompt-missing-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const { predict } = workspacePrediction(t, async id => {
+    if (id === "error") throw new Error("unavailable");
+    if (id === "empty") return {};
+    return { workspaceDirectory: join(cwd, "missing") };
+  });
+  for (const workspaceId of ["error", "empty", "missing"]) assert.equal(await predict({ workspaceId }), "unknown");
+});
+
+test("workspace lookup timeout falls back to unknown while dismissal cancels inference", async t => {
+  const deadline = new AbortController();
+  const timeout = t.mock.method(AbortSignal, "timeout", () => deadline.signal);
+  const { plugin, predict, requests } = workspacePrediction(t, () => new Promise(() => {}));
+  const canceled = plugin.refresh();
+  await setImmediate();
+  plugin.dismiss();
+  assert.deepEqual(await canceled, { ok: false, error: null });
+  assert.equal(requests.length, 0);
+  const pending = predict();
+  await setImmediate();
+  timeout.mock.restore();
+  deadline.abort();
+  assert.equal(await pending, "unknown");
+});
+
+test("Git probe uses only remote names, disables prompts and locks, and times out", { timeout: 5000 }, async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "next-prompt-slow-git-"));
+  const path = process.env.PATH!;
+  t.after(async () => {
+    process.env.PATH = path;
+    await rm(cwd, { recursive: true, force: true });
+  });
+  await writeFile(join(cwd, "git"), [
+    "#!/bin/sh",
+    'echo "$* $GIT_TERMINAL_PROMPT $GIT_OPTIONAL_LOCKS" > probe',
+    "exec sleep 10",
+  ].join("\n"), { mode: 0o700 });
+  process.env.PATH = cwd + ":" + path;
+  const { predict } = workspacePrediction(t, async () => ({ workspaceDirectory: cwd }));
+  assert.equal(await predict(), "unknown");
+  assert.equal(await readFile(join(cwd, "probe"), "utf8"), "remote 0 0\n");
+});
 
 test("debounces successful turns and cancels scheduled work on turn start, archive, close, dismiss, or disposal", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
