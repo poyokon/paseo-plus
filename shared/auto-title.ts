@@ -2,6 +2,19 @@ import { defineRpc, defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const AUTO_TITLE_SETTINGS_ID = "auto-title";
+export const AUTO_TITLE_PENDING_KEY = "paseo-plus.auto-title.pending";
+export const pendingTitleSchema = z.object({
+  original: z.string().max(512).nullable(),
+  generated: z.string().trim().min(1).max(100).regex(/^[^\r\n]+$/),
+});
+
+export function pendingBotTitle(title: string | null | undefined, metadata: Readonly<Record<string, unknown>> | null | undefined) {
+  const pending = pendingTitleSchema.safeParse(metadata?.[AUTO_TITLE_PENDING_KEY]);
+  if (!pending.success || pending.data.original !== (title ?? null) ||
+      metadata?.[AUTO_TITLE_DONE_METADATA_KEY] || metadata?.[AUTO_TITLE_EXPLICIT_METADATA_KEY]) return;
+  return pending.data.generated;
+}
+
 export const AUTO_TITLE_DONE_METADATA_KEY = "paseo-plus.auto-title.done";
 export const AUTO_TITLE_EXPLICIT_METADATA_KEY = "paseo-plus.auto-title.explicit";
 

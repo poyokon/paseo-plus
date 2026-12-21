@@ -83,7 +83,7 @@ function LiveBotTopicRow({ thread, index, botName, hostId, theme, compact, activ
 }) {
   const agent = useBotAgent(thread.agentId, hostId);
   return <BotTopicRow theme={theme} compact={compact} botName={botName}
-    title={threadDisplayTitle(thread, index, agent?.title, botName)} active={active}
+    title={threadDisplayTitle(thread, index, agent?.title, botName, agent?.metadata)} active={active}
     unread={isBotAgentUnread(agent)} tone={botAgentIndicator(agent).tone}
     timestamp={thread.createdAt} onPress={onPress} />;
 }
