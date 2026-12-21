@@ -142,3 +142,64 @@ test("read caches parsed records by file stamp with clone isolation and reflects
   assert.equal(afterRecreate[0]?.name, "Delta");
   assert.equal(parseCalls, 4);
 });
+
+test("white companion generation keeps previews separate and persists only selected images", async (t) => {
+  const { AvatarGenerator } = await import("./avatar");
+  const { generateAvatarRpc, botAvatarSchema, readAvatarRpc } = await import("../../shared/bots");
+  const root = await mkdtemp(join(tmpdir(), "bot-avatar-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { AvatarKeyStore } = await import("./avatar");
+  const { saveAvatarKeyRpc } = await import("../../shared/bots");
+  const file = join(root, "avatar-api-key");
+  const keys = new AvatarKeyStore(file);
+  const before = await keys.status();
+  assert.equal(saveAvatarKeyRpc.input.safeParse({ key: "bad key" }).success, false);
+  assert.deepEqual(await keys.save("test-only"), { source: "saved" });
+  assert.equal((await lstat(file)).mode & 0o777, 0o600);
+  const key = await new AvatarKeyStore(file).resolve();
+  assert.equal(key, "test-only");
+  assert.deepEqual(await keys.save(null), before);
+  await assert.rejects(lstat(file), { code: "ENOENT" });
+  const image = "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA";
+  const input = generateAvatarRpc.input.parse({ role: "助理", detail: "黄围巾", accent: "#112233", systemPrompt: "private" });
+  let body = "";
+  const api = new AvatarGenerator(root, async (_url, options) => {
+    body = String(options?.body);
+    return Response.json({ data: [{ b64_json: image }] });
+  });
+  assert.throws(() => api.start(input, undefined), /API Key/);
+  const { id } = api.start(input, key);
+  assert.throws(() => api.start(input, key), /正在生成/);
+  assert.equal(api.preview(id).state, "pending");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(JSON.parse(body).model, "gpt-image-2.6-flare");
+  assert.match(body, /white matte/);
+  assert.match(body, /黄围巾/);
+  assert.doesNotMatch(body, /private|test-only/);
+  assert.deepEqual(api.preview(id), { state: "ready", image });
+  await assert.rejects(api.read(id));
+  await api.apply(id);
+  assert.deepEqual(await new AvatarGenerator(root).read(id), { image });
+  assert.equal(readAvatarRpc.input.safeParse({ id: "../secret" }).success, false);
+  assert.equal(botAvatarSchema.safeParse({ kind: "generated", value: id, accent: input.accent }).success, true);
+  assert.equal(botAvatarSchema.safeParse({ kind: "generated", value: "https://example.org", accent: input.accent }).success, false);
+  const denied = new AvatarGenerator(root, async () => new Response("private", { status: 403 }));
+  const failed = denied.start(input, key);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(denied.preview(failed.id).state, "error");
+  assert.doesNotMatch(JSON.stringify(denied.preview(failed.id)), /private|test-only/);
+  await assert.rejects(denied.apply(failed.id));
+  for (const [code, expected] of [
+    ["model_not_found", /模型/], ["billing_hard_limit_reached", /消费上限/],
+    ["content_policy_violation", /描述/], ["invalid_request_error", /参数/],
+  ] as const) {
+    const rejected = new AvatarGenerator(root, async () =>
+      Response.json({ error: { code, message: "private", param: "test-only" } }, { status: 400 }));
+    const job = rejected.start(input, key);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const result = rejected.preview(job.id);
+    assert.equal(result.state, "error");
+    assert.match(result.message, expected);
+    assert.doesNotMatch(result.message, /private|test-only/);
+  }
+});

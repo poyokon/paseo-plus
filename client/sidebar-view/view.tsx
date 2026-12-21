@@ -1,6 +1,5 @@
 import {
   usePaseo,
-  type PluginClientContext,
   type PluginSidebarViewProps,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
@@ -9,10 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import type { SidebarDecision } from "../../shared/sidebar-pending";
 import type { SidebarGroupingMode, SidebarViewSettings } from "../../shared/sidebar-view";
-import { useBotsPreviewHost } from "../bots/layout-preview";
-import { BotsSection } from "../bots/sidebar-section";
 import { Button } from "../ui/primitives";
-import { SectionErrorBoundary } from "./error-boundary";
 import { SidebarFilterPanel } from "./filter-panel";
 import { setAllGroupsCollapsed, toggleCollapsedKey } from "./model";
 import {
@@ -171,9 +167,7 @@ function ArchiveUndoBanner({
   );
 }
 
-export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
-  PluginClientContext, "openScreen"
-> & { openBotDraft: import("../bots/launch").BotLauncher["openDraft"] }) {
+export function GroupedSidebarView(view: PluginSidebarViewProps) {
   const { theme, layout, active, navigation } = view;
   const { colors } = theme;
   const compact = layout.compact;
@@ -190,7 +184,6 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     emptySectionExpanded,
     unreadSectionCollapsed,
     pendingSectionCollapsed,
-    botsSectionCollapsed,
     runningSectionCollapsed,
     factoryTaskSectionCollapsed,
     factoryRunningSectionCollapsed,
@@ -301,14 +294,12 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     optimisticControllerRef.current?.commitArchiveNow(key);
   }, []);
 
-  const botsPreviewHost = useBotsPreviewHost();
   const data = useSidebarData({
     groupingMode,
     collapsedGroups,
     collapsedProjects,
     hideEmptyProjects,
     emptySectionExpanded,
-    botsSectionCollapsed,
     hideBotThreads,
     query,
     selectedHostId,
@@ -360,7 +351,6 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
       emptySection: makeToggle("emptySectionExpanded"),
       unreadSection: makeToggle("unreadSectionCollapsed"),
       pendingSection: makeToggle("pendingSectionCollapsed"),
-      botsSection: makeToggle("botsSectionCollapsed"),
       runningSection: makeToggle("runningSectionCollapsed"),
       factoryTaskSection: makeToggle("factoryTaskSectionCollapsed"),
       factoryRunningSection: makeToggle("factoryRunningSectionCollapsed"),
@@ -510,33 +500,6 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
         contentContainerStyle={sidebarStyles.scrollContent}
         keyboardShouldPersistTaps="handled"
       >
-        <SectionErrorBoundary label="Bots" theme={theme}>
-          {data.hosts.length > 0 && !botsPreviewHost && !data.bots.layoutPreview && <BotsSection
-            theme={theme}
-            store={data.bots}
-            openDraft={view.openBotDraft}
-            compact={compact}
-            searchQuery={query}
-            collapsed={botsSectionCollapsed}
-            onToggleCollapsed={toggles.botsSection}
-            activeAgentId={
-              active.agent && active.agent.hostId === data.bots.hostId ? active.agent.id : null
-            }
-            showDivider={data.unreadWorkspaces.length > 0 || data.sectionDividers.belowUnread}
-            openScreen={view.openScreen}
-            open={(id, hostId) =>
-              navigation.openAgent(
-                data.botHostAgents.find((agent) => agent.id === id) ?? {
-                  kind: "agent",
-                  id,
-                  hostId,
-                  key: JSON.stringify([hostId, id]),
-                },
-              )
-            }
-          />}
-        </SectionErrorBoundary>
-
         <SidebarWorkspaceSections
           isSearching={data.isSearching}
           unreadWorkspaces={data.unreadWorkspaces}

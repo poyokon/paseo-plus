@@ -1,5 +1,5 @@
 import { setTimeout as setPrPollTimeout, clearTimeout as clearPrPollTimeout } from "node:timers";
-import { BOT_ID_METADATA_KEY, allowsBotProject, isActiveBotAgent, isExcludedBotSession, type BotRecord } from "../../shared/bots";
+import { BOT_ID_METADATA_KEY, botBindingIssue, allowsBotProject, isActiveBotAgent, isExcludedBotSession, type BotRecord } from "../../shared/bots";
 import type { FactoryBotsBridge } from "../bots/autonomy";
 import { createWorktreeManager, type FactoryCleanupTarget } from "../worktrees/service";
 import { randomUUID } from "node:crypto";
@@ -1354,6 +1354,7 @@ export class FactoryRunner {
         typeof agent.workspaceId !== "string" || agent.workspaceId.trim() !== (target?.workspaceId ?? workspaceId)) {
         error = "目标主管会话工作区缺失或与任务归属工作区不一致，已拒绝发送";
       }
+      if (!error && latestBot && agent) error = botBindingIssue(latestBot, agent) ?? undefined;
       if (!error) return [item];
       outcomes.set(item.key, { error: new Error(error) });
       return [];
@@ -1428,18 +1429,46 @@ export class FactoryRunner {
   private async raceWaitForFinish(
     agent: AgentHandle,
     signal: AbortSignal,
-  ): Promise<Awaited<ReturnType<AgentHandle["waitForFinish"]>> | null> {
+    runId: string,
+  ): Promise<{ status: string; error?: string | null } | null> {
     if (signal.aborted) return null;
     let onAbort: (() => void) | null = null;
     const aborted = new Promise<null>((resolve) => {
       onAbort = () => resolve(null);
       signal.addEventListener("abort", onAbort, { once: true });
     });
-    const waitPromise = agent.waitForFinish(this.turnTimeoutMs);
-    waitPromise.catch(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let poll: ReturnType<typeof setTimeout> | undefined;
+    let finished = false;
+    const watchdog = new Promise<{ status: string }>((resolve) => {
+      timer = setTimeout(() => resolve({ status: "timeout" }), this.turnTimeoutMs + 1000);
+      const inspect = async () => {
+        if (finished) return;
+        const execution = this.runs.get(runId)?.slotExecution;
+        if (execution?.received && execution.agentId === agent.id) {
+          const snapshot = (await bounded(() => agent.refresh()))?.agent;
+          if (snapshot?.status === "idle" && !snapshot.archivedAt && !snapshot.lastError &&
+              this.runs.get(runId)?.slotExecution?.id === execution.id) {
+            if (snapshot.pendingPermissions?.length) {
+              resolve({ status: "permission" });
+              return;
+            }
+            if (!isAgentBusy(snapshot)) {
+              resolve({ status: "idle" });
+              return;
+            }
+          }
+        }
+        if (!finished) poll = setTimeout(inspect, 5000);
+      };
+      poll = setTimeout(inspect, 5000);
+    });
     try {
-      return await Promise.race([waitPromise, aborted]);
+      return await Promise.race([agent.waitForFinish(this.turnTimeoutMs), aborted, watchdog]);
     } finally {
+      finished = true;
+      clearTimeout(timer);
+      clearTimeout(poll);
       if (onAbort) signal.removeEventListener("abort", onAbort);
     }
   }
@@ -1449,7 +1478,8 @@ export class FactoryRunner {
     permissionId: string,
     signal: AbortSignal,
     isCurrent: () => boolean,
-  ): Promise<void> {
+    runId: string,
+  ): Promise<string | undefined> {
     let wake: (() => void) | null = null;
     const trigger = () => {
       const resolve = wake;
@@ -1470,12 +1500,18 @@ export class FactoryRunner {
           })
         : () => {};
     try {
+      const deadline = Date.now() + 3 * this.turnTimeoutMs;
       while (isCurrent() && !signal.aborted) {
-        const observed = await this.raceWithAbort(agent.refresh().catch(() => null), signal);
+        const observed = await this.raceWithAbort(bounded(() => agent.refresh()), signal);
         if (!isCurrent() || observed.aborted || signal.aborted) return;
         const snap = observed.value;
         if (!snap || snap.agent.archivedAt || snap.agent.status === "closed") return;
         if (!snap.agent.pendingPermissions?.some((item) => item.id === permissionId)) return;
+        const execution = this.runs.get(runId)?.slotExecution;
+        if (execution?.received && execution.agentId === agent.id && snap.agent.status === "idle") {
+          return "已收到回执，但原岗位仍有待处理请求。请先检查原会话，处理请求后再恢复。";
+        }
+        if (Date.now() >= deadline) return "岗位权限等待超时，请在原岗位会话处理权限后重试";
         await new Promise<void>((resolve) => {
           const timer = setTimeout(() => {
             wake = null;
@@ -1501,10 +1537,14 @@ export class FactoryRunner {
     isCurrent: () => boolean,
   ): Promise<TurnOutcome | null> {
     let consecutiveBusyTimeouts = 0;
-    let waitResult = await this.raceWaitForFinish(agent, signal);
+    let busyWindows = 0;
+    let previousCheck = this.runs.get(run.id)?.checkRuns.at(-1)?.id;
+    let stalePermissions = 0;
+    let waitResult = await this.raceWaitForFinish(agent, signal, run.id);
     while (waitResult && (waitResult.status === "permission" || waitResult.status === "timeout") && isCurrent()) {
-      const snap = await agent.refresh().catch(() => null);
+      const snap = await bounded(() => agent.refresh());
       if (!isCurrent() || signal.aborted) return null;
+      if (!snap) return { status: "error", error: "无法确认岗位状态，请先检查原会话" };
       if (waitResult.status === "timeout") {
         const refreshed = snap?.agent;
         if (!refreshed || refreshed.archivedAt || refreshed.status === "closed") {
@@ -1518,13 +1558,20 @@ export class FactoryRunner {
           continue;
         }
         if (isAgentBusy(refreshed)) {
-          if (++consecutiveBusyTimeouts === 3) {
+          const check = this.runs.get(run.id)?.checkRuns.at(-1);
+          const progressed = check && check.id !== previousCheck && !getCheckIssue(check);
+          if (progressed) consecutiveBusyTimeouts = 0;
+          previousCheck = check?.id;
+          if (++busyWindows >= 12) {
+            return { status: "error", error: "岗位连续等待已达 12 个窗口，请检查原会话的进度再重试。" };
+          }
+          if (!progressed && ++consecutiveBusyTimeouts === 3) {
             return {
               status: "error",
               error: `「${FACTORY_SLOT_LABELS[slot]}」岗位连续 ${consecutiveBusyTimeouts} 次等待超时，会话仍忙碌。请先检查原会话，再手动重试。`,
             };
           }
-          waitResult = await this.raceWaitForFinish(agent, signal);
+          waitResult = await this.raceWaitForFinish(agent, signal, run.id);
           continue;
         }
         if (refreshed.status === "idle") {
@@ -1533,12 +1580,17 @@ export class FactoryRunner {
         return { status: "error", error: `岗位会话状态异常（${refreshed.status}）` };
       }
 
-      consecutiveBusyTimeouts = 0;
-      const pending = snap?.agent.pendingPermissions?.[0];
+      const pending = snap.agent.pendingPermissions?.[0];
       if (!pending) {
-        waitResult = await this.raceWaitForFinish(agent, signal);
+        if (this.runs.get(run.id)?.slotExecution?.received && snap.agent.status === "idle" && !isAgentBusy(snap.agent)) {
+          return { status: snap.agent.lastError ? "error" : "idle", error: snap.agent.lastError ?? null };
+        }
+        if (++stalePermissions >= 3) return { status: "error", error: "权限请求已失效，请核对原岗位会话" };
+        waitResult = await this.raceWaitForFinish(agent, signal, run.id);
         continue;
       }
+      stalePermissions = 0;
+      consecutiveBusyTimeouts = 0;
       await this.enqueue(run.id, async () => {
         if (!isCurrent() || signal.aborted) return;
         const latest = this.runs.get(run.id);
@@ -1554,9 +1606,10 @@ export class FactoryRunner {
         );
       });
       if (!isCurrent() || signal.aborted) return null;
-      await this.waitForPermissionCleared(agent, pending.id, signal, isCurrent);
+      const reason = await this.waitForPermissionCleared(agent, pending.id, signal, isCurrent, run.id);
       if (!isCurrent() || signal.aborted) return null;
-      waitResult = await this.raceWaitForFinish(agent, signal);
+      if (reason) return { status: "error", error: reason };
+      waitResult = await this.raceWaitForFinish(agent, signal, run.id);
     }
     if (!waitResult || !isCurrent()) return null;
     if (waitResult.status === "idle" && !waitResult.error) {
@@ -2361,6 +2414,13 @@ export class FactoryRunner {
     const probes = approvedPlan && input.executionKindHint !== "ops-local"
       ? await Promise.all(specs.map((spec) => this.probeTarget({ ...spec, paseo })))
       : [];
+    if (approvedPlan && input.executionKindHint !== "ops-local" && (scopeBotId || input.executionKindHint === "git-code")) {
+      for (const [index, probe] of probes.entries()) {
+        if (!probe.isGitRepo || (specs[index].projectId && specs[index].projectId !== probe.projectId)) {
+          throw new Error("研发目标不是指定的 Git 仓库，已停止创建任务。请核对 projectIds，纯本地任务请明确选择 ops-local。");
+        }
+      }
+    }
     const usedAliases: string[] = [];
     const aliases = probes.map((probe, idx) => {
       const alias = normalizeRepoAlias(specs[idx]?.alias ?? probe.projectName, usedAliases);
@@ -2434,6 +2494,7 @@ export class FactoryRunner {
         const worktree = preparedWorktrees.get(idx);
         const investigation = investigations.get(idx);
         const prepared = worktree ?? investigation!;
+        if (spec.projectId && spec.projectId !== prepared.projectId) throw new Error("工厂工作区与指定项目不匹配");
         const isGitRepo = Boolean(worktree) || investigation?.isGitRepo === true;
         const alias = aliases[idx] ?? normalizeRepoAlias(spec.alias ?? prepared.projectName, usedAliases);
         if (!aliases[idx]) usedAliases.push(alias);
@@ -4613,6 +4674,7 @@ export class FactoryRunner {
   private withExecutionId(prompt: string, executionId: string): string {
     return `${prompt}
 
+需要用户决策时，请在岗位结构化结果中列出问题或阻塞项，由主会话统一沟通。不要另发 request_user_input_async，提交回执后结束本轮。
 本轮每次调用工厂检查或提交工具时，必须传 executionId: "${executionId}"。`;
   }
 

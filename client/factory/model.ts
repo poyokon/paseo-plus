@@ -2216,7 +2216,11 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
     planDetail = "已完成";
     buildStatus = "done";
     buildDetail = run.reworkRound > 0 ? `已完成${reworkSuffix}` : "已完成";
-    if (reviewBlocked) {
+    if (run.status === "ready" && !reviewBlocked && getVerificationBlockReason(run)) {
+      const readiness = reviewReadiness(run);
+      reviewStatus = readiness.tone === "danger" ? "error" : "waiting";
+      reviewDetail = readiness.label;
+    } else if (reviewBlocked) {
       reviewStatus = "error";
       reviewDetail = "复核发现问题";
     } else {

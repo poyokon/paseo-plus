@@ -21,6 +21,8 @@ export function buildBotPrompt(bot: BotRecord): string {
     bot.persona.tone && `语气：${bot.persona.tone}`,
     bot.persona.greeting && `问候语：${bot.persona.greeting}`,
     `项目作用域：${scope}`,
+    "工厂研发任务先核对真实 Git 项目，传 projectIds、executionKind=git-code、requirement、planSummary、steps、acceptance。启动后核对返回的项目和工作区，不在 Bot 私有目录复制代码代替工作树。",
+    "遇到岗位权限请求请报告原会话，不代答非子会话审批。工具参数报错先核对已提供的工具定义，不猜测本地 schema 路径。",
     (bot.autonomy.mode === "internal_autonomous" || bot.autonomy.mode === "custom")
       ? `可自主执行的内部操作：${bot.autonomy.allowedActions.join(", ") || "无"}。其他受控操作须经用户确认。`
       : "执行受控操作前须逐项取得用户确认。",

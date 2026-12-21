@@ -3,7 +3,7 @@ import { useMemo, useState } from "react";
 import type { z } from "zod";
 import {
   adoptBotAgentRpc, closeBotThreadRpc, commitBotDraftRpc, createBotRpc, deleteBotRpc, findBotAgentRpc,
-  handoffBotThreadRpc, readBotHandoffRpc, renameBotThreadRpc, selectBotThreadRpc, updateBotRpc,
+  handoffBotThreadRpc, readBotHandoffRpc, pinBotThreadRpc, renameBotThreadRpc, selectBotThreadRpc, updateBotRpc,
   watchBotsSubscription, type botListSchema, type BotRecord,
 } from "../../shared/bots";
 
@@ -37,6 +37,7 @@ export function useBots() {
     commitDraft: useRpc(commitBotDraftRpc),
     selectThread: useRpc(selectBotThreadRpc),
     closeThread: useRpc(closeBotThreadRpc),
+    pinThread: useRpc(pinBotThreadRpc),
     renameThread: useRpc(renameBotThreadRpc),
   };
 }

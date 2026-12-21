@@ -77,6 +77,7 @@ function createRow({
   let hovered = false;
   const jsx = (type: unknown, props: VNode["props"]): VNode => ({ type, props });
   const modules: Record<string, unknown> = {
+    "../bots/generated-avatar": { GeneratedAvatar: "GeneratedAvatar" },
     "@getpaseo/plugin/client": { useWorkspace: () => workspace },
     "@getpaseo/plugin/client/ui": { Icon: "Icon" },
     "react": {

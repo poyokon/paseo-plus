@@ -566,7 +566,7 @@ test("layout preview blocks Bot RPCs even if its host identity changes", async (
   t.after(registerBots(server, previewStore));
   assert.deepEqual(await snapshot(), { bots: [], hostId: null, error: null, layoutPreview: true });
   const calls = [...rpcs.entries()];
-  assert.equal(calls.length, 22);
+  assert.equal(calls.length, 29);
   for (const [name, call] of calls) {
     await assert.rejects(async () => call(name === "bots.create" ? draft : { id: "sample" }, context), /隔离预览/, name);
   }
@@ -948,9 +948,16 @@ test("selectThread switches active thread and rejects archived, closed, ended, o
   const b = await service.createThread({ id: bot.id, title: "B" }, paseo);
   assert.equal((await store.read())[0].activeAgentId, b.agentId);
 
+  agents.get(a.agentId)!.workspaceId = "different";
+  await assert.rejects(service.selectThread({ id: bot.id, agentId: a.agentId }, paseo), /工作区已变化/);
+  assert.equal((await store.read())[0].activeAgentId, b.agentId);
+  agents.get(a.agentId)!.workspaceId = a.workspaceId;
   const selected = await service.selectThread({ id: bot.id, agentId: a.agentId }, paseo);
   assert.deepEqual(selected, { agentId: a.agentId, workspaceId: a.workspaceId });
   assert.equal((await store.read())[0].activeAgentId, a.agentId);
+  agents.get(a.agentId)!.workspaceId = "different";
+  await assert.rejects(service.ensure(bot.id, paseo, true), /工作区已变化/);
+  agents.get(a.agentId)!.workspaceId = a.workspaceId;
 
   agents.get(b.agentId)!.archivedAt = new Date().toISOString();
   await assert.rejects(
@@ -1003,6 +1010,20 @@ test("closeThread rejects busy threads, promotes next open thread or null, and a
   const closedA = await service.closeThread({ id: bot.id, agentId: a.agentId }, paseo);
   assert.deepEqual(closedA, { closed: true, activeAgentId: null, activeWorkspaceId: null });
   assert.equal(agents.get(a.agentId)?.archivedAt, undefined);
+});
+
+test("topic pins persist independently of bot pins and reject closed threads", async (t) => {
+  const { service, paseo, store } = await fixture(t);
+  const bot = await service.create(draft);
+  const { agentId } = await service.createThread({ id: bot.id }, paseo);
+  const input = { id: bot.id, agentId, pinned: true };
+  await service.pinThread(input);
+  const [saved] = await store.read();
+  assert.equal(saved.threads[0].pinned, true);
+  assert.equal(saved.pinned, bot.pinned);
+  assert.equal((await service.pinThread({ ...input, pinned: false })).pinned, false);
+  await service.closeThread({ id: bot.id, agentId }, paseo);
+  await assert.rejects(service.pinThread(input), /已结束/);
 });
 
 test("renameThread updates and clears thread title", async (t) => {

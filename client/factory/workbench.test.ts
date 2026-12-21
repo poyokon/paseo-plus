@@ -1691,6 +1691,8 @@ test("Workbench surfaces the conversation action and /factory slash command star
     return () => botEntries.delete(id);
   };
   const entryModules: Record<string, unknown> = {
+    "./client/bots/sidebar-section": { BOTS_SCREEN_ID: "bots" },
+    "./client/bots/panel-header": { BotsSidebarItem: () => null },
     "./client/bots/layout-preview": { BotsPreviewSidebarItem: () => null },
     "./client/bots/launch": { createBotLauncher: () => ({}) },
     "./client/factory/conversation-card": { ConversationCard: card },
@@ -1736,10 +1738,11 @@ test("Workbench surfaces the conversation action and /factory slash command star
   loadClientEntry(stubExports, (id: string) => entryModules[id] ?? {});
   const contribute = stubExports.default as (client: Record<string, unknown>) => () => void;
 
+  const headerIds: string[] = [];
   const dispose = contribute({
     addWorkspacePanel: noop,
     addScreen: noop,
-    addSidebarHeaderItem: noop,
+    addSidebarHeaderItem: ({ id }: { id: string }) => { headerIds.push(id); return () => {}; },
     addWorkspaceRowBadgeItem: noop,
     addSettingsScreen: noop,
     addCommandCenterItem: noop,
@@ -1769,6 +1772,7 @@ test("Workbench surfaces the conversation action and /factory slash command star
     },
   });
 
+  assert.deepEqual(headerIds.slice(headerIds.indexOf("live-speed"), headerIds.indexOf("live-speed") + 2), ["live-speed", "bots"]);
   const factoryCmd = registeredSlashCommands.find((cmd) => cmd.name === "factory");
   assert.ok(factoryCmd, "Expected /factory slash command registration in index.client.tsx");
   assert.equal(factoryCmd.context, "workspace");

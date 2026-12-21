@@ -1,9 +1,8 @@
 import { useLayoutEffect, useSyncExternalStore } from "react";
 import type { BotLauncher } from "./launch";
 import type { PluginClientContext, PluginScreenProps } from "@getpaseo/plugin/client";
-import { ScrollView } from "@getpaseo/plugin/client/ui";
-import { Text, View } from "react-native";
-import { BotsSection } from "./sidebar-section";
+import { View } from "react-native";
+import { BotsPanel } from "./panel";
 import { BotTopicDraft } from "./draft";
 import { useBotsPreviewHost } from "./layout-preview";
 import { Button, Notice, row } from "../ui/primitives";
@@ -29,13 +28,17 @@ export function BotsScreen({ host, params, theme, navigation, launcher, openScre
   const draft = params.botId && params.draftId && launcher?.getDraft(host.id, params.botId, params.draftId);
   if (draft && launcher) {
     return <BotTopicDraft key={draft.id} draft={draft} store={store} launcher={launcher} theme={theme} composers={composers}
-      leave={() => openScreen({ screenId: "bots" })}
+      leave={() => openScreen({ screenId: "bots", params: { botId: draft.botId } })}
       open={navigation && (agentId => { launcher.leave(); navigation.openAgent({ agentId, serverId: host.id }); })} />;
   }
   const key = JSON.stringify([host.id, params.botId, params.action, params.agentId]);
-  return <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
-    contentContainerStyle={{ padding: 16, gap: 12, width: "100%", maxWidth: 720, alignSelf: "center" }}>
-    <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontSize: 20, fontWeight: "700" }}>Bot 管理台</Text>
+  return <BotsPanel key={key} theme={theme} store={store} initialId={params.botId}
+    action={params.action} agentId={params.agentId} settings={() => openSettings("bots")}
+    createTopic={launcher && (bot => launcher.openDraft(host.id, bot.id, bot.runtime))}
+    open={navigation && (agentId => {
+      launcher?.leave();
+      navigation.openAgent({ agentId, serverId: host.id });
+    })}>
     {launcher?.recoveries(host.id).map(entry => {
       const name = store.bots.find(bot => bot.id === entry.botId)?.name ?? "Bot";
       return <View key={entry.id} style={{ ...row, flexWrap: "wrap" }}>
@@ -44,11 +47,5 @@ export function BotsScreen({ host, params, theme, navigation, launcher, openScre
           onPress={() => launcher.showDraft(entry)} />
       </View>;
     })}
-    <BotsSection key={key} theme={theme} store={store} openScreen={openScreen} openDraft={launcher?.openDraft}
-      open={navigation && ((agentId, serverId) => {
-        launcher?.leave();
-        navigation.openAgent({ agentId, serverId });
-      })}
-      management={{ action: params.action, agentId: params.agentId, openSettings: () => openSettings("bots") }} />
-  </ScrollView>;
+  </BotsPanel>;
 }

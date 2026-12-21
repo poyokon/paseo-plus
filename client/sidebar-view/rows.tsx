@@ -1,3 +1,4 @@
+import { GeneratedAvatar } from "../bots/generated-avatar";
 import type { SidebarPendingSignal } from "../../shared/sidebar-pending";
 import type { WorkspaceIndicator } from "@getpaseo/plugin";
 import {
@@ -450,7 +451,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
 export interface WorkspaceRowBotBadge {
   readonly name: string;
   readonly avatar: {
-    readonly kind: "icon" | "emoji" | "monogram";
+    readonly kind: "icon" | "emoji" | "monogram" | "generated";
     readonly value: string;
     readonly accent: string;
   };
@@ -758,7 +759,9 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
                     backgroundColor: alphaHex(botBadge.avatar.accent, 0.14),
                     alignItems: "center", justifyContent: "center", flexShrink: 0,
                   }}>
-                    {botBadge.avatar.kind === "icon" ? (
+                    {botBadge.avatar.kind === "generated" ? (
+                      <GeneratedAvatar id={botBadge.avatar.value} size={14} accent={botBadge.avatar.accent} />
+                    ) : botBadge.avatar.kind === "icon" ? (
                       <Icon name={botBadge.avatar.value} size={9} color={botBadge.avatar.accent} />
                     ) : (
                       <Text numberOfLines={1} style={{

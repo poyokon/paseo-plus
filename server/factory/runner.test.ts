@@ -2194,12 +2194,13 @@ test("status=permission from waitForFinish waits cleanly without failing, and re
   assert.equal(waitCalls, 2, "must loop back to waitForFinish after permission clears");
 });
 
-for (const scenario of ["busy", "submitted", "recovered", "permission", "closed", "shutdown"] as const) {
+for (const scenario of ["busy", "submitted", "recovered", "permission", "closed", "shutdown", "progress", "watchdog", "pendingReceipt"] as const) {
   test(`runner handles consecutive busy timeouts (${scenario})`, async (t) => {
     const dir = await makeTempDir(t);
     let runner!: InstanceType<typeof FactoryRunner>;
     const timeouts: number[] = [];
-    const expectedWaits = scenario === "permission" ? 6 : scenario === "recovered" ? 2 : 3;
+    const expectedWaits = scenario === "permission" || scenario === "progress" ? 6
+      : scenario === "watchdog" || scenario === "pendingReceipt" ? 1 : scenario === "recovered" ? 2 : 3;
     let submit = async () => {};
     let status = "running";
     let permissionRefreshes = 0;
@@ -2237,6 +2238,24 @@ for (const scenario of ["busy", "submitted", "recovered", "permission", "closed"
           if (attempt > expectedWaits) {
             return { status: "error", error: "unexpected extra wait" };
           }
+          if (scenario === "pendingReceipt") {
+            await submit();
+            status = "idle";
+            permissionRefreshes = 5;
+            return { status: "permission" };
+          }
+          if (scenario === "watchdog") {
+            await submit();
+            status = "idle";
+            return new Promise<TurnOutcome>(() => {});
+          }
+          if (scenario === "progress" && attempt === 3) {
+            const live = [...runner["runs"].values()][0]!;
+            live.checkRuns.push({
+              id: "completed-check", command: "npm test", kind: "test", exitCode: 0, summary: "passed",
+              durationMs: 1, at: live.updatedAt, source: "local-host", logUrl: null,
+            });
+          }
           if (scenario === "closed" && attempt === 3) status = "closed";
           if (scenario === "permission" && attempt === 3) permissionRefreshes = 2;
           if ((scenario === "submitted" && attempt === 3) || (scenario === "recovered" && attempt === 2)) {
@@ -2263,7 +2282,11 @@ for (const scenario of ["busy", "submitted", "recovered", "permission", "closed"
     const result = (await runner.getRun(started.id))!;
     assert.deepEqual(timeouts, Array(expectedWaits).fill(15 * 60_000));
     assert.equal(sentPrompts.length, 1);
-    if (scenario === "submitted" || scenario === "recovered") {
+    if (scenario === "pendingReceipt") {
+      assert.equal(result.status, "interrupted");
+      assert.equal(result.slotExecution?.received, true);
+      assert.match(result.lastError ?? "", /待处理请求/);
+    } else if (scenario === "submitted" || scenario === "recovered" || scenario === "watchdog") {
       assert.equal(result.status, scenario === "submitted" ? "interrupted" : "needs_input");
       assert.equal(result.plan?.summary, "Offline timeout fixture");
       if (scenario === "submitted") {

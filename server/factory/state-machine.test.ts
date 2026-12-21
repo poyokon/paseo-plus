@@ -797,6 +797,7 @@ test("recordReview enforces Vacuously True guard when checkRuns is empty and rec
   );
   assert.equal(approvedNoChecks.phase, "review");
   assert.equal(approvedNoChecks.status, "ready");
+  assert.match(approvedNoChecks.events.at(-1)!.detail, /验证未通过/);
   assert.deepEqual(approvedNoChecks.review?.unverified, [NO_CHECK_RUNS_UNVERIFIED_NOTE]);
 
   const builtAlreadyNoted = recordBuild(recordPlan(makeRun({ skipPlanConfirm: true }), makePlan({ questions: [] }), T1), makeBuild(), T2);

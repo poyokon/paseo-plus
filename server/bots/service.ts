@@ -1,3 +1,5 @@
+import { AvatarGenerator, AvatarKeyStore } from "./avatar";
+import { avatarKeyStatusRpc, saveAvatarKeyRpc, generateAvatarRpc, previewAvatarRpc, applyAvatarRpc, readAvatarRpc } from "../../shared/bots";
 import { isDeepStrictEqual } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
@@ -9,7 +11,7 @@ import {
   adoptBotAgentRpc, allowsBotProject, botProviderModel, botRecordSchema, boundBotId,
   closeBotThreadRpc, commitBotDraftRpc, createBotRpc, createBotThreadRpc, deleteBotRpc, ensureBotAgentRpc,
   findBotAgentRpc, getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, listBotsRpc, normalizeProviderId,
-  renameBotThreadRpc, selectBotThreadRpc,
+  pinBotThreadRpc, renameBotThreadRpc, selectBotThreadRpc,
   upsertBotScheduleRpc, deleteBotScheduleRpc, toggleBotScheduleRpc, runBotScheduleRpc,
   handoffBotThreadRpc, readBotHandoffRpc, updateBotRpc, watchBotsSubscription,
   type BotDraft, type BotRecord, type BotThreadRef,
@@ -891,13 +893,17 @@ export class BotService {
         });
         throw new Error("该话题已归档或关闭");
       }
-      const workspaceSnapshot = await paseo.workspaces.ref(agent.workspaceId ?? thread.workspaceId).refresh();
+      if (agent.workspaceId !== thread.workspaceId || boundBotId(agent) !== bot.id || isExcludedBotSession(agent)) {
+        throw new Error("话题归属或工作区已变化，无法切换");
+      }
+      const workspaceSnapshot = await paseo.workspaces.ref(thread.workspaceId).refresh();
       assertWorkspacePermitted(bot, workspaceSnapshot);
       return await this.store.transaction((bots) => {
         const found = findBot(bots, id);
         const target = found.threads.find((entry) => entry.agentId === agentId && !entry.endedAt);
         if (!target) throw new Error("话题不存在或已结束");
         assertWorkspacePermitted(found, workspaceSnapshot);
+        if (target.workspaceId !== thread.workspaceId) throw new Error("话题工作区已变化，无法切换");
         found.activeAgentId = agentId;
         found.activeWorkspaceId = target.workspaceId;
         found.updatedAt = now();
@@ -953,6 +959,17 @@ export class BotService {
     });
   }
 
+  pinThread({ id, agentId, pinned }: RpcInput<typeof pinBotThreadRpc>) {
+    return this.store.transaction((bots) => {
+      const bot = findBot(bots, id);
+      const thread = bot.threads.find((entry) => entry.agentId === agentId && !entry.endedAt);
+      if (!thread) throw new Error("话题不存在或已结束");
+      thread.pinned = pinned;
+      bot.updatedAt = now();
+      return thread;
+    });
+  }
+
   renameThread({ id, agentId, title }: RpcInput<typeof renameBotThreadRpc>) {
     return this.store.transaction((bots) => {
       const bot = findBot(bots, id);
@@ -985,6 +1002,8 @@ export class BotService {
           if (!agent || agent.archivedAt) {
             endedAgentIds.add(bot.activeAgentId);
           } else if (agent.workspaceId && !isExcludedBotSession(agent) && boundBotId(agent) === bot.id) {
+            const expected = bot.threads.find(thread => thread.agentId === agent.id)?.workspaceId ?? bot.activeWorkspaceId;
+            if (expected && agent.workspaceId !== expected) throw new Error("话题工作区已变化，无法复用");
             const scope = await fetchWorkspaceScope(bot, agent.workspaceId, paseo);
             if (scope.ok) {
               return { agentId: agent.id, workspaceId: agent.workspaceId };
@@ -1006,7 +1025,7 @@ export class BotService {
             endedAgentIds.add(candidate.agentId);
             continue;
           }
-          if (!agent.workspaceId || isExcludedBotSession(agent) || boundBotId(agent) !== bot.id) continue;
+          if (agent.workspaceId !== candidate.workspaceId || isExcludedBotSession(agent) || boundBotId(agent) !== bot.id) continue;
           const workspaceSnapshot = await paseo.workspaces.ref(agent.workspaceId).refresh();
           if (!isWorkspacePermitted(bot, workspaceSnapshot)) continue;
           const fallbackAgentId = agent.id;
@@ -1256,6 +1275,32 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     scheduler.observe(paseo);
     return { ...await service.list(), hostId: await hostIdFor(paseo) };
   });
+  const avatarKeys = new AvatarKeyStore();
+  server.handle(avatarKeyStatusRpc, async (_, context) => {
+    await requireBotAccess?.(context);
+    return avatarKeys.status();
+  });
+  server.handle(saveAvatarKeyRpc, async ({ key }, context) => {
+    await requireBotAccess?.(context);
+    return avatarKeys.save(key);
+  });
+  const avatars = new AvatarGenerator();
+  server.handle(generateAvatarRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    return avatars.start(input, await avatarKeys.resolve());
+  });
+  server.handle(previewAvatarRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    return avatars.preview(input.id);
+  });
+  server.handle(applyAvatarRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    return avatars.apply(input.id);
+  });
+  server.handle(readAvatarRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    return avatars.read(input.id);
+  });
   server.handle(createBotRpc, async (draft, context) => {
     await requireBotAccess?.(context);
     return service.create(draft);
@@ -1302,6 +1347,10 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   server.handle(closeBotThreadRpc, async (input, context) => {
     await requireBotAccess?.(context);
     return service.closeThread(input, context.paseo);
+  });
+  server.handle(pinBotThreadRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    return service.pinThread(input);
   });
   server.handle(renameBotThreadRpc, async (input, context) => {
     await requireBotAccess?.(context);

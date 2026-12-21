@@ -1470,7 +1470,7 @@ test("buildRunProgress computes accurate 4-stage pipeline progress across lifecy
   assert.equal(rework.stages[1].detailLabel, "返工 #1");
   assert.equal(rework.stages[1].agentId, "ag-b");
 
-  const ready = buildRunProgress(makeRun("p-ready", {
+  const reviewed = makeRun("p-ready", {
     phase: "review",
     status: "ready",
     review: {
@@ -1482,12 +1482,20 @@ test("buildRunProgress computes accurate 4-stage pipeline progress across lifecy
       commitSha: null,
       at: T3,
     },
-  }));
+  });
+  const missing = buildRunProgress(reviewed);
+  assert.equal(missing.completedStages, 2);
+  assert.equal(missing.stages[2].status, "waiting");
+  assert.equal(missing.stages[3].status, "pending");
+  const failed = buildRunProgress({ ...reviewed, checkRuns: [makeCheck("failed", { exitCode: 1 })] });
+  assert.equal(failed.stages[2].status, "error");
+  assert.equal(failed.stages[3].status, "pending");
+  const ready = buildRunProgress({ ...reviewed, checkRuns: [makeCheck("passed")] });
   assert.equal(ready.percent, 88);
   assert.equal(ready.completedStages, 3);
   assert.equal(ready.stages[2].status, "done");
-  assert.equal(ready.stages[3].status, "pending");
-  assert.equal(ready.stages[3].detailLabel, "待开始");
+  assert.equal(ready.stages[3].status, "waiting");
+  assert.equal(ready.stages[3].detailLabel, "待验收");
 
   const done = buildRunProgress(makeRun("p-done", { phase: "done", status: "done" }));
   assert.equal(done.percent, 100);

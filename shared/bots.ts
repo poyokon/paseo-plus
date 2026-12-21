@@ -36,11 +36,41 @@ export const BOT_AVATAR_ICONS = ["Bot", "Sparkles", "Star", "Heart", "Bookmark"]
 export const botIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
 const entityId = z.string().min(1);
 const timestamp = z.iso.datetime();
+export const avatarId = z.string().regex(/^[a-f0-9]{32}$/);
+export const avatarImage = z.string().max(2_000_000).base64();
+const avatarRef = z.object({ id: avatarId });
+const avatarAccent = z.string().regex(/^#[0-9a-fA-F]{6}$/);
+const avatarKeyStatus = z.object({ source: z.enum(["saved", "environment", "none"]) });
+export const avatarKeyStatusRpc = defineRpc({
+  name: "bots.avatar.key.status", input: z.object({}), output: avatarKeyStatus,
+});
+export const saveAvatarKeyRpc = defineRpc({
+  name: "bots.avatar.key.save",
+  input: z.object({ key: z.string().trim().min(1).max(1024).regex(/^[!-~]+$/).nullable() }),
+  output: avatarKeyStatus,
+});
+export const generateAvatarRpc = defineRpc({
+  name: "bots.avatar.generate",
+  input: z.object({ role: z.string().trim().max(120), detail: z.string().trim().max(160), accent: avatarAccent }),
+  output: avatarRef,
+});
+export const previewAvatarRpc = defineRpc({
+  name: "bots.avatar.preview", input: avatarRef,
+  output: z.discriminatedUnion("state", [
+    z.object({ state: z.literal("pending") }),
+    z.object({ state: z.literal("ready"), image: avatarImage }),
+    z.object({ state: z.literal("error"), message: z.string() }),
+  ]),
+});
+export const applyAvatarRpc = defineRpc({ name: "bots.avatar.apply", input: avatarRef, output: avatarRef });
+export const readAvatarRpc = defineRpc({ name: "bots.avatar.read", input: avatarRef, output: z.object({ image: avatarImage }) });
+
 export const botAvatarSchema = z.object({
-  kind: z.enum(["icon", "emoji", "monogram"]),
+  kind: z.enum(["icon", "emoji", "monogram", "generated"]),
   value: z.string().trim().min(1).max(32),
-  accent: z.string().regex(/^#[0-9a-fA-F]{6}$/),
-}).refine((avatar) => avatar.kind !== "icon" || BOT_AVATAR_ICONS.some((icon) => icon === avatar.value), "请选择有效的头像图标");
+  accent: avatarAccent,
+}).refine((avatar) => avatar.kind !== "generated" || avatarId.safeParse(avatar.value).success, "无效的头像编号")
+.refine((avatar) => avatar.kind !== "icon" || BOT_AVATAR_ICONS.some((icon) => icon === avatar.value), "请选择有效的头像图标");
 export const botRuntimeSchema = z.object({
   provider: z.string().trim().min(1),
   model: z.string().trim().min(1),
@@ -108,6 +138,7 @@ export const botScheduleSchema = botScheduleEditSchema.safeExtend({
 });
 export type BotSchedule = z.infer<typeof botScheduleSchema>;
 export const botThreadRefSchema = z.object({
+  pinned: z.boolean().optional(),
   agentId: entityId,
   workspaceId: entityId,
   provider: z.string().optional(),
@@ -225,6 +256,11 @@ export const closeBotThreadRpc = defineRpc({
   input: byId.extend({ agentId: entityId, archive: z.boolean().optional() }),
   output: z.object({ closed: z.boolean(), activeAgentId: entityId.nullable(), activeWorkspaceId: entityId.nullable() }),
 });
+export const pinBotThreadRpc = defineRpc({
+  name: "bots.thread.pin",
+  input: byId.extend({ agentId: entityId, pinned: z.boolean() }),
+  output: botThreadRefSchema,
+});
 export const renameBotThreadRpc = defineRpc({
   name: "bots.thread.rename",
   input: byId.extend({ agentId: entityId, title: z.string().trim().max(120) }),
@@ -306,6 +342,23 @@ export function isActiveBotAgent(bot: Pick<BotRecord, "activeAgentId" | "threads
   const thread = bot.threads.find((entry) => entry.agentId === agentId);
   if (thread) return !thread.endedAt;
   return bot.activeAgentId === agentId;
+}
+
+export function botBindingIssue(bot: BotRecord, agent: {
+  id: string; workspaceId?: string | null; provider?: string | null; currentModeId?: string | null;
+}) {
+  const thread = bot.threads.find(entry => entry.agentId === agent.id);
+  const workspaceId = thread?.workspaceId ?? (bot.activeAgentId === agent.id ? bot.activeWorkspaceId : null);
+  if (thread?.endedAt || (workspaceId && workspaceId !== agent.workspaceId)) return "话题已结束或工作区不匹配";
+  if (agent.provider && normalizeProviderId(agent.provider) !== normalizeProviderId(bot.runtime.provider)) {
+    return "会话服务商与 Bot 配置不一致";
+  }
+  const mode = agent.currentModeId;
+  if (bot.runtime.modeId && !mode) return "无法确认会话权限";
+  if (mode && mode !== bot.runtime.modeId && (bot.runtime.modeId || mode === "full-access")) {
+    return "会话权限与 Bot 配置不一致";
+  }
+  return null;
 }
 
 export function normalizeProviderId(provider: string): string {
