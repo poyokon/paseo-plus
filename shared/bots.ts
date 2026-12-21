@@ -344,6 +344,23 @@ export function isActiveBotAgent(bot: Pick<BotRecord, "activeAgentId" | "threads
   return bot.activeAgentId === agentId;
 }
 
+export function botBindingIssue(bot: BotRecord, agent: {
+  id: string; workspaceId?: string | null; provider?: string | null; currentModeId?: string | null;
+}) {
+  const thread = bot.threads.find(entry => entry.agentId === agent.id);
+  const workspaceId = thread?.workspaceId ?? (bot.activeAgentId === agent.id ? bot.activeWorkspaceId : null);
+  if (thread?.endedAt || (workspaceId && workspaceId !== agent.workspaceId)) return "话题已结束或工作区不匹配";
+  if (agent.provider && normalizeProviderId(agent.provider) !== normalizeProviderId(bot.runtime.provider)) {
+    return "会话服务商与 Bot 配置不一致";
+  }
+  const mode = agent.currentModeId;
+  if (bot.runtime.modeId && !mode) return "无法确认会话权限";
+  if (mode && mode !== bot.runtime.modeId && (bot.runtime.modeId || mode === "full-access")) {
+    return "会话权限与 Bot 配置不一致";
+  }
+  return null;
+}
+
 export function normalizeProviderId(provider: string): string {
   return provider.trim().split("/")[0]?.trim() ?? "";
 }

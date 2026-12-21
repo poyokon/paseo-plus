@@ -1,4 +1,4 @@
-import { BOT_ID_METADATA_KEY, allowsBotProject, boundBotId, isActiveBotAgent, isExcludedBotSession, type BotRecord } from "../../shared/bots";
+import { BOT_ID_METADATA_KEY, botBindingIssue, allowsBotProject, boundBotId, isActiveBotAgent, isExcludedBotSession, type BotRecord } from "../../shared/bots";
 import { evaluateBotToolAction, type FactoryBotsBridge } from "../bots/autonomy";
 import { shouldSkipPromptAppend } from "../session-open-guard";
 import {
@@ -265,7 +265,7 @@ export interface FactoryRunChecksResult {
   previewNote?: string | null;
 }
 
-export const FactoryLaunchAutopilotInputSchema = z.object({
+export const FactoryLaunchAutopilotInputSchema = z.strictObject({
   title: z.string().trim().min(1).max(120).describe("使用用户的语言填写任务显示名，用于任务、工作区和岗位。"),
   prTitle: FactoryPrTitleSchema.optional().describe("可选的 PR 交付标题，建议使用 Conventional Commits 格式，例如 feat(api): add health endpoint。"),
   requirement: z.string().trim().min(1),
@@ -277,7 +277,8 @@ export const FactoryLaunchAutopilotInputSchema = z.object({
   acceptance: z.array(z.string().trim().min(1)).min(1).max(6),
   commands: z.array(z.string().trim().min(1)).max(6).optional(),
   projectGroupId: z.string().trim().min(1).optional(),
-  projectIds: z.array(z.string().trim().min(1)).max(8).optional(),
+  projectId: z.string().trim().min(1).optional().describe("单项目 ID，不能与 projectIds 或 projectGroupId 同传。"),
+  projectIds: z.array(z.string().trim().min(1)).min(1).max(8).optional(),
   baseBranch: z.string().trim().min(1).optional(),
   previewEnvId: z.string().trim().optional(),
   stagingEnvId: z.string().trim().optional(),
@@ -755,13 +756,34 @@ const AUTOMATED_TURN_PREFIXES = [
 ] as const;
 
 export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSet {
-  async function guard(agentId: string, name: string, input: Parameters<typeof evaluateBotToolAction>[2]) {
+  async function guard(context: AgentToolContext, name: string, input: Parameters<typeof evaluateBotToolAction>[2]) {
+    const agentId = context.agent.id;
     const bots = handlers.bots;
     const mark = bots?.autonomy.getAutomatedTurn(agentId);
-    if (!bots || !mark) return;
+    if (!bots) return;
+    if (isExcludedBotSession(context.agent)) return EXCLUDED_SESSION_TOOL_ERROR;
+    const owner = boundBotId(context.agent);
     try {
-      const bot = await bots.resolveBotForAgent(agentId);
-      return bot?.id === mark.botId ? evaluateBotToolAction(bot, name, input, mark.kind) : "自动化轮次的 Bot 归属已变更。";
+      const active = await bots.resolveBotForAgent(agentId);
+      const bot = active ?? (owner && !mark ? await bots.resolveActiveAgentForBot(owner) : undefined);
+      if (mark) {
+        if (bot?.id !== mark.botId) return "自动化轮次的 Bot 归属已变更。";
+        const denied = evaluateBotToolAction(bot, name, input, mark.kind);
+        if (denied) return denied;
+      }
+      if (owner && (!bot || bot.id !== owner || !isActiveBotAgent(bot, agentId))) {
+        return "该话题已结束或无法确认归属，请通过该 Bot 的活跃话题重试。";
+      }
+      if (!bot) return;
+      const ref = context.paseo?.agents?.ref?.(agentId);
+      const agent = ref?.refresh ? (await ref.refresh())?.agent : context.agent;
+      if (!agent || agent.id !== agentId || agent.workspaceId !== context.agent.workspaceId) return "无法确认 Bot 会话工作区。";
+      if (("archivedAt" in agent && agent.archivedAt) || ("status" in agent && agent.status === "closed") ||
+          (boundBotId(agent) && boundBotId(agent) !== bot.id)) {
+        return "Bot 会话已关闭或归属已变化。";
+      }
+      const issue = botBindingIssue(bot, agent);
+      if (issue) return issue + "，请核对原话题或新建话题。";
     } catch {
       return "无法确认自动化轮次的 Bot 授权。";
     }
@@ -969,7 +991,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
             '用户确认方案后调用：后台执行隔离 Worktree、编码、宿主测试、独立复核与 Preview 预览。通过 stopAt 控制停止边界：默认 "preview"（等待验收）；"pr" 仅在用户明确要求提 PR 时使用；"merge" 仅在用户明确授权自动合并时使用。',
           input: FactoryLaunchAutopilotInputSchema,
           execute: async (input, context) => {
-            const denied = await guard(context.agent.id, FACTORY_TOOL_NAMES.launchAutopilot, input);
+            const denied = await guard(context, FACTORY_TOOL_NAMES.launchAutopilot, input);
             if (denied) return toolError(denied);
             const caller = requireCallerOrigin(context);
             if (!caller) {
@@ -1003,7 +1025,17 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
               }
               const { bot, scopedBot } = resolvedCaller;
               const projectGroupId = cleanOptionalText(input.projectGroupId);
-              const projectIds = input.projectIds ? cleanStringList(input.projectIds) : [];
+              if (input.projectId && (input.projectIds || projectGroupId)) {
+                return toolError("项目目标冲突，请只传 projectId 或 projectIds / projectGroupId。");
+              }
+              const projectIds = input.projectId ? [input.projectId.trim()] : cleanStringList(input.projectIds ?? []);
+              if (scopedBot && !projectGroupId && !projectIds.length && executionKind === "git-code") {
+                const workspace = await context.paseo?.workspaces?.ref(caller.originWorkspaceId)?.refresh().catch(() => null);
+                if (!workspace || workspace.id !== caller.originWorkspaceId || !workspace.projectId ||
+                    workspace.metadata?.[BOT_ID_METADATA_KEY]) {
+                  return toolError("Bot 专属目录不能作为研发目标。请指定真实 Git 项目的 projectIds，纯本地任务显式使用 ops-local。");
+                }
+              }
               if (scopedBot) {
                 const scopeDenied = await checkBotLaunchScope(
                   scopedBot,
@@ -1042,6 +1074,11 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                 ok: true,
                 runId: run.id,
                 revision: run.revision ?? 0,
+                projectId: run.projectId,
+                projectName: run.projectName,
+                workspaceId: run.workspaceId,
+                executionKind: run.executionKind,
+                worktreeIsolated: run.worktreeIsolated,
                 title: run.title,
                 phase: run.phase,
                 status: run.status,
@@ -1243,7 +1280,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
             repoId: z.string().trim().min(1).optional(),
           }),
           execute: async (input, context) => {
-            const denied = await guard(context.agent.id, FACTORY_TOOL_NAMES.deployStaging, {});
+            const denied = await guard(context, FACTORY_TOOL_NAMES.deployStaging, {});
             if (denied) return toolError(denied);
             const caller = requireCallerOrigin(context);
             if (!caller) {
@@ -1330,7 +1367,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
             "在主管会话中通过自然语言控制归属当前会话与工作区的工厂任务（pause/resume/retry/stop/approve/change/accept），使用 expectedRevision 防止并发覆盖，并自动绑定当前会话上下文身份。",
           input: FactoryControlInputSchema,
           execute: async (input, context) => {
-            const denied = await guard(context.agent.id, FACTORY_TOOL_NAMES.control, input);
+            const denied = await guard(context, FACTORY_TOOL_NAMES.control, input);
             if (denied) return toolError(denied);
             const caller = requireCallerOrigin(context);
             if (!caller) {
@@ -1442,7 +1479,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
             "批量归档（archived=true，默认）或恢复归档（archived=false）全部终态工厂任务（done/canceled，支持跨会话、看板及历史任务）。每次 1–50 条，仅修改 archivedAt、revision 与 updatedAt，不删除记录也不清理 worktree/PR。返回 archivedIds、skippedIds、逐项 skipped 跳过原因及更新后的精简任务摘要。",
           input: FactoryArchiveRunsToolInputSchema,
           execute: async (input, context) => {
-            const denied = await guard(context.agent.id, FACTORY_TOOL_NAMES.archiveRuns, {});
+            const denied = await guard(context, FACTORY_TOOL_NAMES.archiveRuns, {});
             if (denied) return toolError(denied);
             const caller = requireCallerOrigin(context);
             if (!caller) {
@@ -1516,7 +1553,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
           description: "仅在用户明确要求时调用。跨会话软放弃并默认归档，始终保留工作树和 PR。默认跳过脏工作树及检查异常的任务。自动通知和巡检轮次仅可查询。",
           input: FactoryDiscardRunsInputSchema,
           execute: async (input, context) => {
-            const denied = await guard(context.agent.id, FACTORY_TOOL_NAMES.discardRuns, {});
+            const denied = await guard(context, FACTORY_TOOL_NAMES.discardRuns, {});
             if (denied) return toolError(denied);
             const caller = requireCallerOrigin(context);
             if (!caller) return toolError("当前会话缺少有效归属，拒绝放弃任务");

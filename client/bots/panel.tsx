@@ -2,7 +2,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useCallback, useLayoutEffect, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
-import { BOT_MAX_OPEN_THREADS, botDraftSchema, getOpenBotThreads, type BotRecord } from "../../shared/bots";
+import { botBindingIssue, BOT_MAX_OPEN_THREADS, botDraftSchema, getOpenBotThreads, type BotRecord } from "../../shared/bots";
 import { Button, Notice, SearchField, StatusDot, row } from "../ui/primitives";
 import { createUiTokens } from "../ui/tokens";
 import { formatCompactTime } from "../factory/model";
@@ -13,22 +13,23 @@ import { aggregateBotSignals, botAgentIndicator, formatBotRpcError, isBotAgentUn
   sidebarBotTopics, sortBots, threadDisplayTitle, type BotThreadSignal } from "./model";
 import type { Bots } from "./store";
 
-type Signal = BotThreadSignal & { title: string; time?: string };
+type Signal = BotThreadSignal & { title: string; time?: string; issue?: string };
 type Topic = ReturnType<typeof sidebarBotTopics>[number];
 type Editor = { kind: "create" | "adopt" } | { kind: "avatar" | "edit"; id: string };
 
-function TopicSignal({ topic, name, index, hostId, report }: {
-  topic: Topic; name: string; index: number; hostId: string; report(id: string, signal?: Signal): void;
+function TopicSignal({ topic, bot, index, hostId, report }: {
+  topic: Topic; bot: BotRecord; index: number; hostId: string; report(id: string, signal?: Signal): void;
 }) {
   const agent = useBotAgent(topic.agentId, hostId);
-  const title = threadDisplayTitle(topic, index, agent?.title, name, agent?.metadata);
+  const title = threadDisplayTitle(topic, index, agent?.title, bot.name, agent?.metadata);
   const time = agent?.lastActivityAt || topic.createdAt;
   const tone = botAgentIndicator(agent).tone;
   const unread = isBotAgentUnread(agent);
+  const issue = agent?.status === "closed" ? "会话已关闭" : agent ? botBindingIssue(bot, agent) ?? undefined : undefined;
   useLayoutEffect(() => {
-    report(topic.agentId, { title, time, tone, unread });
+    report(topic.agentId, { title, time, tone, unread, issue });
     return () => report(topic.agentId);
-  }, [topic.agentId, title, time, tone, unread, report]);
+  }, [topic.agentId, title, time, tone, unread, issue, report]);
   return null;
 }
 
@@ -89,7 +90,7 @@ export function BotsPanel({ theme, store, initialId, action, agentId, open, crea
   return <View onLayout={event => setWidth(event.nativeEvent.layout.width)}
     style={{ flex: 1, minHeight: 0, backgroundColor: t.surface0 }}>
     {hostId && entries.map(entry => entry.topics.map((topic, index) =>
-      <TopicSignal key={topic.agentId} topic={topic} index={index} hostId={hostId} name={entry.bot.name} report={report} />))}
+      <TopicSignal key={topic.agentId} topic={topic} index={index} hostId={hostId} bot={entry.bot} report={report} />))}
     {store.error && <Notice theme={theme} tone="danger" message={formatBotRpcError(store.error)} />}
     {!!error && <Notice theme={theme} tone="danger" message={error}>
       <Button theme={theme} label="关闭" onPress={() => setError("")} />
@@ -180,14 +181,21 @@ export function BotsPanel({ theme, store, initialId, action, agentId, open, crea
           return group.length > 0 && <View key={String(pinned)} style={{ gap: 4 }}>
             <Text style={muted}>{pinned ? "置顶" : "最近"}</Text>
             {group.map(topic => <View key={topic.id} style={{ ...row, gap: 4, borderBottomWidth: 1, borderColor: t.border }}>
-              <Pressable accessibilityRole="button" accessibilityLabel={`打开话题 ${topic.title}`} disabled={!open}
-                onPress={() => open?.(topic.id)} style={({ pressed }) => ({ flex: 1, flexDirection: "row",
+              <Pressable accessibilityRole="button" accessibilityLabel={`打开话题 ${topic.title}`} disabled={!open || disabled}
+                onPress={() => void change(async () => {
+                  const selected = topic.canPin
+                    ? await store.selectThread({ id: bot.id, agentId: topic.id })
+                    : await store.findAgent({ id: bot.id });
+                  if (selected?.agentId !== topic.id) throw new Error("话题归属已变化，请刷新后重试");
+                  open?.(topic.id);
+                })} style={({ pressed }) => ({ flex: 1, flexDirection: "row",
                   alignItems: "center", minWidth: 0, minHeight: 46, gap: 10, backgroundColor: pressed ? t.surface2 : "transparent" })}>
                 <Icon name="MessageSquare" size={16} color={t.foregroundMuted} />
                 <Text numberOfLines={1} style={{ flex: 1, color: t.foreground, fontSize: t.font.body,
                   fontWeight: topic.live?.unread ? "700" : "400" }}>{topic.title}</Text>
                 {topic.live && (topic.live.unread || !["muted", "success"].includes(topic.live.tone)) &&
                   <StatusDot theme={theme} tone={topic.live.unread ? "info" : topic.live.tone} />}
+                {topic.live?.issue && <Text style={{ ...muted, color: t.warning, flexShrink: 1 }}>{topic.live.issue}</Text>}
                 <Text style={muted}>{formatCompactTime(topic.time)}</Text>
               </Pressable>
               {topic.canPin && <Button theme={theme} label="" icon="Pin" selected={pinned} variant="ghost" size="sm"

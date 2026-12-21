@@ -164,6 +164,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
       bot.avatar = patch.avatar;
       return bot;
     },
+    selectThread: async ({ agentId }: { agentId: string }) => ({ agentId }),
     findAgent: async () => { throw new Error("Unexpected quick-start send"); },
     commitDraft(input: Commit) {
       requests.push(input);
@@ -441,6 +442,7 @@ test("Bots panel searches topics, changes layout and opens only the requested th
   (item.props.onPress as Action)();
   assert.deepEqual(h.opened, []);
   h.press("打开话题 检查自动命名");
+  await tick(0);
   assert.deepEqual(h.opened, [{ agentId: topic.agentId, serverId: h.host.id }]);
 });
 

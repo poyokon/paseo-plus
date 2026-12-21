@@ -893,13 +893,17 @@ export class BotService {
         });
         throw new Error("该话题已归档或关闭");
       }
-      const workspaceSnapshot = await paseo.workspaces.ref(agent.workspaceId ?? thread.workspaceId).refresh();
+      if (agent.workspaceId !== thread.workspaceId || boundBotId(agent) !== bot.id || isExcludedBotSession(agent)) {
+        throw new Error("话题归属或工作区已变化，无法切换");
+      }
+      const workspaceSnapshot = await paseo.workspaces.ref(thread.workspaceId).refresh();
       assertWorkspacePermitted(bot, workspaceSnapshot);
       return await this.store.transaction((bots) => {
         const found = findBot(bots, id);
         const target = found.threads.find((entry) => entry.agentId === agentId && !entry.endedAt);
         if (!target) throw new Error("话题不存在或已结束");
         assertWorkspacePermitted(found, workspaceSnapshot);
+        if (target.workspaceId !== thread.workspaceId) throw new Error("话题工作区已变化，无法切换");
         found.activeAgentId = agentId;
         found.activeWorkspaceId = target.workspaceId;
         found.updatedAt = now();
@@ -998,6 +1002,8 @@ export class BotService {
           if (!agent || agent.archivedAt) {
             endedAgentIds.add(bot.activeAgentId);
           } else if (agent.workspaceId && !isExcludedBotSession(agent) && boundBotId(agent) === bot.id) {
+            const expected = bot.threads.find(thread => thread.agentId === agent.id)?.workspaceId ?? bot.activeWorkspaceId;
+            if (expected && agent.workspaceId !== expected) throw new Error("话题工作区已变化，无法复用");
             const scope = await fetchWorkspaceScope(bot, agent.workspaceId, paseo);
             if (scope.ok) {
               return { agentId: agent.id, workspaceId: agent.workspaceId };
@@ -1019,7 +1025,7 @@ export class BotService {
             endedAgentIds.add(candidate.agentId);
             continue;
           }
-          if (!agent.workspaceId || isExcludedBotSession(agent) || boundBotId(agent) !== bot.id) continue;
+          if (agent.workspaceId !== candidate.workspaceId || isExcludedBotSession(agent) || boundBotId(agent) !== bot.id) continue;
           const workspaceSnapshot = await paseo.workspaces.ref(agent.workspaceId).refresh();
           if (!isWorkspacePermitted(bot, workspaceSnapshot)) continue;
           const fallbackAgentId = agent.id;
