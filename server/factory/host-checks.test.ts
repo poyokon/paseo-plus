@@ -16,6 +16,7 @@ const { FactorySettingsSchema } = await import("../../shared/factory");
 const { LocalReportServer, LocalPreviewRuntime } = await import("./local-preview");
 import type { LocalReportServerInstance } from "./local-preview";
 const {
+  checkBudget,
   HostCheckRejectedError,
   HostChecksManager,
   buildSyncTarArgs,
@@ -25,6 +26,20 @@ const {
   runHostCheck,
   validateHostCheckCommand,
 } = await import("./host-checks");
+
+test("long test budgets use bounded inactivity and preserve explicit host limits", () => {
+  assert.deepEqual(checkBudget("go test -race ./...", "check"), { total: 1800000, idle: 600000 });
+  assert.deepEqual(checkBudget("npm test", "test"), { total: 1200000, idle: 300000 });
+  assert.equal(checkBudget("go build", "build").total, 900000);
+  assert.equal(checkBudget("git diff", "check").total, 180000);
+  assert.deepEqual(checkBudget("go test -race ./...", "test", 1500), { total: 1500, idle: undefined });
+});
+
+test("preflight rejects ambiguous or option-like Git branch names", async () => {
+  const { assertBranchSyntax } = await import("./workspace-prep");
+  for (const branch of ["--help", "main..other", "branch.lock", "main bad"]) assert.throws(() => assertBranchSyntax(branch));
+  assert.equal(assertBranchSyntax(" release/2026 "), "release/2026");
+});
 
 const execFileAsync = promisify(execFile);
 
@@ -536,6 +551,8 @@ test("runHostCheck executes real commands, serves full logs, enforces timeout/ab
     assert.ok(passRes.logUrl?.startsWith("http://127.0.0.1:"));
     const logResp = await fetch(passRes.logUrl!);
     assert.equal(logResp.status, 200);
+    assert.equal((await fetch(passRes.logUrl!, { method: "POST" })).status, 405);
+    assert.equal((await fetch(passRes.logUrl! + "%2Fsecret")).status, 404);
     const logText = await logResp.text();
     assert.ok(logText.includes("$ node --test pass.test.mjs"));
     assert.ok(logText.includes("pass 2"));
@@ -564,6 +581,27 @@ test("runHostCheck executes real commands, serves full logs, enforces timeout/ab
     });
     assert.equal(chainedRes.exitCode, 0);
     assert.equal(chainedRes.passed, 2);
+
+    await writeFile(join(repo, "progress.test.mjs"), [
+      'import test from "node:test";',
+      'test("progress", async () => {',
+      '  for (let i = 0; i < 10; i++) {',
+      '    console.log("completed", i);',
+      '    await new Promise(resolve => setTimeout(resolve, 120));',
+      '  }',
+      '});',
+    ].join("\n"));
+    const live = await manager.runHostCheck({
+      runId: "run-checks-1", cwd: repo, command: "node --test progress.test.mjs",
+      idleTimeoutMs: 900, timeoutMs: 5000,
+    });
+    assert.equal(live.exitCode, 0);
+    const stalled = await manager.runHostCheck({
+      runId: "run-checks-1", cwd: repo, command: "node --test slow.test.mjs",
+      idleTimeoutMs: 700, timeoutMs: 5000,
+    });
+    assert.equal(stalled.exitCode, 124);
+    assert.match(stalled.summary, /无输出/);
 
     const startedTimeout = Date.now();
     const timedOutRes = await manager.runHostCheck({

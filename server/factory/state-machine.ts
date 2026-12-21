@@ -1,4 +1,4 @@
-import { EMPTY_TEST_EVIDENCE, getCheckIssue, getVerificationBlockReason } from "../../shared/factory-evidence";
+import { EMPTY_TEST_EVIDENCE, getCheckIssue, getVerificationBlockReason, canSupplementEvidence, latestCheckRunsByCommand } from "../../shared/factory-evidence";
 import {
   FACTORY_MAX_REWORK,
   FactoryRunSchema,
@@ -157,6 +157,7 @@ export function invalidateStaleEvidence(run: FactoryRun): void {
   run.build = null;
   run.diffStats = null;
   run.checkRuns = [];
+  delete run.evidenceOnly;
   run.preview = null;
   run.review = null;
   delete run.advisorReport;
@@ -639,6 +640,14 @@ export function recordDiffStats(
   return next;
 }
 
+export function assertCheckCapacity(run: FactoryRun, command: string, repoId?: string | null): void {
+  if (run.checkRuns.length < MAX_CHECK_RUNS) return;
+  const failures = latestCheckRunsByCommand(run.checkRuns).filter(check => getCheckIssue(check));
+  if (failures.length < MAX_CHECK_RUNS) return;
+  if (failures.some(check => (check.repoId ?? "") === (repoId ?? "") && check.command.trim() === command.trim())) return;
+  throw new Error("已有 " + MAX_CHECK_RUNS + " 条未解决的失败检查，请先在原仓库重试失败命令，再添加新检查");
+}
+
 export function recordCheckRun(
   run: FactoryRun,
   checkRun: FactoryCheckRun,
@@ -648,10 +657,19 @@ export function recordCheckRun(
 ): FactoryRun {
   assertNotTerminal(run);
   const parsedCheck = FactoryCheckRunSchema.parse(checkRun);
+  assertCheckCapacity(run, parsedCheck.command, parsedCheck.repoId);
   const next = cloneNext(run, nowIso);
+  if (run.slotExecution) parsedCheck.executionId = run.slotExecution.id;
   next.checkRuns.push(parsedCheck);
-  if (next.checkRuns.length > MAX_CHECK_RUNS) {
-    next.checkRuns.splice(0, next.checkRuns.length - MAX_CHECK_RUNS);
+  while (next.checkRuns.length > MAX_CHECK_RUNS) {
+    const latest = new Set(latestCheckRunsByCommand(next.checkRuns));
+    const obsolete = next.checkRuns.findIndex(check => !latest.has(check));
+    if (obsolete >= 0) next.checkRuns.splice(obsolete, 1);
+    else {
+      const success = next.checkRuns.findIndex(check => !getCheckIssue(check));
+      if (success < 0 || success === next.checkRuns.length - 1) break;
+      next.checkRuns.splice(success, 1);
+    }
   }
   if (repoPreviews && next.repos.length > 0) {
     next.repos = next.repos.map((repo) => {
@@ -779,6 +797,22 @@ export function recordBuild(
   return next;
 }
 
+export function startEvidenceReview(run: FactoryRun, revision: number, nowIso: string): FactoryRun {
+  assertExpectedRevision(run, revision);
+  if (!canSupplementEvidence(run)) throw new Error("仅允许对无代码阻断、验证不足的空闲任务补证");
+  const next = cloneNext(run, nowIso);
+  next.phase = "build";
+  next.status = "running";
+  next.activeSlot = "reviewer";
+  next.activeAgentId = null;
+  next.evidenceOnly = true;
+  next.stopAt = "preview";
+  next.autoMergePr = false;
+  next.lastError = null;
+  appendEvent(next, "user", "evidence_requested", "仅补证复核，保留实现和检查记录，停在预览", nowIso);
+  return next;
+}
+
 export function recordReview(
   run: FactoryRun,
   reviewReport: FactoryReviewReport,
@@ -798,6 +832,7 @@ export function recordReview(
     appendEvent(next, "reviewer", "advisor_reviewed", `顾问复核：${parsed.summary}，继续独立复核`, nowIso);
     return next;
   }
+  delete next.evidenceOnly;
   next.review = parsed;
   if (run.advisorReport) {
     next.review.blockers = [...new Set([...run.advisorReport.blockers, ...parsed.blockers])];
@@ -811,7 +846,7 @@ export function recordReview(
   }
   next.lastError = null;
   const result = next.review;
-  if (result.verdict === "rework" && result.blockers.length > 0 && run.reworkRound < run.maxRework) {
+  if (result.verdict === "rework" && result.blockers.length > 0 && !run.evidenceOnly && run.reworkRound < run.maxRework) {
     next.reworkRound = run.reworkRound + 1;
     next.phase = "build";
     next.status = "running";
@@ -846,7 +881,7 @@ export function recordReview(
     next,
     "reviewer",
     hitCap ? "review_cap_reached" : "review_ready",
-    hitCap
+    hitCap && run.evidenceOnly ? "补证发现代码阻断，等待人工处理" : hitCap
       ? `已达自动返工上限（${run.reworkRound}/${run.maxRework}），转交人工验收裁决：${result.summary}`
       : gap ? `复核已结束，验证未通过：${gap}`.slice(0, 450)
       : `独立复核通过，等待验收交付：${result.summary}`,

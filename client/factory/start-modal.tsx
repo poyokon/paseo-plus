@@ -452,6 +452,8 @@ function ProjectPickerRow({
 }
 
 function SelectedProjectSubmitBar({
+  baseline,
+  permissions,
   theme,
   projectRef,
   selectedIds,
@@ -465,6 +467,8 @@ function SelectedProjectSubmitBar({
   onCancel,
 }: {
   theme: PluginTheme;
+  baseline: string;
+  permissions: string;
   projectRef: ProjectRef;
   selectedIds: readonly string[];
   anyGit: boolean;
@@ -497,6 +501,10 @@ function SelectedProjectSubmitBar({
           目标项目：{project.displayName}（{isGit ? "支持代码改动与运维调研" : "本地目录 · 运维/调研模式，不建分支"}）
         </Text>
       )}
+      {project && <Text selectable style={{ color: t.muted, fontSize: font.small }}>
+        {project.rootPath} · {isGit ? "基线 " + (baseline.trim() || "项目默认分支") + " · 研发使用隔离工作树" : "本地目录"}
+        {"\n"}岗位预设 · {permissions}
+      </Text>}
       <View style={{ ...row, justifyContent: "flex-end" }}>
         <Button theme={theme} variant="ghost" label="取消" disabled={submitting} onPress={onCancel} />
         <Button
@@ -1141,6 +1149,11 @@ function StartModalForm({
 
       {primaryRef ? (
         <SelectedProjectSubmitBar
+          baseline={baseBranch}
+          permissions={(["planner", "builder", "reviewer"] as const).map((slot, i) => {
+            const profile = feed.profiles.find(item => item.id === feed.slotBindings[slot]);
+            return ["规划", "实现", "复核"][i] + " " + (profile ? profile.name + "/" + (profile.modeId || "默认") : "未配置");
+          }).join(" · ")}
           theme={theme}
           projectRef={primaryRef}
           selectedIds={resolvedProjectIds}

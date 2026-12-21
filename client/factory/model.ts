@@ -2233,7 +2233,7 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
         reviewDetail = "已暂停";
       } else {
         reviewStatus = "active";
-        reviewDetail = "复核中";
+        reviewDetail = run.evidenceOnly ? "补证复核中" : "复核中";
       }
     } else {
       if (run.status === "failed") {
