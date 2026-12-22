@@ -196,23 +196,23 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
     {errorMessage && <Notice theme={theme} tone="danger" message={errorMessage}>
       <Button theme={theme} label="重新加载" disabled={settings.saving} onPress={reload} />
     </Notice>}
-    <SettingsSection title="侧栏伙伴">
+    <SettingsSection title="Bots 侧栏">
       <SettingsCard>
         <View style={{ padding: space.md, gap: space.sm }}>
-          <Text style={{ color: theme.colors.foreground }}>最多显示的伙伴数量</Text>
-          <SegmentedControl theme={theme} value={String(settings.values.companionLimit ?? 3)}
-            options={["1", "2", "3", "4", "5", "6"].map(n => [n, n] as const)}
+          <Text style={{ color: theme.colors.foreground }}>显示的置顶 Bot 数量</Text>
+          <SegmentedControl theme={theme} value={String(settings.values.companionLimit ?? 0)}
+            options={[["0", "全部"], ...["1", "2", "3", "4", "5", "6"].map(n => [n, n] as const)]}
             disabled={settings.saving || isDirty} onChange={value => {
               const companionLimit = Number(value);
-              if (saving.current || settings.saving || isDirty || companionLimit === (settings.values.companionLimit ?? 3)) return;
+              if (saving.current || settings.saving || isDirty || companionLimit === (settings.values.companionLimit ?? 0)) return;
               setError(null);
               saving.current = true;
-              void settings.save({ ...settings.values, companionLimit }, settings.revision)
-                .then(ok => { if (!ok) setError("伙伴数量保存失败，请重新加载后重试。"); })
-                .catch(() => setError("无法保存伙伴数量。"))
+              void settings.save({ ...settings.values, companionLimit: companionLimit || undefined }, settings.revision)
+                .then(ok => { if (!ok) setError("Bot 数量保存失败，请重新加载后重试。"); })
+                .catch(() => setError("无法保存 Bot 数量。"))
                 .finally(() => { saving.current = false; });
             }} />
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>优先展示置顶伙伴，未置顶时显示最近更新的伙伴。</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>置顶的 Bot 会显示在「Bots」下方，点击即可继续最近的会话。</Text>
         </View>
       </SettingsCard>
     </SettingsSection>
@@ -221,7 +221,7 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
       <SettingsCard>
         <View style={{ paddingHorizontal: space.md, paddingTop: space.md, paddingBottom: space.xs }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small, lineHeight: 18 }}>
-            从侧边栏「伙伴」打开面板，选择 Bot 查看话题。点击话题可打开原生会话。
+            从侧边栏「Bots」打开面板，选择 Bot 查看话题。点击话题可打开原生会话。
           </Text>
         </View>
         <View style={{ paddingHorizontal: space.md, paddingVertical: space.sm, gap: space.xs }}>

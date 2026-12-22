@@ -12,13 +12,12 @@ export function newBotDraft(): BotDraft {
   };
 }
 
-export function sidebarCompanions(bots: readonly BotRecord[], limit = 3, order: readonly string[] = []) {
+export function sidebarCompanions(bots: readonly BotRecord[], limit = bots.length, order: readonly string[] = []) {
   const pinned = bots.filter(bot => bot.pinned);
   const rank = new Map(order.map((id, index) => [id, index]));
-  const sorted = pinned.length
-    ? sortBots(pinned).sort((a, b) => (rank.get(a.id) ?? order.length) - (rank.get(b.id) ?? order.length))
-    : [...bots].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
-  return sorted.slice(0, limit);
+  return sortBots(pinned)
+    .sort((a, b) => (rank.get(a.id) ?? order.length) - (rank.get(b.id) ?? order.length))
+    .slice(0, limit);
 }
 
 export function sortBots<T extends Pick<BotRecord, "id" | "name" | "pinned">>(bots: readonly T[]) {
