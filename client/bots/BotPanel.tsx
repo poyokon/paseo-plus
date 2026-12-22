@@ -1,3 +1,4 @@
+import { TaskWorkspaces } from "./task-workspaces";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -35,9 +36,9 @@ const GROUPS = [
 type SectionEntry = typeof GROUPS[number]["sections"][number];
 const SECTIONS: readonly SectionEntry[] = GROUPS.flatMap(group => [...group.sections]);
 
-export function BotPanel({ theme, bot, compact, hostId, store, launcher, activeThreadId, select, onEdit, onClose, open }: {
+export function BotPanel({ theme, bot, compact, hostId, store, launcher, activeThreadId, select, onEdit, onClose, openWorkspace, open }: {
   theme: PluginTheme; bot: BotRecord; compact: boolean; hostId: string; store: Bots; launcher: BotLauncher;
-  activeThreadId?: string; select(id: string): void; onEdit(): void; onClose(): void; open?(id: string): void;
+  activeThreadId?: string; select(id: string): void; onEdit(): void; onClose(): void; openWorkspace?(id: string): void; open?(id: string): void;
 }) {
   const { colors } = theme;
   const [query, setQuery] = useState("");
@@ -64,6 +65,7 @@ export function BotPanel({ theme, bot, compact, hostId, store, launcher, activeT
           ? [bot.runtime.provider, bot.runtime.model, bot.runtime.modeId, bot.runtime.thinkingOptionId].filter(Boolean).join(" · ")
           : [bot.chatWorkspace === "background" ? "后台工作区" : "可见工作区",
             bot.scope.defaultWorkspaceId ?? "专属目录", ...bot.scope.projectIds].join(" · ")}</Text>
+        {tab === "workspace" && <TaskWorkspaces theme={theme} botId={bot.id} open={openWorkspace} />}
         {tab === "model" && <View style={{ gap: 6 }}>
           <Text style={{ color: colors.foreground }}>工厂工具 · {BOT_AUTONOMY_LABELS[bot.autonomy.mode]}</Text>
           {bot.autonomy.allowedActions.map(action => <Text key={action} style={{ color: colors.foregroundMuted }}>

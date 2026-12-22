@@ -1,3 +1,4 @@
+import { useTaskOwner } from "../bots/use-task-owner";
 import type { PluginProjectSnapshot, PluginWorkspaceSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
 import {
   useAgents,
@@ -291,6 +292,8 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
     };
   }, [sidebarAgentGroups]);
 
+  const taskOwner = useTaskOwner(bots.bots, bots.hostId);
+  const managedTask = (ws: PluginWorkspaceSnapshot) => !ws.pinnedAt && !!taskOwner(ws);
   const hiddenBotWorkspaces = useMemo(
     () => botOnlyWorkspaceKeys(botThreadKeys, Array.from(nonBotWorkspaceKeys)),
     [botThreadKeys, nonBotWorkspaceKeys],
@@ -333,7 +336,7 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
 
   const unreadWorkspaceGroups = useWorkspaces({
     where: (ws) => {
-      if (pendingArchives.has(ws.ref.key)) return false;
+      if (managedTask(ws) || pendingArchives.has(ws.ref.key)) return false;
       const matchesHost = !hostFilter || hostFilter.includes(ws.hostId);
       if (matchesHost) {
         return (
@@ -381,6 +384,7 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
   const runningWorkspaces = useWorkspaces({
     hosts: hostFilter,
     where: (ws) =>
+      !managedTask(ws) &&
       !pendingArchives.has(ws.ref.key) &&
       !isWorkspaceUnread(ws, unreadAgentWorkspaceKeys, factoryAgentWorkspaceKeys) &&
       isWorkspaceRunning(
@@ -432,7 +436,7 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
 
   const recentOrderedGroups = useWorkspaces({
     hosts: hostFilter,
-    where: (ws) => !ws.background && !pendingArchives.has(ws.ref.key),
+    where: (ws) => !ws.background && !managedTask(ws) && !pendingArchives.has(ws.ref.key),
     orderBy: compareRecentWorkspaces,
     groupBy: (ws) => {
       const buckets: string[] = [];
@@ -588,7 +592,7 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
         !pendingArchives.has(ws.ref.key) &&
         isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides)
       ) {
-        if (!isHiddenBotWorkspace(ws)) {
+        if (!managedTask(ws) && !isHiddenBotWorkspace(ws)) {
           keys.push(`proj:${ws.project.key}`);
         }
         if (
@@ -635,7 +639,7 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
     hosts: hostFilter,
     where: (ws) =>
       !ws.background &&
-      !isHiddenBotWorkspace(ws) &&
+      !managedTask(ws) && !isHiddenBotWorkspace(ws) &&
       !pendingArchives.has(ws.ref.key) &&
       !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides),
     orderBy: (left, right) =>
