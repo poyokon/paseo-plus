@@ -701,7 +701,7 @@ test("buildBotWorkspaceLookup and resolveWorkspaceBot match by metadata or threa
 
 const { createBotLauncher, focusTopicComposer, isDraftSendShortcut, launchBot, trackDraftRoute, waitForTopicComposer } = await import("./launch");
 
-test("Bot shortcuts navigate once on the correct host without putting message data in URLs", async () => {
+test("Bot shortcuts target a host-scoped inline chat without putting message data in URLs", async () => {
   const screens: unknown[] = [];
   const launcher = createBotLauncher(screen => screens.push(screen));
   await launchBot({
@@ -709,10 +709,10 @@ test("Bot shortcuts navigate once on the correct host without putting message da
     ensure: async ({ id }) => { assert.equal(id, "bot"); return { agentId: "active" }; },
     open: launcher.open,
   });
-  assert.deepEqual(screens, [{ screenId: "bots", params: { launch: "1" } }]);
-  assert.equal(launcher.take("1", "other"), undefined);
-  assert.deepEqual(launcher.take("1", "h"), { agentId: "active", serverId: "h" });
-  assert.equal(launcher.take("1", "h"), undefined);
+  assert.deepEqual(screens, [{ screenId: "bots", params: { hostId: "h", botId: "bot", chatId: "active" } }]);
+  launcher.reply("h", "bot", "active").text = "private";
+  assert.equal(launcher.reply("other", "bot", "active").text, "");
+  assert.equal(launcher.reply("h", "bot", "next").text, "");
 });
 
 function botLaunchFixture() {
@@ -976,4 +976,34 @@ test("pending Bot titles yield to manual topic and agent names", () => {
   assert.equal(threadDisplayTitle({ agentId: "a" }, 0, "question", "Bot", meta), "suggested");
   assert.equal(threadDisplayTitle({ agentId: "a" }, 0, "edited", "Bot", meta), "edited");
   assert.equal(threadDisplayTitle({ agentId: "a", title: "chosen" }, 0, "question", "Bot", meta), "chosen");
+});
+
+test("reply cleanup only evicts unused empty entries and runs again after late completion", async () => {
+  const launcher = createBotLauncher(() => {});
+  const read = () => launcher.reply("host", "bot", "topic");
+  const empty = read();
+  const unsubscribe = empty.subscribe(() => {});
+  const second = empty.subscribe(() => {});
+  unsubscribe();
+  await Promise.resolve();
+  assert.equal(read(), empty);
+  second();
+  await Promise.resolve();
+  const draft = read();
+  assert.notEqual(draft, empty);
+  draft.text = "unsent";
+  draft.subscribe(() => {})();
+  await Promise.resolve();
+  assert.equal(read(), draft);
+  draft.text = "";
+  draft.uncertain = "receipt";
+  draft.publish();
+  assert.equal(read(), draft);
+  draft.uncertain = undefined;
+  draft.busy = true;
+  draft.publish();
+  assert.equal(read(), draft);
+  draft.busy = false;
+  draft.publish();
+  assert.notEqual(read(), draft);
 });

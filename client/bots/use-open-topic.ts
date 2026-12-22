@@ -5,7 +5,7 @@ import { formatBotRpcError } from "./model";
 import type { Bots } from "./store";
 
 export function useOpenTopic(store: Bots, launcher: BotLauncher | undefined, screenKey: string,
-  navigate: ((id: string) => void) | undefined, report: (error: string) => void) {
+  navigate: ((id: string, botId: string) => void) | undefined, report: (error: string) => void) {
   const pending = useRef<ReturnType<typeof trackDraftRoute> | null>(null);
   const [opening, setOpening] = useState(false);
   const valid = !!store.hostId && !store.error && !store.layoutPreview;
@@ -27,10 +27,11 @@ export function useOpenTopic(store: Bots, launcher: BotLauncher | undefined, scr
     try {
       const result = bot.threads.some(thread => thread.agentId === agentId && !thread.endedAt)
         ? await store.selectThread({ id: bot.id, agentId })
-        : await store.findAgent({ id: bot.id });
+        : await store.chat({ id: bot.id, agentId, hostId: store.hostId! });
       if (!current()) return;
+      if ("status" in result && (result.status === "ended" || result.status === "unstarted")) throw new Error("话题已失效");
       if (result?.agentId !== agentId) throw new Error("话题归属已变化，请刷新后重试");
-      navigate(agentId);
+      navigate(agentId, bot.id);
     } catch (error) {
       if (current()) report(formatBotRpcError(error, "无法打开话题"));
     } finally {

@@ -8,7 +8,7 @@ import type { RpcInput } from "@getpaseo/plugin";
 import {
   DEFAULT_BOTS_SETTINGS, type BotsSettingsValues, BOTS_PREVIEW_SERVER_ID, BOT_ID_METADATA_KEY, BOT_MAX_OPEN_THREADS,
   BOT_TOPIC_WORKSPACE_METADATA_KEY,
-  adoptBotAgentRpc, allowsBotProject, botProviderModel, botRecordSchema, boundBotId,
+  adoptBotAgentRpc, allowsBotProject, botBindingIssue, botChatRpc, botProviderModel, botRecordSchema, boundBotId,
   closeBotThreadRpc, commitBotDraftRpc, createBotRpc, createBotThreadRpc, deleteBotRpc, ensureBotAgentRpc,
   findBotAgentRpc, getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, listBotsRpc, normalizeProviderId,
   pinBotThreadRpc, renameBotThreadRpc, selectBotThreadRpc,
@@ -72,6 +72,8 @@ function isWorkspaceKeyConflict(error: unknown): boolean {
 }
 
 class DraftPreflightError extends Error {}
+class ChatPreflightError extends Error {}
+class EndedChatError extends ChatPreflightError {}
 
 const MAX_OPEN_THREADS_ERROR = "此 Bot 已达到 12 个同时进行的话题上限，请先结束部分话题。";
 
@@ -901,6 +903,58 @@ export class BotService {
     }
   }
 
+  private readonly chatReceipts = new Map<string, { digest: string; sent: boolean }>();
+
+  private async verifyChat(id: string, agentId: string, paseo: Paseo) {
+    const initial = findBot(await this.store.read(), id);
+    if (initial.threads.some(thread => thread.agentId === agentId && thread.endedAt)) throw new EndedChatError("话题已结束");
+    if (!isActiveBotAgent(initial, agentId)) throw new Error("话题不存在或已结束");
+    const handle = paseo.agents.ref(agentId);
+    const agent = (await handle.refresh())?.agent;
+    if (!agent) throw new EndedChatError("话题已失效");
+    if (agent.internal || agent.id !== agentId || !agent.workspaceId ||
+        boundBotId(agent) !== id || isExcludedBotSession(agent)) throw new Error("无法确认会话归属或话题已结束");
+    const workspaceId = agent.workspaceId;
+    const workspace = await paseo.workspaces.ref(workspaceId).refresh();
+    if (!workspace || workspace.archivingAt || workspace.background) throw new Error("话题工作区不可用");
+    await this.store.transaction(bots => {
+      const bot = findBot(bots, id);
+      const issue = botBindingIssue(bot, agent);
+      if (issue || !isActiveBotAgent(bot, agentId)) throw new Error(issue || "话题不存在或已结束");
+      assertWorkspacePermitted(bot, workspace);
+    });
+    if (!usable(agent)) throw new EndedChatError("话题已归档或关闭");
+    return { agent, handle, workspaceId };
+  }
+
+  chat({ id, agentId, submission }: RpcInput<typeof botChatRpc>, paseo: Paseo) {
+    return this.withBotLock(id, async () => {
+      const { agent, handle, workspaceId } = await this.verifyChat(id, agentId, paseo).catch(error => {
+        if (error instanceof EndedChatError) throw error;
+        throw new ChatPreflightError(error instanceof Error ? error.message : "无法核验会话");
+      });
+      const target = { agentId, workspaceId };
+      if (!submission) return { ...target, status: "ready" as const };
+      const messageId = stableId("bot-chat", id, agentId, submission.requestId);
+      const digest = createHash("sha256").update(submission.text).digest("hex");
+      const prior = this.chatReceipts.get(messageId);
+      if (prior && prior.digest !== digest) throw new Error("消息请求已使用，请确认原文");
+      if (prior || submission.checkOnly) {
+        const sent = prior?.sent || await this.hasDraftMessage(handle, messageId);
+        if (prior) prior.sent = sent;
+        return { ...target, status: sent ? "sent" as const : "uncertain" as const };
+      }
+      if (agent.pendingPermissions?.length || agent.attentionReason === "permission") {
+        throw new ChatPreflightError("请在原生会话中处理审批后再发送");
+      }
+      const receipt = { digest, sent: false };
+      this.chatReceipts.set(messageId, receipt);
+      if (this.chatReceipts.size > 2048) this.chatReceipts.delete(this.chatReceipts.keys().next().value!);
+      receipt.sent = await handle.send(submission.text, { messageId, activeTurnBehavior: "queue" }).then(() => true, () => false);
+      return { ...target, status: receipt.sent ? "sent" as const : "uncertain" as const };
+    });
+  }
+
   selectThread({ id, agentId }: RpcInput<typeof selectBotThreadRpc>, paseo: Paseo) {
     return this.withBotLock(id, async () => {
       const { bot, thread } = await this.store.transaction((bots) => {
@@ -1377,6 +1431,19 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   server.handle(createBotThreadRpc, async (input, context) => {
     await requireBotAccess?.(context);
     return service.createThread(input, context.paseo);
+  });
+  server.handle(botChatRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    if (input.hostId !== await hostIdFor(context.paseo)) throw new Error("话题与当前宿主不匹配");
+    try {
+      return await service.chat(input, context.paseo);
+    } catch (error) {
+      if (!input.submission?.checkOnly && error instanceof EndedChatError) return { agentId: input.agentId, status: "ended" as const };
+      if (input.submission && !input.submission.checkOnly && error instanceof ChatPreflightError) {
+        return { agentId: input.agentId, status: "unstarted" as const, error: error.message };
+      }
+      throw error;
+    }
   });
   server.handle(selectBotThreadRpc, async (input, context) => {
     await requireBotAccess?.(context);

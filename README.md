@@ -40,9 +40,11 @@ To follow a task in the same chat, confirm your plan and tell the supervisor, �
 
 ## Bots panel
 
-Open Bots below Token & Speed. Only pinned Bots appear in the host sidebar. Select a row to resume the latest available conversation, or start an unsent draft when there is no history. Select the status to jump to a pending approval, a failed task, an active run or an unread reply, in that order. The sidebar shows all pins by default. Settings → Plugins → Bots lets you limit the list to one through six.
+Open Bots below Token & Speed. Only pinned Bots appear in the host sidebar. Select a row to resume the latest available conversation in Bots, or start an unsent draft when there is no history. Select the status to jump to a pending approval, a failed task, an active run or an unread reply, in that order. The sidebar shows all pins by default. Settings → Plugins → Bots lets you limit the list to one through six.
 
-In Bots, search by name or role. Select a Bot to resume, expand the arrow to choose a conversation, or use + to start a draft. The three-dot button opens the profile, where you can pin the Bot, edit its details, search topics or generate an avatar. Pinned topics appear above recent activity. On narrow screens, use the Bots back button to return to the list.
+On wide screens, the list stays on the left while the conversation opens on the right. Search by name or role. Select a Bot to resume its latest available conversation, expand the arrow to choose a topic, or use + to start a blank draft. Sending the first message creates the topic and opens it in place. Unsent replies stay in memory for each host, Bot and topic while you switch. Load older messages above the live transcript. Messages sent during a run join its queue. If delivery is unclear, check the receipt before sending again. Open the native conversation for approvals, attachments and full tool details.
+
+The three-dot button opens the profile, where you can pin the Bot, edit its details, search topics or generate an avatar. Pinned topics appear above recent activity. On narrow screens, use the Bots back button to return to the list.
 
 ## White companion avatars
 

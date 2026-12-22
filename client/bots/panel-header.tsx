@@ -34,7 +34,7 @@ function LiveBotsItem({ theme, host, launcher, layout, currentScreen }: Props) {
     return () => { mounted.current = false; };
   }, []);
   const { opening, openTopic } = useOpenTopic(store, launcher, screenKey,
-    id => launcher.open(id, host.id), message => toast.error(message));
+    (id, botId) => launcher.open(id, host.id, botId), message => toast.error(message));
   useLayoutEffect(() => { setMenu(""); }, [valid, screenKey]);
   const bots = valid ? store.bots : [];
   const prefs = settings.status === "ready" ? settings.values : undefined;
@@ -48,7 +48,7 @@ function LiveBotsItem({ theme, host, launcher, layout, currentScreen }: Props) {
       if (!owner || agent.hostId !== host.id || !isVisibleUnarchivedAgent(agent) || agent.status === "closed" ||
           isExcludedBotSession(agent) || botBindingIssue(owner, agent)) return false;
       const binding = boundBotId(agent);
-      return !binding || binding === owner.id;
+      return binding === owner.id;
     },
     orderBy: ["lastActivityAt", "desc"],
     groupBy: agent => ["recent", botAgentIndicator(agent).tone, ...(isBotAgentUnread(agent) ? ["unread"] : [])],
@@ -57,11 +57,11 @@ function LiveBotsItem({ theme, host, launcher, layout, currentScreen }: Props) {
   const list = (key: string) => groups.find(group => group.key === key)?.items ?? [];
   const onBots = currentScreen?.screenId === BOTS_SCREEN_ID;
   const selectedId = onBots ? currentScreen.params.botId : undefined;
-  const panel = (botId?: string) => launcher.openScreen({ screenId: BOTS_SCREEN_ID, params: botId ? { botId } : {} });
+  const panel = (botId?: string) => launcher.openScreen({ screenId: BOTS_SCREEN_ID, params: botId ? { botId, hostId: host.id } : {} });
   function editor(botId: string) {
     setMenu("");
     launcher.openScreen({ screenId: BOTS_SCREEN_ID, params: {
-      botId, action: "edit",
+      botId, hostId: host.id, action: "edit",
       requestId: String(launcher.revision() + 1),
     } });
   }
@@ -131,9 +131,9 @@ function LiveBotsItem({ theme, host, launcher, layout, currentScreen }: Props) {
         {menu === bot.id && <View style={{ ...row, flexWrap: "wrap", paddingHorizontal: 8 }}>
           <Button theme={theme} size="sm" label="新话题" onPress={() => {
             setMenu("");
-            launcher.openDraft(host.id, bot.id, bot.runtime);
+            launcher.openDraft(host.id, bot.id, bot.runtime, "", true);
           }} />
-          <Button theme={theme} size="sm" label="档案" onPress={() => { setMenu(""); panel(bot.id); }} />
+          <Button theme={theme} size="sm" label="档案" onPress={() => { setMenu(""); launcher.openScreen({ screenId: BOTS_SCREEN_ID, params: { botId: bot.id, hostId: host.id, action: "profile" } }); }} />
           <Button theme={theme} size="sm" label={bot.pinned ? "取消置顶" : "置顶"} onPress={() => {
             setMenu("");
             void store.update({ id: bot.id, patch: { pinned: !bot.pinned } })

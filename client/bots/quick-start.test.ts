@@ -27,12 +27,20 @@ function renderBotPicker(compact: boolean, composer = false, layer?: unknown) {
     open(id: string) { calls.push("open:" + id); },
   };
   const runtime = { provider: "codex", model: "fast" };
-  const store = { error: "", async findAgent({ id }: { id: string }) { calls.push("ensure:" + id); return { agentId: id }; }, hostId: "host", bots: [
+  type Input = { id: string; hostId: string; agentId: string; submission?: { text: string; requestId: string; checkOnly?: boolean } };
+  const requests: Input[] = [];
+  const store = { error: "", async chat(input: Input): Promise<{ agentId: string; status: string; error?: string }> {
+    requests.push(input);
+    const { agentId, submission } = input;
+    if (!submission) { calls.push("ensure:" + agentId); return { agentId, status: "ready" }; }
+    await transport.send(submission.text);
+    return { agentId, status: "sent" };
+  }, hostId: "host", bots: [
     { id: "a", name: "Avery", roleTitle: "Design", activeAgentId: "a", runtime, threads: [{ agentId: "a" }] },
     { id: "b", name: "Blair", roleTitle: "Engineering", activeAgentId: null, runtime, threads: [{ agentId: "b" }] },
   ] };
   const modules: Record<string, unknown> = {
-    react: renderer.react,
+    react: { ...renderer.react, useSyncExternalStore: (_: unknown, snapshot: () => number) => snapshot() },
     "react/jsx-runtime": renderer.reactRuntime,
     "react-native": { Text: "Text", View: "View", Pressable: "Pressable", Platform: { OS: "web" } },
     "@getpaseo/plugin/client": {
@@ -82,7 +90,7 @@ function renderBotPicker(compact: boolean, composer = false, layer?: unknown) {
     (picker().onSelect as (input: { item: { id: string; label: string } }) => void | Promise<void>)({ item: { id, label } });
   const send = () => nodes("Pressable").find(n => n.props.accessibilityLabel === "仅发送文字给 Avery")!;
   const unmount = () => renderer.render({ type: "View", props: {}, key: null });
-  return { layout, nodes, press, input, search, select, send, calls, draft, transport, renderer, store, launcher, unmount, text: () => collectText(renderer.getTree()) };
+  return { layout, nodes, press, input, search, select, send, requests, calls, draft, transport, renderer, store, launcher, unmount, text: () => collectText(renderer.getTree()) };
 }
 
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -403,7 +411,8 @@ test("stale drafts stop delivery and failed retries preserve text", async () => 
   assert.match(ui.calls.at(-1)!, /offline/);
   assert.equal(ui.draft.prompt, "Edited");
   ui.renderer.rerender();
-  assert.equal(ui.send().props.disabled, false);
+  assert.equal(ui.send(), undefined);
+  assert.ok(ui.nodes("Button").some(node => node.props.label === "核对发送回执"));
 });
 
 test("failed navigation after success produces one receipt and clears selection", async () => {
@@ -578,4 +587,119 @@ test("hideNewWorkspaceBotProjects hides matched Bot projects by placement viewKe
   assert.equal(botPlacement.getAttribute("data-paseo-plus-hidden-bot-project"), null);
   assert.equal(botPlacementIndexed.style.display, "flex");
   assert.equal(botEquivalence.style.display, "flex");
+});
+
+for (const compact of [false, true]) {
+  test(`quick send ${compact ? "mobile" : "desktop"} checks only the original request and requires a separate manual resend`, async () => {
+    const ui = compact ? renderBotPicker(true) : withRecipient();
+    if (compact) {
+      ui.press("写给 Bot");
+      ui.press("选择 Avery");
+      ui.input("TextInput", "Desktop draft");
+    }
+    let sends = 0;
+    const original = ui.store.chat;
+    ui.store.chat = async input => {
+      if (!input.submission) return original(input);
+      ui.requests.push(input);
+      if (input.submission.checkOnly) return { agentId: input.agentId, status: "uncertain" };
+      sends++;
+      if (sends === 1 && compact) throw new Error("offline");
+      return { agentId: input.agentId, status: sends === 1 ? "uncertain" : "sent" };
+    };
+    const stale = ui.send().props.onPress as () => void;
+    ui.press("仅发送文字给 Avery");
+    stale();
+    await settle();
+    ui.renderer.rerender();
+    assert.equal(sends, 1);
+    assert.equal(ui.send(), undefined);
+    const first = ui.requests[1];
+    assert.equal(first.submission?.text, "Desktop draft");
+    assert.ok(first.submission?.requestId);
+    ui.press("核对发送回执");
+    await settle();
+    ui.renderer.rerender();
+    assert.deepEqual(ui.requests[2], { ...first, submission: { ...first.submission, checkOnly: true } });
+    assert.equal(sends, 1);
+    ui.press("确认未送达，允许重发");
+    await settle();
+    assert.equal(sends, 1);
+    assert.equal(compact ? ui.nodes("TextInput")[0].props.value : ui.draft.prompt, "Desktop draft");
+    ui.press("仅发送文字给 Avery");
+    await settle();
+    assert.equal(sends, 2);
+    assert.notEqual(ui.requests.at(-1)?.submission?.requestId, first.submission?.requestId);
+    assert.equal(ui.requests.at(-1)?.submission?.text, first.submission?.text);
+    assert.ok(!ui.requests.at(-1)?.submission?.checkOnly);
+    assert.equal(ui.calls.filter(item => item === "open:a").length, 1);
+  });
+}
+
+test("reselection and edits never redirect an ambiguous receipt or clear the new text", async () => {
+  const ui = withRecipient();
+  const original = ui.store.chat;
+  let checks = 0;
+  ui.store.chat = async input => {
+    if (!input.submission) return original(input);
+    ui.requests.push(input);
+    if (!input.submission.checkOnly) throw new Error("unknown");
+    if (++checks === 1) throw new Error("offline");
+    return { agentId: input.agentId, status: "sent" };
+  };
+  ui.press("仅发送文字给 Avery");
+  await settle();
+  ui.renderer.rerender();
+  const pending = ui.launcher.quickReceipt("host", "a");
+  assert.ok(pending);
+  assert.equal(ui.launcher.quickReceipt("other", "a"), undefined);
+  ui.press("取消选择 Bot");
+  await ui.select("b", "Blair");
+  ui.renderer.rerender();
+  assert.equal(ui.launcher.quickReceipt("host", "b"), undefined);
+  ui.press("取消选择 Bot");
+  ui.store.bots[0].activeAgentId = "changed";
+  ui.draft.prompt = "a different message";
+  await ui.select();
+  ui.renderer.rerender();
+  for (let i = 0; i < 2; i++) {
+    ui.press("核对发送回执");
+    await settle();
+    ui.renderer.rerender();
+    const check = ui.requests.at(-1)!;
+    assert.deepEqual(check, { id: "a", hostId: "host", agentId: "a",
+      submission: { text: "Desktop draft", requestId: pending.requestId, checkOnly: true } });
+  }
+  assert.equal(ui.draft.prompt, "a different message");
+  assert.equal(ui.launcher.quickReceipt("host", "a"), undefined);
+  assert.equal(ui.calls.some(call => call.startsWith("open:")), false);
+});
+
+test("known refusal unlocks editing and ended targets copy to a draft without targeting another topic", async () => {
+  const ui = withRecipient();
+  ui.store.bots[0].threads.push({ agentId: "other" });
+  ui.store.chat = async input => {
+    ui.requests.push(input);
+    return { agentId: input.agentId, status: input.submission ? "unstarted" : "ready", error: "approval" };
+  };
+  ui.press("仅发送文字给 Avery");
+  await settle();
+  ui.renderer.rerender();
+  assert.equal(ui.send().props.disabled, false);
+  assert.equal(ui.launcher.quickReceipt("host", "a"), undefined);
+  ui.store.chat = async () => { throw new Error("wrong owner"); };
+  ui.press("仅发送文字给 Avery");
+  await settle();
+  ui.renderer.rerender();
+  assert.equal(ui.launcher.getActive("host", "a"), undefined);
+  ui.store.chat = async input => {
+    assert.equal(input.agentId, "a");
+    assert.equal(input.submission, undefined);
+    return { agentId: "a", status: "ended" };
+  };
+  ui.press("仅发送文字给 Avery");
+  await settle();
+  assert.equal(ui.launcher.getActive("host", "a")?.text, "Desktop draft");
+  assert.equal(ui.draft.prompt, "Desktop draft");
+  assert.equal(ui.calls.some(call => call.startsWith("open:")), false);
 });
