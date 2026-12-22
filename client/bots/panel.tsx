@@ -15,6 +15,7 @@ import { formatCompactTime } from "../factory/model";
 import { AdoptModal } from "./adopt-modal";
 import { BotEditorModal, CompanionPicker } from "./bot-editor-modal";
 import { BotActivity } from "./activity";
+import { useChatDisplay } from "./Stream";
 import { Conversation } from "./chat-pane";
 import { BotTopicDraft } from "./draft";
 import type { BotLauncher, TopicDraft } from "./launch";
@@ -65,6 +66,7 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingT
 }) {
   const t = createUiTokens(theme);
   const viewport = useWindowDimensions();
+  const display = useChatDisplay(theme);
   const [width, setWidth] = useState(viewport.width);
   const [panelBot, setPanelBot] = useState("");
   const { hostId, bots } = store;
@@ -216,6 +218,7 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingT
             </Text>
             <Text numberOfLines={1} style={muted}>{draft ? "新话题" : current?.title ?? (awaitingTopic ? "正在同步话题…" : "暂无可用话题")}</Text>
           </View>
+          {display.control}
           {bot && <Button theme={theme} size="sm" label="" icon="Settings" variant="ghost" accessibilityLabel="Bot 档案与配置" selected={panelOpen}
             onPress={() => setPanelBot(panelOpen ? "" : bot.id)} />}
         </View>
@@ -236,7 +239,7 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingT
             key={JSON.stringify([hostId, bot.id, current.agentId, bot.scope, bot.runtime.provider, bot.runtime.modeId,
               bot.threads.find(thread => thread.agentId === current.agentId)?.workspaceId ?? bot.activeWorkspaceId])}
             theme={theme} hostId={hostId} agentId={current.agentId} composers={composers} bot={bot} store={store} launcher={launcher}
-            approval={current.live?.tone === "warning"} open={open} />
+            display={display.mode} approval={current.live?.tone === "warning"} open={open} />
           : bot && <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 12, padding: 16 }}>
             <Text style={muted}>{current?.live?.issue ?? (currentId ? "话题已结束或链接已失效" : limit ? "请先关闭已结束的话题" : "新建话题开始聊天")}</Text>
             <Button theme={theme} variant="primary" icon="Plus" label="新话题" accessibilityLabel={`为 ${bot.name} 新建话题`}

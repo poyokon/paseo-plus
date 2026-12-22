@@ -16,15 +16,12 @@ import {
 } from "react-native";
 import { Button, Notice } from "../ui/primitives";
 import { createUiTokens, font, radius, space } from "../ui/tokens";
+import type { ChatMessage as ChatTranscriptMessage } from "./chat-display";
 
-export type ChatTranscriptMessage = {
-  id: string;
-  role: "user" | "assistant" | "system" | "tool";
-  text: string;
-  pending?: boolean;
-};
+export type { ChatTranscriptMessage };
 
 export type ChatTranscriptProps = {
+  foldState?: ReadonlySet<string>;
   theme: PluginTheme;
   messages: readonly ChatTranscriptMessage[];
   loading: boolean;
@@ -47,6 +44,7 @@ type RowContext = Pick<ChatTranscriptProps, "renderAssistant" | "actions"> & {
   theme: PluginTheme;
   botName: string;
   compact: boolean;
+  beforeToggle(): void;
 };
 
 type OlderAnchorState = {
@@ -114,84 +112,34 @@ const ToolMessageRow = memo(function ToolMessageRow({
   const t = createUiTokens(context.theme);
   const [expanded, setExpanded] = useState(false);
   const { summary, hasDetails } = useMemo(() => summarizeToolText(message.text), [message.text]);
-  const textStyle = {
-    color: t.muted,
-    fontSize: font.small,
-    lineHeight: Math.round(font.small * 1.4),
-    flexShrink: 1,
-    minWidth: 0,
-  };
-
+  const group = message.group;
+  const danger = message.tool?.status === "failed";
+  const color = danger ? t.statusTones.danger : message.tool?.status === "canceled" ? t.statusTones.warning : t.muted;
+  const open = group?.expanded ?? expanded;
+  const interactive = !!group || hasDetails;
   return (
-    <View
-      style={{
-        alignSelf: "flex-start",
-        maxWidth: "100%",
-        width: "100%",
-        minWidth: 0,
-        opacity: message.pending ? 0.72 : 1,
-        gap: space.xs,
-      }}
-    >
-      {hasDetails ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityState={{ expanded }}
-          accessibilityLabel={`工具详情：${summary}`}
-          onPress={() => setExpanded((current) => !current)}
-          style={({ pressed }) => ({
-            flexDirection: "row",
-            alignItems: "center",
-            gap: space.xs,
-            alignSelf: "flex-start",
-            maxWidth: "100%",
-            minHeight: 32,
-            paddingHorizontal: space.sm,
-            paddingVertical: space.xs,
-            borderRadius: radius.medium,
-            backgroundColor: pressed ? t.surface2 : t.surface1,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: t.border,
-          })}
-        >
-          {message.pending ? (
-            <ActivityIndicator size="small" color={t.muted} />
-          ) : (
-            <Icon name="Wrench" size={14} color={t.muted} />
-          )}
-          <Text numberOfLines={1} style={textStyle}>
-            {summary}
-          </Text>
-          <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={14} color={t.muted} />
-        </Pressable>
-      ) : (
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: space.xs,
-            alignSelf: "flex-start",
-            maxWidth: "100%",
-            minHeight: 28,
-            paddingHorizontal: space.sm,
-            paddingVertical: space.xs,
-            borderRadius: radius.medium,
-            backgroundColor: t.surface1,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: t.border,
-          }}
-        >
-          {message.pending ? (
-            <ActivityIndicator size="small" color={t.muted} />
-          ) : (
-            <Icon name="Wrench" size={14} color={t.muted} />
-          )}
-          <Text selectable style={textStyle}>
-            {summary}
-          </Text>
-        </View>
-      )}
-      {hasDetails && expanded ? (
+    <View style={{ width: "100%", minWidth: 0, gap: space.xs }}>
+      <Pressable
+        accessibilityRole={interactive ? "button" : "text"}
+        accessibilityState={interactive ? { expanded: open } : undefined}
+        accessibilityLabel={group ? summary : "工具详情：" + summary}
+        disabled={!interactive}
+        onPress={() => {
+          context.beforeToggle();
+          if (group) group.toggle();
+          else setExpanded(value => !value);
+        }}
+        style={({ pressed }) => ({
+          flexDirection: "row", alignItems: "center", gap: space.sm, alignSelf: "flex-start",
+          maxWidth: "100%", minHeight: context.compact ? 40 : 30, paddingVertical: space.xs,
+          borderRadius: radius.medium, backgroundColor: pressed ? t.surface2 : "transparent",
+        })}>
+        {message.pending ? <ActivityIndicator size="small" color={color} /> :
+          <Icon name={danger ? "TriangleAlert" : group ? "Layers" : "Wrench"} size={14} color={color} />}
+        <Text numberOfLines={danger ? 2 : 1} style={{ color, fontSize: font.small, flexShrink: 1 }}>{summary}</Text>
+        {interactive && <Icon name={open ? "ChevronDown" : "ChevronRight"} size={14} color={color} />}
+      </Pressable>
+      {!group && hasDetails && expanded ? (
         <View
           style={{
             width: "100%",
@@ -368,7 +316,7 @@ export function ChatTranscript({
   onRetry,
   onLoadOlder,
   loadingOlder = false, actions, renderAssistant, empty,
-  botName,
+  botName, foldState,
 }: ChatTranscriptProps) {
   const t = createUiTokens(theme);
   const inverted = Platform.OS !== "web";
@@ -378,6 +326,8 @@ export function ChatTranscript({
   const compact = measuredWidth > 0 && measuredWidth < COMPACT_WIDTH_BREAKPOINT;
 
   const [nearBottom, setNearBottom] = useState(true);
+  const resizingFold = useRef(false);
+  const lastFoldState = useRef(foldState);
   const nearBottomRef = useRef(true);
   const initialFollowRef = useRef(!inverted);
   const jumpingToBottomRef = useRef(false);
@@ -489,6 +439,14 @@ export function ChatTranscript({
       metricsRef.current.content = height;
 
       if (inverted) return;
+      const { viewport, offset } = metricsRef.current;
+      if (resizingFold.current && height !== previous) {
+        resizingFold.current = false;
+        olderAnchorRef.current = { ...EMPTY_OLDER_ANCHOR };
+        setNearBottomState(height - viewport - offset <= nearThreshold);
+        return;
+      }
+      if (height <= viewport) setNearBottomState(true);
 
       const anchor = olderAnchorRef.current;
       if (anchor.active) {
@@ -512,7 +470,7 @@ export function ChatTranscript({
         listRef.current?.scrollToEnd({ animated: false });
       }
     },
-    [inverted],
+    [inverted, nearThreshold, setNearBottomState],
   );
 
   const handleListLayout = useCallback(
@@ -522,16 +480,27 @@ export function ChatTranscript({
       if (width > 0) {
         setMeasuredWidth((current) => (current === width ? current : width));
       }
-      if (!inverted && (initialFollowRef.current || nearBottomRef.current) && messages.length > 0) {
+      if (!inverted && !resizingFold.current && (initialFollowRef.current || nearBottomRef.current) && messages.length > 0) {
         listRef.current?.scrollToEnd({ animated: false });
       }
     },
     [inverted, messages.length],
   );
 
+  const beforeToggle = useCallback(() => {
+    if (inverted) return;
+    stopAutoFollow();
+    resizingFold.current = true;
+  }, [inverted, stopAutoFollow]);
+  useLayoutEffect(() => {
+    if (lastFoldState.current !== foldState) {
+      lastFoldState.current = foldState;
+      beforeToggle();
+    }
+  }, [foldState, beforeToggle]);
   const rowContext = useMemo<RowContext>(
-    () => ({ theme, botName, compact, actions, renderAssistant }),
-    [theme, botName, compact, actions, renderAssistant],
+    () => ({ theme, botName, compact, actions, renderAssistant, beforeToggle }),
+    [theme, botName, compact, actions, renderAssistant, beforeToggle],
   );
 
   const renderItem = useCallback(

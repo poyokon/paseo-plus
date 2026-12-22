@@ -11,6 +11,7 @@ import { Text, View } from "react-native";
 import type { BotRecord } from "../../shared/bots";
 import { Button, Notice, StatusDot, row } from "../ui/primitives";
 import { createUiTokens } from "../ui/tokens";
+import type { ChatDisplay } from "./chat-display";
 import { observeChat, type ChatState } from "./chat-stream";
 import { newChatRequestId, resolveTopicComposer, type BotLauncher } from "./launch";
 import { botAgentIndicator, formatBotRpcError, normalizeProviderId } from "./model";
@@ -32,10 +33,10 @@ function LiveModel({ hostId, provider, model, disabled, select, fallback }: {
     }} />;
 }
 
-export function Conversation({ theme, hostId, bot, agentId, store, launcher, composers, open, approval }: {
+export function Conversation({ display, theme, hostId, bot, agentId, store, launcher, composers, open, approval }: {
   theme: PluginTheme; hostId: string; bot: BotRecord; agentId: string; store: Bots; launcher: BotLauncher;
   composers: PluginClientContext["composers"];
-  open?: (agentId: string) => void; approval: boolean;
+  open?: (agentId: string) => void; approval: boolean; display: ChatDisplay;
 }) {
   const t = createUiTokens(theme);
   const handle = useBotHandle(agentId, hostId);
@@ -177,7 +178,7 @@ export function Conversation({ theme, hostId, bot, agentId, store, launcher, com
         label={waiting ? "前往原生会话审批" : "打开原生会话"} disabled={!state.agent}
         onPress={() => open(agentId)} />}
     </View>
-    <ChatStream key={JSON.stringify([hostId, agentId])} scope={JSON.stringify([hostId, bot.id, agentId])}
+    <ChatStream mode={display} hostId={hostId} connected={connected} active={running || waiting} key={JSON.stringify([hostId, agentId])} scope={JSON.stringify([hostId, bot.id, agentId])}
       empty={<EmptyChat theme={theme} bot={bot} />} canInsert={editable}
       bookmarks={launcher.bookmarks} agentId={agentId} workspaceId={state.agent?.workspaceId ?? ""}
       theme={theme} botName={bot.name} messages={state.messages} loading={state.loading} error={state.error}
