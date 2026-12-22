@@ -1,3 +1,4 @@
+import { TASK_BOT } from "../../shared/bot-workspaces";
 import { createHash, randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
 import { lstat, readdir, realpath, rmdir, symlink, unlink } from "node:fs/promises";
@@ -610,6 +611,7 @@ export function createWorktreeManager(
           owner.parentWorkspaceId === created.parentWorkspaceId && owner.metadata?.[SUPERVISOR_AGENT] === caller &&
           isSupervisorSource(owner.metadata) && !owner.background && !owner.internal && !owner.pinnedAt &&
           !owner.lastUserMessageAt && owner.gitRuntime?.currentBranch === branch &&
+          owner.metadata?.[TASK_BOT] === created.metadata?.[TASK_BOT] &&
           owner.metadata?.[CREATION_KEY] === created.metadata?.[CREATION_KEY] &&
           (!requireSession || row.sessions.length > 0) && !owner.githubRuntime?.error && (prUrl
             ? owner.githubRuntime?.pullRequest?.isMerged && owner.githubRuntime.pullRequest.url === prUrl &&

@@ -54,6 +54,7 @@ function HostScreen({ host, params, layout, theme, navigation, launcher, openSet
     composers={composers} compactLayout={layout.compact} action={params.action} agentId={params.agentId} settings={() => openSettings("bots")}
     createTopic={bot => launcher.openDraft(host.id, bot.id, bot.runtime, "", true,
       bot.id === params.botId && observed ? params.chatId : undefined)}
+    openWorkspace={navigation && (workspaceId => navigation.openWorkspace({ workspaceId, serverId: host.id }))}
     open={navigation && (agentId => {
       launcher.leave();
       navigation.openAgent({ agentId, serverId: host.id });

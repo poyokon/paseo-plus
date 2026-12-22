@@ -58,10 +58,10 @@ function useTopicSignals(hostId: string | null, bots: BotRecord[]) {
     [group.key, JSON.parse(group.title!) as Signal] as const)), [groups]);
 }
 
-export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingTopic, draft, composers, compactLayout, action, agentId, open, createTopic, settings, children }: {
+export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingTopic, draft, composers, compactLayout, action, agentId, openWorkspace, open, createTopic, settings, children }: {
   theme: PluginTheme; store: Bots; launcher: BotLauncher; chatId?: string; awaitingTopic: boolean; draft?: TopicDraft;
   composers: PluginClientContext["composers"]; compactLayout: boolean; initialId?: string; action?: string; agentId?: string;
-  open?(id: string): void; createTopic?(bot: BotRecord): void; settings(): void; children?: ReactNode;
+  openWorkspace?(id: string): void; open?(id: string): void; createTopic?(bot: BotRecord): void; settings(): void; children?: ReactNode;
 }) {
   const t = createUiTokens(theme);
   const viewport = useWindowDimensions();
@@ -158,7 +158,7 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingT
       <Button theme={theme} label="关闭" onPress={() => setError("")} />
     </Notice>}
     <BotsSurface theme={theme} columns={columns} resizeList={resizeList} resizePanel={resizePanel}
-      settingsPanel={panelOpen && hostId && bot && <BotPanel key={bot.id} bot={bot} hostId={hostId}
+      settingsPanel={panelOpen && hostId && bot && <BotPanel openWorkspace={openWorkspace} key={bot.id} bot={bot} hostId={hostId}
         theme={theme} store={store} launcher={launcher} compact={compact} activeThreadId={currentId}
         open={open} select={id => { setPanelBot(""); openChat(bot, id); }}
         onEdit={() => edit({ kind: "edit", id: bot.id })} onClose={() => setPanelBot("")} />}

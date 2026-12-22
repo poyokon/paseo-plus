@@ -9,6 +9,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { SupervisorSettings } from "../../shared/supervisor-workspaces";
 
 const loader = registerLocalTs();
+const { taskOwnerLookup, TASK_BOT } = await import("../../shared/bot-workspaces");
 const { createGrantStore } = await import("./grants");
 const { registerSupervisorWorkspaces } = await import("./supervisor");
 const {
@@ -21,7 +22,7 @@ const defaults = supervisorSchema.parse({});
 test("defaults separate naming, visibility, reminders and opt-in cleanup", () => {
   assert.deepEqual(defaults, {
     autoName: true, prefix: "主管｜", label: "主管创建", showInRecent: true, remindAfterMerge: true, autoArchive: false,
-    archiveClosedTasks: false, deleteMergedBranch: false,
+    autoArchiveBot: false, archiveClosedTasks: false, deleteMergedBranch: false,
   });
   assert.equal(supervisorTitle("主管｜主管｜查找", defaults), "主管｜查找");
   assert.equal(supervisorTitle("主管｜查找", { ...defaults, prefix: "任务｜" }), "任务｜查找");
@@ -39,7 +40,7 @@ test("defaults separate naming, visibility, reminders and opt-in cleanup", () =>
   }
 });
 
-function harness(options: Partial<SupervisorSettings> = {}, grants = createGrantStore()) {
+function harness(options: Partial<SupervisorSettings> = {}, grants = createGrantStore(), resolver?: Parameters<typeof registerSupervisorWorkspaces>[3]) {
   const config = { status: "ready", revision: "v1", values: { ...defaults, ...options } };
   const calls = { deleteBranch: false, notices: 0, archives: 0, released: 0, streams: 0, labels: [] as string[] };
   const hooks = new Map<string, (payload: unknown, context: unknown) => Promise<typeof request | undefined>>();
@@ -95,7 +96,7 @@ function harness(options: Partial<SupervisorSettings> = {}, grants = createGrant
     calls.deleteBranch = !!await remove?.();
     calls.archives++;
     return true;
-  }, grants);
+  }, grants, resolver);
   const call = (name: string, input: unknown) => hooks.get(name)!(input, { paseo });
   const emit = () => update({ type: "workspace_update", payload: { kind: "upsert", workspace: ws } });
   async function create() {
@@ -234,6 +235,49 @@ test("completed tasks without PRs require opt-in at creation and ignore a pendin
     } else if (scenario !== "open") Object.assign(h.ws, { githubRuntime: null });
     await h.create();
     assert.equal(h.calls.archives, scenario === "closed" ? 1 : 0, scenario);
+    await h.stop();
+  }
+});
+
+const taskBot = { id: "bot", threads: [{ agentId: "caller", workspaceId: "parent" }] } as import("../../shared/bots").BotRecord;
+test("historical Bot tasks require matching host, parent and a unique registered topic", () => {
+  const home = new Map([["parent", "bot"]]);
+  const lookup = taskOwnerLookup([taskBot], "host", home);
+  const ws = { hostId: "host", parentWorkspace: { id: "parent", hostId: "host" }, parentAgent: null,
+    metadata: { ['"' + WORKSPACE_SOURCE + '"']: "supervisor" }, background: false } as unknown as Parameters<typeof lookup>[0];
+  assert.equal(lookup(ws)?.bot.id, "bot");
+  assert.equal(lookup({ ...ws, hostId: "remote" }), null);
+  assert.equal(lookup({ ...ws, metadata: {} }), null);
+  assert.equal(lookup({ ...ws, metadata: { ...source, "paseo-plus.factory.owner": "factory" } }), null);
+  assert.equal(taskOwnerLookup([taskBot], "host")(ws), null);
+  const other = { ...taskBot, threads: [{ ...taskBot.threads[0], agentId: "other" }] };
+  assert.equal(taskOwnerLookup([taskBot, other], "host", home)(ws), null);
+  assert.equal(lookup({ ...ws, metadata: { ...source, [TASK_BOT]: "other" } }), null);
+});
+
+test("Bot cleanup requires independent consent, live ownership and no takeover", async () => {
+  for (const scenario of ["disabled", "taken", "changed", "merged"]) {
+    let connected = true;
+    const h = harness({ autoArchiveBot: scenario !== "disabled", autoArchive: true, deleteMergedBranch: true },
+      createGrantStore(), async () => connected ? taskBot : undefined);
+    h.actor.metadata["paseo-plus.bot-id"] = "bot";
+    h.request.metadata = {};
+    await h.create();
+    assert.equal(h.ws.metadata[TASK_BOT], "bot");
+    assert.deepEqual(h.calls.labels, []);
+    h.ws.status = "needs_input";
+    h.emit();
+    h.emit();
+    await tick();
+    assert.equal(h.calls.notices, 1);
+    if (scenario === "taken") Object.assign(h.ws, { pinnedAt: "now" });
+    if (scenario === "changed") connected = false;
+    h.ws.status = "done";
+    h.pr.isMerged = true;
+    h.emit();
+    await tick();
+    assert.equal(h.calls.archives, scenario === "merged" ? 1 : 0);
+    assert.equal(h.calls.deleteBranch, false);
     await h.stop();
   }
 });

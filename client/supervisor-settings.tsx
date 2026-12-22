@@ -1,3 +1,4 @@
+import { TaskWorkspaces } from "./bots/task-workspaces";
 import { type PluginSurfaceProps, useSettings } from "@getpaseo/plugin/client";
 import { SettingsCard, SettingsRow, SettingsSection, SettingsSwitch, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
@@ -7,7 +8,7 @@ import { Button, Notice } from "./ui/primitives";
 import { SettingsFeedback, SettingsPage } from "./ui/settings-page";
 import { fieldStyle, font, space } from "./ui/tokens";
 
-export function SupervisorSettingsScreen({ theme, layout }: PluginSurfaceProps) {
+export function SupervisorSettingsScreen({ theme, layout, navigation }: PluginSurfaceProps) {
   const settings = useSettings(supervisorSettings);
   const toast = useToast();
   const [draft, setDraft] = useState<SupervisorSettings | null>(null);
@@ -40,12 +41,18 @@ export function SupervisorSettingsScreen({ theme, layout }: PluginSurfaceProps) 
       setSaving(false);
     }
   }
-  const toggle = (key: "autoName" | "showInRecent" | "remindAfterMerge" | "autoArchive" | "archiveClosedTasks" | "deleteMergedBranch", label: string, hint: string) => (
+  const toggle = (key: "autoArchiveBot" | "autoName" | "showInRecent" | "remindAfterMerge" | "autoArchive" | "archiveClosedTasks" | "deleteMergedBranch", label: string, hint: string) => (
     <SettingsSwitch label={label} hint={hint} value={values[key]} disabled={saving}
       onValueChange={(next) => edit({ [key]: next })} />
   );
   return (
     <SettingsPage theme={theme} layout={layout}>
+      <SettingsSection title="Bot 任务工作区">
+        <SettingsCard>
+          {toggle("autoArchiveBot", "自动归档 Bot 已合并任务", "保存后授权移除此后由 Bot 新建且已安全合并的工作树。保留分支、历史工作区和已置顶任务。")}
+          <TaskWorkspaces theme={theme} open={navigation && ((workspaceId, serverId) => navigation.openWorkspace({ workspaceId, serverId }))} />
+        </SettingsCard>
+      </SettingsSection>
       <SettingsSection title="主管创建的工作区">
         <SettingsCard>
           {toggle("autoName", "自动添加标题前缀", "仅用于新建的主管隔离工作区，手动、工厂和 Bot 工作区保持原样。")}
@@ -70,7 +77,7 @@ export function SupervisorSettingsScreen({ theme, layout }: PluginSurfaceProps) 
       <SettingsSection title="合并后">
         <SettingsCard>
           {toggle("remindAfterMerge", "提醒清理", "主机报告 PR 已合并时提醒一次。自动归档成功后不再提醒。")}
-          {toggle("autoArchive", "自动归档并移除工作树", "仅限开启后由主管创建的工作树。须核实归属、合并结果、文件和会话状态。")}
+          {toggle("autoArchive", "自动归档并移除工作树", "仅限开启后由主管创建的工作树。置顶后保留。须核实归属、合并结果、文件和会话状态。")}
           {values.autoArchive && <>
             {toggle("archiveClosedTasks", "收尾已关闭的开发与评审任务", "所有会话关闭后，也检查检出已有分支的工作树和没有关联 PR 的任务。仅清理代码已合入默认分支的工作树。")}
             {toggle("deleteMergedBranch", "同时删除已合并的新建分支", "仅限主管新建的分支。评审检出的已有分支始终保留。")}

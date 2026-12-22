@@ -64,7 +64,7 @@ export default function contribute(server: PluginServerContext) {
   });
   const cleanupAutoReview = registerAutoReview(server, undefined, undefined, undefined, cleanupBots.isInspection);
   const cleanupFactory = registerFactory(server, { bots: cleanupBots.bridge });
-  const cleanupSupervisor = registerSupervisorWorkspaces(server, cleanupFactory.archiveSupervisor);
+  const cleanupSupervisor = registerSupervisorWorkspaces(server, cleanupFactory.archiveSupervisor, undefined, cleanupBots.bridge.resolveBotForAgent);
   const stopBotRouting = cleanupBots.subscribe(cleanupFactory.refreshBotNotifications);
   const cleanupSidebarPending = registerSidebarPending(server, cleanupBots.isInspection, undefined, cleanupSupervisor.observe);
   const cleanupQuickChoices = registerQuickChoices(server);

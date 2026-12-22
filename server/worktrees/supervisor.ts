@@ -1,3 +1,5 @@
+import { TASK_BOT, taskCandidate } from "../../shared/bot-workspaces";
+import type { BotRecord } from "../../shared/bots";
 import { randomUUID } from "node:crypto";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { boundBotId, isExcludedBotSession } from "../../shared/bots";
@@ -30,6 +32,7 @@ function mergedUrl(workspace: Workspace) {
 export function registerSupervisorWorkspaces(
   server: PluginServerContext, archive: Archive,
   grants = createGrantStore(pluginDataFile("worktree-grants.json")),
+  resolveBot?: (agentId: string) => Promise<BotRecord | undefined>,
 ) {
   const settings = server.registerSettings(supervisorSettings);
   const issuing = new Map<string, Issued>();
@@ -52,26 +55,47 @@ export function registerSupervisorWorkspaces(
     return !closed && state?.status === "ready" ? { ...state.values, revision: state.revision } : null;
   }
 
+  const alerts = new Map<string, string>();
+  async function taskTopic(ws: Workspace) {
+    const caller = ws.metadata?.[SUPERVISOR_AGENT];
+    if (!resolveBot || typeof caller !== "string" || !ws.metadata?.[TASK_BOT] || !ws.parentWorkspaceId) return;
+    const bot = await resolveBot(caller);
+    if (bot && bot.id === ws.metadata[TASK_BOT] && bot.threads.some(topic =>
+      topic.agentId === caller && !topic.endedAt && topic.workspaceId === ws.parentWorkspaceId)) return caller;
+  }
+
+  async function alertTask(ws: Workspace, key: string) {
+    const agentId = await taskTopic(ws);
+    if (closed || !agentId || alerts.get(ws.id) !== key) return;
+    const result = await server.notifications.send({
+      key, title: ws.status === "failed" ? "Bot 任务失败" : "Bot 任务等待输入",
+      body: ws.title || ws.name, open: { type: "agent", agentId },
+    });
+    if (result.status === "rate_limited") alerts.delete(ws.id);
+  }
+
   async function handleCompletion(paseo: Paseo, id: string, url: string | null) {
     const config = await read();
-    if (!config || (!config.remindAfterMerge && !config.autoArchive)) return;
+    if (!config || (!config.remindAfterMerge && !config.autoArchive && !config.autoArchiveBot)) return;
     const handle = paseo.workspaces.ref(id);
     const ws = await handle.refresh();
     if (!ws || ws.id !== id || !eligible(ws) || mergedUrl(ws) !== url || ws.status !== "done" || closed) return;
+    const task = ws.metadata?.[TASK_BOT];
+    if (task && (ws.pinnedAt || !await taskTopic(ws))) return;
     const grant = grants.get(id);
-    if (grant && config.autoArchive && fingerprint(ws) === grant.proof &&
+    if (grant && grant.botId === task && (grant.botId ? config.autoArchiveBot : config.autoArchive) && fingerprint(ws) === grant.proof &&
         (!grant.prNumber || (url && ws.githubRuntime?.pullRequest?.number === grant.prNumber)) &&
         (url || (grant.closedTasks && !ws.githubRuntime?.pullRequest && !ws.githubRuntime?.error))) {
       const version = permissionVersion;
       const authorized = async () => {
         const current = await read();
-        return version === permissionVersion && !!current?.autoArchive &&
+        return (!task || !!await taskTopic(ws)) && version === permissionVersion && !!current && (grant.botId ? current.autoArchiveBot : current.autoArchive) &&
           ((!!url && !grant.checkout) || current.archiveClosedTasks) &&
           grants.get(id) === grant && fingerprint(ws) === grant.proof;
       };
       const deleteBranch = async () => {
         const current = await read();
-        return version === permissionVersion && !grant.checkout && grant.deleteBranch && !!current?.autoArchive && current.deleteMergedBranch;
+        return !grant.botId && version === permissionVersion && !grant.checkout && grant.deleteBranch && !!current?.autoArchive && current.deleteMergedBranch;
       };
       const archived = await archive(paseo, ws, url, authorized, deleteBranch, grant.checkout).catch(() => false);
       if (archived) {
@@ -79,7 +103,7 @@ export function registerSupervisorWorkspaces(
         return;
       }
     }
-    if (!url || !config.remindAfterMerge || closed || ws.metadata?.[NOTICE_KEY] === url || notices.get(id) === url ||
+    if (task || !url || !config.remindAfterMerge || closed || ws.metadata?.[NOTICE_KEY] === url || notices.get(id) === url ||
       !(await read())?.remindAfterMerge) return;
     const sent = await server.notifications.send({
       key: "supervisor-merged-" + id + "-" + ws.githubRuntime?.pullRequest?.number,
@@ -93,8 +117,17 @@ export function registerSupervisorWorkspaces(
   }
 
   function consider(paseo: Paseo, ws: Workspace) {
+    if (closed) return;
+    if (ws.metadata?.[TASK_BOT] && !ws.archivingAt && !ws.pinnedAt && !ws.background && !ws.internal &&
+        (ws.status === "failed" || ws.status === "needs_input")) {
+      const key = "bot-task-" + ws.id + "-" + ws.status;
+      if (alerts.get(ws.id) !== key) {
+        alerts.set(ws.id, key);
+        void alertTask(ws, key).catch(() => alerts.delete(ws.id));
+      }
+    } else alerts.delete(ws.id);
     const url = mergedUrl(ws);
-    if (closed || !eligible(ws)) return;
+    if (!eligible(ws)) return;
     if (ws.status !== "done") {
       attempted.delete(ws.id);
       return;
@@ -151,15 +184,22 @@ export function registerSupervisorWorkspaces(
   }
 
   const removeBefore = server.addHook("workspace.create.before", async ({ request }, { paseo }) => {
-    if (request.source.kind !== "worktree" || request.internal || request.background ||
-      !isSupervisorSource(request.metadata)) return;
+    if (request.internal || request.background || !taskCandidate(request.metadata)) return;
+    const supervisor = request.source.kind === "worktree" && isSupervisorSource(request.metadata);
+    if (!supervisor && (!resolveBot || !request.callerAgentId)) return;
     const version = permissionVersion;
     const config = await read();
     if (!config) return;
     const caller = request.callerAgentId;
     const actor = caller ? (await boundedProbe(AbortSignal.timeout(2000),
       () => paseo.agents.ref(caller).refresh()).catch(() => null))?.agent : null;
-    if (caller && (!actor || actor.id !== caller || actor.internal || actor.archivedAt ||
+    const botId = actor && boundBotId(actor);
+    const bot = actor && botId && resolveBot ? await resolveBot(actor.id).catch(() => undefined) : undefined;
+    const task = bot && bot.id === botId && actor && actor.id === caller && !actor.internal &&
+      !actor.archivedAt && !isExcludedBotSession(actor) && bot.threads.some(topic =>
+        topic.agentId === caller && !topic.endedAt && topic.workspaceId === actor.workspaceId);
+    if (!task && !supervisor) return;
+    if (!task && caller && (!actor || actor.id !== caller || actor.internal || actor.archivedAt ||
       isExcludedBotSession(actor) || boundBotId(actor))) {
       const metadata = { ...request.metadata };
       delete metadata[WORKSPACE_SOURCE];
@@ -168,28 +208,37 @@ export function registerSupervisorWorkspaces(
     const metadata = { ...request.metadata };
     delete metadata[CREATION_KEY];
     delete metadata[SUPERVISOR_AGENT];
+    delete metadata[TASK_BOT];
     if (actor) metadata[SUPERVISOR_AGENT] = actor.id;
+    if (task) {
+      metadata[TASK_BOT] = bot.id;
+      if (request.source.kind !== "worktree") return { ...request, metadata };
+      metadata[WORKSPACE_SOURCE] = "supervisor";
+    }
+    if (request.source.kind !== "worktree") return;
     const checkout = request.source.action === "checkout";
     const prNumber = request.source.checkoutSource?.number ?? request.source.githubPrNumber;
     const branch = checkout ? request.source.refName : request.source.branchName;
     const supported = checkout ? config.archiveClosedTasks && (branch || prNumber)
       : request.source.action === "branch-off" && branch && !prNumber;
-    if (version === permissionVersion && config.autoArchive && actor?.workspaceId && supported) {
+    if (version === permissionVersion && (task ? config.autoArchiveBot && !checkout : config.autoArchive) && actor?.workspaceId && supported) {
       const key = randomUUID();
       if (issuing.size >= 100) issuing.delete(issuing.keys().next().value!);
-      issuing.set(key, { caller: actor.id, parent: actor.workspaceId, branch, checkout, prNumber,
-        closedTasks: config.archiveClosedTasks, deleteBranch: !checkout && config.deleteMergedBranch });
+      issuing.set(key, { botId: task ? bot.id : undefined, caller: actor.id, parent: actor.workspaceId, branch, checkout, prNumber,
+        closedTasks: !task && config.archiveClosedTasks, deleteBranch: !task && !checkout && config.deleteMergedBranch });
       metadata[CREATION_KEY] = key;
     }
     const title = request.title || request.source.branchName || request.source.refName || "任务";
     return {
-      ...request, title: supervisorTitle(title, config),
+      ...request, title: task ? request.title : supervisorTitle(title, config),
       metadata,
     };
   });
 
   const removeAfter = server.addHook("workspace.create.after", async ({ workspace }, { paseo }) => {
-    if (workspace.untrusted || workspace.archivedAt || !isSupervisorSource(workspace.metadata)) return;
+    if (workspace.untrusted || workspace.archivedAt) return;
+    if (workspace.metadata?.[TASK_BOT]) observe(paseo);
+    if (!isSupervisorSource(workspace.metadata)) return;
     await restore;
     const config = await read();
     if (!config) return;
@@ -201,22 +250,24 @@ export function registerSupervisorWorkspaces(
       const issued = issuing.get(key);
       issuing.delete(key);
       const proof = fingerprint(ws);
-      if (proof && config.autoArchive && issued && ws.metadata?.[CREATION_KEY] === key &&
+      if (proof && issued && (issued.botId ? config.autoArchiveBot : config.autoArchive) &&
+        issued.botId === ws.metadata?.[TASK_BOT] && ws.metadata?.[CREATION_KEY] === key &&
         issued.caller === ws.metadata[SUPERVISOR_AGENT] && issued.parent === ws.parentWorkspaceId &&
         (!issued.branch || ws.gitRuntime?.currentBranch === issued.branch) && ws.workspaceDirectory === workspace.cwd) {
-        await grants.put({ revision: config.revision, id: ws.id, proof, checkout: issued.checkout, prNumber: issued.prNumber,
+        await grants.put({ botId: issued.botId, revision: config.revision, id: ws.id, proof, checkout: issued.checkout, prNumber: issued.prNumber,
           closedTasks: issued.closedTasks, deleteBranch: issued.deleteBranch });
       }
     }
     observe(paseo);
     if (grants.get(ws.id)) consider(paseo, ws);
-    if (config.label && !closed && !ws.labels?.includes(config.label)) {
+    if (!ws.metadata?.[TASK_BOT] && config.label && !closed && !ws.labels?.includes(config.label)) {
       await handle.setLabel(config.label, { assigned: true }).catch(() => {
         console.warn("[workspace-management] workspace label unavailable");
       });
     }
   });
   const removeArchive = server.addHook("workspace.archive.after", async ({ workspace }) => {
+    alerts.delete(workspace.id);
     attempted.delete(workspace.id);
     notices.delete(workspace.id);
     await grants.forget(workspace.id);

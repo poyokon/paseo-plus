@@ -18,6 +18,7 @@ test("workspace management previews draft edits, rejects stale saves and preserv
     save: async (next: unknown, revision: string) => { saves.push({ next, revision }); return true; },
   };
   const modules: Record<string, unknown> = {
+    "./bots/task-workspaces": { TaskWorkspaces: "Tasks" },
     react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
     "react-native": { View: "View", Text: "Text" },
     "@getpaseo/plugin/client": { useSettings: () => settings },
@@ -70,4 +71,45 @@ test("workspace management previews draft edits, rejects stale saves and preserv
   (control("保存设置").onPress as () => void)();
   await tick();
   assert.equal(saves.length, 1);
+});
+
+test("Bot task row opens on its host, pins for takeover and unpins for handback", async () => {
+  const renderer = createTestRenderer();
+  const reference = { id: "task", key: "host/task", hostId: "host" };
+  const ws = { ...reference, pinnedAt: null as string | null, title: "任务一", indicatorLabel: "执行中" };
+  const opened: string[][] = [];
+  const pins: boolean[] = [];
+  const modules: Record<string, unknown> = {
+    react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
+    "react-native": { View: "View", Text: "Text" },
+    "./store": { useBotList: () => ({ snapshot: { hostId: "host", bots: [] } }) },
+    "./use-task-owner": { useTaskOwner: () => () => ({ bot: { id: "one", name: "小星" }, topic: { title: "话题一" } }) },
+    "@getpaseo/plugin/client": {
+      useWorkspace: () => ws,
+      useWorkspaces: ({ where }: { where(w: unknown): boolean }) => where(ws) ? [reference] : [],
+      usePaseo: () => ({ workspaces: { ref: (ref: unknown) => {
+        assert.equal(ref, reference);
+        return { setPinned: async (value: boolean) => { pins.push(value); ws.pinnedAt = value ? "now" : null; } };
+      } } }),
+    },
+    "../ui/primitives": { Button: "Button", Notice: "Notice", row: {} },
+  };
+  const entry: Record<string, unknown> = {};
+  compileTsx("./bots/task-workspaces.tsx", import.meta.url)(entry, id => modules[id]);
+  const render = (botId: string) => renderer.render({ type: entry.TaskWorkspaces, key: null,
+    props: { botId, open: (...args: string[]) => opened.push(args), theme: { colors: {} } } });
+  assert.doesNotMatch(collectText(render("other")), /任务一/);
+  let tree = render("one");
+  assert.match(collectText(tree), /任务一/);
+  async function press(label: string) {
+    const button = findAll(tree, item => item.props.label === label)[0];
+    assert.ok(button, label);
+    await (button.props.onPress as () => Promise<void>)();
+    tree = renderer.rerender();
+  }
+  await press("打开");
+  await press("接管并置顶");
+  await press("交还 Bot 并取消置顶");
+  assert.deepEqual(pins, [true, false]);
+  assert.deepEqual(opened, [["task", "host"]]);
 });

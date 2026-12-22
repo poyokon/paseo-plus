@@ -358,6 +358,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
     "./layout-preview": { useBotsPreviewHost: () => false },
     "../factory/model": { formatCompactTime: () => "" },
     "./identity": { BotAvatar: widget("Avatar"), botRuns: () => [], useBotAgent: () => { probes.individual++; return null; } },
+    "./task-workspaces": { TaskWorkspaces: widget("TaskWorkspaces") },
     "./adopt-modal": { AdoptModal: widget("AdoptModal") },
   };
   function load(name: string, path: string) {

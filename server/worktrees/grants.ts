@@ -1,3 +1,4 @@
+import { TASK_BOT } from "../../shared/bot-workspaces";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -9,7 +10,7 @@ type Workspace = Awaited<ReturnType<PluginHandlerContext["paseo"]["workspaces"][
 export const CREATION_KEY = "paseo-plus.supervisorCreation";
 
 const schema = z.object({
-  revision: z.string(), id: z.string().min(1), proof: z.string().regex(/^[a-f0-9]{64}$/),
+  botId: z.string().optional(), revision: z.string(), id: z.string().min(1), proof: z.string().regex(/^[a-f0-9]{64}$/),
   checkout: z.boolean(), prNumber: z.number().int().positive().optional(),
   closedTasks: z.boolean(), deleteBranch: z.boolean(),
 });
@@ -24,7 +25,7 @@ export function fingerprint(ws: Workspace) {
       !ws.parentWorkspaceId || !ws.createdAt || !ws.workspaceDirectory || !ws.projectRootPath || !branch) return null;
   return createHash("sha256").update(JSON.stringify([
     ws.id, ws.createdAt, ws.projectId, ws.projectRootPath, ws.workspaceDirectory,
-    ws.parentWorkspaceId, branch, caller, key,
+    ws.parentWorkspaceId, branch, caller, key, ...(ws.metadata?.[TASK_BOT] ? [ws.metadata[TASK_BOT]] : []),
   ])).digest("hex");
 }
 
@@ -61,7 +62,7 @@ export function createGrantStore(file?: string) {
       await ready;
       let changed = false;
       for (const [id, grant] of entries) {
-        if (!enabled || (grant.checkout && !closedTasks) || (restoring && grant.revision !== revision)) {
+        if (!(grant.botId ? config?.autoArchiveBot : enabled) || (grant.checkout && !closedTasks) || (restoring && grant.revision !== revision)) {
           entries.delete(id);
           changed = true;
         } else if (grant.revision !== revision || (grant.closedTasks && !closedTasks) || (grant.deleteBranch && !deleteBranch)) {
