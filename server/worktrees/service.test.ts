@@ -654,3 +654,73 @@ for (const operation of ["rebase", "rebase-apply", "bisect"] as const) {
     assert.equal((await git(cwd, "rev-parse", "HEAD")).trim(), head);
   });
 }
+
+test("Bot manual cleanup verifies the remote merge and never deletes a branch", async t => {
+  const f = await fixture(t);
+  const { workspace, path, branch } = await f.add("feature/bot-task");
+  Object.assign(workspace, { parentWorkspaceId: "bot-home", createdAt: "today" });
+  const run = () => f.manager.cleanBotTask(f.paseo, structuredClone(workspace), false, async () => true);
+  f.setEvidence({ ...merged, merge: "unmerged" });
+  assert.match(await run(), /未确认/);
+  f.setEvidence(merged);
+  await writeFile(join(path, "new"), "user data");
+  assert.match(await run(), /修改/);
+  await rm(join(path, "new"));
+  workspace.pinnedAt = "today";
+  assert.ok(await run());
+  workspace.pinnedAt = null;
+  assert.deepEqual(f.archive, []);
+  assert.equal(await run(), "");
+  assert.deepEqual(f.archive, [workspace.id]);
+  assert.equal(await git(f.root, "rev-parse", branch), await git(path, "rev-parse", "HEAD"));
+});
+
+test("Bot local checkout stays intact and requires clean default HEAD and closed sessions", async t => {
+  const f = await fixture(t);
+  const remote = join(f.base, "upstream.git");
+  await git(f.root, "clone", "--bare", f.root, remote);
+  await git(f.root, "remote", "add", "origin", remote);
+  const ws = { id: "task", projectId: "project", parentWorkspaceId: "parent", createdAt: "created",
+    workspaceKind: "local_checkout", projectKind: "git", workspaceDirectory: f.root, projectRootPath: f.root,
+    status: "done", scripts: [] } as unknown as Workspace;
+  f.records.push(ws);
+  const run = (auto = true) => f.manager.cleanBotTask(f.paseo, structuredClone(ws), auto, async () => true);
+  assert.match(await run(), /尚无/);
+  const agent = { workspaceId: ws.id, status: "idle" } as Agent;
+  f.agents.push(agent);
+  assert.match(await run(), /会话/);
+  agent.status = "closed";
+  f.terminals.push("terminal");
+  assert.match(await run(), /终端/);
+  f.terminals.pop();
+  await writeFile(join(f.root, "user.txt"), "user data");
+  assert.match(await run(), /未提交/);
+  await git(f.root, "add", "user.txt");
+  await git(f.root, "commit", "-qm", "local only");
+  assert.match(await run(), /默认分支/);
+  assert.deepEqual(f.archive, []);
+  await git(f.root, "push", "origin", "main");
+  assert.equal(await run(), "");
+  assert.deepEqual(f.archive, [ws.id]);
+  assert.ok((await lstat(join(f.root, "user.txt"))).isFile());
+});
+
+test("ordinary directories are archive-only and a late takeover cancels cleanup", async t => {
+  const f = await fixture(t);
+  const path = join(f.base, "local");
+  await mkdir(path);
+  await writeFile(join(path, "notes"), "retain");
+  const ws = { id: "task", projectId: "project", parentWorkspaceId: "parent", createdAt: "now",
+    workspaceKind: "directory", projectKind: "non_git", workspaceDirectory: path, projectRootPath: path,
+    status: "done", scripts: [] } as unknown as Workspace;
+  f.records.push(ws);
+  assert.ok(await f.manager.cleanBotTask(f.paseo, structuredClone(ws), false, async () => {
+    ws.pinnedAt = "now";
+    return true;
+  }));
+  assert.deepEqual(f.archive, []);
+  ws.pinnedAt = null;
+  assert.equal(await f.manager.cleanBotTask(f.paseo, ws, false, async () => true), "");
+  assert.deepEqual(f.archive, ["task"]);
+  assert.ok((await lstat(join(path, "notes"))).isFile());
+});

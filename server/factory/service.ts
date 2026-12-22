@@ -137,6 +137,7 @@ export function registerFactory(server: PluginServerContext, options?: { bots?: 
     }
   };
   return Object.assign(cleanup, {
+    cleanBotTask: worktrees.cleanBotTask,
     archiveSupervisor: worktrees.archiveSupervisor,
     claimFactoryRuns: runner.claimFactoryRuns.bind(runner),
     botTaskSummary: runner.botTaskSummary.bind(runner),

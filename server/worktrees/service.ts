@@ -1,3 +1,4 @@
+import { TASK_BOT } from "../../shared/bot-workspaces";
 import { createHash, randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
 import { lstat, readdir, realpath, rmdir, symlink, unlink } from "node:fs/promises";
@@ -83,9 +84,9 @@ async function pruneEmptyParent(worktreePath: string, worktreeRoot: string | nul
   await rmdir(resolvedParent).catch(() => undefined);
 }
 
-async function workingFiles(path: string, preparedRoot?: string) {
+async function workingFiles(path: string, preparedRoot?: string, includeIgnored = true) {
   const [status, index, staged, operationPaths] = await Promise.all([
-    git(path, "-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"),
+    git(path, "-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", ...(includeIgnored ? ["--ignored=matching"] : []), "--ignore-submodules=none"),
     git(path, "ls-files", "-v", "-z"),
     git(path, "ls-files", "--stage", "-z"),
     git(path, "rev-parse", "--path-format=absolute", ...[
@@ -596,6 +597,78 @@ export function createWorktreeManager(
       queue = execution.then(() => undefined, () => undefined);
       return execution;
     },
+    cleanBotTask(paseo: Paseo, ws: Workspace, automatic: boolean, authorized: (fresh: Workspace) => Promise<boolean>) {
+      const execution = queue.then(async () => {
+        const path = ws.workspaceDirectory;
+        const same = (fresh: Workspace) => fresh.id === ws.id && fresh.createdAt === ws.createdAt &&
+          fresh.workspaceKind === ws.workspaceKind && fresh.workspaceDirectory === path &&
+          fresh.projectId === ws.projectId && fresh.projectRootPath === ws.projectRootPath &&
+          fresh.parentWorkspaceId === ws.parentWorkspaceId && fresh.activityAt === ws.activityAt &&
+          !fresh.pinnedAt && !fresh.archivingAt && !fresh.internal && !fresh.background &&
+          !fresh.lastUserMessageAt && fresh.status === "done" && fresh.setupStatus !== "running" &&
+          !fresh.scripts.some(s => s.lifecycle === "running");
+        if (!path || !ws.createdAt || !ws.parentWorkspaceId || !same(ws) || !await authorized(ws)) return "状态变化或有人工操作";
+        if (ws.workspaceKind === "worktree") {
+          const id = hash([ws.projectId, ws.projectRootPath, path]);
+          const check = await find(paseo, id, ws.projectId, undefined, { requireSession: false });
+          if (check.row.blockers.length) return check.row.blockers.join("、");
+          if (ws.githubRuntime?.error || (ws.githubRuntime?.pullRequest && (!ws.githubRuntime.pullRequest.isMerged ||
+              ws.githubRuntime.pullRequest.headRefName !== check.row.branch || ws.githubRuntime.pullRequest.url !== check.remote.pr))) {
+            return "当前 PR 未合并或归属不一致";
+          }
+          if (!check.row.head || check.row.source !== "paseo" || !confirmedMerge(check.remote, check.row.head)) return "未确认当前提交已合并";
+          const fresh = await find(paseo, id, ws.projectId, check.remote);
+          if (!fresh.owner || !same(fresh.owner) || fresh.stamp !== check.stamp || fresh.row.blockers.length ||
+              !await recheckGit(fresh)) return "工作树已变化";
+        } else {
+          if (!["local_checkout", "directory"].includes(ws.workspaceKind) || ws.worktreeSlug ||
+              ws.gitRuntime?.isPaseoOwnedWorktree || await canonical(path) !== path ||
+              await canonical(ws.projectRootPath) !== path) return "不能确认是本地项目目录";
+          const idle = async () => {
+            const [sessions, terminals, runs] = await Promise.all([
+              allPages(cursor => paseo.agents.list({ filter: { includeArchived: true, includeInternal: true, includeBackground: true },
+                page: { limit: 100, cursor } })),
+              paseo.terminals.list({ workspaceId: ws.id }), readRuns(),
+            ]);
+            const related = sessions.map(item => item.agent).filter(agent => agent.workspaceId === ws.id);
+            if (automatic && !related.length) return "尚无已结束的执行会话";
+            if (related.some(agent => agent.activeTurn || (!agent.archivedAt && agent.status !== "closed")) ||
+                terminals.entries.length) return "仍有会话或终端";
+            if (runs.some(run => [run, ...run.repos].some(repo => repo.workspaceId === ws.id) ||
+                run.investigationWorkspaces?.some(entry => entry.workspaceId === ws.id))) return "工厂任务关联";
+            return "";
+          };
+          const blocked = await idle();
+          if (blocked) return blocked;
+          if (ws.projectKind === "git" || ws.workspaceKind === "local_checkout" || !await absent(join(path, ".git"))) {
+            if (await canonical((await git(path, "rev-parse", "--show-toplevel")).trim()) !== path) return "非独立项目根目录";
+            const files = await workingFiles(path, undefined, false);
+            if (files.dirty || files.hidden || files.submodules || files.operation) return "有未提交变更或 Git 操作";
+            const branch = (await git(path, "symbolic-ref", "HEAD")).trim();
+            const head = (await git(path, "rev-parse", "HEAD")).trim();
+            const remote = await git(path, "ls-remote", "--symref", "origin", "HEAD");
+            if (!remote.includes("ref: " + branch + "\tHEAD\n") || !remote.includes(head + "\tHEAD")) return "未确认与远端默认分支同步";
+            const latest = await workingFiles(path, undefined, false);
+            if (latest.dirty || latest.hidden || latest.operation || latest.submodules ||
+                (await git(path, "rev-parse", "HEAD")).trim() !== head ||
+                (await git(path, "symbolic-ref", "HEAD")).trim() !== branch) return "核验期间目录已变化";
+          }
+          const changed = await idle();
+          if (changed) return changed;
+        }
+        const current = await paseo.workspaces.ref(ws.id).refresh();
+        if (!current || !same(current) || current.worktreeSlug !== ws.worktreeSlug ||
+            current.gitRuntime?.currentBranch !== ws.gitRuntime?.currentBranch ||
+            current.githubRuntime?.pullRequest?.url !== ws.githubRuntime?.pullRequest?.url ||
+            current.githubRuntime?.pullRequest?.isMerged !== ws.githubRuntime?.pullRequest?.isMerged ||
+            current.gitRuntime?.isPaseoOwnedWorktree !== ws.gitRuntime?.isPaseoOwnedWorktree ||
+            !await authorized(current)) return "复核时状态或归属已变化";
+        const result = await paseo.workspaces.archive(ws.id);
+        return result.workspaceId === ws.id && result.archivedAt && !result.error ? "" : "宿主未确认归档";
+      });
+      queue = execution.then(() => undefined, () => undefined);
+      return execution;
+    },
     archiveSupervisor(paseo: Paseo, created: Workspace, prUrl: string | null, authorized: () => Promise<boolean>,
       deleteBranch: () => Promise<boolean> = async () => false, checkout = false) {
       const execution = queue.then(async () => {
@@ -610,6 +683,7 @@ export function createWorktreeManager(
           owner.parentWorkspaceId === created.parentWorkspaceId && owner.metadata?.[SUPERVISOR_AGENT] === caller &&
           isSupervisorSource(owner.metadata) && !owner.background && !owner.internal && !owner.pinnedAt &&
           !owner.lastUserMessageAt && owner.gitRuntime?.currentBranch === branch &&
+          owner.metadata?.[TASK_BOT] === created.metadata?.[TASK_BOT] &&
           owner.metadata?.[CREATION_KEY] === created.metadata?.[CREATION_KEY] &&
           (!requireSession || row.sessions.length > 0) && !owner.githubRuntime?.error && (prUrl
             ? owner.githubRuntime?.pullRequest?.isMerged && owner.githubRuntime.pullRequest.url === prUrl &&

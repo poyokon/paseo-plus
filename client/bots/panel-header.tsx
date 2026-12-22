@@ -82,6 +82,8 @@ function LiveBotsItem({ theme, host, launcher, layout, currentScreen }: Props) {
   function open(bot: BotRecord, agentId?: string) {
     if (!valid || opening) return;
     setMenu("");
+    if (agentId && onBots && selectedId === bot.id && currentScreen.params.hostId === host.id &&
+      currentScreen.params.chatId === agentId && !currentScreen.params.action && !currentScreen.params.draftId) return;
     if (agentId) return void openTopic(bot, agentId);
     if (sidebarBotTopics(bot).length) return panel(bot.id);
     launcher.openDraft(host.id, bot.id, bot.runtime);

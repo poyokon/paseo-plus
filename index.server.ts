@@ -15,6 +15,7 @@ import { getLocation, setLocation } from "./server/location";
 import { registerNextPrompt } from "./server/next-prompt/feature";
 import { readBookmarks, subscribeBookmarks, writeBookmarks } from "./server/prompt-bookmarks";
 import { registerSidebarPending } from "./server/sidebar-pending/feature";
+import { registerBotCleanup } from "./server/worktrees/bot-cleanup";
 import { registerSupervisorWorkspaces } from "./server/worktrees/supervisor";
 import { registerQuickChoices } from "./server/quick-choices/feature";
 import { registerRichReply } from "./server/rich-reply/feature";
@@ -66,7 +67,9 @@ export default function contribute(server: PluginServerContext) {
   });
   const cleanupAutoReview = registerAutoReview(server, undefined, undefined, undefined, cleanupBots.isInspection);
   const cleanupFactory = registerFactory(server, { bots: cleanupBots.bridge });
-  const cleanupSupervisor = registerSupervisorWorkspaces(server, cleanupFactory.archiveSupervisor);
+  const botCleanup = registerBotCleanup(server, async id => cleanupBots.bridge.resolveBotById?.(id), cleanupFactory.cleanBotTask);
+  const cleanupSupervisor = registerSupervisorWorkspaces(server, cleanupFactory.archiveSupervisor, undefined,
+    cleanupBots.bridge.resolveBotForAgent, botCleanup);
   const stopBotRouting = cleanupBots.subscribe(cleanupFactory.refreshBotNotifications);
   const cleanupSidebarPending = registerSidebarPending(server, cleanupBots.isInspection, undefined, cleanupSupervisor.observe);
   const cleanupQuickChoices = registerQuickChoices(server);

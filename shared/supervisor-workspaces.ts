@@ -12,6 +12,8 @@ export const supervisorSchema = z.object({
   label: z.string().trim().max(40).default("主管创建"),
   showInRecent: z.boolean().default(true),
   remindAfterMerge: z.boolean().default(true),
+  autoArchiveBotLocal: z.boolean().default(false),
+  autoArchiveBot: z.boolean().default(false),
   autoArchive: z.boolean().default(false),
   archiveClosedTasks: z.boolean().default(false),
   deleteMergedBranch: z.boolean().default(false),
