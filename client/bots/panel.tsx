@@ -72,7 +72,10 @@ export function BotsPanel({ theme, store, launcher, initialId, action, agentId, 
   const narrow = width > 0 && width < 400;
   const entries = sortBots(bots).map(bot => {
     const topics = sidebarBotTopics(bot);
-    const chats = topics.map(topic => ({ ...topic, live: signals.get(topic.agentId) }))
+    const chats = topics.map((topic, index) => {
+      const live = signals.get(topic.agentId);
+      return { ...topic, live, title: live?.title ?? threadDisplayTitle(topic, index) };
+    })
       .sort((a, b) => (Date.parse(b.live?.time ?? b.createdAt ?? "") || 0) - (Date.parse(a.live?.time ?? a.createdAt ?? "") || 0));
     const status = aggregateBotSignals(chats.flatMap(({ live }) => live && !live.issue ? [live] : []));
     return { bot, topics, status, chats };
@@ -164,12 +167,12 @@ export function BotsPanel({ theme, store, launcher, initialId, action, agentId, 
               {unfolded && <View style={{ paddingLeft: 28, gap: 2 }}>
                 {!chats.length && <Text style={muted}>暂无话题</Text>}
                 {chats.map(chat => <Pressable key={chat.agentId} accessibilityRole="button"
-                  accessibilityLabel={"进入会话 " + (chat.live?.title || chat.title || chat.agentId)}
+                  accessibilityLabel={"进入会话 " + chat.title}
                   disabled={!open || disabled || !!chat.live?.issue} onPress={() => openChat(item, chat.agentId)}
                   style={({ pressed }) => ({ ...row, gap: 6, minHeight: 34, flexWrap: "nowrap", paddingHorizontal: 6,
                     backgroundColor: pressed ? t.surface2 : "transparent", borderRadius: 6 })}>
                   <Text numberOfLines={1} style={{ ...muted, flex: 1, color: chat.live?.unread ? t.foreground : t.foregroundMuted }}>
-                    {chat.live?.title || chat.title || "未命名话题"}
+                    {chat.title}
                   </Text>
                   {chat.live?.issue ? <Icon name="TriangleAlert" size={14} color={t.warning} />
                     : chat.live && <BotActivity theme={theme} tone={chat.live.tone} unread={Number(chat.live.unread)} />}
@@ -235,7 +238,7 @@ export function BotsPanel({ theme, store, launcher, initialId, action, agentId, 
                 <Icon name="MessageSquare" size={16} color={t.foregroundMuted} />
                 <Text numberOfLines={1} style={{ flex: 1, color: t.foreground, fontSize: t.font.body,
                   fontWeight: topic.live?.unread ? "700" : "400" }}>{topic.title}</Text>
-                {topic.live && (topic.live.unread || !["muted", "success"].includes(topic.live.tone)) &&
+                {topic.live && !topic.live.issue && (topic.live.unread || !["muted", "success"].includes(topic.live.tone)) &&
                   <BotActivity theme={theme} tone={topic.live.tone} unread={Number(topic.live.unread)} />}
                 {topic.live?.issue && <Text style={{ ...muted, color: t.warning, flexShrink: 1 }}>{topic.live.issue}</Text>}
                 <Text style={muted}>{formatCompactTime(topic.time)}</Text>

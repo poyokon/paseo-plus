@@ -17,13 +17,15 @@ type BotsScreenProps = PluginScreenProps & { launcher?: BotLauncher } &
 
 export function BotsScreen({ host, params, theme, navigation, launcher, openScreen, openSettings, composers }: BotsScreenProps) {
   const store = useBots();
+  const mismatched = store.hostId !== null && store.hostId !== host.id;
   const preview = useBotsPreviewHost() || store.layoutPreview;
   useSyncExternalStore(launcher?.subscribe ?? subscribeEmpty, launcher?.snapshot ?? emptySnapshot);
   useLayoutEffect(() => {
-    if (preview || !navigation || !params.launch) return;
+    if (mismatched || preview || !navigation || !params.launch) return;
     const target = launcher?.take(params.launch, host.id);
     if (target) navigation.openAgent(target);
-  }, [launcher, navigation, params.launch, host.id, preview]);
+  }, [launcher, navigation, params.launch, host.id, preview, mismatched]);
+  if (mismatched) return <Notice theme={theme} message="正在等待当前宿主的 Bot 列表…" />;
   if (preview) return <Notice theme={theme} message="隔离预览使用示例数据，请从侧栏 Bots 操作。" />;
   const draft = params.botId && params.draftId && launcher?.getDraft(host.id, params.botId, params.draftId);
   if (draft && launcher) {

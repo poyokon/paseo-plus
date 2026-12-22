@@ -207,7 +207,10 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
               if (saving.current || settings.saving || isDirty || companionLimit === (settings.values.companionLimit ?? 0)) return;
               setError(null);
               saving.current = true;
-              void settings.save({ ...settings.values, companionLimit: companionLimit || undefined }, settings.revision)
+              const values = { ...settings.values };
+              if (companionLimit) values.companionLimit = companionLimit;
+              else delete values.companionLimit;
+              void settings.save(values, settings.revision)
                 .then(ok => { if (!ok) setError("Bot 数量保存失败，请重新加载后重试。"); })
                 .catch(() => setError("无法保存 Bot 数量。"))
                 .finally(() => { saving.current = false; });

@@ -1,3 +1,4 @@
+import { z } from "zod";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -112,7 +113,11 @@ async function setup(t: TestContext, theme = light, width = 375) {
   const errors: string[] = [];
   const reloads: string[] = [];
   const prefs = { status: "ready", values: shared.botsSettings.schema.parse({}), revision: "test", async reload() { reloads.push("reload"); },
-    async save(values: typeof shared.DEFAULT_BOTS_SETTINGS) { this.values = values; return true; } };
+    async save(values: typeof shared.DEFAULT_BOTS_SETTINGS) {
+      z.json().parse(values);
+      this.values = values;
+      return true;
+    } };
   let inputReady = true;
   const keyboard = new Set<KeyListener>();
   const elements = new Map<string, { querySelector(): unknown; closest(): { setAttribute(name: string, value: string): void } }>();
@@ -505,6 +510,7 @@ test("companion shortcuts route recent and pending topics separately and preserv
   h.render();
   assert.equal(h.opened.at(-1)?.agentId, "latest");
   h.store.hostId = "other";
+  assert.ok(!collectText(h.render()).includes(h.bot.name));
   assert.equal(findAll(h.render(), n => n.type === "SidebarRow" && n.props.label === h.bot.name).length, 0);
 });
 
@@ -618,7 +624,7 @@ test("companion settings reject duplicate saves, report false and preserve other
   assert.equal(h.button("重新加载"), undefined);
   h.press("全部");
   await tick(0);
-  assert.equal(h.prefs.values.companionLimit, undefined);
+  assert.equal(Object.hasOwn(h.prefs.values, "companionLimit"), false);
   assert.deepEqual(h.prefs.values.companionOrder, [h.bot.id]);
 });
 
@@ -705,20 +711,41 @@ test("Bots list resumes latest valid chat, expands a specific chat and starts a 
   assert.equal(h.button("进入会话 older"), undefined);
 });
 
-test("desktop pinned Bot keeps the status separate and reveals actions on hover", async t => {
+test("stale draft links do not prevent resuming a pinned Bot", async t => {
+  const h = await companionFixture(t);
+  h.add("latest", "idle", "2026-01-01");
+  h.navigate({ botId: h.bot.id, draftId: "expired" });
+  h.press(h.label);
+  await tick(0);
+  h.render();
+  assert.equal(h.opened.at(-1)?.agentId, "latest");
+});
+
+test("profile and expanded list agree on fallback titles and invalid activity", async t => {
+  const h = await companionFixture(t);
+  h.add("invalid", "running", "2026-01-01").workspaceId = "other";
+  h.bot.threads.push({ agentId: "saved", createdAt: new Date().toISOString(), workspaceId: "ws" });
+  const fallback = model.threadDisplayTitle(h.bot.threads[1], 1);
+  h.press("展开 " + h.bot.name + " 的话题");
+  assert.ok(h.button("进入会话 " + fallback));
+  assert.ok(h.button("打开话题 " + fallback));
+  for (const prefix of ["进入会话 ", "打开话题 "]) {
+    const entry = h.button(prefix + "invalid");
+    assert.ok(entry.props.disabled);
+    assert.equal(findAll(entry, node => node.props.accessibilityLabel === "运行中").length, 0);
+  }
+});
+
+test("desktop pinned Bot exposes actions without pointer hover", async t => {
   const h = await setup(t, light, 1024);
   h.bot.pinned = true;
   h.companions();
   const more = h.bot.name + " 更多操作";
-  const pin = () => findAll(h.render(), n => n.props.testID === "bots-pin-" + h.bot.id)[0];
-  assert.equal(h.button(more), undefined);
-  (pin().props.onPointerEnter as Action)();
   h.press(more);
-  (pin().props.onPointerLeave as Action)();
   h.press("档案");
   assert.equal(h.getParams().botId, h.bot.id);
   assert.equal(h.opened.length, 0);
-  assert.equal(h.button(more), undefined);
+  assert.ok(h.button(more));
   h.press("Bots");
   assert.deepEqual(h.getParams(), {});
 });

@@ -25,7 +25,6 @@ function LiveBotsItem({ theme, host, launcher, layout, currentScreen }: Props) {
   const settings = useSettings(botsSettings);
   const toast = useToast();
   const [menu, setMenu] = useState("");
-  const [hovered, hover] = useState("");
   const saving = useRef(false);
   const mounted = useRef(false);
   const screenKey = JSON.stringify(currentScreen);
@@ -108,7 +107,6 @@ function LiveBotsItem({ theme, host, launcher, layout, currentScreen }: Props) {
       const status = permission ? "待审批" : failed ? "异常" : running ? "运行中" : unread.length + " 未读";
       const toggle = () => setMenu(menu === bot.id ? "" : bot.id);
       return <View key={bot.id} testID={"bots-pin-" + bot.id}
-        onPointerEnter={() => hover(bot.id)} onPointerLeave={() => hover("")}
         ref={view => {
           if (!view || layout.platform !== "web") return;
           const element = view as unknown as EventTarget;
@@ -118,7 +116,8 @@ function LiveBotsItem({ theme, host, launcher, layout, currentScreen }: Props) {
         }}>
         <PinnedRow bot={bot} theme={theme} active={selectedId === bot.id}
           onPress={() => {
-            if (selectedId === bot.id && currentScreen?.params.draftId) return;
+            const draftId = currentScreen?.params.draftId;
+            if (selectedId === bot.id && draftId && launcher.getDraft(host.id, bot.id, draftId)) return;
             void open(bot, first("recent"));
           }}
           trailing={<View style={{ ...row, flexWrap: "nowrap", gap: 0 }}>
@@ -127,8 +126,7 @@ function LiveBotsItem({ theme, host, launcher, layout, currentScreen }: Props) {
               onPress={() => void open(bot, focus)} onLongPress={toggle}>
               <BotActivity theme={theme} tone={permission ? "warning" : failed ? "danger" : running ? "info" : "success"} unread={unread.length} />
             </Pressable>}
-            {(layout.compact || layout.platform !== "web" || hovered === bot.id || menu === bot.id) &&
-              <Button theme={theme} icon="Ellipsis" label="" variant="ghost" size="sm" accessibilityLabel={bot.name + " 更多操作"} onPress={toggle} />}
+            <Button theme={theme} icon="Ellipsis" label="" variant="ghost" size="sm" accessibilityLabel={bot.name + " 更多操作"} onPress={toggle} />
           </View>} />
         {menu === bot.id && <View style={{ ...row, flexWrap: "wrap", paddingHorizontal: 8 }}>
           <Button theme={theme} size="sm" label="新话题" onPress={() => {
