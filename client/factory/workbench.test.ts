@@ -1741,6 +1741,7 @@ test("Workbench surfaces the conversation action and /factory slash command star
     "./client/bots/sidebar-section": { BOTS_SCREEN_ID: "bots" },
     "./client/bots/panel-header": { BotsSidebarItem: () => null },
     "./client/bots/layout-preview": { BotsPreviewSidebarItem: () => null },
+    "./client/bots/store": { createBotListScope: () => ({ Provider: "BotList", dispose() {} }) },
     "./client/bots/launch": { createBotLauncher: () => ({}) },
     "./client/factory/conversation-card": { ConversationCard: card },
     "./client/factory/conversation-model": model,
@@ -1842,10 +1843,10 @@ test("Workbench surfaces the conversation action and /factory slash command star
   assert.equal(screens[0].screenId, "todos");
   assert.doesNotMatch(JSON.stringify(screens), /复查|原标题/);
   const props = { host: { id: "h" }, params: screens[0].params };
-  const modal = todoScreen(props);
+  const modal = todoScreen(props).props.children as VNode;
   assert.deepEqual(modal.props.initialCapture, expected);
   (modal.props.clearCapture as () => void)();
-  assert.equal(todoScreen(props).props.initialCapture, undefined);
+  assert.equal((todoScreen(props).props.children as VNode).props.initialCapture, undefined);
   assert.ok(factoryCmd, "Expected /factory slash command registration in index.client.tsx");
   assert.equal(factoryCmd.context, "workspace");
 
@@ -3035,9 +3036,11 @@ function createBotsHarness() {
   let liveAgent: { status: string; requiresAttention: boolean; attentionReason?: string } | null = null;
   let hosts = [{ serverId: sharedBots.BOTS_PREVIEW_SERVER_ID, status: "online" }];
   let subscriptionStatus = "live";
-  let receive: (event: unknown) => void = () => assert.fail("preview did not subscribe");
+  let received: unknown = null;
   const modules: Record<string, unknown> = {
     react: {
+      createContext: () => ({}),
+      useContext: () => ({ read: () => ({ snapshot: received, error: subscriptionStatus === "live" ? null : subscriptionStatus }) }),
       ...renderer.react, useCallback: (callback: unknown) => callback,
       useSyncExternalStore: (_subscribe: unknown, snapshot: () => boolean) => snapshot(),
     },
@@ -3047,11 +3050,8 @@ function createBotsHarness() {
     "@getpaseo/plugin/client/ui": { Icon: "Icon", useToast: () => ({ show() {} }) },
     "@getpaseo/plugin/client": {
       useHosts: () => hosts,
-      useSubscription: (_contract: unknown, _input: unknown, onEvent: typeof receive) => {
-        receive = onEvent;
-        return { status: subscriptionStatus };
-      },
     },
+    "./list-feed": {},
     "../../shared/bots": sharedBots,
     "../ui/tokens": uiTokens,
     "../factory/model": factoryModel,
@@ -3089,8 +3089,8 @@ function createBotsHarness() {
   }
   return { ...renderer, control, tap, bot, BotsSection, BotsPreviewSidebarItem,
     setAgent: (value: typeof liveAgent) => { liveAgent = value; },
-    push: (event: unknown) => receive(event),
-    setStatus: (status: string) => { subscriptionStatus = status; },
+    push: (event: unknown) => { received = event; },
+    setStatus: (status: string) => { subscriptionStatus = status; received = null; },
     setHosts: (value: typeof hosts) => { hosts = value; },
   };
 }

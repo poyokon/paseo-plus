@@ -1,32 +1,41 @@
-import { usePaseo, useRpc, useSubscription } from "@getpaseo/plugin/client";
-import { useMemo, useState } from "react";
-import type { z } from "zod";
+import { usePaseo, useRpc, type PluginClientContext } from "@getpaseo/plugin/client";
+import { createContext, createElement, useContext, useMemo, useSyncExternalStore, type ReactNode } from "react";
+import { createBotListFeed } from "./list-feed";
 import {
   adoptBotAgentRpc, botChatRpc, closeBotThreadRpc, commitBotDraftRpc, createBotRpc, deleteBotRpc, findBotAgentRpc,
   handoffBotThreadRpc, readBotHandoffRpc, pinBotThreadRpc, renameBotThreadRpc, selectBotThreadRpc, updateBotRpc,
-  watchBotsSubscription, type botListSchema, type BotRecord,
+  type BotRecord,
 } from "../../shared/bots";
 
 export type BotHandle = ReturnType<ReturnType<typeof usePaseo>["agents"]["ref"]>;
 
 const noBots: BotRecord[] = [];
 
+const ListContext = createContext<ReturnType<typeof createBotListFeed> | null>(null);
+
+export function createBotListScope(client: PluginClientContext) {
+  const feed = createBotListFeed(client);
+  function Provider({ children }: { children: ReactNode }) {
+    return createElement(ListContext.Provider, { value: feed }, children);
+  }
+  return { Provider, dispose: feed.dispose };
+}
+
 export function useBotList() {
-  const [snapshot, setSnapshot] = useState<z.output<typeof botListSchema> | null>(null);
-  const subscription = useSubscription(watchBotsSubscription, {}, setSnapshot);
-  const error = subscription.status === "error" ? "无法订阅 Bot 列表"
-    : subscription.status === "closed" ? "Bot 列表连接已关闭" : snapshot?.error ?? null;
-  return { snapshot, error };
+  const feed = useContext(ListContext);
+  if (!feed) throw new Error("缺少 Bot 列表订阅");
+  const state = useSyncExternalStore(feed.subscribe, feed.read);
+  return { ...state, retry: feed.retry };
 }
 
 export function useBots() {
-  const { snapshot, error } = useBotList();
+  const { snapshot, error, retry } = useBotList();
   return {
     bots: snapshot?.bots ?? noBots,
     hostId: snapshot?.hostId ?? null,
     layoutPreview: snapshot?.layoutPreview === true,
     loading: !snapshot && !error,
-    error,
+    error, retry,
     create: useRpc(createBotRpc),
     update: useRpc(updateBotRpc),
     remove: useRpc(deleteBotRpc),

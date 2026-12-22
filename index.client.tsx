@@ -4,6 +4,7 @@ import { BotComposer, BotShortcuts } from "./client/bots/quick-start";
 import { BotAgentPanel } from "./client/bots/agent-panel";
 import { BotsSettingsScreen } from "./client/bots/settings-screen";
 import { BotsSidebarItem } from "./client/bots/panel-header";
+import { createBotListScope } from "./client/bots/store";
 import { BotsScreen } from "./client/bots/screen";
 import { BotsPreviewSidebarItem } from "./client/bots/layout-preview";
 import { BOTS_SCREEN_ID } from "./client/bots/sidebar-section";
@@ -349,9 +350,10 @@ export default function contribute(client: PluginClientContext) {
     title: "Token 与速度",
     Component: LiveSpeedSidebarItem,
   });
+  const { Provider: BotList, dispose: disposeBotList } = createBotListScope(client);
   const launcher = createBotLauncher(input => client.openScreen(input));
   const removeBotsSidebar = client.addSidebarHeaderItem({
-    id: BOTS_SCREEN_ID, title: "Bots", Component: props => <BotsSidebarItem {...props} launcher={launcher} />,
+    id: BOTS_SCREEN_ID, title: "Bots", Component: props => <BotList><BotsSidebarItem {...props} launcher={launcher} /></BotList>,
   });
   const removeSupervisorSettings = client.addSettingsScreen({
     id: supervisorSettings.id, title: "工作区管理", icon: "GitBranch", Component: SupervisorSettingsScreen,
@@ -376,9 +378,9 @@ export default function contribute(client: PluginClientContext) {
       <CaptureAnchor theme={props.theme} openers={captureOpeners} /> }),
     client.addSidebarHeaderItem({ id: TODOS_SCREEN_ID, title: "待办", Component: TodosSidebarItem }),
     client.addScreen({ id: TODOS_SCREEN_ID, title: "待办事项", Component: props =>
-      <TodosScreen key={JSON.stringify([props.host.id, props.params.agentId, props.params.capture])} {...props} launcher={launcher}
+      <BotList><TodosScreen key={JSON.stringify([props.host.id, props.params.agentId, props.params.capture])} {...props} launcher={launcher}
         initialCapture={props.params.capture === String(request) && pendingCapture?.hostId === props.host.id ? pendingCapture : undefined}
-        clearCapture={() => { if (props.params.capture === String(request)) pendingCapture = undefined; }} /> }),
+        clearCapture={() => { if (props.params.capture === String(request)) pendingCapture = undefined; }} /></BotList> }),
     client.addCommandCenterItem({
       id: "todos-open", title: "打开待办事项", context: "global", icon: "ListChecks",
       onSelect: ({ openScreen }) => openScreen({ screenId: TODOS_SCREEN_ID }),
@@ -405,13 +407,13 @@ export default function contribute(client: PluginClientContext) {
   ];
   const openBotsScreen = launcher.openScreen;
   const removeBotShortcuts = client.addNewWorkspaceItem({
-    id: "bot-shortcuts", Component: props => <BotShortcuts {...props} launcher={launcher} />,
+    id: "bot-shortcuts", Component: props => <BotList><BotShortcuts {...props} launcher={launcher} /></BotList>,
   });
   const removeBotProjectPickerFilter = client.addNewWorkspaceItem({
-    id: "bot-project-filter", Component: BotProjectPickerFilter,
+    id: "bot-project-filter", Component: props => <BotList><BotProjectPickerFilter {...props} /></BotList>,
   });
   const removeBotComposer = client.addComposerItem({
-    id: "bot-composer", Component: props => <BotComposer {...props} launcher={launcher} />,
+    id: "bot-composer", Component: props => <BotList><BotComposer {...props} launcher={launcher} /></BotList>,
   });
   const botWorkspaceLayout: typeof client.workspaceLayout = (workspaceId) => client.workspaceLayout(workspaceId);
   const removeBotsSettings = client.addSettingsScreen({
@@ -419,12 +421,12 @@ export default function contribute(client: PluginClientContext) {
   });
   const removeBotsScreen = client.addScreen({ id: BOTS_SCREEN_ID, title: "Bots",
     Component: withFactoryStore(client, (props: Omit<Parameters<typeof BotsScreen>[0], "openScreen" | "openSettings" | "workspaceLayout" | "composers">) =>
-      <BotsScreen {...props} composers={selector => client.composers(selector)} launcher={launcher} openScreen={openBotsScreen} openSettings={(id) => client.openSettings(id)}
-        workspaceLayout={botWorkspaceLayout} />) });
+      <BotList><BotsScreen {...props} composers={selector => client.composers(selector)} launcher={launcher} openScreen={openBotsScreen} openSettings={(id) => client.openSettings(id)}
+        workspaceLayout={botWorkspaceLayout} /></BotList>) });
   const removeBotProfile = client.addAgentPanel({
     id: "bots-profile", title: "Bot 档案", icon: "Bot",
     Component: withFactoryStore(client, (props: Omit<Parameters<typeof BotAgentPanel>[0], "openScreen" | "workspaceLayout" | "openDraft">) =>
-      <BotAgentPanel {...props} openDraft={launcher.openDraft} openScreen={openBotsScreen} workspaceLayout={botWorkspaceLayout} />),
+      <BotList><BotAgentPanel {...props} openDraft={launcher.openDraft} openScreen={openBotsScreen} workspaceLayout={botWorkspaceLayout} /></BotList>),
   });
   const removeCreateBotCommand = client.addCommandCenterItem({
     id: "bots-create", title: "新建 Bot", icon: "Plus", context: "global",
@@ -443,10 +445,10 @@ export default function contribute(client: PluginClientContext) {
     id: SIDEBAR_VIEW_ID,
     title: "分组折叠项目视图",
     description: "按名称前缀或目录路径多级递归分组折叠，提供未读、待处理、运行中、工厂任务、工厂执行中、最近与置顶分区，支持快捷归档与实时搜索。",
-    Component: FactoryGroupedSidebarView,
+    Component: props => <BotList><FactoryGroupedSidebarView {...props} /></BotList>,
   });
   const removeBotsPreview = client.addSidebarHeaderItem({
-    id: "bots-layout-preview", title: "Bots 预览示例", Component: BotsPreviewSidebarItem,
+    id: "bots-layout-preview", title: "Bots 预览示例", Component: props => <BotList><BotsPreviewSidebarItem {...props} /></BotList>,
   });
   const removeLiveSpeedCommand = client.addCommandCenterItem({
     id: "open-live-speed",
@@ -621,6 +623,7 @@ export default function contribute(client: PluginClientContext) {
     removeBotsScreen();
     removeBotsSettings();
     removeBotsPreview();
+    disposeBotList();
     removeGroupedSidebarView();
     removeWorktreesCommand();
     removeWorktreesScreen();

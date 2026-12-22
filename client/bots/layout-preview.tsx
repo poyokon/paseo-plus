@@ -109,7 +109,7 @@ function BotsLayoutPreview({ theme: hostTheme, compact }: { theme: PluginTheme; 
         agentId: topic.id, workspaceId: hostId, title: topic.title, createdAt: topic.timestamp,
       })),
     })),
-    hostId, layoutPreview: true, loading: false, error: null,
+    hostId, layoutPreview: true, loading: false, error: null, retry: () => {},
     create: unavailable, remove: unavailable, adopt: unavailable, handoff: unavailable,
     readHandoff: unavailable, findAgent: unavailable, commitDraft: unavailable, chat: unavailable, selectThread: unavailable,
     closeThread: unavailable, pinThread: unavailable, renameThread: unavailable,

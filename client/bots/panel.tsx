@@ -67,17 +67,21 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingT
   const viewport = useWindowDimensions();
   const [width, setWidth] = useState(viewport.width);
   const [panelBot, setPanelBot] = useState("");
-  const [listWidth, resizeList] = useState(320);
-  const [panelWidth, resizePanel] = useState(320);
+  const { hostId, bots } = store;
+  const savedView = hostId ? launcher.sidebarViews.get(hostId) : undefined;
+  const [listWidth, resizeList] = useState(savedView?.listWidth ?? 320);
+  const [panelWidth, resizePanel] = useState(savedView?.panelWidth ?? 320);
   const [fallback, setFallback] = useState<{ botId: string; chatId?: string }>();
-  const [expanded, expand] = useState<string[]>([]);
-  const [query, search] = useState("");
+  const [expanded, expand] = useState<string[]>(savedView?.expanded ?? []);
+  const [query, search] = useState(savedView?.query ?? "");
+  useLayoutEffect(() => {
+    if (hostId) launcher.sidebarViews.set(hostId, { query, expanded, listWidth, panelWidth });
+  }, [launcher, hostId, query, expanded, listWidth, panelWidth]);
   const [term, filter] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [editor, edit] = useState<Editor | null>(action === "edit" && initialId
     ? { kind: "edit", id: initialId } : action === "create" || action === "adopt" ? { kind: action } : null);
-  const { hostId, bots } = store;
   const route = JSON.stringify([initialId, chatId, draft?.id, action]);
   const { opening, openTopic } = useOpenTopic(store, launcher, route,
     (id, owner) => { if (hostId) launcher.open(id, hostId, owner); }, setError);
@@ -144,6 +148,7 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingT
   }
   function openChat(owner: BotRecord, id: string) {
     if (busy || opening || signals.get(id)?.issue) return;
+    if (!profile && !draft && current?.agentId === id && owner.id === bot?.id) return;
     setError("");
     void openTopic(owner, id);
   }
@@ -179,6 +184,7 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingT
             const atLimit = getOpenBotThreads(item).length >= BOT_MAX_OPEN_THREADS;
             const toggle = () => expand(ids => ids.includes(item.id) ? ids.filter(id => id !== item.id) : [...ids, item.id]);
             const resume = () => {
+              if (active && !profile && (draft || current && !current.live?.issue)) return;
               if (latest) openChat(item, latest.agentId);
               else if (!atLimit && hostId) launcher.openDraft(hostId, item.id, item.runtime);
               else choose(item.id);
