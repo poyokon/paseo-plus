@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useAgents, type PluginClientContext } from "@getpaseo/plugin/client";
-import { useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { boundBotId, isExcludedBotSession, botBindingIssue, BOT_MAX_OPEN_THREADS, botDraftSchema, getOpenBotThreads, type BotRecord } from "../../shared/bots";
 import { Button, Notice, SearchField, StatusDot, row } from "../ui/primitives";
@@ -53,8 +53,8 @@ function useTopicSignals(hostId: string | null, bots: BotRecord[]) {
     [group.key, JSON.parse(group.title!) as Signal] as const)), [groups]);
 }
 
-export function BotsPanel({ theme, store, launcher, initialId, chatId, draft, composers, compactLayout, action, agentId, open, createTopic, settings, children }: {
-  theme: PluginTheme; store: Bots; launcher: BotLauncher; chatId?: string; draft?: TopicDraft;
+export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingTopic, draft, composers, compactLayout, action, agentId, open, createTopic, settings, children }: {
+  theme: PluginTheme; store: Bots; launcher: BotLauncher; chatId?: string; awaitingTopic: boolean; draft?: TopicDraft;
   composers: PluginClientContext["composers"]; compactLayout: boolean; initialId?: string; action?: string; agentId?: string;
   open?(id: string): void; createTopic?(bot: BotRecord): void; settings(): void; children?: ReactNode;
 }) {
@@ -104,7 +104,11 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, draft, co
   }, [automatic, selected?.bot.id, currentId]);
   useLayoutEffect(() => { filter(""); setError(""); }, [route]);
   const bot = selected?.bot;
-  const awaitingTopic = !!chatId && !current && !bot?.threads.some(thread => thread.agentId === chatId && thread.endedAt);
+  const activeView = useRef(false);
+  useLayoutEffect(() => {
+    activeView.current = true;
+    return () => { activeView.current = false; };
+  }, []);
   const editing = editor && "id" in editor ? bots.find(entry => entry.id === editor.id) : undefined;
   const topics = (selected?.topics ?? []).map((topic, index) => {
     const live = signals.get(topic.agentId);
@@ -227,9 +231,16 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, draft, co
             onPress={() => choose(bot.id)} />}
         </View>
         {draft ? <BotTopicDraft key={draft.id} draft={draft} store={store} launcher={launcher} theme={theme} composers={composers}
-          leave={cancelled => cancelled
-            ? launcher.openScreen({ screenId: "bots", params: { hostId, botId: draft.botId } })
-            : choose()} enter={id => launcher.open(id, hostId, draft.botId)} open={open} />
+          leave={cancelled => {
+            if (!cancelled) return choose();
+            if (draft.returnChatId && selected?.chats.some(chat => chat.agentId === draft.returnChatId && !chat.live?.issue)) {
+              return launcher.open(draft.returnChatId, hostId, draft.botId);
+            }
+            launcher.openScreen({ screenId: "bots", params: { hostId, botId: draft.botId } });
+          }} enter={id => {
+            if (!draft.completed) launcher.expectSync(hostId, draft.botId, id);
+            launcher.open(id, hostId, draft.botId);
+          }} open={open} />
           : awaitingTopic ? <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
             <Text accessibilityLiveRegion="polite" style={muted}>正在等待宿主同步会话…</Text>
           </View> : bot && current && !current.live?.issue ? <ChatPane
@@ -238,7 +249,7 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, draft, co
             theme={theme} hostId={hostId} agentId={current.agentId} bot={bot} store={store} launcher={launcher}
             approval={current.live?.tone === "warning"} open={open} />
           : bot && <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 12, padding: 16 }}>
-            <Text style={muted}>{current?.live?.issue ?? (currentId ? "话题已结束" : limit ? "请先关闭已结束的话题" : "新建话题开始聊天")}</Text>
+            <Text style={muted}>{current?.live?.issue ?? (currentId ? "话题已结束或链接已失效" : limit ? "请先关闭已结束的话题" : "新建话题开始聊天")}</Text>
             <Button theme={theme} variant="primary" icon="Plus" label="新话题" accessibilityLabel={`为 ${bot.name} 新建话题`}
               disabled={disabled || !createTopic || !!limit} onPress={() => createTopic?.(bot)} />
           </View>}
@@ -317,8 +328,11 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, draft, co
             search("");
             choose(editing.id);
           } else {
+            const revision = launcher.revision();
             const created = await store.create(draft);
+            if (!activeView.current || launcher.revision() !== revision) return;
             search("");
+            launcher.expectSync(hostId, created.id);
             launcher.openDraft(hostId, created.id, created.runtime);
           }
         }}

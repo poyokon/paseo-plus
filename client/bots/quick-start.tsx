@@ -1,12 +1,12 @@
 import { useComposer, useNewWorkspace, type PluginHostProps } from "@getpaseo/plugin/client";
 import { Combobox, Modal, Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
 import { getOpenBotThreads } from "../../shared/bots";
 import { Button, row } from "../ui/primitives";
 import { fieldStyle, font, radius, space } from "../ui/tokens";
 import { BotAvatar } from "./identity";
-import { launchBot, newChatRequestId, type BotLauncher, type TopicDraft, type TopicRuntime } from "./launch";
+import { launchBot, newChatRequestId, type BotLauncher, type QuickReceipt, type TopicDraft, type TopicRuntime } from "./launch";
 import { formatBotRpcError, sortBots } from "./model";
 import { useBots } from "./store";
 import { TopicPicker } from "./topic-picker";
@@ -39,17 +39,20 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
   const sending = !!composer || (layout.compact && mode === "send");
   const prompt = composer?.prompt ?? localDraft;
   const locked = useRef(false);
-  const pending = useRef<{ agentId: string; id: string; text: string; requestId: string } | undefined>(undefined);
-  const live = useRef<{ prompt?: string; hostId: string | null } | null>(null);
-  useLayoutEffect(() => {
-    live.current = { prompt, hostId: store.error || store.layoutPreview ? null : store.hostId };
-    return () => { live.current = null; };
-  }, [prompt, store.hostId, store.error, store.layoutPreview]);
-
-  if (store.error || store.layoutPreview || store.hostId !== host.id || (composer && !store.bots.length)) return null;
-  const needle = query.trim().toLowerCase();
+  useSyncExternalStore(launcher.subscribe, launcher.snapshot);
   const bots = sortBots(store.bots);
   const selected = bots.find(bot => bot.id === recipient);
+  const target = selected?.activeAgentId ?? (selected && getOpenBotThreads(selected).at(-1)?.agentId);
+  const pending = selected && launcher.quickReceipt(host.id, selected.id);
+  const live = useRef<{ prompt: string; hostId: string; recipient?: string; target?: string; source: symbol } | null>(null);
+  const available = !store.error && !store.layoutPreview && store.hostId === host.id;
+  useLayoutEffect(() => {
+    live.current = available ? { prompt, hostId: host.id, recipient: selected?.id, target, source: Symbol() } : null;
+    return () => { live.current = null; };
+  }, [prompt, available, host.id, selected?.id, target]);
+
+  if (!available || (composer && !store.bots.length)) return null;
+  const needle = query.trim().toLowerCase();
   const matches = (search: string) => bots.filter(bot =>
     [bot.name, bot.roleTitle].some(text => text.toLowerCase().includes(search)));
   const empty = sending && !prompt.trim();
@@ -77,12 +80,37 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
     }
   }
 
+  async function checkReceipt(receipt: QuickReceipt) {
+    if (locked.current || receipt.busy || live.current?.recipient !== receipt.botId ||
+        launcher.quickReceipt(host.id, receipt.botId) !== receipt) return;
+    locked.current = true;
+    setBusy(receipt.botId);
+    launcher.setQuickReceipt(receipt, "busy");
+    const { botId: id, hostId, agentId, requestId, text } = receipt;
+    try {
+      const result = await store.chat({ id, hostId, agentId, submission: { text, requestId, checkOnly: true } });
+      if (result.agentId !== agentId || result.status !== "sent") throw new Error("尚未确认送达，请核对原会话与队列。");
+      if (!launcher.setQuickReceipt(receipt, "clear")) return;
+      if (live.current?.source === receipt.source && live.current.prompt === text) clearSource();
+      if (live.current?.hostId === hostId) toast.show("已确认原消息送达", { variant: "success" });
+    } catch (error) {
+      launcher.setQuickReceipt(receipt, "uncertain");
+      if (live.current?.hostId === hostId) toast.show(formatBotRpcError(error), { variant: "warning" });
+    } finally {
+      locked.current = false;
+      setBusy(null);
+    }
+  }
+
   async function sendToBot(id: string, name: string) {
-    if (locked.current || empty) return;
+    const origin = live.current;
+    if (locked.current || empty || launcher.quickReceipt(host.id, id) || !origin ||
+        origin.hostId !== host.id || origin.recipient !== id || origin.prompt !== prompt || origin.target !== target) return;
     const bot = bots.find(entry => entry.id === id);
     if (!bot) return;
     const existingDraft = () => launcher.getActive(host.id, id) ??
       launcher.recoveries(host.id).find(item => item.botId === id && !item.completed);
+    let expired = false;
     const draftTopic = () => {
       const draft = existingDraft();
       if (draft) {
@@ -90,9 +118,9 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
         return;
       }
       launcher.openDraft(host.id, id, bot.runtime, prompt);
-      if (live.current?.prompt === prompt) clearSource();
+      if (expired) toast.show("原话题已结束，已将文字复制到新草稿，请确认后发送。", { variant: "warning" });
+      else if (live.current === origin) clearSource();
     };
-    const target = bot.activeAgentId ?? getOpenBotThreads(bot).at(-1)?.agentId;
     const opensDraft = !target;
     locked.current = true;
     setBusy(id);
@@ -107,28 +135,40 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
         id, hostId: host.id, botHostId: store.hostId, draftTopic,
         async ensure() {
           const result = await store.chat({ id, hostId: host.id, agentId: target });
+          if (live.current && live.current.prompt !== origin.prompt) throw new Error("草稿已修改，请重新确认发送。");
+          if (result.agentId === target && result.status === "ended") {
+            expired = true;
+            return null;
+          }
           if (result.agentId !== target || result.status !== "ready") throw new Error("话题归属发生变化");
           return { agentId: target };
         },
-        current: () => live.current?.hostId === host.id,
+        current: () => live.current === origin,
         message: {
           text: prompt,
           draft: () => live.current?.prompt ?? "",
           clear: clearSource,
           async send(agentId, text) {
-            const previous = pending.current;
-            const checkOnly = previous?.id === id && previous.agentId === agentId && previous.text === text;
-            const requestId = checkOnly ? previous.requestId : newChatRequestId();
-            pending.current = { agentId, id, text, requestId };
-            const result = await store.chat({ id, hostId: host.id, agentId, submission: { requestId, text, checkOnly } });
-            if (result.agentId !== agentId) throw new Error("会话回执不匹配");
-            if (result.status === "unstarted") {
-              if (!checkOnly) pending.current = undefined;
-              throw new Error(result.error);
+            const requestId = newChatRequestId();
+            const receipt = { hostId: host.id, botId: id, agentId, text, requestId, source: origin.source, busy: true };
+            if (!launcher.setQuickReceipt(receipt, "busy")) throw new Error("请先核对上一条消息");
+            let resolved = false;
+            try {
+              const result = await store.chat({ id, hostId: host.id, agentId, submission: { requestId, text } });
+              if (result.agentId !== agentId) throw new Error("会话回执不匹配");
+              if (result.status === "uncertain" || result.status === "ready") {
+                throw new Error("回执未确认，原文已保留，请先核对会话和队列。");
+              }
+              resolved = true;
+              if (result.status === "unstarted") throw new Error(result.error);
+              if (result.status === "ended") {
+                expired = true;
+                throw new Error("原话题已结束，消息未发送");
+              }
+              sent = true;
+            } finally {
+              launcher.setQuickReceipt(receipt, resolved ? "clear" : "uncertain");
             }
-            if (result.status !== "sent") throw new Error("回执未确认，原文已保留，请先核对会话和队列。");
-            pending.current = undefined;
-            sent = true;
           },
         },
         open: launcher.open,
@@ -141,7 +181,9 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
         setVisible(false);
         setRecipient(null);
         toast.show("文字已发送，请从侧栏打开 Bot 会话", { variant: "warning" });
-      } else {
+      } else if (expired && live.current === origin) {
+        draftTopic();
+      } else if (live.current?.hostId === host.id) {
         toast.show(formatBotRpcError(error), { variant: "error" });
       }
     } finally {
@@ -182,7 +224,20 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
     </Modal>;
 
   const { colors } = theme;
-  const sendButton = selected && <Pressable accessibilityRole="button"
+  const sendButton = pending ? <View style={{ flexShrink: 1, gap: space.xs }}>
+    <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: font.small }}>
+      {pending.busy ? "正在处理" : "待核对"} · {selected?.name} · {pending.agentId !== target ? "原话题 · " : ""}{pending.text}
+    </Text>
+    <View style={{ ...row, flexWrap: "wrap" }}>
+      <Button theme={theme} size="sm" label="核对发送回执" disabled={pending.busy || !!busy}
+        onPress={() => void checkReceipt(pending)} />
+      <Button theme={theme} size="sm" variant="ghost" label="确认未送达，允许重发" disabled={pending.busy || !!busy}
+        onPress={() => {
+          if (!locked.current && !pending.busy && live.current?.recipient === pending.botId &&
+              launcher.quickReceipt(host.id, pending.botId) === pending) launcher.setQuickReceipt(pending, "clear");
+        }} />
+    </View>
+  </View> : selected && <Pressable accessibilityRole="button"
     accessibilityLabel={`仅发送文字给 ${selected.name}`} accessibilityState={{ busy: !!busy, disabled: !!busy || empty }}
     disabled={!!busy || empty} onPress={() => void sendToBot(selected.id, selected.name)}
     style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", flexShrink: 1, minWidth: 0,
@@ -218,7 +273,7 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
         hitSlop={{ top: 6, bottom: 6 }} style={{ width: 32, height: 28, alignItems: "center", justifyContent: "center" }} onPress={() => setRecipient(null)}>
         <Icon name="X" size={14} color={colors.foregroundMuted} />
       </Pressable>
-      <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: font.small }}>回车新建普通会话</Text>
+      {!pending && <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: font.small }}>回车新建普通会话</Text>}
     </View>;
   }
 

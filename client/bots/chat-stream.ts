@@ -11,6 +11,7 @@ export type ChatState = {
   agent?: Agent;
   loading: boolean;
   loadingOlder?: boolean;
+  queue?: { held: boolean; count: number; first: string };
   error?: string;
   onLoadOlder?: () => void;
 };
@@ -33,6 +34,8 @@ export function observeChat(handle: BotHandle, chat: Bots["chat"], hostId: strin
   publish: (state: ChatState) => void) {
   let closed = false;
   let stopAgent: (() => void) | undefined;
+  let stopQueue: (() => void) | undefined;
+  let queue: ChatState["queue"];
   let stopTimeline: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let agent: Agent | undefined;
@@ -52,6 +55,7 @@ export function observeChat(handle: BotHandle, chat: Bots["chat"], hostId: strin
     if (closed) return;
     closed = true;
     cancelScheduled();
+    stopQueue?.();
     stopTimeline?.();
     stopAgent?.();
   };
@@ -75,7 +79,7 @@ export function observeChat(handle: BotHandle, chat: Bots["chat"], hostId: strin
   let loadingOlder = false;
   const emit = () => {
     if (!closed && ready) publish({ messages: project(entries, end?.epoch ?? "", agent?.status === "running"),
-      agent, loading: false, loadingOlder, onLoadOlder: older && start ? loadOlder : undefined });
+      agent, queue, loading: false, loadingOlder, onLoadOlder: older && start ? loadOlder : undefined });
   };
   function loadOlder() {
     if (!closed && !busy && older && start) void sync("before");
@@ -150,12 +154,29 @@ export function observeChat(handle: BotHandle, chat: Bots["chat"], hostId: strin
     if (closed || !check(snapshot?.agent)) return;
     if (beforeUpdates === updates) agent = snapshot?.agent;
   }
+  function watchQueue() {
+    if (!handle.queue?.subscribe) return;
+    const run = generation;
+    const clear = () => {
+      if (closed || run !== generation) return;
+      queue = undefined;
+      emit();
+    };
+    try {
+      stopQueue = handle.queue.subscribe(({ items, held }) => {
+        if (closed || run !== generation) return;
+        queue = items.length ? { held, count: items.length, first: items[0].text } : undefined;
+        emit();
+      }, { onError: clear });
+    } catch { clear(); }
+  }
   async function restore(run: number) {
     await authorize();
     if (closed || run !== generation) return;
     await refreshAgent();
     if (closed || run !== generation) return;
     listening = true;
+    watchQueue();
     void sync("tail");
   }
   async function startListening() {
@@ -181,6 +202,9 @@ export function observeChat(handle: BotHandle, chat: Bots["chat"], hostId: strin
         queued = undefined;
         publish({ messages: [], loading: true });
         const run = ++generation;
+        stopQueue?.();
+        stopQueue = undefined;
+        queue = undefined;
         void restore(run).catch(error => { if (run === generation) fail(error); });
         return;
       }
@@ -189,6 +213,9 @@ export function observeChat(handle: BotHandle, chat: Bots["chat"], hostId: strin
         cancelScheduled();
         generation++;
         ready = false;
+        stopQueue?.();
+        queue = undefined;
+        watchQueue();
         publish({ messages: [], loading: true });
         void sync("tail");
       } else schedule();
@@ -199,7 +226,7 @@ export function observeChat(handle: BotHandle, chat: Bots["chat"], hostId: strin
       return subscription();
     }
     await subscription.ready;
-    if (!closed && !generation) { listening = true; void sync("tail"); }
+    if (!closed && !generation) { listening = true; watchQueue(); void sync("tail"); }
   }
   void startListening().catch(fail);
   return {

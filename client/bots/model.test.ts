@@ -977,3 +977,33 @@ test("pending Bot titles yield to manual topic and agent names", () => {
   assert.equal(threadDisplayTitle({ agentId: "a" }, 0, "edited", "Bot", meta), "edited");
   assert.equal(threadDisplayTitle({ agentId: "a", title: "chosen" }, 0, "question", "Bot", meta), "chosen");
 });
+
+test("reply cleanup only evicts unused empty entries and runs again after late completion", async () => {
+  const launcher = createBotLauncher(() => {});
+  const read = () => launcher.reply("host", "bot", "topic");
+  const empty = read();
+  const unsubscribe = empty.subscribe(() => {});
+  const second = empty.subscribe(() => {});
+  unsubscribe();
+  await Promise.resolve();
+  assert.equal(read(), empty);
+  second();
+  await Promise.resolve();
+  const draft = read();
+  assert.notEqual(draft, empty);
+  draft.text = "unsent";
+  draft.subscribe(() => {})();
+  await Promise.resolve();
+  assert.equal(read(), draft);
+  draft.text = "";
+  draft.uncertain = "receipt";
+  draft.publish();
+  assert.equal(read(), draft);
+  draft.uncertain = undefined;
+  draft.busy = true;
+  draft.publish();
+  assert.equal(read(), draft);
+  draft.busy = false;
+  draft.publish();
+  assert.notEqual(read(), draft);
+});

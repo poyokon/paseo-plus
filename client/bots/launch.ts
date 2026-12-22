@@ -18,6 +18,7 @@ export type TopicDraft = {
   error?: string;
   completed?: boolean;
   checkRequired?: boolean;
+  returnChatId?: string;
 };
 
 const browser = globalThis as typeof globalThis & {
@@ -67,24 +68,37 @@ export function newChatRequestId() {
       .map(value => value.toString(36)).join("-");
 }
 
-function createReply() {
+export type QuickReceipt = {
+  hostId: string; botId: string; agentId: string; text: string; requestId: string;
+  source: symbol; busy: boolean;
+};
+
+type SyncTarget = { hostId: string; botId: string; agentId?: string; expires: number };
+
+function createReply(release: () => void) {
   let version = 0;
   const listeners = new Set<() => void>();
   const state: { text: string; busy?: boolean; uncertain?: string; error?: string } = { text: "" };
+  const releaseIfEmpty = () => {
+    if (!listeners.size && !state.text && !state.busy && !state.uncertain && !state.error) release();
+  };
   return Object.assign(state, {
     snapshot: () => version,
     subscribe(listener: () => void) {
       listeners.add(listener);
-      return () => { listeners.delete(listener); };
+      return () => { listeners.delete(listener); queueMicrotask(releaseIfEmpty); };
     },
     publish() {
       version++;
       listeners.forEach(listener => listener());
+      releaseIfEmpty();
     },
   });
 }
 
 export function createBotLauncher(openScreen: PluginClientContext["openScreen"]) {
+  const receipts = new Map<string, QuickReceipt>();
+  let syncing: SyncTarget | undefined;
   const replies = new Map<string, ReturnType<typeof createReply>>();
   let version = 0;
   let navigation = 0;
@@ -119,14 +133,14 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
     drafts.delete(draft.id);
     publish();
   };
-  const openDraft = (hostId: string, botId: string, runtime: TopicRuntime, text = "", separate = false) => {
+  const openDraft = (hostId: string, botId: string, runtime: TopicRuntime, text = "", separate = false, returnChatId?: string) => {
     const key = draftKey(hostId, botId);
     let draft = getActive(hostId, botId);
     if (!draft || separate || draft.operation) {
       const id = newChatRequestId();
       const previous = draft;
       draft = { id: `draft-${id}`, hostId, botId, provider: normalizeProviderId(runtime.provider), model: runtime.model,
-        thinkingOptionId: runtime.thinkingOptionId ?? null, text };
+        thinkingOptionId: runtime.thinkingOptionId ?? null, text, returnChatId };
       drafts.set(draft.id, draft);
       active.set(key, draft.id);
       if (previous && !previous.text && !previous.operation) discard(previous);
@@ -137,6 +151,31 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
   return {
     openDraft, getActive, showDraft, discard, snapshot, subscribe, publish,
     revision: () => navigation,
+    expectSync(hostId: string, botId: string, agentId?: string) {
+      syncing = { hostId, botId, agentId, expires: Date.now() + 5000 };
+    },
+    pendingSync(hostId: string, botId?: string, agentId?: string) {
+      return syncing && syncing.hostId === hostId && syncing.botId === botId && syncing.agentId === agentId
+        ? syncing : undefined;
+    },
+    finishSync(target: SyncTarget) {
+      if (target !== syncing) return;
+      syncing = undefined;
+      publish();
+    },
+    quickReceipt(hostId: string, botId: string) {
+      return receipts.get(draftKey(hostId, botId));
+    },
+    setQuickReceipt(receipt: QuickReceipt, state: "busy" | "uncertain" | "clear") {
+      const key = draftKey(receipt.hostId, receipt.botId);
+      const previous = receipts.get(key);
+      if ((previous && previous !== receipt) || (!previous && state !== "busy")) return false;
+      receipt.busy = state === "busy";
+      if (state === "clear") receipts.delete(key);
+      else receipts.set(key, receipt);
+      publish();
+      return true;
+    },
     focusFrom(draft: TopicDraft, element: unknown) {
       return focusOrigin?.draftId === draft.id && focusOrigin.revision === navigation && focusOrigin.element === element &&
         (focusOrigin.route === undefined || focusOrigin.route === readDraftRoute());
@@ -200,7 +239,10 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
     reply(hostId: string, botId: string, agentId: string) {
       const key = JSON.stringify([hostId, botId, agentId]);
       let reply = replies.get(key);
-      if (!reply) replies.set(key, reply = createReply());
+      if (!reply) {
+        reply = createReply(() => { if (replies.get(key) === reply) replies.delete(key); });
+        replies.set(key, reply);
+      }
       return reply;
     },
   };

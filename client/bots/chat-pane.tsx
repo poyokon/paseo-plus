@@ -54,8 +54,8 @@ export function ChatPane({ theme, hostId, bot, agentId, store, launcher, open, a
     reply.publish();
     try {
       const result = await store.chat({ id: bot.id, hostId, agentId, submission: { requestId, text, checkOnly } });
-      if (result.agentId === agentId && result.status === "unstarted" && !checkOnly) {
-        reply.error = result.error;
+      if (result.agentId === agentId && (result.status === "unstarted" || result.status === "ended") && !checkOnly) {
+        reply.error = result.status === "ended" ? "话题已结束，请新建话题" : result.error;
         return;
       }
       if (result.agentId !== agentId || result.status !== "sent") throw new Error("未确认送达，请核对会话和队列。");
@@ -84,6 +84,10 @@ export function ChatPane({ theme, hostId, bot, agentId, store, launcher, open, a
       messages={state.messages} loading={state.loading} error={state.error} onRetry={() => retry(n => n + 1)}
       onLoadOlder={state.onLoadOlder} loadingOlder={state.loadingOlder} />
     <View style={{ padding: 12, gap: 8, borderTopWidth: 1, borderColor: t.border }}>
+      {state.queue && <Text accessibilityLiveRegion="polite" numberOfLines={2}
+        style={{ color: t.foregroundMuted, fontSize: t.font.small }}>
+        {state.queue.held ? "队列已暂停" : "排队中"} · {state.queue.count} 条　{state.queue.first}
+      </Text>}
       {reply.error && <Notice theme={theme} tone="warning" message={reply.error}>
         {reply.uncertain && <><Button theme={theme} size="sm" label="核对发送回执" disabled={!canCheck} onPress={() => void send(true)} />
         <Button theme={theme} size="sm" label="已核对，返回编辑" disabled={reply.busy}

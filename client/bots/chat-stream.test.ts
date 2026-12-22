@@ -33,12 +33,20 @@ function fixture(restore?: Promise<void>) {
   let update!: (event: { kind: string; agentId: string }) => void;
   const calls: string[] = [];
   const stops: string[] = [];
+  const queues: ((state: { held: boolean; items: { text: string }[] }) => void)[] = [];
+  let released = 0;
   const pages: unknown[] = [];
   const states: ChatState[] = [];
   const handle = {
     current: () => agent,
     refresh: async () => ({ agent }),
     subscribe(listener: typeof update) { update = listener; return () => stops.push("agent"); },
+    queue: {
+      subscribe(listener: typeof queues[number]) {
+        queues.push(listener);
+        return () => { released++; };
+      },
+    },
     timeline: {
       subscribe(listener: typeof timeline) {
         timeline = listener;
@@ -53,7 +61,7 @@ function fixture(restore?: Promise<void>) {
     return { agentId: "a", workspaceId: "ws", status: "ready" };
   },
     "host", bot, "a", value => states.push(value));
-  return { calls, stops, pages, reader, states, ready, state: () => states.at(-1)!,
+  return { calls, stops, pages, reader, states, ready, queues, released: () => released, state: () => states.at(-1)!,
     event: (type: string) => timeline({ event: { type, error: "offline" } }), remove: () => update({ kind: "remove", agentId: "a" }) };
 }
 
@@ -136,4 +144,30 @@ test("a scheduled stream event cannot read before restored access or survive a s
   }
   assert.deepEqual(h.calls, ["tail", "tail", "tail", "tail"]);
   assert.equal(h.state().messages[0].text, "replaced");
+});
+
+test("queue visibility is scoped to the authorized reader and old listeners release before reconnect", async () => {
+  const gate = pending<void>();
+  const h = fixture(gate.promise);
+  const messages = { held: false, items: [{ text: "queued" }, { text: "later" }] };
+  h.pages.push(page(1, "running"), page(2, "resumed"));
+  h.ready.resolve();
+  await flush();
+  h.queues[0](messages);
+  assert.deepEqual(h.state().queue, { held: false, count: 2, first: "queued" });
+  h.event("subscription_restored");
+  h.queues[0](messages);
+  assert.equal(h.state().queue, undefined);
+  assert.equal(h.released(), 1);
+  assert.equal(h.queues.length, 1);
+  gate.resolve();
+  await flush();
+  h.queues[1]({ ...messages, held: true });
+  assert.equal(h.state().queue?.held, true);
+  h.queues[1]({ held: false, items: [] });
+  assert.equal(h.state().queue, undefined);
+  h.reader.dispose();
+  h.queues[1](messages);
+  assert.equal(h.state().queue, undefined);
+  assert.equal(h.released(), 2);
 });

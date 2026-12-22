@@ -66,7 +66,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
   let commit!: Rpc;
   type Chat = typeof service.chat;
   let chat!: (input: Parameters<Chat>[0], context: { paseo: typeof provider.paseo }) => Promise<
-    Awaited<ReturnType<Chat>> | { status: "unstarted"; agentId: string; error: string }>;
+    Awaited<ReturnType<Chat>> | { status: "unstarted"; agentId: string; error: string } | { status: "ended"; agentId: string }>;
   const unregister = registerBots({
     addHook: () => () => {},
     handle(contract: { name: string }, handler: Rpc) {
@@ -174,7 +174,9 @@ async function setup(t: TestContext, theme = light, width = 375) {
   const allBots = [bot];
   const liveAgents: { id: string; hostId: string; title: string; status: string; workspaceId: string; attentionReason?: string; requiresAttention?: boolean; currentModeId?: string; lastActivityAt?: string; background?: boolean }[] = [];
   const probes = { lists: 0, individual: 0 };
+  let delayTopics = false;
   const store = {
+    create: service.create.bind(service),
     hostId: host.id as string | null, get bots() { return [...allBots]; }, loading: false, error: null,
     async update({ id, patch }: { id: string; patch: { avatar?: typeof bot.avatar; pinned?: boolean } }) {
       assert.equal(id, bot.id);
@@ -190,7 +192,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
       return track((async () => {
         await beforeRequest?.();
         const result = await commit(input, { paseo: provider.paseo });
-        if (result.status === "sent") Object.assign(bot, (await service.list()).bots[0]);
+        if (!delayTopics && result.status === "sent") Object.assign(bot, (await service.list()).bots[0]);
         await afterRequest?.();
         return result;
       })());
@@ -334,7 +336,13 @@ async function setup(t: TestContext, theme = light, width = 375) {
   }
   load("../ui/primitives", "../client/ui/primitives.tsx");
   const launch = load("./launch", "../client/bots/launch.ts") as { createBotLauncher: typeof import("../client/bots/launch").createBotLauncher };
-  load("./bot-editor-modal", "../client/bots/bot-editor-modal.tsx");
+  const editor = load("./bot-editor-modal", "../client/bots/bot-editor-modal.tsx");
+  const actualEditor = editor.BotEditorModal;
+  let submitEditor!: (value: typeof bot) => Promise<void>;
+  editor.BotEditorModal = (props: VNode["props"]) => {
+    submitEditor = props.onSave as typeof submitEditor;
+    return { type: actualEditor, key: null, props };
+  };
   load("./avatar-strip", "../client/bots/avatar-strip.tsx");
   const { BotsSection } = load("./sidebar-section", "../client/bots/sidebar-section.tsx");
   load("./draft", "../client/bots/draft.tsx");
@@ -396,6 +404,8 @@ async function setup(t: TestContext, theme = light, width = 375) {
     launcher, provider, host, bot, service, requests, opened, watched, verified, probes, allBots, liveAgents, store,
     prefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
     companions() { companions = true; },
+    submitEditor: (value: typeof bot) => submitEditor(value),
+    delayTopics() { delayTopics = true; },
     setMissingHandle(value: boolean) { missingHandle = value; },
     gate, attach, navigate, render, button, press, input, change, select, draft,
     openDraft() {
@@ -1357,6 +1367,7 @@ test("draft cancellation stays with B, deleted drafts are hidden and newly sent 
   h.allBots.pop();
   assert.equal(h.input(), undefined);
   assert.doesNotMatch(collectText(h.render()), /removed draft/);
+  h.launcher.expectSync(h.host.id, h.bot.id, "awaiting");
   h.navigate({ hostId: h.host.id, botId: h.bot.id, chatId: "awaiting" });
   assert.match(collectText(h.render()), /等待宿主同步/);
   assert.equal(h.button("新话题 " + h.bot.name).props.disabled, true);
@@ -1430,4 +1441,90 @@ test("missing handle is retryable, edits notify only that chat and repeated navi
   h.press("发送");
   await until(() => h.provider.sent[0]);
   assert.equal(h.provider.sent.length, 1);
+});
+
+test("only a local sent topic waits, expires and recovers after late watch while foreign or stale links stay actionable", async t => {
+  const h = await setup(t, light, 1024);
+  const other = await h.service.create(shared.botDraftSchema.parse({ ...h.bot, name: "Other" }));
+  const topic = await h.service.createThread({ id: other.id }, h.provider.paseo);
+  Object.assign(other, (await h.service.list()).bots.find(item => item.id === other.id));
+  h.allBots.push(other);
+  const route = { botId: h.bot.id, hostId: h.host.id };
+  for (const chatId of ["missing", topic.agentId]) {
+    h.navigate({ ...route, chatId });
+    assert.match(collectText(h.render()), /链接已失效/);
+    assert.equal(h.button("新话题 " + h.bot.name).props.disabled, false);
+    assert.equal(h.watched.size, 0);
+  }
+  h.delayTopics();
+  h.press("新话题 " + h.bot.name);
+  h.change("delayed");
+  h.press("发送");
+  const id = await until(() => h.getParams().chatId);
+  assert.match(collectText(h.render()), /等待宿主同步/);
+  assert.equal(h.launcher.pendingSync("foreign", route.botId, id), undefined);
+  assert.equal(h.launcher.pendingSync(route.hostId, other.id, id), undefined);
+  await tick(12);
+  assert.match(collectText(h.render()), /链接已失效/);
+  assert.equal(h.button("新话题 " + h.bot.name).props.disabled, false);
+  Object.assign(h.bot, (await h.service.list()).bots.find(item => item.id === h.bot.id));
+  await until(() => {
+    h.render();
+    return h.watched.has(id) ? true : undefined;
+  });
+  assert.equal(h.provider.sent.length, 1);
+});
+
+test("create before watch shows a scoped transition then opens the new draft, deletion invalidates immediately", async t => {
+  const h = await setup(t, dark, 1100);
+  h.press("新建 Bot");
+  h.render();
+  await h.submitEditor({ ...h.bot, name: "Created" });
+  const { hostId, botId, draftId } = h.getParams();
+  assert.equal(hostId, h.host.id);
+  assert.ok(h.launcher.getDraft(hostId, botId, draftId));
+  assert.match(collectText(h.render()), /同步新 Bot/);
+  assert.doesNotMatch(collectText(h.render()), /失效/);
+  h.navigate({ hostId: "other", botId, draftId });
+  assert.match(collectText(h.render()), /其他宿主/);
+  h.navigate({ hostId, botId, draftId });
+  h.allBots.push((await h.service.list()).bots.find(item => item.id === botId)!);
+  assert.ok(h.input());
+  assert.equal(h.launcher.pendingSync(hostId, botId), undefined);
+  h.allBots.pop();
+  assert.match(collectText(h.render()), /失效/);
+  assert.equal(h.input(), undefined);
+  assert.equal(h.provider.sent.length, 0);
+});
+
+test("cancelling a new draft restores the manually selected older topic", async t => {
+  const h = await inlineFixture(t);
+  const recent = await h.service.createThread({ id: h.bot.id }, h.provider.paseo);
+  Object.assign(h.bot, (await h.service.list()).bots[0]);
+  h.liveAgents.push({ id: recent.agentId, workspaceId: recent.workspaceId, hostId: h.host.id,
+    title: "recent", status: "idle", lastActivityAt: "2030-01-01T00:00:00Z" });
+  h.navigate(h.params);
+  await h.ready();
+  h.press("新话题 " + h.bot.name);
+  h.press("取消草稿");
+  assert.deepEqual(h.getParams(), h.params);
+  await h.ready();
+  assert.deepEqual([...h.watched], [h.a.agentId]);
+});
+
+test("archived and missing agents offer a new draft, binding and mode failures never allow fallback", async t => {
+  const h = await inlineFixture(t);
+  const agent = h.provider.agents.get(h.a.agentId)!;
+  const input = { id: h.bot.id, agentId: agent.id, hostId: h.host.id };
+  for (const patch of [{ archivedAt: new Date().toISOString() }, { status: "closed" }]) {
+    h.provider.agents.set(agent.id, { ...agent, ...patch });
+    assert.equal((await h.store.chat(input)).status, "ended");
+  }
+  h.provider.agents.delete(agent.id);
+  assert.equal((await h.store.chat(input)).status, "ended");
+  for (const patch of [{ metadata: {} }, { currentModeId: "full-access" }]) {
+    h.provider.agents.set(agent.id, { ...agent, ...patch });
+    await assert.rejects(h.store.chat(input), /归属|权限/);
+  }
+  assert.equal(h.provider.sent.length, 0);
 });
