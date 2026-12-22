@@ -869,6 +869,50 @@ function clipCheckSummary(value: string, limit: number): string {
   return value.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
 }
 
+function parseUnittestCounts(output: string) {
+  const okCounter = /(?:skipped|expected failures)=\d+/.source;
+  const failedCounter = /(?:failures|errors|skipped|expected failures|unexpected successes)=\d+/.source;
+  const summary = new RegExp(
+    String.raw`^Ran (\d+) tests? in \d+(?:\.\d+)?s[ \t]*\r?\n(?:(?:-{3,})?[ \t]*\r?\n)*` +
+    String.raw`(?:(NO TESTS RAN)|OK(?: \((${okCounter}(?:, ${okCounter})*)\))?|` +
+    String.raw`(FAILED)(?: \((${failedCounter}(?:, ${failedCounter})*)\))?)[ \t]*\r?$`,
+    "gm",
+  );
+  const match = [...output.matchAll(summary)].at(-1);
+  if (!match) return;
+
+  const [, totalText, noTestsRan, okCounters, failureStatus, failureCounters] = match;
+  const total = Number(totalText);
+  if (noTestsRan) return total === 0 ? { passed: 0, failed: 0, skipped: 0 } : undefined;
+  const counters = new Map(
+    [...(failureCounters ?? okCounters ?? "").matchAll(/([a-z ]+)=([0-9]+)/g)]
+      .map(([, name, count]) => [name.trim(), Number(count)]),
+  );
+  const skipped = counters.get("skipped") ?? 0;
+  const failed = failureStatus ? Math.max(1,
+    (counters.get("failures") ?? 0) +
+    (counters.get("errors") ?? 0) +
+    (counters.get("unexpected successes") ?? 0),
+  ) : 0;
+  return { passed: Math.max(0, total - failed - skipped), failed, skipped };
+}
+
+const SUMMARY_COUNT_TOKEN = /\d+\s+(?:passed|failed|skipped|ignored|todo|pending|total)/i.source;
+const SUMMARY_COUNTS_LINE = new RegExp(
+  String.raw`^(?:${SUMMARY_COUNT_TOKEN})(?:[ \t]*(?:,|\|)[ \t]*(?:${SUMMARY_COUNT_TOKEN}))*(?:[ \t]*\(\d+\))?[ \t]*$`,
+  "i",
+);
+
+function parseSummaryCounts(
+  line: string,
+  allowZeroTotal = false,
+): { passed: number; failed: number; skipped: number } | null {
+  const trimmed = line.trim();
+  if (!SUMMARY_COUNTS_LINE.test(trimmed)) return null;
+  return extractInlineCounts(trimmed)
+    ?? (allowZeroTotal && /^0\s+total$/i.test(trimmed) ? { passed: 0, failed: 0, skipped: 0 } : null);
+}
+
 export function parseHostCheckOutput(
   rawOutput: string,
   exitCode: number,
@@ -885,8 +929,14 @@ export function parseHostCheckOutput(
   let skipped: number | undefined;
 
   const cargoMatches = [...clean.matchAll(/test result:\s*\w+\.\s*(\d+)\s+passed;\s*(\d+)\s+failed;\s*(\d+)\s+ignored/gi)];
-  const vitestTestsLine = [...clean.matchAll(/^\s*Tests\s+(.+)$/gim)].at(-1)?.[1];
-  const jestTestsLine = [...clean.matchAll(/^\s*Tests:\s*(.+)$/gim)].at(-1)?.[1];
+  const vitestCounts = [...clean.matchAll(/^\s*Tests\s+(.+)$/gim)]
+    .map(match => parseSummaryCounts(match[1]!))
+    .filter((counts): counts is NonNullable<typeof counts> => counts !== null)
+    .at(-1) ?? null;
+  const jestCounts = [...clean.matchAll(/^\s*Tests:\s*(.+)$/gim)]
+    .map(match => parseSummaryCounts(match[1]!, true))
+    .filter((counts): counts is NonNullable<typeof counts> => counts !== null)
+    .at(-1) ?? null;
   const pytestBanner = [...clean.matchAll(/^=+[ \t]+(.+?)[ \t]+in[ \t]+[\d.]+s(?:[ \t]*\([^\r\n)]*\))?[ \t]*=+[ \t]*\r?$/gim)].at(-1)?.[1];
   const pytestBannerCounts = pytestBanner ? extractInlineCounts(pytestBanner) : null;
   const nodeFooterPass = [...clean.matchAll(/^\s*(?:ℹ|#)\s*pass\s+(\d+)\b/gim)].at(-1)?.[1];
@@ -895,6 +945,7 @@ export function parseHostCheckOutput(
   const goVerbosePass = [...clean.matchAll(/^---\s+PASS:/gm)].length;
   const goVerboseFail = [...clean.matchAll(/^---\s+FAIL:/gm)].length;
   const goVerboseSkip = [...clean.matchAll(/^---\s+SKIP:/gm)].length;
+  const unittestCounts = parseUnittestCounts(clean);
   const goCoverage = /coverage: (?:\d+(?:\.\d+)?% of statements(?: in [^,\s]+(?:, [^,\s]+)*)?|\[no statements\])/.source;
   const goFilteredSummary = new RegExp(
     String.raw`^ok[ \t]+\S+[ \t]+(?:\d+(?:\.\d+)?s|\(cached\))(?:[ \t]+${goCoverage})?[ \t]+\[no tests to run\][ \t]*$`, "gm",
@@ -915,21 +966,10 @@ export function parseHostCheckOutput(
     passed = cargoMatches.reduce((sum, m) => sum + Number(m[1]), 0);
     failed = cargoMatches.reduce((sum, m) => sum + Number(m[2]), 0);
     skipped = cargoMatches.reduce((sum, m) => sum + Number(m[3]), 0);
-  } else if (jestTestsLine) {
-    const counts = extractInlineCounts(jestTestsLine)
-      ?? (/^0\s+total\s*$/i.test(jestTestsLine) ? { passed: 0, failed: 0, skipped: 0 } : null);
-    if (counts) {
-      passed = counts.passed;
-      failed = counts.failed;
-      skipped = counts.skipped;
-    }
-  } else if (vitestTestsLine) {
-    const counts = extractInlineCounts(vitestTestsLine);
-    if (counts) {
-      passed = counts.passed;
-      failed = counts.failed;
-      skipped = counts.skipped;
-    }
+  } else if (jestCounts) {
+    ({ passed, failed, skipped } = jestCounts);
+  } else if (vitestCounts) {
+    ({ passed, failed, skipped } = vitestCounts);
   } else if (pytestBannerCounts && (pytestBannerCounts.passed > 0 || pytestBannerCounts.failed > 0)) {
     ({ passed, failed, skipped } = pytestBannerCounts);
   } else if (nodeFooterPass !== undefined || nodeFooterFail !== undefined) {
@@ -940,6 +980,8 @@ export function parseHostCheckOutput(
     passed = goVerbosePass;
     failed = goVerboseFail;
     skipped = goVerboseSkip;
+  } else if (unittestCounts) {
+    ({ passed, failed, skipped } = unittestCounts);
   } else if (!hasStandardCounts && (goPkgPass + goPkgFail + goPkgFiltered > 0 || goPkgNoFiles)) {
     passed = goPkgPass;
     failed = goPkgFail;

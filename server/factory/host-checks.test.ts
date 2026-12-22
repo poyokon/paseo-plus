@@ -13,6 +13,7 @@ import { gunzipSync } from "node:zlib";
 const loader = registerLocalTs();
 
 const { FactorySettingsSchema } = await import("../../shared/factory");
+const { EMPTY_TEST_EVIDENCE, UNKNOWN_TEST_EVIDENCE, getCheckIssue } = await import("../../shared/factory-evidence");
 const { LocalReportServer, LocalPreviewRuntime } = await import("./local-preview");
 import type { LocalReportServerInstance } from "./local-preview";
 const {
@@ -257,10 +258,93 @@ test("parseHostCheckOutput accurately parses node --test, vitest, jest, pytest, 
   assert.equal(tscParsed.summary, "验证通过");
 });
 
+test("parseHostCheckOutput verifies Python unittest summary counts", () => {
+  const now = "2026-12-16T15:40:00.000Z";
+  const samples = [
+    { output: "----------------------------------------------------------------------\nRan 36 tests in 67.556s\n\nOK", counts: [36, 0, 0] },
+    { output: "Ran 1 test in 0.001s\nOK", counts: [1, 0, 0] },
+    { output: "Ran 5 tests in 0.1s\r\n---\r\n\r\nOK (skipped=2, expected failures=1)", counts: [3, 0, 2] },
+    { output: "Ran 2 tests in 0.1s\n\nOK (skipped=2)", counts: [0, 0, 2], issue: EMPTY_TEST_EVIDENCE },
+    { output: "Ran 0 tests in 0.000s\n\nOK", counts: [0, 0, 0], issue: EMPTY_TEST_EVIDENCE },
+    { output: "Ran 0 tests in 0.000s\n\nNO TESTS RAN", counts: [0, 0, 0], issue: EMPTY_TEST_EVIDENCE },
+    {
+      output: "Ran 0 tests in 0.000s\n\nNO TESTS RAN",
+      counts: [0, 0, 0],
+      exitCode: 5,
+      issue: "exit 5",
+    },
+    { output: "Ran 0 tests in 0.000s\n\nOK (skipped=1)", counts: [0, 0, 1], issue: EMPTY_TEST_EVIDENCE },
+    {
+      output: "Ran 0 tests in 0.000s\n\nFAILED (errors=1)",
+      counts: [0, 1, 0],
+      exitCode: 1,
+      issue: "failed 1, exit 1",
+    },
+    {
+      output: "Ran 8 tests in 0.1s\n\nFAILED (failures=2, errors=1, skipped=1, expected failures=1, unexpected successes=1)",
+      counts: [3, 4, 1],
+      exitCode: 1,
+      issue: "failed 4, exit 1",
+    },
+    { output: "Ran 1 test in 0.1s\nFAILED", counts: [0, 1, 0], exitCode: 1, issue: "failed 1, exit 1" },
+    { output: "Ran 8 tests in 0.1s\nOK\nRan 2 tests in 0.1s\nOK\nRan 5 tests in 0.1s", counts: [2, 0, 0] },
+  ];
+  for (const { output, counts, exitCode = 0, issue = null } of samples) {
+    const parsed = parseHostCheckOutput(output, exitCode, 1, now, undefined, "test");
+    assert.deepEqual([parsed.passed, parsed.failed, parsed.skipped], counts, output);
+    assert.equal(getCheckIssue({ ...parsed, exitCode, kind: "test" }), issue, output);
+  }
+});
+
+test("parseHostCheckOutput prefers unittest summaries over incidental counts", () => {
+  const now = "2026-12-16T15:40:00.000Z";
+  for (const line of [
+    "Verify retry after 2 failed attempts. ... ok",
+    "Tests that retry works. ... ok",
+    "Tests: retry works. ... ok",
+    "Tests 2 failed retries recover. ... ok",
+    "Tests: 2 failed retries recover. ... ok",
+    "0 failed tasks before restart",
+    "99 passed through the filter",
+    "pass 42 was logged",
+    "ok to retry",
+    "no tests ran in 0.02s",
+  ]) {
+    const parsed = parseHostCheckOutput(`${line}\nRan 2 tests in 0.1s\n\nOK`, 0, 1, now, undefined, "test");
+    assert.deepEqual([parsed.passed, parsed.failed, parsed.skipped], [2, 0, 0], line);
+    assert.equal(getCheckIssue({ ...parsed, exitCode: 0, kind: "test" }), null, line);
+  }
+});
+
+test("parseHostCheckOutput parses a standalone Playwright summary", () => {
+  const now = "2026-12-16T15:40:00.000Z";
+  const output = "Running 3 tests using 1 worker\n\n  3 passed (1.2s)";
+  const parsed = parseHostCheckOutput(output, 0, 1, now, undefined, "test");
+  assert.deepEqual([parsed.passed, parsed.failed, parsed.skipped], [3, 0, 0]);
+  assert.equal(getCheckIssue({ ...parsed, exitCode: 0, kind: "test" }), null);
+});
+
+test("parseHostCheckOutput requires a complete Python unittest summary block", () => {
+  const now = "2026-12-16T15:40:00.000Z";
+  for (const output of [
+    "Ran 5 tests in 0.1s",
+    "log: Ran 5 tests in 0.1s\nOK",
+    "Ran 5 tests in 0.1s\nOK to continue",
+    "Ran 5 tests in 0.1s\nSome unrelated output\nOK",
+    "Ran 5 tests in 0.1s\nOK (reported by the logger)",
+    "Ran 2 tests in 0.1s\n\nNO TESTS RAN",
+  ]) {
+    const parsed = parseHostCheckOutput(output, 0, 1, now, undefined, "test");
+    assert.deepEqual(parsed, { summary: UNKNOWN_TEST_EVIDENCE }, output);
+    assert.equal(getCheckIssue({ ...parsed, exitCode: 0, kind: "test" }), UNKNOWN_TEST_EVIDENCE, output);
+  }
+});
+
 test("explicit empty test results remain distinct from uncounted successful checks", () => {
   const now = "2026-12-16T15:40:00.000Z";
   const samples = [
     ["Tests: 0 total", 0],
+    ["Ran 0 tests in 0.000s\n\nNO TESTS RAN", 0],
     ["No tests found, exiting with code 0", 0],
     ["No test files found, exiting with code 0\r\n", 0],
     ["Tests: 2 skipped, 2 total", 2],
