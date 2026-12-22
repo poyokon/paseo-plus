@@ -21,6 +21,7 @@ import type { ChatMessage as ChatTranscriptMessage } from "./chat-display";
 export type { ChatTranscriptMessage };
 
 export type ChatTranscriptProps = {
+  foldState?: ReadonlySet<string>;
   theme: PluginTheme;
   messages: readonly ChatTranscriptMessage[];
   loading: boolean;
@@ -315,7 +316,7 @@ export function ChatTranscript({
   onRetry,
   onLoadOlder,
   loadingOlder = false, actions, renderAssistant, empty,
-  botName,
+  botName, foldState,
 }: ChatTranscriptProps) {
   const t = createUiTokens(theme);
   const inverted = Platform.OS !== "web";
@@ -325,6 +326,8 @@ export function ChatTranscript({
   const compact = measuredWidth > 0 && measuredWidth < COMPACT_WIDTH_BREAKPOINT;
 
   const [nearBottom, setNearBottom] = useState(true);
+  const resizingFold = useRef(false);
+  const lastFoldState = useRef(foldState);
   const nearBottomRef = useRef(true);
   const initialFollowRef = useRef(!inverted);
   const jumpingToBottomRef = useRef(false);
@@ -436,6 +439,14 @@ export function ChatTranscript({
       metricsRef.current.content = height;
 
       if (inverted) return;
+      const { viewport, offset } = metricsRef.current;
+      if (resizingFold.current && height !== previous) {
+        resizingFold.current = false;
+        olderAnchorRef.current = { ...EMPTY_OLDER_ANCHOR };
+        setNearBottomState(height - viewport - offset <= nearThreshold);
+        return;
+      }
+      if (height <= viewport) setNearBottomState(true);
 
       const anchor = olderAnchorRef.current;
       if (anchor.active) {
@@ -459,7 +470,7 @@ export function ChatTranscript({
         listRef.current?.scrollToEnd({ animated: false });
       }
     },
-    [inverted],
+    [inverted, nearThreshold, setNearBottomState],
   );
 
   const handleListLayout = useCallback(
@@ -469,7 +480,7 @@ export function ChatTranscript({
       if (width > 0) {
         setMeasuredWidth((current) => (current === width ? current : width));
       }
-      if (!inverted && (initialFollowRef.current || nearBottomRef.current) && messages.length > 0) {
+      if (!inverted && !resizingFold.current && (initialFollowRef.current || nearBottomRef.current) && messages.length > 0) {
         listRef.current?.scrollToEnd({ animated: false });
       }
     },
@@ -479,8 +490,14 @@ export function ChatTranscript({
   const beforeToggle = useCallback(() => {
     if (inverted) return;
     stopAutoFollow();
-    if (metricsRef.current.content > metricsRef.current.viewport) setNearBottomState(false);
-  }, [inverted, stopAutoFollow, setNearBottomState]);
+    resizingFold.current = true;
+  }, [inverted, stopAutoFollow]);
+  useLayoutEffect(() => {
+    if (lastFoldState.current !== foldState) {
+      lastFoldState.current = foldState;
+      beforeToggle();
+    }
+  }, [foldState, beforeToggle]);
   const rowContext = useMemo<RowContext>(
     () => ({ theme, botName, compact, actions, renderAssistant, beforeToggle }),
     [theme, botName, compact, actions, renderAssistant, beforeToggle],

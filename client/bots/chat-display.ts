@@ -1,3 +1,4 @@
+import { decisionTable } from "../../shared/quick-choices";
 import type { z } from "zod";
 import type { botChatDisplaySettings } from "../../shared/bots";
 
@@ -13,6 +14,7 @@ export type ChatMessage = {
 };
 
 const labels = new Map(Object.entries({
+  fetch: "获取网页", sub_agent: "子代理", plan: "制定计划", worktree_setup: "配置工作树",
   terminal: "终端", exec: "执行命令", command: "执行命令", web: "网络查询", open: "打开页面",
   webfetch: "获取网页", websearch: "搜索网页", multiedit: "批量编辑", todowrite: "更新待办",
   list_directory: "列出目录", search_files: "搜索文件", file_read: "读取文件", file_write: "写入文件",
@@ -33,7 +35,7 @@ const labels = new Map(Object.entries({
 
 export function toolMessage(id: string, name: string, status: NonNullable<ChatMessage["tool"]>["status"],
   kind?: string, exitCode?: number | null): ChatMessage {
-  const key = name.toLowerCase().replace(/^(?:mcp__|functions\.)?paseo(?:__|\.)/, "").replace(/^functions\./, "");
+  const key = name.toLowerCase().replace(/^functions\./, "").replace(/^mcp__.+?__/, "").replace(/^paseo(?:__|\.)/, "");
   const label = labels.get(key) ?? labels.get(kind ?? "") ?? name;
   if (status === "completed" && exitCode != null && exitCode !== 0) status = "failed";
   const result = { running: "执行中", completed: "已完成", failed: "失败", canceled: "已取消" }[status];
@@ -48,8 +50,8 @@ export function displayMessages(messages: readonly ChatMessage[], mode: ChatDisp
   const rows: ChatMessage[] = [];
   function group(items: readonly ChatMessage[], turn?: string) {
     const hidden = items.filter(item => item.tool?.status === "completed" ||
-      (turn && item.role === "assistant" && !item.pending && !/(?:\x60{3,}|~{3,})\s*(?:choices|factory|reply)/i.test(item.text)));
-    if (!hidden.length || (!turn && items.length === 1)) {
+      (turn && item.role === "assistant" && !item.pending && !/(?:\x60{3,}|~{3,})\s*(?:choices|factory|reply)/i.test(item.text) && !decisionTable(item.text)));
+    if (!hidden.length || (!turn && hidden.length < 2)) {
       for (const item of items) rows.push(item);
       return;
     }

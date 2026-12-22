@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useSettings } from "@getpaseo/plugin/client";
 import * as HostUI from "@getpaseo/plugin/client/ui";
-import { Markdown, Select, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Markdown, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useRef, useState, type ComponentType } from "react";
 import { Text, View } from "react-native";
 import { parseFactoryCard } from "../../shared/factory-card";
@@ -49,6 +49,7 @@ function Choices({ spec, theme, insert, enabled }: { enabled: boolean; spec: Nor
 export function useChatDisplay(theme: PluginTheme) {
   const settings = useSettings(botChatDisplaySettings);
   const toast = useToast();
+  const [open, setOpen] = useState(false);
   const saving = useRef(false);
   const preference = settings.status === "ready" ? settings.values.mode : undefined;
   const mode = modes.find(item => item.value === preference)?.value ?? "collapseToolCalls";
@@ -62,10 +63,27 @@ export function useChatDisplay(theme: PluginTheme) {
       }
     } finally { saving.current = false; }
   }
+  async function recover() {
+    if (saving.current) return;
+    saving.current = true;
+    try {
+      if (settings.status === "invalid") {
+        if (!await settings.reset()) toast.error("重置聊天显示设置失败，请重试");
+      } else await settings.reload();
+    } finally { saving.current = false; }
+  }
   const control = settings.status === "invalid" || settings.status === "error"
-    ? <Button theme={theme} label="重试显示设置" size="sm" onPress={() => void settings.reload()} />
-    : <Select title="聊天显示" icon="ListFilter" disabled={settings.status !== "ready" || settings.saving}
-        options={modes} value={mode} onValueChange={changeMode} />;
+    ? <Button theme={theme} label={settings.status === "invalid" ? "重置显示设置" : "重试显示设置"} size="sm" onPress={() => void recover()} />
+    : <>
+      <Button theme={theme} icon="ListFilter" label="" accessibilityLabel="聊天显示" size="sm" variant="ghost"
+        expanded={open} disabled={settings.status !== "ready" || settings.saving} onPress={() => setOpen(true)} />
+      {open && <Modal open title="聊天显示" onOpenChange={setOpen}>
+        <Modal.Content><View style={{ gap: 8 }}>
+          {modes.map(item => <Button key={item.value} theme={theme} label={item.label} accessibilityLabel={item.label}
+            hint={item.description} selected={mode === item.value} onPress={() => { setOpen(false); void changeMode(item); }} />)}
+        </View></Modal.Content>
+      </Modal>}
+    </>;
   return { control, mode };
 }
 
@@ -170,7 +188,7 @@ export function ChatStream({ mode, hostId, active, connected, agentId, workspace
     </Text>}
     {native && NativeChat ? <View style={{ flex: 1, minHeight: 0 }}>
       <NativeChat hostId={hostId} agentId={agentId} composer={false} />
-    </View> : <ChatTranscript {...props} messages={visible}
+    </View> : <ChatTranscript {...props} foldState={expanded} messages={visible}
       actions={actions} renderAssistant={renderAssistant}
       empty={needle || saved ? <Text style={{ padding: 16, color: colors.foregroundMuted }}>已加载的消息中没有匹配项</Text> : props.empty} />}
     {(saved || !!needle) && !matches.length && props.onLoadOlder && <Button theme={theme} label="查找更早的消息"

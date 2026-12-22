@@ -233,3 +233,13 @@ test("active and partial turns stay readable and tool groups never span users", 
   assert.deepEqual(displayMessages(multiple, "collapseToolCalls", false, new Set(), () => {}).map(m => m.id),
     ["calls:1", "u1", "calls:3"]);
 });
+
+test("decision tables stay interactive and a single successful call needs no summary", () => {
+  const table = { id: "table", role: "assistant" as const, text: "请选择\n| 方案 | 说明 |\n| --- | --- |\n| A：继续 | 执行 |\n| B：暂停 | 等待 |" };
+  const messages = [{ id: "u", role: "user" as const, text: "?" }, table, { ...table, id: "answer", text: "选一个" }];
+  assert.deepEqual(displayMessages(messages, "collapseTurns", false, new Set(), () => {}), messages);
+  const calls = [toolMessage("a", "shell", "completed"), toolMessage("b", "shell", "failed")];
+  assert.deepEqual(displayMessages(calls, "collapseToolCalls", false, new Set(), () => {}), calls);
+  assert.deepEqual(["functions.mcp__paseo__list_models", "fetch", "sub_agent", "plan", "worktree_setup"]
+    .map(name => toolMessage("a", name, "completed").tool?.label), ["查看模型列表", "获取网页", "子代理", "制定计划", "配置工作树"]);
+});
