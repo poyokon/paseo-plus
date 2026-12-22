@@ -1730,6 +1730,7 @@ test("Workbench surfaces the conversation action and /factory slash command star
   const botEntries = new Set<string>();
   const composer = {};
   const opened: unknown[] = [];
+  let workspaceSettings: ((props: unknown) => VNode) | undefined;
   let todoScreen: ((props: unknown) => VNode) | undefined;
   const registerEntry = ({ id }: { id: string }) => {
     if (id.startsWith("bot-")) botEntries.add(id);
@@ -1795,7 +1796,10 @@ test("Workbench surfaces the conversation action and /factory slash command star
     },
     addSidebarHeaderItem: ({ id }: { id: string }) => { headerIds.push(id); return () => {}; },
     addWorkspaceRowBadgeItem: noop,
-    addSettingsScreen: noop,
+    addSettingsScreen: ({ id, Component }: { id: string; Component: (props: unknown) => VNode }) => {
+      if (id === "supervisor-workspaces") workspaceSettings = Component;
+      return noop();
+    },
     addCommandCenterItem: noop,
     addNewWorkspaceItem: registerEntry,
     addComposerItem: (entry: { id: string; Component: (props: unknown) => VNode }) => {
@@ -1830,6 +1834,8 @@ test("Workbench surfaces the conversation action and /factory slash command star
     },
   });
 
+  assert.ok(workspaceSettings);
+  assert.equal(workspaceSettings({}).type, "BotList");
   assert.deepEqual(headerIds.slice(headerIds.indexOf("live-speed"), headerIds.indexOf("live-speed") + 2), ["live-speed", "bots"]);
   const factoryCmd = registeredSlashCommands.find((cmd) => cmd.name === "factory");
   const todoCmd = registeredSlashCommands.find(cmd => cmd.name === "todo");

@@ -356,7 +356,7 @@ export default function contribute(client: PluginClientContext) {
     id: BOTS_SCREEN_ID, title: "Bots", Component: props => <BotList><BotsSidebarItem {...props} launcher={launcher} /></BotList>,
   });
   const removeSupervisorSettings = client.addSettingsScreen({
-    id: supervisorSettings.id, title: "工作区管理", icon: "GitBranch", Component: SupervisorSettingsScreen,
+    id: supervisorSettings.id, title: "工作区管理", icon: "GitBranch", Component: props => <BotList><SupervisorSettingsScreen {...props} /></BotList>,
   });
   const removeWorktreesScreen = client.addScreen({
     id: WORKTREES_SCREEN_ID, title: "Worktree 管理", Component: WorktreesScreen,
