@@ -171,3 +171,65 @@ test("queue visibility is scoped to the authorized reader and old listeners rele
   assert.equal(h.state().queue, undefined);
   assert.equal(h.released(), 2);
 });
+
+const { displayMessages, toolMessage } = await import("./chat-display");
+const { botChatDisplaySettings } = await import("../../shared/bots");
+
+test("tool names and live summaries use Chinese without including command arguments or output", async t => {
+  const h = fixture();
+  t.after(h.reader.dispose);
+  const items = ["shell", "paseo.factory_autopilot_status", "shell", "shell", "shell", "paseo.list_models",
+    "mcp__paseo__list_profiles", "paseo.list_models"];
+  h.pages.push({ ...page(8, ""), entries: items.map((name, i) => ({ seqStart: i + 1, seqEnd: i + 1,
+    item: { type: "tool_call", name, status: "completed", detail: { type: "shell", exitCode: 0, command: "PRIVATE" } } })) });
+  h.ready.resolve();
+  await flush();
+  const full = h.state().messages;
+  assert.equal(full.length, 8);
+  assert.doesNotMatch(JSON.stringify(full), /PRIVATE/);
+  const open = new Set<string>();
+  const render = () => displayMessages(full, "collapseToolCalls", false, open, id => open.add(id));
+  const summary = render();
+  assert.equal(summary.length, 1);
+  assert.match(summary[0].text, /8 次.*执行命令 ×4.*查询工厂状态.*查看模型列表 ×2.*查看预设列表/);
+  summary[0].group!.toggle();
+  assert.deepEqual(render().slice(1), full);
+  assert.deepEqual(displayMessages(full, "full", false, open, () => {}), full);
+  assert.equal(botChatDisplaySettings.scope, "device");
+  assert.equal(botChatDisplaySettings.schema.parse({}).mode, "collapseToolCalls");
+});
+
+test("collapsed turns preserve final fragments, critical calls, system and actionable messages in order", () => {
+  const user = { id: "user", role: "user" as const, text: "start" };
+  const reply = (id: string, text = id) => ({ id, role: "assistant" as const, text });
+  const messages = [
+    user, reply("progress"), toolMessage("ok", "shell", "completed"),
+    toolMessage("exit", "shell", "completed", "shell", 2),
+    toolMessage("failed", "paseo.list_models", "failed"), toolMessage("pending", "unknown.tool", "running"),
+    toolMessage("cancel", "shell", "canceled"), { id: "approval", role: "system" as const, text: "待审批" },
+    reply("card", "~~~choices\n{}\n~~~"), { ...reply("a"), messageId: "final" }, { ...reply("b"), messageId: "final" },
+  ];
+  const folded = displayMessages(messages, "collapseTurns", false, new Set(), () => {});
+  assert.deepEqual(folded.map(m => m.id), ["user", "turn:user", "exit", "failed", "pending", "cancel", "approval", "card", "a", "b"]);
+  assert.match(folded[2].text, /失败.*\n.*\n退出码 2/);
+  assert.match(folded[4].text, /unknown.tool · 执行中/);
+  const open = displayMessages(messages, "collapseTurns", false, new Set(["turn:user"]), () => {});
+  assert.deepEqual(open.filter(m => !m.group), messages);
+  const tools = displayMessages(messages, "collapseToolCalls", false, new Set(), () => {});
+  for (const id of ["exit", "failed", "pending", "cancel", "approval"]) assert.ok(tools.some(m => m.id === id));
+});
+
+test("active and partial turns stay readable and tool groups never span users", () => {
+  const a = { id: "u1", role: "user" as const, text: "A" };
+  const response = { id: "answer", role: "assistant" as const, text: "text" };
+  const progress = { ...response, id: "progress" };
+  const rows = [a, progress, response];
+  const render = (active: boolean) => displayMessages(rows, "collapseTurns", active, new Set(), () => {});
+  assert.deepEqual(render(true), rows);
+  assert.deepEqual(render(false).map(m => m.id), ["u1", "turn:u1", "answer"]);
+  assert.deepEqual(displayMessages(rows.slice(1), "collapseTurns", false, new Set(), () => {}), rows.slice(1));
+  const tool = (id: string) => toolMessage(id, "shell", "completed");
+  const multiple = [tool("1"), tool("2"), a, tool("3"), tool("4")];
+  assert.deepEqual(displayMessages(multiple, "collapseToolCalls", false, new Set(), () => {}).map(m => m.id),
+    ["calls:1", "u1", "calls:3"]);
+});

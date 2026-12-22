@@ -1,11 +1,11 @@
 import { botBindingIssue, boundBotId, isExcludedBotSession, type BotRecord } from "../../shared/bots";
 import { formatBotRpcError } from "./model";
+import { toolMessage, type ChatMessage as Message } from "./chat-display";
 import type { BotHandle, Bots } from "./store";
 
 type Page = Awaited<ReturnType<BotHandle["timeline"]["refetch"]>>;
 type Entry = Page["entries"][number];
 type Agent = NonNullable<ReturnType<BotHandle["current"]>>;
-type Message = { id: string; role: "user" | "assistant" | "tool" | "system"; text: string; pending?: boolean };
 export type ChatState = {
   messages: Message[];
   agent?: Agent;
@@ -21,12 +21,10 @@ function project(entries: Entry[], epoch: string, running: boolean) {
     const id = epoch + ":" + seqStart;
     switch (item.type) {
       case "user_message": return [{ id, role: "user", text: item.text }];
-      case "assistant_message": return [{ id, role: "assistant", text: item.text, pending: running && index === entries.length - 1 }];
+      case "assistant_message": return [{ id, role: "assistant", text: item.text, messageId: item.messageId, pending: running && index === entries.length - 1 }];
       case "tool_call": {
         const detail = item.detail;
-        const extra = detail?.type === "shell" && typeof detail.exitCode === "number"
-          ? "退出码 " + detail.exitCode : detail?.type;
-        return [{ id, role: "tool", text: item.name + " · " + item.status + (extra ? "\n" + extra : "") }];
+        return [toolMessage(id, item.name, item.status, detail?.type, detail?.type === "shell" ? detail.exitCode : undefined)];
       }
       case "error":
       case "notification": return [{ id, role: "system", text: item.message }];

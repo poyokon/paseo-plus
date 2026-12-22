@@ -121,6 +121,12 @@ async function setup(t: TestContext, theme = light, width = 375) {
   let settingsPage = false;
   const errors: string[] = [];
   const reloads: string[] = [];
+  const displayPrefs = { status: "ready", values: shared.botChatDisplaySettings.schema.parse({}), revision: "device",
+    async save(values: { mode: string }, revision: string) {
+      assert.equal(revision, "device");
+      this.values = shared.botChatDisplaySettings.schema.parse(values);
+      return true;
+    }, async reload() { reloads.push("display"); } };
   const prefs = { status: "ready", values: shared.botsSettings.schema.parse({}), revision: "test", async reload() { reloads.push("reload"); },
     async save(values: typeof shared.DEFAULT_BOTS_SETTINGS) {
       z.json().parse(values);
@@ -276,7 +282,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
         loop: () => ({ start() {}, stop() {} }), timing() {} }, Easing: { linear() {} },
       useWindowDimensions: () => ({ width, height: 812 }) },
     "@getpaseo/plugin/client/ui": {
-      ...widgets(["Combobox", "Icon", "TextInput", "ScrollView", "SettingsCard", "SettingsSelect", "SettingsSection", "SettingsInput"]),
+      ...widgets(["AgentChat", "Select", "Combobox", "Icon", "TextInput", "ScrollView", "SettingsCard", "SettingsSelect", "SettingsSection", "SettingsInput"]),
       SidebarRow: ({ id, icon, label, onPress, active, trailing }: VNode["props"]) => ({
         type: "SidebarRow", key: null, props: { id, label, active, children: [
           { type: "Pressable", key: null, props: { onPress, accessibilityLabel: label, children: [
@@ -289,7 +295,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
     },
     "@getpaseo/plugin/client": {
       useProjects: () => [], useWorkspaces: () => [], useProject: () => null, useWorkspace: () => null,
-      useSettings: () => prefs,
+      useSettings: (contract: unknown) => contract === shared.botChatDisplaySettings ? displayPrefs : prefs,
       useAgents: (query: { orderBy?: unknown; hosts: string[]; where(agent: typeof liveAgents[number]): boolean; groupBy(agent: typeof liveAgents[number]): unknown }) => {
         probes.lists++;
         assert.deepEqual(query.hosts, query.orderBy ? [host.id] : store.hostId ? [store.hostId] : []);
@@ -381,6 +387,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
   };
   load("./avatar-strip", "../client/bots/avatar-strip.tsx");
   const { BotsSection } = load("./sidebar-section", "../client/bots/sidebar-section.tsx");
+  load("./chat-display", "../client/bots/chat-display.ts");
   for (const name of ["Composer", "ChatPaneFrame", "FindBar", "Stream"]) load("./" + name, "../client/bots/" + name + ".tsx");
   load("./draft", "../client/bots/draft.tsx");
   load("./use-open-topic", "../client/bots/use-open-topic.ts");
@@ -443,7 +450,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
     launcher, provider, host, bot, service, requests, opened, watched, verified, probes, allBots, liveAgents, store,
     commands(callback: typeof loadCommands) { loadCommands = callback; },
     pointers, watchedStarts: () => watchedStarts, withMessages() { richMessages = true; },
-    prefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
+    prefs, displayPrefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
     companions() { companions = true; },
     submitEditor: (value: typeof bot) => submitEditor(value),
     delayTopics() { delayTopics = true; },
@@ -1796,4 +1803,48 @@ test("thread card reports synchronous rename and async close failures while pres
   await until(() => collectText(h.render()).includes("fixture close") ? true : undefined);
   assert.notEqual(h.button("确认结束").props.disabled, true);
   assert.equal(h.provider.sent.length, 0);
+});
+
+test("device display selector persists across Bots and embeds native chat only for the verified target", async t => {
+  const h = await inlineFixture(t);
+  const selector = () => findAll(h.render(), n => n.type === "Select" && n.props.title === "聊天显示")[0];
+  const native = () => findAll(h.render(), n => n.type === "AgentChat");
+  const change = async (value: string) => { await (selector().props.onValueChange as Action)({ value }); };
+  h.navigate(h.params);
+  await h.ready();
+  h.type("未发草稿");
+  assert.equal(selector().props.value, "collapseToolCalls");
+  assert.deepEqual((selector().props.options as { label: string }[]).map(o => o.label), ["完整", "折叠工具调用", "折叠轮次", "跟随 Paseo"]);
+  const starts = h.watchedStarts();
+  await change("collapseTurns");
+  assert.equal(selector().props.value, "collapseTurns");
+  await change("native");
+  assert.equal(native()[0].props.agentId, h.a.agentId);
+  assert.equal(native()[0].props.hostId, h.host.id);
+  assert.equal(native()[0].props.composer, false);
+  assert.equal(h.watchedStarts(), starts);
+  await change("full");
+  assert.equal(native().length, 0);
+  assert.equal(h.field().props.value, "未发草稿");
+  const other = { ...h.bot, id: "other", name: "Second", threads: [], activeAgentId: null };
+  h.allBots.push(other);
+  h.navigate({ hostId: h.host.id, botId: other.id });
+  assert.equal(selector().props.value, "full");
+  await change("native");
+  assert.equal(native().length, 0);
+  h.navigate({ ...h.params, hostId: "wrong" });
+  assert.equal(native().length, 0);
+  assert.equal(h.provider.sent.length, 0);
+});
+
+test("chat display write conflicts retain the current selection and offer reload", async t => {
+  const h = await inlineFixture(t);
+  h.navigate(h.params);
+  await h.ready();
+  const selector = () => findAll(h.render(), n => n.type === "Select" && n.props.title === "聊天显示")[0];
+  h.displayPrefs.save = async () => false;
+  await (selector().props.onValueChange as Action)({ value: "full" });
+  assert.equal(selector().props.value, "collapseToolCalls");
+  assert.match(h.errors.at(-1)!, /保存失败/);
+  assert.deepEqual(h.reloads, ["display"]);
 });

@@ -505,3 +505,18 @@ test("native inverted list keeps pagination at footer and never pulls scrolled-u
   assert.deepEqual(h.scrollCalls, []);
   assert.equal(h.hasJumpToBottomButton(), true);
 });
+
+test("tool summaries toggle once with accessible expansion state, failures stay distinct", () => {
+  let toggles = 0;
+  const h = mountTranscript({ theme: lightTheme, loading: false, botName: "Test", messages: [
+    { id: "group", role: "tool", text: "工具调用 · 8 次", group: { expanded: false, toggle: () => { toggles++; } } },
+    { id: "bad", role: "tool", text: "执行命令 · 失败\nshell", tool: { name: "shell", label: "执行命令", status: "failed" } },
+  ] });
+  const [summary, failure] = h.renderRows();
+  const button = findAll(summary, node => node.type === "Pressable")[0];
+  assert.deepEqual(button.props.accessibilityState, { expanded: false });
+  (button.props.onPress as () => void)();
+  assert.equal(toggles, 1);
+  assert.match(collectText(failure), /执行命令 · 失败/);
+  assert.ok(findAll(failure, node => node.type === "Icon" && node.props.name === "TriangleAlert").length);
+});
