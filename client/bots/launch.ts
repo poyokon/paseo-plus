@@ -101,6 +101,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
   const bookmarks = new Set<string>();
   const receipts = new Map<string, QuickReceipt>();
   let syncing: SyncTarget | undefined;
+  const sidebarViews = new Map<string, { query: string; expanded: string[]; listWidth: number; panelWidth: number }>();
   const replies = new Map<string, ReturnType<typeof createReply>>();
   let version = 0;
   let navigation = 0;
@@ -151,7 +152,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
   };
 
   return {
-    bookmarks, openDraft, getActive, showDraft, discard, snapshot, subscribe, publish,
+    sidebarViews, bookmarks, openDraft, getActive, showDraft, discard, snapshot, subscribe, publish,
     revision: () => navigation,
     expectSync(hostId: string, botId: string, agentId?: string) {
       syncing = { hostId, botId, agentId, expires: Date.now() + 5000 };

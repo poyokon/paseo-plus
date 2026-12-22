@@ -1797,3 +1797,62 @@ test("thread card reports synchronous rename and async close failures while pres
   assert.notEqual(h.button("确认结束").props.disabled, true);
   assert.equal(h.provider.sent.length, 0);
 });
+
+test("a cold Bots screen renders the split skeleton, hides other hosts and offers a retry on disconnect", async t => {
+  const h = await setup(t, dark, 1100);
+  let retries = 0;
+  Object.assign(h.store, { hostId: null, loading: true, retry: () => { retries++; } });
+  assert.equal(findAll(h.render(), n => n.props.testID === "bots-loading").length, 1);
+  assert.doesNotMatch(collectText(h.render()), /正在等待当前宿主/);
+  Object.assign(h.store, { hostId: "other", loading: false });
+  assert.ok(!collectText(h.render()).includes(h.bot.name));
+  Object.assign(h.store, { error: "offline" });
+  h.press("重新加载 Bots");
+  assert.equal(retries, 1);
+  assert.equal(h.watchedStarts(), 0);
+});
+
+test("reselecting an open Bot and topic preserves input without RPC, navigation or stream restart", async t => {
+  const h = await inlineFixture(t);
+  h.navigate(h.params);
+  await h.ready();
+  h.type("keep me");
+  const before = h.launcher.revision();
+  const starts = h.watchedStarts();
+  let selections = 0;
+  h.store.selectThread = async () => { selections++; return { agentId: h.a.agentId }; };
+  const click = (prefix: string) => {
+    const target = findAll(h.render(), n => String(n.props.accessibilityLabel).startsWith(prefix))[0];
+    assert.ok(target, prefix);
+    (target.props.onPress as Action)();
+  };
+  click("继续 " + h.bot.name);
+  click("展开 " + h.bot.name);
+  click("进入会话 ");
+  await Promise.resolve();
+  assert.equal(h.field().props.value, "keep me");
+  assert.equal(h.launcher.revision(), before);
+  assert.equal(h.watchedStarts(), starts);
+  assert.equal(selections, 0);
+});
+
+test("remounting the Bots screen keeps sidebar search and expansion only on its own host", async t => {
+  const h = await setup(t, dark, 1100);
+  const search = () => findAll(h.render(), n => n.type === "TextInput" && n.props.accessibilityLabel === "搜索 Bot")[0];
+  h.press("展开 " + h.bot.name + " 的话题");
+  (search().props.onChangeText as Action)(h.bot.name);
+  h.render();
+  const remount = (hostId: string) => {
+    Object.assign(h.store, { loading: true });
+    h.render();
+    Object.assign(h.host, { id: hostId });
+    Object.assign(h.store, { hostId, loading: false });
+    h.navigate({});
+  };
+  remount(h.host.id);
+  assert.equal(search().props.value, h.bot.name);
+  assert.ok(h.button("收起 " + h.bot.name + " 的话题"));
+  remount("different-host");
+  assert.equal(search().props.value, "");
+  assert.ok(h.button("展开 " + h.bot.name + " 的话题"));
+});
