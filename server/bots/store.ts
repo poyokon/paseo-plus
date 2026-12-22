@@ -15,6 +15,10 @@ const draftReceiptSchema = z.object({
 });
 export type DraftReceipt = z.infer<typeof draftReceiptSchema>;
 const storedBotSchema = botRecordSchema.extend({
+  backgroundHomes: z.record(z.string(), z.object({
+    hostId: z.string(), key: z.string(), scopeKey: z.string(), token: z.string(), directory: z.string(), root: z.string(),
+    projectId: z.string().optional(), sourceId: z.string().optional(), confirmed: z.boolean(),
+  })).optional(),
   draftReceipts: z.record(botIdSchema, draftReceiptSchema).optional(),
 });
 export type StoredBot = z.infer<typeof storedBotSchema>;
@@ -121,7 +125,7 @@ export class BotStore {
     const operation = this.tail.then(async () => {
       const bots = await this.read();
       const previous = JSON.stringify(bots);
-      const publicBefore = this.listeners.size ? JSON.stringify(bots.map(({ draftReceipts, ...bot }) => bot)) : null;
+      const publicBefore = this.listeners.size ? JSON.stringify(bots.map(bot => botRecordSchema.parse(bot))) : null;
       let result: T;
       let next: ReturnType<typeof fileSchema.parse> | undefined;
       try {

@@ -12,7 +12,7 @@ import {
   sanitizeAutoTitleText,
   type AutoTitleSettingsValues,
 } from "../../shared/auto-title";
-import { BOT_ID_METADATA_KEY, BOT_TOPIC_WORKSPACE_METADATA_KEY } from "../../shared/bots";
+import { BOT_BACKGROUND_METADATA_KEY, BOT_ID_METADATA_KEY, BOT_TOPIC_WORKSPACE_METADATA_KEY } from "../../shared/bots";
 import { DEFAULT_NEXT_PROMPT_SETTINGS, type NextPromptSettingsValues } from "../../shared/next-prompt";
 import { PredictionError, readRecentConversation, redactSecrets, withAbort } from "../next-prompt/predictor";
 import {
@@ -173,7 +173,8 @@ export function registerAutoTitle(
     if (!botId || !workspaceId || !paseo.workspaces || typeof paseo.workspaces.ref !== "function") return;
     try {
       const workspace = await withAbort(paseo.workspaces.ref(workspaceId).refresh(), signal).catch(() => null);
-      if (!workspace || readMetadataString(workspace.metadata, BOT_ID_METADATA_KEY) !== botId) return;
+      if (!workspace || workspace.background || workspace.metadata?.[BOT_BACKGROUND_METADATA_KEY] != null ||
+          readMetadataString(workspace.metadata, BOT_ID_METADATA_KEY) !== botId) return;
       const topic = readMetadataString(workspace.metadata, BOT_TOPIC_WORKSPACE_METADATA_KEY);
       if (topic && topic !== agent.id && !topic.startsWith(agent.id + ":")) return;
       const isDedicatedTopic = Boolean(topic);

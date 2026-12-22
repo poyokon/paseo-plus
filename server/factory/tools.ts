@@ -794,6 +794,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
           (boundBotId(agent) && boundBotId(agent) !== bot.id)) {
         return "Bot 会话已关闭或归属已变化。";
       }
+      await bots.checkWorkspace?.(bot, agentId, agent.workspaceId ?? "", context.paseo);
       const issue = botBindingIssue(bot, agent);
       if (issue) return issue + "，请核对原话题或新建话题。";
     } catch {

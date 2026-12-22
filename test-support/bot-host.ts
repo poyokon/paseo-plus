@@ -7,7 +7,7 @@ type AgentQueue = Awaited<ReturnType<ReturnType<Paseo["agents"]["ref"]>["queue"]
 export function mockBotHost() {
   const workspaces = new Map<string, {
     id: string; projectId: string; title?: string; projectRootPath?: string; workspaceDirectory?: string;
-    archivingAt?: string; metadata?: Record<string, unknown>; source?: { path: string; projectId?: string };
+    background?: boolean; archivingAt?: string; metadata?: Record<string, unknown>; source?: { path: string; projectId?: string };
   }>([
     ["project-workspace", { id: "project-workspace", projectId: "allowed" }],
     ["original", { id: "original", projectId: "allowed" }],
@@ -28,7 +28,7 @@ export function mockBotHost() {
   let onArchive: ((agentId: string) => Promise<void>) | undefined;
   let onWorkspaceArchive: ((workspaceId: string) => Promise<void>) | undefined;
   let workspaceCreateOverride: ((
-    input: { workspaceId: string; idempotencyKey?: string; title?: string; metadata: Record<string, unknown>; source: { path: string; projectId?: string } },
+    input: { workspaceId: string; background?: boolean; idempotencyKey?: string; title?: string; metadata: Record<string, unknown>; source: { path: string; projectId?: string } },
     defaultCreate: () => Promise<{ id: string; projectId: string; title?: string; projectRootPath?: string; workspaceDirectory?: string; metadata?: Record<string, unknown>; source?: { path: string; projectId?: string } }>,
   ) => Promise<unknown>) | undefined;
   let onAgentsList: (() => Promise<void>) | undefined;
@@ -107,7 +107,7 @@ export function mockBotHost() {
         const target = workspaces.get(id);
         if (target) target.archivingAt = new Date().toISOString();
       },
-      create: async (input: { workspaceId: string; idempotencyKey?: string; title?: string; metadata: Record<string, unknown>; source: { path: string; projectId?: string } }) => {
+      create: async (input: { workspaceId: string; background?: boolean; idempotencyKey?: string; title?: string; metadata: Record<string, unknown>; source: { path: string; projectId?: string } }) => {
         const defaultCreate = async () => {
           if (input.idempotencyKey) {
             const fingerprint = JSON.stringify({ title: input.title, source: input.source });
@@ -124,7 +124,7 @@ export function mockBotHost() {
           const projectRootPath = projects.find((entry) => entry.projectId === projectId)?.projectRootPath ?? input.source.path;
           const workspace = {
             id: input.workspaceId, projectId, title: input.title, projectRootPath,
-            workspaceDirectory: input.source.path, metadata: input.metadata, source: input.source,
+            ...(input.background ? { background: true } : {}), workspaceDirectory: input.source.path, metadata: input.metadata, source: input.source,
           };
           workspaces.set(workspace.id, workspace);
           return workspace;

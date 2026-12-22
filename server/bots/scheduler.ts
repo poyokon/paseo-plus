@@ -1,3 +1,4 @@
+import { assertHome, readWorkspace, verifyHomeAgent } from "./background";
 import { randomUUID } from "node:crypto";
 import { setTimeout, clearTimeout } from "node:timers";
 import type { PluginHandlerContext, PluginNotifications, PluginTurnOutcome } from "@getpaseo/plugin/server";
@@ -239,13 +240,14 @@ export class BotScheduler {
       let current = bot?.schedules.find((rule) => rule.id === scheduleId);
       const valid = () => !this.disposed && Boolean(current?.enabled) &&
         current!.updatedAt === claim.rule.updatedAt && current!.pendingRun?.messageId === messageId &&
-        bot?.activeAgentId === agentId && Boolean(agent) && !agent!.archivedAt && agent!.status !== "closed" &&
+        bot?.activeAgentId === agentId && agent?.id === agentId && !agent.internal && !agent.archivedAt && agent!.status !== "closed" &&
         !botBindingIssue(bot!, agent!) && !isExcludedBotSession(agent!) && agent!.metadata?.[BOT_ID_METADATA_KEY] === id;
       let workspaceAllowed = true;
-      if (valid() && bot!.scope.mode !== "all_projects") {
-        const ws = agent!.workspaceId ? await paseo.workspaces?.ref(agent!.workspaceId)?.refresh() : null;
+      if (valid() && (bot!.scope.mode !== "all_projects" || !!bot!.backgroundHomes?.[agent!.workspaceId ?? ""])) {
+        const ws = agent!.workspaceId ? await readWorkspace(bot!, agent!.workspaceId, paseo) : null;
         bot = (await this.store.read()).find((entry) => entry.id === id);
         current = bot?.schedules.find((rule) => rule.id === scheduleId);
+        if (bot) assertHome(bot, ws);
         workspaceAllowed = Boolean(bot && (bot.scope.mode === "all_projects" ||
           (ws && (ws.metadata?.[BOT_ID_METADATA_KEY] === id || allowsBotProject(bot.scope, ws.projectId ?? null)))));
       }
@@ -288,16 +290,26 @@ export class BotScheduler {
         delete rule.pendingRun;
         rule.lastStatus = outcome.kind === "completed" ? "completed" : "failed";
         rule.lastError = outcome.kind === "failed" ? "巡检执行失败" : outcome.kind === "canceled" ? "巡检已取消" : null;
-        return { notify: rule.notifyOnResult, completed: outcome.kind === "completed" };
+        const thread = bot.threads.find(t => t.agentId === agentId);
+        const home = thread && bot.backgroundHomes?.[thread.workspaceId];
+        return { notify: rule.notifyOnResult, completed: outcome.kind === "completed", bot, thread, home };
       }
     });
     if (!this.disposed && result?.notify) {
       try {
+        const { bot, thread, home } = result;
+        if (home) {
+          if (!thread || thread.endedAt || !this.paseo) return;
+          await readWorkspace(bot, thread.workspaceId, this.paseo);
+          await verifyHomeAgent(bot, agentId, thread.workspaceId, this.paseo);
+          if (this.disposed) return;
+        }
         await this.notifications?.send({
           title: "Bot 巡检结果",
           body: result.completed ? "定时巡检已完成。" : "定时巡检未完成，请查看会话。",
           key: messageId,
-          open: { type: "agent", agentId },
+          open: home ? { type: "screen", screenId: "bots", params: { hostId: home.hostId, botId: bot.id, chatId: agentId } }
+            : { type: "agent", agentId },
         });
       } catch {
         return;

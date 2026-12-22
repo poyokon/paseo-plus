@@ -1,3 +1,4 @@
+import { resolveEnterKey } from "./logic";
 import { BOT_ID_METADATA_KEY, normalizeProviderId } from "../../shared/bots";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 
@@ -97,6 +98,7 @@ function createReply(release: () => void) {
 }
 
 export function createBotLauncher(openScreen: PluginClientContext["openScreen"]) {
+  const bookmarks = new Set<string>();
   const receipts = new Map<string, QuickReceipt>();
   let syncing: SyncTarget | undefined;
   const replies = new Map<string, ReturnType<typeof createReply>>();
@@ -149,7 +151,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
   };
 
   return {
-    openDraft, getActive, showDraft, discard, snapshot, subscribe, publish,
+    bookmarks, openDraft, getActive, showDraft, discard, snapshot, subscribe, publish,
     revision: () => navigation,
     expectSync(hostId: string, botId: string, agentId?: string) {
       syncing = { hostId, botId, agentId, expires: Date.now() + 5000 };
@@ -283,7 +285,6 @@ export async function launchBot(input: {
   input.open(agentId, hostId, input.id);
 }
 
-
 export function resolveTopicComposer(composers: PluginClientContext["composers"], agentId: string, botId: string) {
   return composers({ agentId }).find(composer =>
     composer.context === "agent" && composer.agent.metadata[BOT_ID_METADATA_KEY] === botId,
@@ -313,9 +314,11 @@ export async function waitForTopicComposer(
 }
 
 export function isDraftSendShortcut(key: {
-  key: string; ctrlKey?: boolean; metaKey?: boolean; isComposing?: boolean; keyCode?: number; repeat?: boolean;
-}) {
-  return key.key === "Enter" && Boolean(key.ctrlKey || key.metaKey) && !key.isComposing && key.keyCode !== 229 && !key.repeat;
+  key: string; shiftKey?: boolean; altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; isComposing?: boolean; keyCode?: number; repeat?: boolean;
+}, desktop = false) {
+  return !key.repeat && !key.altKey && !!resolveEnterKey(key, {
+    submitOnEnter: desktop || Boolean(key.ctrlKey || key.metaKey), running: false, canQueue: true,
+  });
 }
 
 export async function focusTopicComposer(

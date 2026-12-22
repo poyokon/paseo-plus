@@ -1,20 +1,40 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { TextInput } from "@getpaseo/plugin/client/ui";
+import { useComposers, type PluginClientContext } from "@getpaseo/plugin/client";
+import { SettingsSelect } from "@getpaseo/plugin/client/ui";
+import { matchesCatalogModel, useBotRuntimeCatalog } from "./bot-editor-modal";
+import { ChatPane, EmptyChat } from "./ChatPaneFrame";
+import { Ring, RoundButton } from "./Composer";
+import { ChatStream } from "./Stream";
+import { appendDraftText, contextUsage, formatTokenCount, meterTone } from "./logic";
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { KeyboardAvoidingView, Platform, Text, View } from "react-native";
+import { Text, View } from "react-native";
 import type { BotRecord } from "../../shared/bots";
 import { Button, Notice, StatusDot, row } from "../ui/primitives";
 import { createUiTokens } from "../ui/tokens";
-import { ChatTranscript } from "./chat-transcript";
 import { observeChat, type ChatState } from "./chat-stream";
-import { isDraftSendShortcut, newChatRequestId, type BotLauncher } from "./launch";
-import { botAgentIndicator, formatBotRpcError } from "./model";
+import { newChatRequestId, resolveTopicComposer, type BotLauncher } from "./launch";
+import { botAgentIndicator, formatBotRpcError, normalizeProviderId } from "./model";
 import { useBotHandle, type Bots } from "./store";
 
 const loading: ChatState = { messages: [], loading: true };
 
-export function ChatPane({ theme, hostId, bot, agentId, store, launcher, open, approval }: {
+function LiveModel({ hostId, provider, model, disabled, select, fallback }: {
+  hostId: string; provider: string; model: string; disabled: boolean; select(model: string): void; fallback: React.ReactNode;
+}) {
+  const { models } = useBotRuntimeCatalog(hostId, provider, false);
+  if (!models.length) return fallback;
+  const current = models.find(entry => matchesCatalogModel(entry, model));
+  const options = models.map(entry => ({ label: entry.label, value: entry.id }));
+  if (!current) options.unshift({ label: model, value: model });
+  return <SettingsSelect label="当前话题模型" value={current?.id ?? model}
+    options={options} disabled={disabled} onValueChange={value => {
+      if (value !== current?.id && models.some(entry => entry.id === value)) select(value);
+    }} />;
+}
+
+export function Conversation({ theme, hostId, bot, agentId, store, launcher, composers, open, approval }: {
   theme: PluginTheme; hostId: string; bot: BotRecord; agentId: string; store: Bots; launcher: BotLauncher;
+  composers: PluginClientContext["composers"];
   open?: (agentId: string) => void; approval: boolean;
 }) {
   const t = createUiTokens(theme);
@@ -70,20 +90,50 @@ export function ChatPane({ theme, hostId, bot, agentId, store, launcher, open, a
       reply.publish();
     }
   }
-  return <KeyboardAvoidingView style={{ flex: 1, minHeight: 0 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-    <View style={{ ...row, paddingHorizontal: 14, paddingVertical: 6 }}>
-      <StatusDot theme={theme} tone={status.tone} />
-      <Text style={{ flex: 1, color: t.statusTones[status.tone], fontSize: t.font.small }}>
-        {state.loading ? "正在连接…" : state.error ? "连接中断" : status.label}
-      </Text>
-      {open && <Button theme={theme} variant="ghost" size="sm" icon="ExternalLink"
-        label={waiting ? "前往原生会话审批" : "打开原生会话"} disabled={!state.agent}
-        onPress={() => open(agentId)} />}
-    </View>
-    <ChatTranscript key={JSON.stringify([hostId, agentId])} theme={theme} botName={bot.name}
-      messages={state.messages} loading={state.loading} error={state.error} onRetry={() => retry(n => n + 1)}
-      onLoadOlder={state.onLoadOlder} loadingOlder={state.loadingOlder} />
-    <View style={{ padding: 12, gap: 8, borderTopWidth: 1, borderColor: t.border }}>
+  const usage = contextUsage(state.agent?.lastUsage);
+  const running = state.agent?.status === "running" || !!state.agent?.activeTurn;
+  const editable = connected && !reply.busy && !reply.uncertain;
+  const liveComposers = useComposers({ agentId });
+  const target = resolveTopicComposer(composers, agentId, bot.id);
+  const currentModel = state.agent?.model ?? bot.threads.find(item => item.agentId === agentId)?.model ?? bot.runtime.model;
+  const modelLink = open ? <Button theme={theme} variant="ghost" size="sm" icon="ExternalLink"
+    label={"原生模型 · " + currentModel} disabled={!connected} onPress={() => open(agentId)} />
+    : <Text style={{ color: t.foregroundMuted }}>{currentModel}</Text>;
+  const hasModelControl = target && liveComposers.length === 1 && typeof target.setModel === "function" &&
+    normalizeProviderId(target.agent.provider ?? "") === normalizeProviderId(bot.runtime.provider);
+  async function changeModel(model: string) {
+    const active = reader.current;
+    if (!target || !hasModelControl || !editable || reply.busy || reply.uncertain || !active?.canSend() ||
+        running || waiting || revision !== launcher.revision()) return;
+    reply.busy = true;
+    reply.error = undefined;
+    reply.publish();
+    try {
+      const result = await store.chat({ id: bot.id, hostId, agentId });
+      if (result.agentId !== agentId || result.status !== "ready" || result.workspaceId !== state.agent?.workspaceId ||
+          reader.current !== active || !active.canSend() || revision !== launcher.revision() ||
+          resolveTopicComposer(composers, agentId, bot.id) !== target) throw new Error("会话已变更，未切换模型");
+      await target.setModel(model);
+      active.refresh();
+    } catch (error) {
+      reply.error = formatBotRpcError(error);
+    } finally {
+      reply.busy = false;
+      reply.publish();
+    }
+  }
+  function change(text: string) {
+    if (!reader.current || revision !== launcher.revision() || reply.busy || reply.uncertain) return;
+    reply.error = undefined;
+    reply.text = text;
+    reply.publish();
+  }
+  return <ChatPane theme={theme} bot={bot} composer={{
+    handle: connected ? handle : null,
+    field: { accessibilityLabel: "会话消息", value: reply.text, editable,
+      placeholder: waiting ? "请先在原生会话处理审批" : "发送消息给 " + bot.name, onChangeText: change },
+    onSubmit: () => void send(),
+    notices: <>
       {state.queue && <Text accessibilityLiveRegion="polite" numberOfLines={2}
         style={{ color: t.foregroundMuted, fontSize: t.font.small }}>
         {state.queue.held ? "队列已暂停" : "排队中"} · {state.queue.count} 条　{state.queue.first}
@@ -93,26 +143,46 @@ export function ChatPane({ theme, hostId, bot, agentId, store, launcher, open, a
         <Button theme={theme} size="sm" label="已核对，返回编辑" disabled={reply.busy}
           onPress={() => { reply.uncertain = reply.error = undefined; reply.publish(); }} /></>}
       </Notice>}
-      <TextInput accessibilityLabel="会话消息" value={reply.text} multiline editable={connected && !reply.busy && !reply.uncertain}
-        placeholder={waiting ? "请先在原生会话处理审批" : "发送消息给 " + bot.name} placeholderTextColor={t.foregroundMuted}
-        onChangeText={text => {
-          if (!reader.current || reply.busy || reply.uncertain) return;
-          reply.error = undefined;
-          reply.text = text;
-          reply.publish();
-        }}
-        onKeyPress={event => {
-          if (isDraftSendShortcut(event.nativeEvent)) { event.preventDefault(); void send(); }
-        }}
-        style={{ minHeight: 68, maxHeight: 180, backgroundColor: t.surface1, color: t.foreground,
-          borderColor: t.border, borderWidth: 1, borderRadius: 10, fontSize: t.font.body, padding: 12, textAlignVertical: "top" }} />
-      <View style={{ ...row, justifyContent: "space-between" }}>
-        <Text style={{ color: t.foregroundMuted, fontSize: t.font.small, flex: 1 }}>
-          {reply.text.length > 100_000 ? "最多 100,000 字符" : waiting ? "等待审批" : "运行中发送会加入队列"}
-        </Text>
-        <Button theme={theme} variant="primary" icon="Send" label="发送" busy={reply.busy} disabled={!canSend || !!reply.uncertain}
-          onPress={() => void send()} />
+      {reply.text.length > 100_000 && <Notice theme={theme} tone="warning" message="最多 100,000 字符" />}
+    </>,
+    controls: <View style={{ ...row, flexWrap: "wrap" }}>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        {hasModelControl && connected ? <LiveModel hostId={hostId} provider={bot.runtime.provider} model={currentModel}
+          disabled={!editable || running || waiting} select={model => void changeModel(model)} fallback={modelLink} /> : modelLink}
       </View>
+      {usage && <View style={{ ...row, gap: 4 }}>
+        <Ring size={16} stroke={2} percent={usage.percent} track={t.border}
+          progress={meterTone(usage.percent) === "normal" ? t.foregroundMuted :
+            t.statusTones[meterTone(usage.percent) === "warning" ? "warning" : "danger"]} />
+        <Text accessibilityLabel="上下文用量" style={{ fontSize: 12, color: t.foregroundMuted }}>
+          {formatTokenCount(usage.used)}/{formatTokenCount(usage.max)} · {Math.round(usage.percent)}%
+        </Text>
+      </View>}
+    </View>,
+    actions: <>
+      {open && <Button theme={theme} variant="ghost" size="sm" icon="Paperclip" label="原生附件" disabled={!connected}
+        onPress={() => open(agentId)} />}
+      {running && open && <Button theme={theme} variant="ghost" size="sm" icon="Square" label="前往原生停止" onPress={() => open(agentId)} />}
+      {running ? <Button theme={theme} variant="primary" icon="ArrowUp" label="排队发送"
+        busy={reply.busy} disabled={!canSend} onPress={() => void send()} />
+        : <RoundButton theme={theme} busy={reply.busy} disabled={!canSend} onPress={() => void send()} />}
+    </>,
+  }}>
+    <View style={{ ...row, paddingHorizontal: 14, paddingVertical: 6 }}>
+      <StatusDot theme={theme} tone={status.tone} />
+      <Text style={{ flex: 1, color: t.statusTones[status.tone], fontSize: t.font.small }}>
+        {state.loading ? "正在连接…" : state.error ? "连接中断" : status.label}
+      </Text>
+      {open && <Button theme={theme} variant="ghost" size="sm" icon="ExternalLink"
+        label={waiting ? "前往原生会话审批" : "打开原生会话"} disabled={!state.agent}
+        onPress={() => open(agentId)} />}
     </View>
-  </KeyboardAvoidingView>;
+    <ChatStream key={JSON.stringify([hostId, agentId])} scope={JSON.stringify([hostId, bot.id, agentId])}
+      empty={<EmptyChat theme={theme} bot={bot} />} canInsert={editable}
+      bookmarks={launcher.bookmarks} agentId={agentId} workspaceId={state.agent?.workspaceId ?? ""}
+      theme={theme} botName={bot.name} messages={state.messages} loading={state.loading} error={state.error}
+      onRetry={() => retry(n => n + 1)} onLoadOlder={state.onLoadOlder} loadingOlder={state.loadingOlder}
+      insert={text => change(appendDraftText(reply.text, text))}
+      onError={message => { reply.error = message; reply.publish(); }} />
+  </ChatPane>;
 }

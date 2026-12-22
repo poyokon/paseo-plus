@@ -235,26 +235,27 @@ function OpenThreadCard({ thread, index, botName, hostId, theme, current, openAg
 }
 
 export function InspectorPane({
-  bot, theme, hostId, runs, openAgent, onEdit, openRun, readHandoff,
+  section, bot, theme, hostId, runs, openAgent, onEdit, openRun, readHandoff,
   activeThreadId, onCreateThread, onSelectThread, onCloseThread, onRenameThread,
 }: {
-  bot: BotRecord; theme: PluginTheme; hostId: string; runs: readonly FactoryRun[]; readHandoff: Bots["readHandoff"];
+  section?: (typeof tabs)[number][0]; bot: BotRecord; theme: PluginTheme; hostId: string; runs: readonly FactoryRun[]; readHandoff: Bots["readHandoff"];
   openAgent?: OpenAgent; onEdit(): void; openRun(runId: string): void;
   activeThreadId?: string | null; onCreateThread?: () => void;
   onSelectThread?: (agentId: string) => void; onCloseThread?: (agentId: string) => void | Promise<void>;
   onRenameThread?: (agentId: string, title: string) => void | Promise<void>;
 }) {
-  const [tab, setTab] = useState<(typeof tabs)[number][0]>("profile");
+  const [selectedTab, setTab] = useState<(typeof tabs)[number][0]>("profile");
+  const tab = section ?? selectedTab;
   const openThreads = getOpenBotThreads(bot);
   const historyThreads = [...bot.threads].filter((thread) => thread.endedAt != null).reverse();
   const currentThreadId = activeThreadId !== undefined ? activeThreadId : bot.activeAgentId;
   return <View style={{ flex: 1, minHeight: 0 }}>
-    <View style={{ borderBottomWidth: 1, borderColor: theme.colors.border }}>
+    {!section && <View style={{ borderBottomWidth: 1, borderColor: theme.colors.border }}>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}
         contentContainerStyle={{ paddingHorizontal: 10, paddingVertical: 8, flexGrow: 0 }}>
         <SegmentedControl<(typeof tabs)[number][0]> theme={theme} options={tabs} value={tab} onChange={setTab} />
       </ScrollView>
-    </View>
+    </View>}
     <ScrollView style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ padding: 12, gap: 10 }}>
       {tab === "profile" && <BotProfile bot={bot} hostId={hostId} theme={theme} onEdit={onEdit} />}
       {tab === "tasks" && (runs.length ? runs.map((run) => <Card key={run.id} theme={theme} compact>

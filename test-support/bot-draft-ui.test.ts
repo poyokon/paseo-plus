@@ -16,6 +16,11 @@ const { mockBotHost } = await import("./bot-host");
 const { BotService, registerBots } = await import("../server/bots/service");
 const { BotStore } = await import("../server/bots/store");
 const shared = await import("../shared/bots");
+const factory = await import("../shared/factory");
+const cards = await import("../shared/factory-card");
+const choices = await import("../shared/quick-choices");
+const rich = await import("../shared/rich-reply");
+const choiceModel = await import("../client/quick-choices/model");
 const model = await import("../client/bots/model");
 const tokens = await import("../client/ui/tokens");
 loader.deregister();
@@ -37,7 +42,7 @@ const models = [
 ];
 type Commit = Parameters<InstanceType<typeof BotService>["commitDraft"]>[0];
 type Selection = { start: number; end: number };
-type Key = { key: string; ctrlKey?: boolean; metaKey?: boolean; isComposing?: boolean; keyCode?: number };
+type Key = { key: string; shiftKey?: boolean; repeat?: boolean; ctrlKey?: boolean; metaKey?: boolean; isComposing?: boolean; keyCode?: number };
 type Action = (...args: unknown[]) => unknown;
 type KeyListener = (event: Key & { target: unknown; preventDefault(): void }) => void;
 
@@ -219,7 +224,13 @@ async function setup(t: TestContext, theme = light, width = 375) {
     if (options.enabled !== false) void state.refetch();
     return state;
   }
-  const scope = { globalThis: { document: webDocument, location, navigation: route },
+  const pointers = new Map<string, (event: { clientX: number }) => void>();
+  const scope = { globalThis: { document: webDocument, location, navigation: route,
+    addEventListener(name: string, callback: (event: { clientX: number }) => void) { pointers.set(name, callback); },
+    removeEventListener(name: string, callback: (event: { clientX: number }) => void) {
+      if (pointers.get(name) === callback) pointers.delete(name);
+    },
+  },
     requestAnimationFrame: (fn: () => void) => setTimeout(fn, 0),
     cancelAnimationFrame: clearTimeout,
     setTimeout: (fn: () => void, delay: number) => setTimeout(fn, Math.min(delay, 5)),
@@ -227,6 +238,8 @@ async function setup(t: TestContext, theme = light, width = 375) {
   const widget = (type: string) => (props: VNode["props"]): VNode => ({ type, props, key: null });
   const widgets = (names: string[]) => Object.fromEntries(names.map(name => [name, widget(name)]));
   const watched = new Set<string>();
+  let watchedStarts = 0;
+  let richMessages = false;
   let missingHandle = false;
   const handles = new Map<string, unknown>();
   function useBotHandle(id: string, hostId: string) {
@@ -235,10 +248,14 @@ async function setup(t: TestContext, theme = light, width = 375) {
     if (!handles.has(id)) {
       const handle = provider.paseo.agents.ref(id);
       handles.set(id, {
-        ...handle,
+        ...handle, id,
+        commands: async () => ({ agentId: id, commands: [
+          { name: "explain", kind: "skill", description: "Explain", argumentHint: "" },
+        ] }),
         subscribe: () => () => {},
         timeline: {
           subscribe() {
+            watchedStarts++;
             watched.add(id);
             return Object.assign(() => watched.delete(id), { ready: Promise.resolve() });
           },
@@ -254,7 +271,11 @@ async function setup(t: TestContext, theme = light, width = 375) {
   const mods: Record<string, unknown> = {
     react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
     "react-native": { ...widgets(["Image", "ScrollView", "Text", "View", "Pressable", "ActivityIndicator", "KeyboardAvoidingView", "Switch"]),
-      Platform: { OS: "web" }, useWindowDimensions: () => ({ width, height: 812 }) },
+      TextInput: widget("TextInput"),
+      Platform: { OS: "web", select: (options: { web: string }) => options.web },
+      Animated: { View: widget("AnimatedView"), Value: class { interpolate() { return "0deg"; } setValue() {} },
+        loop: () => ({ start() {}, stop() {} }), timing() {} }, Easing: { linear() {} },
+      useWindowDimensions: () => ({ width, height: 812 }) },
     "@getpaseo/plugin/client/ui": {
       ...widgets(["Combobox", "Icon", "TextInput", "ScrollView", "SettingsCard", "SettingsSelect", "SettingsSection", "SettingsInput"]),
       SidebarRow: ({ id, icon, label, onPress, active, trailing }: VNode["props"]) => ({
@@ -317,12 +338,27 @@ async function setup(t: TestContext, theme = light, width = 375) {
       }),
     },
     "@tanstack/react-query": { useQuery, useQueryClient: () => ({ setQueryData() {} }) },
+    "../../shared/factory": factory, "../../shared/factory-card": cards,
+    "../../shared/quick-choices": choices, "../../shared/rich-reply": rich, "../quick-choices/model": choiceModel,
+    "../rich-reply/card": { RichReplyCardContent: widget("RichCard") },
+    "../factory/conversation-card": { ConversationCard: widget("FactoryCard") },
+    "../factory/store": { useFactoryFeed: () => ({ runs: [] }) },
+    "./inspector-pane": { InspectorPane: widget("Inspector") },
     "../../shared/bots": shared, "./tokens": tokens, "../ui/tokens": tokens,
     "../ui/settings-page": { SettingsFeedback: widget("SettingsFeedback") },
-    "./store": { useBots: () => store, useBotHandle }, "./chat-transcript": { ChatTranscript: widget("Transcript") }, "./model": model,
+    "./store": { useBots: () => store, useBotHandle }, "./chat-transcript": { ChatTranscript: (props: VNode["props"]) => {
+      if (!richMessages) return widget("Transcript")(props);
+      const render = props.renderAssistant as Action;
+      const children = [
+        ...(props.messages as unknown[]).map(item => (props.actions as Action)(item)),
+        render({ id: "rich", role: "assistant", text: '~~~reply\n{"summary":"Summary"}\n~~~\n~~~choices\n{"options":[{"label":"继续"},{"label":"暂停"}]}\n~~~' }, false),
+        render({ id: "factory", role: "assistant", text: '```factory\n{"runId":"run-1"}\n```' }, false),
+      ];
+      return widget("Transcript")({ ...props, children });
+    } }, "./model": model,
     "./layout-preview": { useBotsPreviewHost: () => false },
     "../factory/model": { formatCompactTime: () => "" },
-    "./identity": { BotAvatar: widget("Avatar"), useBotAgent: () => { probes.individual++; return null; } },
+    "./identity": { BotAvatar: widget("Avatar"), botRuns: () => [], useBotAgent: () => { probes.individual++; return null; } },
     "./adopt-modal": { AdoptModal: widget("AdoptModal") },
   };
   function load(name: string, path: string) {
@@ -335,6 +371,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
     return exports;
   }
   load("../ui/primitives", "../client/ui/primitives.tsx");
+  for (const name of ["logic", "native", "theme", "columns"]) load("./" + name, "../client/bots/" + name + ".ts");
   const launch = load("./launch", "../client/bots/launch.ts") as { createBotLauncher: typeof import("../client/bots/launch").createBotLauncher };
   const editor = load("./bot-editor-modal", "../client/bots/bot-editor-modal.tsx");
   const actualEditor = editor.BotEditorModal;
@@ -345,12 +382,14 @@ async function setup(t: TestContext, theme = light, width = 375) {
   };
   load("./avatar-strip", "../client/bots/avatar-strip.tsx");
   const { BotsSection } = load("./sidebar-section", "../client/bots/sidebar-section.tsx");
+  for (const name of ["Composer", "ChatPaneFrame", "FindBar", "Stream"]) load("./" + name, "../client/bots/" + name + ".tsx");
   load("./draft", "../client/bots/draft.tsx");
   load("./use-open-topic", "../client/bots/use-open-topic.ts");
   load("./activity", "../client/bots/activity.tsx");
   const { BotsSidebarItem } = load("./panel-header", "../client/bots/panel-header.tsx");
   load("./chat-stream", "../client/bots/chat-stream.ts");
   load("./chat-pane", "../client/bots/chat-pane.tsx");
+  for (const name of ["BotPanel", "BotSidebar", "BotsSurface"]) load("./" + name, "../client/bots/" + name + ".tsx");
   load("./panel", "../client/bots/panel.tsx");
   const { BotsSettingsScreen } = load("./settings-screen", "../client/bots/settings-screen.tsx");
   const { BotsScreen } = load("./screen", "../client/bots/screen.tsx");
@@ -402,6 +441,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
   };
   return {
     launcher, provider, host, bot, service, requests, opened, watched, verified, probes, allBots, liveAgents, store,
+    pointers, watchedStarts: () => watchedStarts, withMessages() { richMessages = true; },
     prefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
     companions() { companions = true; },
     submitEditor: (value: typeof bot) => submitEditor(value),
@@ -504,6 +544,7 @@ function style(node: VNode) {
 test("panel avatar preview only updates the avatar after explicit confirmation", async t => {
   const h = await setup(t, light, 1000);
   const before = h.bot.avatar;
+  h.press("操作菜单 " + h.bot.name);
   h.press("查看档案 " + h.bot.name);
   h.press(`为 ${h.bot.name} 生成头像`);
   const modal = findAll(h.render(), node => node.type === "Modal")[0];
@@ -711,6 +752,7 @@ test("companion menu pin, reorder and repeated edit/create actions", async t => 
   h.press(more);
   h.press("取消置顶");
   assert.equal(h.bot.pinned, false);
+  h.press("操作菜单 " + h.bot.name);
   h.press("查看档案 " + h.bot.name);
   h.press("置顶");
   assert.equal(h.bot.pinned, true);
@@ -850,6 +892,7 @@ test("Bots panel searches topics, changes layout and opens only the requested th
     (root.props.onLayout as Action)({ nativeEvent: { layout: { width } } });
   };
   layout(1024);
+  h.press("操作菜单 " + h.bot.name);
   h.press("查看档案 " + h.bot.name);
   const text = collectText(h.render());
   assert.ok(text.indexOf("置顶示例") < text.indexOf("检查自动命名"));
@@ -861,6 +904,7 @@ test("Bots panel searches topics, changes layout and opens only the requested th
   assert.ok(h.button("打开话题 检查自动命名"));
   layout(350);
   h.press("Bots");
+  h.press("操作菜单 " + h.bot.name);
   const item = findAll(h.render(), node => node.type === "Pressable" && String(node.props.accessibilityLabel).startsWith("查看档案 "))[0];
   assert.ok(item);
   (item.props.onPress as Action)();
@@ -954,14 +998,15 @@ test("rendered draft retries the catalog and sends the selected model once via k
   await until(() => h.active() ? true : undefined);
   assert.equal(h.key({ key: "Enter", ctrlKey: true, isComposing: true }), false);
   assert.equal(h.key({ key: "Enter", metaKey: true, keyCode: 229 }), false);
-  assert.equal(h.key({ key: "Enter" }), false);
+  assert.equal(h.key({ key: "Enter", shiftKey: true }), false);
+  assert.equal(h.key({ key: "Enter", repeat: true }), false);
   assert.equal(h.requests.length, 0);
 
   const wait = h.gate();
   h.pause(() => wait.promise);
   const send = h.button("发送");
   const dimensions = geometry(send);
-  assert.equal(h.key({ key: "Enter", metaKey: true }), true);
+  assert.equal(h.key({ key: "Enter" }), true);
   (send.props.onPress as Action)();
   observeBusy(h, "发送", dimensions, "正在创建话题并发送首条文字");
   assert.equal(h.requests.length, 1);
@@ -1527,4 +1572,164 @@ test("archived and missing agents offer a new draft, binding and mode failures n
     await assert.rejects(h.store.chat(input), /归属|权限/);
   }
   assert.equal(h.provider.sent.length, 0);
+});
+
+test("resizing through three columns, drawer and stacked settings retains chat, subscription and input", async t => {
+  const h = await inlineFixture(t);
+  h.navigate(h.params);
+  await h.ready();
+  h.type("preserved");
+  const subscriptions = h.watchedStarts();
+  h.press("Bot 档案与配置");
+  const settings = findAll(h.render(), n => n.type === "TextInput" && n.props.accessibilityLabel === "搜索设置")[0];
+  (settings.props.onChangeText as Action)("记忆");
+  assert.ok(h.button("记忆"));
+  assert.equal(h.button("模型与权限"), undefined);
+  h.press("记忆");
+  for (const [width, expected] of [[840, "panel"], [839, "drawer"], [600, "drawer"], [599, "level"], [320, "level"], [1024, "panel"]] as const) {
+    const root = findAll(h.render(), n => n.type === "View" && !!n.props.onLayout)[0];
+    (root.props.onLayout as Action)({ nativeEvent: { layout: { width } } });
+    assert.equal(findAll(h.render(), n => n.props.testID === "bots-" + expected).length, 1, String(width));
+    assert.ok(h.button("返回设置"));
+    assert.equal(h.field().props.value, "preserved");
+    assert.deepEqual([...h.watched], [h.a.agentId]);
+  }
+  h.press("关闭设置");
+  assert.equal(h.field().props.value, "preserved");
+  assert.equal(h.watchedStarts(), subscriptions);
+});
+
+test("conversation composer resolves skills without sending, then ignores IME, repeated and shifted Enter", async t => {
+  const h = await inlineFixture(t);
+  h.navigate(h.params);
+  await h.ready();
+  const surface = findAll(h.render(), n => n.props.testID === "bots-composer")[0];
+  assert.equal(style(surface).borderRadius, 16);
+  h.type("/ex");
+  await until(() => h.button("/explain  Explain"));
+  h.press("/explain  Explain");
+  assert.equal(h.field().props.value, "/explain ");
+  const key = h.field().props.onKeyPress as Action;
+  const press = (data: object = {}) => key({ nativeEvent: { key: "Enter", ...data }, preventDefault() {} });
+  for (const event of [{ keyCode: 229 }, { isComposing: true }, { repeat: true }, { shiftKey: true }]) press(event);
+  assert.equal(h.provider.sent.length, 0);
+  press();
+  press();
+  await until(() => h.provider.sent.length === 1 ? true : undefined);
+  await h.ready();
+  assert.equal(h.provider.sent.length, 1);
+  assert.equal(h.field().props.value, "");
+});
+
+test("loaded messages support scoped bookmarks, search, quotes, rich replies and unsubmitted choices", async t => {
+  const h = await inlineFixture(t);
+  h.withMessages();
+  h.provider.sent.push({ agentId: h.a.agentId, text: "needle", messageId: "fixture" });
+  h.navigate(h.params);
+  await h.ready();
+  await until(() => h.button("引用消息"));
+  h.type("pending");
+  h.press("引用消息");
+  assert.match(String(h.field().props.value), /pending[\s\S]*needle/);
+  h.press("收藏消息");
+  h.press("本次收藏");
+  assert.ok(h.button("取消收藏消息"));
+  h.press("查找消息");
+  const find = findAll(h.render(), n => n.props.placeholder === "查找消息")[0];
+  (find.props.onChangeText as Action)("other");
+  assert.equal(h.button("引用消息"), undefined);
+  h.press("关闭查找");
+  assert.ok(h.button("引用消息"));
+  assert.ok(findAll(h.render(), n => n.type === "RichCard").length);
+  const card = findAll(h.render(), n => n.type === "FactoryCard")[0];
+  assert.equal(card.props.agentId, h.a.agentId);
+  assert.equal(card.props.workspaceId, h.a.workspaceId);
+  assert.equal(card.props.runId, "run-1");
+  h.press("A · 继续");
+  h.press("填入回复");
+  assert.match(String(h.field().props.value), /pending[\s\S]*继续/);
+  assert.equal(h.provider.sent.length, 1);
+});
+
+test("settings skills insert into the validated thread, and model changes target only the current composer", async t => {
+  const h = await inlineFixture(t);
+  const models: string[] = [];
+  const native = Object.assign(makeNative(h.a.agentId, h.bot.id), { async setModel(model: string) { models.push(model); } });
+  Object.assign(native.agent, { provider: "codex" });
+  h.catalogReady();
+  h.attach(native);
+  h.navigate(h.params);
+  await h.ready();
+  h.type("keep");
+  h.press("Bot 档案与配置");
+  h.press("技能与命令");
+  await until(() => h.button("/explain"));
+  h.press("/explain");
+  assert.equal(h.field().props.value, "keep\n\n/explain ");
+  const select = () => findAll(h.render(), node => node.type === "SettingsSelect" && node.props.label === "当前话题模型")[0];
+  const pick = (await until(select)).props.onValueChange as Action;
+  pick("fast");
+  await until(() => models.length ? true : undefined);
+  await h.ready();
+  assert.deepEqual(models, ["fast"]);
+  assert.equal(h.bot.runtime.model, "wide-alias");
+  const stale = select().props.onValueChange as Action;
+  h.attach(makeNative(h.a.agentId, "other"));
+  assert.equal(select(), undefined);
+  await stale("fast");
+  await h.ready();
+  assert.deepEqual(models, ["fast"]);
+  assert.equal(h.provider.sent.length, 0);
+  assert.equal(h.field().props.value, "keep\n\n/explain ");
+});
+
+test("sidebar hover and keyboard actions stay independent, pointer drags clean up on release and unmount", async t => {
+  const h = await inlineFixture(t);
+  h.navigate(h.params);
+  await h.ready();
+  const plus = "新话题 " + h.bot.name;
+  const visibility = () => style(findAll(h.render(), node => node.type === "View" && style(node)?.opacity !== undefined &&
+    findAll(node, n => n.props.accessibilityLabel === plus).length > 0)[0]).opacity;
+  const row = findAll(h.render(), n => n.type === "View" && !!n.props.onPointerEnter)[0];
+  assert.equal(visibility(), 0);
+  (row.props.onPointerEnter as Action)();
+  assert.equal(visibility(), 1);
+  (row.props.onPointerLeave as Action)();
+  assert.equal(visibility(), 0);
+  (h.button(plus).props.onFocus as Action)();
+  assert.equal(visibility(), 1);
+  h.press("展开 " + h.bot.name + " 的话题");
+  assert.equal(h.getParams().chatId, h.a.agentId);
+  const begin = (label: string) => {
+    const handle = findAll(h.render(), n => n.props.accessibilityLabel === label)[0];
+    (handle.props.onPointerDown as Action)({ nativeEvent: { clientX: 300 } });
+    assert.equal(h.pointers.size, 3);
+  };
+  begin("调整列表宽度");
+  h.pointers.get("pointermove")!({ clientX: 355 });
+  h.pointers.get("pointerup")!({ clientX: 355 });
+  assert.equal(h.pointers.size, 0);
+  assert.ok(findAll(h.render(), n => n.type === "View" && style(n)?.width === 375).length);
+  h.press("Bot 档案与配置");
+  begin("调整设置宽度");
+  h.pointers.get("pointermove")!({ clientX: 290 });
+  h.press("关闭设置");
+  h.render();
+  assert.equal(h.pointers.size, 0);
+  assert.equal(h.watchedStarts(), 1);
+});
+
+test("first-message Meta+Enter and repeated clicks submit one request through the shared composer", async t => {
+  const h = await setup(t, light, 1100);
+  h.openDraft();
+  h.change("meta");
+  await until(() => h.active() ? true : undefined);
+  assert.equal(style(findAll(h.render(), node => node.props.testID === "bots-composer")[0]).borderRadius, 16);
+  assert.ok(findAll(h.render(), n => n.type === "View" && style(n)?.maxWidth === 820).length);
+  const send = h.button("发送").props.onPress as Action;
+  assert.equal(h.key({ key: "Enter", metaKey: true }), true);
+  send();
+  await until(() => h.getParams().chatId);
+  assert.equal(h.requests.length, 1);
+  assert.deepEqual(h.provider.sent.map(item => item.text), ["meta"]);
 });

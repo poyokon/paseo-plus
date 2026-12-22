@@ -1,7 +1,9 @@
+import { RoundButton } from "./Composer";
+import { ChatPane } from "./ChatPaneFrame";
 import { useComposers, usePaseo, type PluginClientContext, type PluginHostProps } from "@getpaseo/plugin/client";
-import { copyText, Modal, ScrollView, SettingsCard, SettingsSelect, TextInput } from "@getpaseo/plugin/client/ui";
+import { copyText, Modal, SettingsSelect, TextInput } from "@getpaseo/plugin/client/ui";
 import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentRef } from "react";
-import { KeyboardAvoidingView, Platform, Text, View, useWindowDimensions } from "react-native";
+import { Platform, Text, View } from "react-native";
 import { BOT_ID_METADATA_KEY, BOT_MAX_OPEN_THREADS, getOpenBotThreads } from "../../shared/bots";
 import { Button, Notice, row } from "../ui/primitives";
 import { matchesCatalogModel, useBotRuntimeCatalog } from "./bot-editor-modal";
@@ -49,13 +51,10 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
   leave(cancelled?: boolean): void;
 }) {
   const paseo = usePaseo();
-  const { height } = useWindowDimensions();
   const view = useRef(Symbol());
   useSyncExternalStore(launcher.subscribe, launcher.snapshot);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [copyStatus, setCopyStatus] = useState<{ message: string; failed: boolean }>();
-  const [inputHeight, setInputHeight] = useState(120);
-  const [focused, setFocused] = useState(false);
   const editor = useRef<ComponentRef<typeof TextInput>>(null);
   const revision = launcher.revision();
   const route = useSyncExternalStore(subscribeDraftRoute, readDraftRoute, () => undefined);
@@ -137,7 +136,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
       frame = requestAnimationFrame(() => { frame = requestAnimationFrame(() => restore()); });
     };
     const keydown = (event: DraftWebKey) => {
-      if (event.target !== inputElement() || !isDraftSendShortcut(event)) return;
+      if (event.target !== inputElement() || !isDraftSendShortcut(event, true)) return;
       event.preventDefault();
       shortcut.current();
     };
@@ -160,7 +159,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
   const target = draft.result?.status !== "pending" ? draft.result?.agentId : undefined;
 
   async function submit(kind: "text" | "attachment", checkOnly = false) {
-    if (!owns() || !canAct || draft.busy || (draft.operation && draft.operation !== kind)) return;
+    if (!owns() || !canAct || draft.busy || draft.completed || revision !== launcher.revision() || (draft.operation && draft.operation !== kind)) return;
     if (kind === "text" && !canSend) return;
     const submittedAt = launcher.revision();
     const routeGuard = trackDraftRoute();
@@ -267,69 +266,33 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
   const { colors } = theme;
   const muted = { color: colors.foregroundMuted, fontSize: 14 };
   const actions = { ...row, flexWrap: "wrap" as const, gap: 8 };
-  return <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-    <ScrollView style={{ flex: 1, backgroundColor: colors.surface0 }} keyboardShouldPersistTaps="handled"
-      contentContainerStyle={{ padding: 16, paddingBottom: Platform.OS === "web"
-        ? ("max(28px, env(safe-area-inset-bottom))" as unknown as number) : 28, gap: 14, width: "100%", maxWidth: 680, alignSelf: "center" }}>
-      {target && draft.operation === "attachment" && <ComposerUpdates agentId={target} notify={() => composerUpdate.current()} />}
-      {!!bot?.roleTitle && <Text style={{ color: colors.foreground, fontSize: 16, fontWeight: "600" }}>{bot.roleTitle}</Text>}
-      <Text style={muted}>首次发送或添加附件时创建话题。附件在原生会话中选择和发送。</Text>
-      {!bot && <Notice theme={theme} tone="danger" message={store.loading ? "正在加载 Bot…" : formatBotRpcError(store.error, "当前 Bot 不可用，草稿仍保留。")} />}
-      {capacity && editable && <Notice theme={theme} tone="warning" message="此 Bot 已达到 12 个进行中话题上限，请先结束一个话题。" />}
-      {!draft.completed && <>
-        <Text style={{ color: colors.foreground, fontWeight: "600" }}>首条消息</Text>
-        <View nativeID={inputId} style={{ position: "relative" }}>
-          <View aria-hidden accessibilityElementsHidden importantForAccessibility="no-hide-descendants" pointerEvents="none"
-            style={{ position: "absolute", top: 0, left: 13, right: 13, height: 1, overflow: "hidden", opacity: 0 }}>
-            <Text onLayout={event => setInputHeight(event.nativeEvent.layout.height + 26)}
-              style={{ fontSize: 16, lineHeight: 22 }}>
-              {draft.text + "\u200b"}
-            </Text>
-          </View>
-          <TextInput ref={editor} multiline editable={editable} value={draft.text}
-            accessibilityLabel="首条消息" aria-describedby={draft.error ? errorId : undefined}
-            placeholder="输入消息" placeholderTextColor={colors.foregroundMuted}
-            onFocus={() => {
-              if (owns()) focusedInput.current = inputElement() ?? null;
-              setFocused(true);
-            }}
-            onBlur={() => {
-              saveFocusedSelection(true);
-              setFocused(false);
-            }}
-            onSelectionChange={event => {
-              if (!owns() || draft.operation || draft.completed) return;
-              if (Platform.OS !== "web") {
-                draft.selection = event.nativeEvent.selection;
-                return;
-              }
-              const input = inputElement();
-              if (input && browser.document?.activeElement === input) saveSelection(input);
-            }}
-            onKeyPress={event => {
-              if (Platform.OS === "web") return;
-              const key = event.nativeEvent as typeof event.nativeEvent & {
-                ctrlKey?: boolean; metaKey?: boolean; isComposing?: boolean; keyCode?: number; repeat?: boolean;
-              };
-              if (isDraftSendShortcut(key)) {
-                event.preventDefault();
-                if (editable) void submit("text");
-              }
-            }}
-            onChangeText={text => {
-              if (!owns() || draft.operation || draft.completed) return;
-              draft.text = text;
-              const input = inputElement();
-              if (input && browser.document?.activeElement === input) saveSelection(input);
-              launcher.publish();
-            }}
-            style={{ height: Math.min(Math.max(120, inputHeight), Math.max(120, Math.min(height * 0.4, 320))),
-              fontSize: 16, lineHeight: 22, padding: focused ? 11 : 12, textAlignVertical: "top", color: colors.foreground,
-              borderColor: focused ? colors.accent : colors.foregroundMuted, borderWidth: focused ? 2 : 1, borderRadius: 8,
-              ...(Platform.OS === "web" ? { outlineStyle: "none" } as object : {}),
-              opacity: editable ? 1 : 0.75, backgroundColor: colors.surface1 }} />
-        </View>
-        <SettingsCard>
+  return <>
+    {target && draft.operation === "attachment" && <ComposerUpdates agentId={target} notify={() => composerUpdate.current()} />}
+    <ChatPane theme={theme} bot={bot} composer={{
+      inputId, inputRef: editor,
+      field: {
+        accessibilityLabel: "首条消息", "aria-describedby": draft.error ? errorId : undefined,
+        editable, value: draft.text, placeholder: "发送消息给 " + (bot?.name ?? "Bot"),
+        onFocus: () => { if (owns()) focusedInput.current = inputElement() ?? null; },
+        onBlur: () => saveFocusedSelection(true),
+        onSelectionChange: event => {
+          if (!owns() || draft.operation || draft.completed) return;
+          if (Platform.OS !== "web") draft.selection = event.nativeEvent.selection;
+          else {
+            const input = inputElement();
+            if (input && browser.document?.activeElement === input) saveSelection(input);
+          }
+        },
+        onChangeText: text => {
+          if (!owns() || draft.operation || draft.completed || revision !== launcher.revision()) return;
+          draft.text = text;
+          const input = inputElement();
+          if (input && browser.document?.activeElement === input) saveSelection(input);
+          launcher.publish();
+        },
+      },
+      onSubmit: () => void submit("text"),
+      controls: !draft.completed && (
           <SettingsSelect label="本话题模型" hint={!providerChanged && modelLabel.length > 24 ? modelLabel : undefined}
             value={providerChanged ? "" : picked?.id ?? draft.model} options={models}
             disabled={!editable || !catalog.models.length}
@@ -347,7 +310,15 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
               draft.error = undefined;
               launcher.publish();
             }} />
-        </SettingsCard>
+      ),
+      notices: <>
+        {!bot && <Notice theme={theme} tone="danger" message={store.loading ? "正在加载 Bot…" : formatBotRpcError(store.error, "当前 Bot 不可用，草稿仍保留。")} />}
+        {capacity && editable && <Notice theme={theme} tone="warning" message="此 Bot 已达到 12 个进行中话题上限，请先结束一个话题。" />}
+      {status && <Notice theme={theme} message={status} />}
+      {draft.error && <View nativeID={errorId}><Notice theme={theme} tone="danger" message={draft.error} /></View>}
+      {copyStatus && <Notice theme={theme} tone={copyStatus.failed ? "danger" : "success"} message={copyStatus.message} />}
+      {draft.text.length > 100_000 && <Notice theme={theme} tone="danger" message="首条文字最多 100,000 字符。" />}
+        {!draft.completed && <>
         {providerChanged && editable && <Notice theme={theme} tone="warning"
           message={`Bot 已改用 ${bot.runtime.provider}。请重新选择模型，或确认使用当前默认模型。`}>
           <Button theme={theme} label="使用当前默认模型" onPress={() => {
@@ -366,18 +337,30 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
           : bot && !catalog.models.length && <Text accessibilityLiveRegion="polite" style={muted}>
               {catalog.providersQuery.isFetching || catalog.modelsQuery.isFetching ? "正在加载可选模型…" : "暂无可选模型，当前模型仍保留。"}
             </Text>}
-      </>}
-      {!draft.completed && <View style={actions}>
+        </>}
+      </>,
+      actions: !draft.completed && (!draft.operation || firstSubmit) ? <>
+        <Button theme={theme} variant="ghost" icon="Paperclip" showBusyIndicator accessibilityLabel="添加附件"
+          label="原生附件" busy={firstSubmit && draft.operation === "attachment"} disabled={!canAct}
+          onPress={() => void submit("attachment")} />
+        <View style={{ ...row, marginLeft: "auto", gap: 0 }}>
+          {hasText && <Button theme={theme} variant="ghost" icon="Copy" label="" accessibilityLabel="复制草稿" onPress={() => void copy()} />}
+          <Button theme={theme} variant="ghost" icon="X" label="" accessibilityLabel="取消草稿" disabled={!!draft.busy}
+            onPress={() => draft.text ? setConfirmCancel(true) : abandon()} />
+          <RoundButton theme={theme} busy={firstSubmit && draft.operation === "text"} disabled={!canSend} onPress={() => void submit("text")} />
+        </View>
+        {firstSubmit && <Button theme={theme} variant="ghost" label="返回 Bot 管理台" onPress={() => leave()} />}
+      </> : <>
+        {!draft.completed && <>
         {needsCheck ? <Button theme={theme} variant="primary" label="核对请求结果" icon="RefreshCw" showBusyIndicator busy={draft.busy === "check"} disabled={!canAct}
           onPress={() => draft.operation && void submit(draft.operation, true)} />
           : <>
-            {(firstSubmit || draft.operation !== "attachment") && <Button theme={theme} variant="primary" icon="Send" showBusyIndicator
-              label={resultStatus && !firstSubmit ? "继续首发" : "发送"} busy={(firstSubmit || resuming) && draft.operation === "text"} disabled={!canSend} onPress={() => void submit("text")} />}
-            {(firstSubmit || draft.operation !== "text") && <Button theme={theme} icon="Paperclip" showBusyIndicator
-              label={resultStatus && !firstSubmit ? "继续原生接管" : "添加附件"} busy={(firstSubmit || resuming) && draft.operation === "attachment"} disabled={!canAct} onPress={() => void submit("attachment")} />}
+            {draft.operation === "text" && <Button theme={theme} variant="primary" icon="Send" showBusyIndicator
+              label="继续首发" busy={resuming} disabled={!canSend} onPress={() => void submit("text")} />}
+            {draft.operation === "attachment" && <Button theme={theme} icon="Paperclip" showBusyIndicator
+              label="继续原生接管" busy={resuming} disabled={!canAct} onPress={() => void submit("attachment")} />}
           </>}
-      </View>}
-      <View style={actions}>
+        </>}
         {hasText && <Button theme={theme} variant="ghost" label="复制草稿" onPress={() => void copy()} />}
         {target && draft.completed && <Button theme={theme} label="进入话题" onPress={() => { if (owns()) enter(target); }} />}
         {target && open && <Button theme={theme} label="打开原生会话" onPress={() => { if (owns()) open(target); }} />}
@@ -385,11 +368,8 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
         <Button theme={theme} variant="ghost" disabled={!!draft.busy}
           label={draft.completed ? "关闭回执" : draft.operation ? "放弃草稿" : "取消草稿"}
           onPress={() => draft.text ? setConfirmCancel(true) : abandon()} />
-      </View>
-      {status && <Notice theme={theme} message={status} />}
-      {draft.error && <View nativeID={errorId}><Notice theme={theme} tone="danger" message={draft.error} /></View>}
-      {copyStatus && <Notice theme={theme} tone={copyStatus.failed ? "danger" : "success"} message={copyStatus.message} />}
-      {draft.text.length > 100_000 && <Notice theme={theme} tone="danger" message="首条文字最多 100,000 字符。" />}
+      </>,
+    }} />
       {confirmCancel && <Modal open title="放弃这份草稿？" onOpenChange={setConfirmCancel}>
         <Modal.Content>
           <Text style={muted}>确认后将清除本地草稿。已提交的请求仍由原话题处理。</Text>
@@ -399,6 +379,5 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
           </View>
         </Modal.Content>
       </Modal>}
-    </ScrollView>
-  </KeyboardAvoidingView>;
+  </>;
 }

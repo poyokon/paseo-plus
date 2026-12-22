@@ -1,3 +1,4 @@
+import { assertHome, assertNewHome, backgroundWorkspace, canRegisterHome, checkFactoryHome, readWorkspace, verifyHomeAgent } from "./background";
 import { AvatarGenerator, AvatarKeyStore } from "./avatar";
 import { avatarKeyStatusRpc, saveAvatarKeyRpc, generateAvatarRpc, previewAvatarRpc, applyAvatarRpc, readAvatarRpc } from "../../shared/bots";
 import { isDeepStrictEqual } from "node:util";
@@ -7,7 +8,7 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import type { RpcInput } from "@getpaseo/plugin";
 import {
   DEFAULT_BOTS_SETTINGS, type BotsSettingsValues, BOTS_PREVIEW_SERVER_ID, BOT_ID_METADATA_KEY, BOT_MAX_OPEN_THREADS,
-  BOT_TOPIC_WORKSPACE_METADATA_KEY,
+  BOT_BACKGROUND_METADATA_KEY, BOT_TOPIC_WORKSPACE_METADATA_KEY,
   adoptBotAgentRpc, allowsBotProject, botBindingIssue, botChatRpc, botProviderModel, botRecordSchema, boundBotId,
   closeBotThreadRpc, commitBotDraftRpc, createBotRpc, createBotThreadRpc, deleteBotRpc, ensureBotAgentRpc,
   findBotAgentRpc, getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, listBotsRpc, normalizeProviderId,
@@ -84,7 +85,8 @@ function assertOpenThreadCapacity(bot: BotRecord, incomingAgentId: string, exclu
   if (openCount >= BOT_MAX_OPEN_THREADS) throw new Error(MAX_OPEN_THREADS_ERROR);
 }
 
-function assertWorkspacePermitted(bot: BotRecord, workspace: WorkspaceScopeSnapshot) {
+function assertWorkspacePermitted(bot: StoredBot, workspace: WorkspaceScopeSnapshot) {
+  assertHome(bot, workspace);
   if (bot.scope.mode === "all_projects") return;
   if (!workspace) throw new Error("无法确认该会话所属工作区，请稍后重试。");
   if (!isWorkspacePermitted(bot, workspace)) {
@@ -119,12 +121,12 @@ function markThreadEnded(bot: BotRecord, agentId: string, time = now()): boolean
 }
 
 async function fetchWorkspaceScope(
-  bot: BotRecord,
+  bot: StoredBot,
   workspaceId: string,
   paseo: Paseo,
 ): Promise<{ ok: boolean; missing: boolean; workspace: WorkspaceScopeSnapshot }> {
-  if (bot.scope.mode === "all_projects") return { ok: true, missing: false, workspace: null };
-  const workspace = await paseo.workspaces.ref(workspaceId).refresh();
+  if (bot.scope.mode === "all_projects" && !bot.backgroundHomes?.[workspaceId]) return { ok: true, missing: false, workspace: null };
+  const workspace = await readWorkspace(bot, workspaceId, paseo);
   if (!workspace) return { ok: false, missing: true, workspace: null };
   return { ok: isWorkspacePermitted(bot, workspace), missing: false, workspace };
 }
@@ -136,7 +138,8 @@ function usable(agent: { archivedAt?: string | null; status: string } | undefine
 async function resolveDefaultWorkspace(bot: BotRecord, paseo: Paseo) {
   if (!bot.scope.defaultWorkspaceId || bot.scope.mode === "home_only") return null;
   const workspace = await paseo.workspaces.ref(bot.scope.defaultWorkspaceId).refresh();
-  if (workspace && !workspace.archivingAt && !workspace.background &&
+  if (workspace && !workspace.archivingAt && !workspace.background && workspace.metadata?.[BOT_BACKGROUND_METADATA_KEY] == null &&
+      (!workspace.metadata?.[BOT_ID_METADATA_KEY] || workspace.metadata[BOT_ID_METADATA_KEY] === bot.id) &&
       allowsBotProject(bot.scope, workspace.projectId ?? null)) {
     return workspace;
   }
@@ -161,12 +164,13 @@ function isDedicatedTopicWorkspace(
 }
 
 function isWorkspaceSafeToArchiveInStore(
-  bots: readonly BotRecord[],
+  bots: readonly StoredBot[],
   botId: string,
   workspaceId: string,
 ): boolean {
   if (workspaceId === stableWorkspaceId("bot-home", botId)) return false;
   for (const entry of bots) {
+    if (entry.backgroundHomes?.[workspaceId]) return false;
     if (workspaceId === stableWorkspaceId("bot-home", entry.id)) return false;
     if (entry.scope.defaultWorkspaceId === workspaceId) return false;
     if (getOpenBotThreads(entry).some((thread) => thread.workspaceId === workspaceId)) return false;
@@ -212,7 +216,8 @@ async function archiveTopicWorkspaceIfUnused(
   expectedToken?: string,
 ): Promise<void> {
   const workspace = await paseo.workspaces.ref(workspaceId).refresh().catch(() => null);
-  if (!workspace || workspace.archivingAt || !isDedicatedTopicWorkspace(workspace.metadata, botId, expectedToken)) {
+  if (!workspace || workspace.background || workspace.metadata?.[BOT_BACKGROUND_METADATA_KEY] != null ||
+      workspace.archivingAt || !isDedicatedTopicWorkspace(workspace.metadata, botId, expectedToken)) {
     return;
   }
   if (await hasOtherUnarchivedAgents(paseo, workspaceId)) return;
@@ -335,12 +340,13 @@ export class BotService {
       const [active, workspace] = await Promise.all([
         original?.activeAgentId && original.activeAgentId !== agent.id
           ? paseo.agents.ref(original.activeAgentId).refresh() : null,
-        target.scope.mode !== "all_projects" ? paseo.workspaces.ref(workspaceId).refresh() : null,
+        paseo.workspaces.ref(workspaceId).refresh(),
       ]);
       if (active?.agent && !active.agent.archivedAt && boundBotId(active.agent) === botId) {
         throw new Error("此 Bot 已有活跃会话");
       }
       await this.store.transaction(validate);
+      if (workspace?.background || workspace?.metadata?.[BOT_BACKGROUND_METADATA_KEY] != null) throw new Error("不能收编后台工作区会话");
       assertWorkspacePermitted(target, workspace);
 
       let metadataChanged = false;
@@ -479,14 +485,14 @@ export class BotService {
           [BOT_TOPIC_WORKSPACE_METADATA_KEY]: topicToken,
         },
       });
-      if (workspace.id !== workspaceId || !isDedicatedTopicWorkspace(workspace.metadata, bot.id, topicToken)) {
+      if (workspace.id !== workspaceId || workspace.metadata?.[BOT_BACKGROUND_METADATA_KEY] != null || !isDedicatedTopicWorkspace(workspace.metadata, bot.id, topicToken)) {
         throw new Error("无法确认 Bot 专属工作区");
       }
       if (targetProjectId && workspace.projectId !== targetProjectId) {
         throw new Error("无法确认 Bot 专属项目");
       }
       const refreshed = await refreshWorkspaceWithRetry(paseo, workspaceId);
-      if (!refreshed || refreshed.id !== workspaceId || !refreshed.projectId) {
+      if (!refreshed || refreshed.background || refreshed.archivingAt || refreshed.id !== workspaceId || !refreshed.projectId) {
         throw new Error("无法确认 Bot 专属项目");
       }
       if (targetProjectId && refreshed.projectId !== targetProjectId) {
@@ -542,8 +548,8 @@ export class BotService {
     paseo: Paseo,
   ): Promise<string> {
     if (context.sourceWorkspaceId) {
-      const sourceWorkspace = await paseo.workspaces.ref(context.sourceWorkspaceId).refresh();
-      if (sourceWorkspace && !sourceWorkspace.archivingAt && !sourceWorkspace.background &&
+      const sourceWorkspace = await readWorkspace(bot, context.sourceWorkspaceId, paseo);
+      if (sourceWorkspace && !sourceWorkspace.archivingAt &&
           isWorkspacePermitted(bot, sourceWorkspace)) {
         return sourceWorkspace.id;
       }
@@ -561,6 +567,11 @@ export class BotService {
     defaultWorkspace?: Awaited<ReturnType<typeof resolveDefaultWorkspace>>,
     knownSettings?: BotsSettingsValues,
   ): Promise<{ id: string; snapshot?: WorkspaceScopeSnapshot }> {
+    if (bot.chatWorkspace === "background") {
+      const settings = knownSettings ?? await this.options.readSettings?.() ?? DEFAULT_BOTS_SETTINGS;
+      const snapshot = await this.withProjectCreateLock(() => backgroundWorkspace(this.store, bot, settings, paseo));
+      return { id: snapshot.id, snapshot };
+    }
     defaultWorkspace = defaultWorkspace === undefined ? await resolveDefaultWorkspace(bot, paseo) : defaultWorkspace;
     if (defaultWorkspace) return { id: defaultWorkspace.id, snapshot: defaultWorkspace };
 
@@ -569,7 +580,7 @@ export class BotService {
       ? [bot.activeWorkspaceId, legacyHomeId] : [legacyHomeId];
     for (const candidateId of candidates) {
       const existing = await paseo.workspaces.ref(candidateId).refresh();
-      if (!existing) continue;
+      if (!existing || existing.background || existing.metadata?.[BOT_BACKGROUND_METADATA_KEY] != null) continue;
       if (existing.metadata?.[BOT_ID_METADATA_KEY] !== bot.id) {
         if (candidateId === legacyHomeId) throw new Error("无法确认 Bot 专属工作区");
         continue;
@@ -591,6 +602,7 @@ export class BotService {
         const homeId = stableWorkspaceId(...parts);
         const existing = await paseo.workspaces.ref(homeId).refresh();
         if (existing) {
+          if (existing.background || existing.metadata?.[BOT_BACKGROUND_METADATA_KEY] != null) throw new Error("后台工作区不能用作可见工作区");
           if (existing.archivingAt) throw new Error("Bot 专属工作区正在归档");
           if (existing.metadata?.[BOT_ID_METADATA_KEY] !== bot.id) throw new Error("无法确认 Bot 专属工作区");
           if (source.projectId && existing.projectId !== source.projectId) {
@@ -683,13 +695,14 @@ export class BotService {
       const { agentId, workspaceId } = receipt;
       if (receipt.state !== "creating" || !workspaceId) continue;
       const agent = (await paseo.agents.ref(agentId).refresh().catch(() => null))?.agent;
-      if (!agent || agent.id !== agentId || agent.archivedAt || agent.workspaceId !== workspaceId ||
+      if (!agent || agent.id !== agentId || agent.archivedAt || agent.internal || agent.status === "closed" || agent.workspaceId !== workspaceId ||
           boundBotId(agent) !== id || isExcludedBotSession(agent)) continue;
-      const workspace = await paseo.workspaces.ref(workspaceId).refresh().catch(() => null);
-      if (!workspace) continue;
+      const workspace = await readWorkspace(bot, workspaceId, paseo).catch(() => null);
+      if (!workspace || workspace.archivingAt) continue;
       await this.store.transaction(bots => {
         const current = findBot(bots, id);
-        if (!isWorkspacePermitted(current, workspace)) return;
+        assertHome(current, workspace);
+        if (!canRegisterHome(current, workspaceId) || !isWorkspacePermitted(current, workspace)) return;
         const existing = current.threads.find(thread => thread.agentId === agentId);
         if (existing?.endedAt || (existing && existing.workspaceId !== workspaceId)) return;
         if (!existing && getOpenBotThreads(current).length >= BOT_MAX_OPEN_THREADS) return;
@@ -729,34 +742,39 @@ export class BotService {
       return found;
     });
     const selectedRuntime = draft?.receipt.runtime ?? bot.runtime;
+    const settings = () => this.options.readSettings?.() ?? Promise.resolve(DEFAULT_BOTS_SETTINGS);
     const [, preflight] = await Promise.all([
       !draft || draft.receipt.workspaceId ? ensureProviderConfigured(paseo, selectedRuntime.provider) : undefined,
       draft?.receipt.workspaceId ? { id: draft.receipt.workspaceId, snapshot: undefined } :
+        bot.chatWorkspace === "background" ? settings().then(settings => ({ settings })) :
         resolveDefaultWorkspace(bot, paseo).then(async workspace => workspace
           ? { id: workspace.id, snapshot: workspace }
-          : { settings: await this.options.readSettings?.() ?? DEFAULT_BOTS_SETTINGS }),
+          : { settings: await settings() }),
     ]);
-    let createdAgentId: string | undefined;
+    let createdThread: { agentId: string; workspaceId: string } | undefined;
     let cleanupWorkspace: (() => Promise<void>) | undefined;
     try {
       let placement: { id: string; snapshot?: WorkspaceScopeSnapshot };
       if ("settings" in preflight && preflight.settings) {
         const { settings } = preflight;
         const topicTitle = normalizedTitle || (draft ? "Bot 话题" : `话题 ${getOpenBotThreads(bot).length + 1}`);
-        const snapshot = await this.createTopicWorkspace(
-          bot, topicTitle, agentId, settings, paseo, (cleanup) => { cleanupWorkspace = cleanup; },
-          draft ? agentId : undefined,
-        );
+        const snapshot = bot.chatWorkspace === "background"
+          ? await this.withProjectCreateLock(() => backgroundWorkspace(this.store, bot, settings, paseo, draft?.receipt.hostId))
+          : await this.createTopicWorkspace(
+            bot, topicTitle, agentId, settings, paseo, cleanup => { cleanupWorkspace = cleanup; },
+            draft ? agentId : undefined,
+          );
         placement = { id: snapshot.id, snapshot };
       } else {
         placement = preflight;
       }
       const workspaceId = placement.id;
       if (draft) {
-        const workspace = placement.snapshot ?? await paseo.workspaces.ref(workspaceId).refresh();
+        const workspace = placement.snapshot ?? await readWorkspace(bot, workspaceId, paseo);
         await this.store.transaction((bots) => {
           const current = findBot(bots, id);
           assertWorkspacePermitted(current, workspace);
+          assertNewHome(current, workspaceId);
           assertOpenThreadCapacity(current, agentId);
           current.draftReceipts![draft.id]!.workspaceId = workspaceId;
         });
@@ -774,13 +792,17 @@ export class BotService {
         metadata: { [BOT_ID_METADATA_KEY]: bot.id },
         config: { ...runtime, provider: botProviderModel(selectedRuntime) },
       });
-      createdAgentId = created.id;
-      if (draft && created.id !== agentId) throw new Error("无法确认 Bot 草稿会话");
-      const workspaceSnapshot = (!draft && placement.snapshot) || await paseo.workspaces.ref(workspaceId).refresh();
+      if (created.id !== agentId) throw new Error("无法确认 Bot 草稿会话");
+      createdThread = { agentId, workspaceId };
+      const latest = findBot(await this.store.read(), id);
+      await verifyHomeAgent(latest, agentId, workspaceId, paseo);
+      const workspaceSnapshot = (!draft && !latest.backgroundHomes?.[workspaceId] && placement.snapshot) ||
+        await readWorkspace(latest, workspaceId, paseo);
       return await this.store.transaction((bots) => {
         const current = findBot(bots, id);
         assertWorkspacePermitted(current, workspaceSnapshot);
         assertOpenThreadCapacity(current, created.id);
+        assertNewHome(current, workspaceId);
         if (draft) return this.registerDraftThread(current, draft.id, workspaceId, true);
         const time = now();
         const thread: BotThreadRef = {
@@ -795,7 +817,13 @@ export class BotService {
         return { agentId: created.id, workspaceId, thread };
       });
     } catch (error) {
-      if (!draft && createdAgentId) await paseo.agents.ref(createdAgentId).archive?.().catch(() => {});
+      if (!draft && createdThread) {
+        const handle = paseo.agents.ref(createdThread.agentId);
+        const agent = (await handle.refresh().catch(() => null))?.agent;
+        if (agent && agent.id === createdThread.agentId && agent.workspaceId === createdThread.workspaceId &&
+            boundBotId(agent) === id && !agent.internal && !isExcludedBotSession(agent) && !agent.archivedAt &&
+            !isBusyBotThread(agent)) await handle.archive?.().catch(() => {});
+      }
       if (!draft && cleanupWorkspace) await cleanupWorkspace().catch(() => {});
       throw error;
     }
@@ -827,11 +855,11 @@ export class BotService {
       const current = findBot(await this.store.read(), id);
       const thread = current.threads.find(entry => entry.agentId === agentId && !entry.endedAt);
       const agent = thread && (await handle.refresh())?.agent;
-      if (!thread || !agent || agent.archivedAt || agent.workspaceId !== thread.workspaceId ||
+      if (!thread || !agent || agent.id !== agentId || agent.archivedAt || agent.workspaceId !== thread.workspaceId ||
           boundBotId(agent) !== id || isExcludedBotSession(agent)) {
         throw new Error("话题已结束或无法确认其 Bot 归属");
       }
-      const workspace = await paseo.workspaces.ref(thread.workspaceId).refresh();
+      const workspace = await readWorkspace(current, thread.workspaceId, paseo);
       const state = await this.store.transaction(bots => {
         const current = findBot(bots, id);
         assertWorkspacePermitted(current, workspace);
@@ -841,6 +869,8 @@ export class BotService {
         const entry = current.draftReceipts![draftId]!;
         const before = entry.state;
         if (before === "ready" && !checkOnly) {
+          if (agent.status === "closed" || agent.internal || agent.pendingPermissions?.length ||
+              agent.attentionReason === "permission") throw new Error("话题已关闭或等待审批，请在原生会话中核对");
           if (current.activeAgentId !== agentId) recordThread(current, agentId, thread.workspaceId);
           if (submission.kind === "text") entry.state = "sending";
         }
@@ -915,8 +945,8 @@ export class BotService {
     if (agent.internal || agent.id !== agentId || !agent.workspaceId ||
         boundBotId(agent) !== id || isExcludedBotSession(agent)) throw new Error("无法确认会话归属或话题已结束");
     const workspaceId = agent.workspaceId;
-    const workspace = await paseo.workspaces.ref(workspaceId).refresh();
-    if (!workspace || workspace.archivingAt || workspace.background) throw new Error("话题工作区不可用");
+    const workspace = await readWorkspace(initial, workspaceId, paseo);
+    if (!workspace || workspace.archivingAt) throw new Error("话题工作区不可用");
     await this.store.transaction(bots => {
       const bot = findBot(bots, id);
       const issue = botBindingIssue(bot, agent);
@@ -971,10 +1001,10 @@ export class BotService {
         });
         throw new Error("该话题已归档或关闭");
       }
-      if (agent.workspaceId !== thread.workspaceId || boundBotId(agent) !== bot.id || isExcludedBotSession(agent)) {
+      if (agent.id !== agentId || agent.internal || agent.workspaceId !== thread.workspaceId || boundBotId(agent) !== bot.id || isExcludedBotSession(agent)) {
         throw new Error("话题归属或工作区已变化，无法切换");
       }
-      const workspaceSnapshot = await paseo.workspaces.ref(thread.workspaceId).refresh();
+      const workspaceSnapshot = await readWorkspace(bot, thread.workspaceId, paseo);
       assertWorkspacePermitted(bot, workspaceSnapshot);
       return await this.store.transaction((bots) => {
         const found = findBot(bots, id);
@@ -996,6 +1026,7 @@ export class BotService {
         const bot = findBot(bots, id);
         const thread = bot.threads.find((entry) => entry.agentId === agentId);
         return {
+          workspaceId: thread?.workspaceId,
           open: Boolean(thread && !thread.endedAt),
           activeAgentId: bot.activeAgentId,
           activeWorkspaceId: bot.activeWorkspaceId,
@@ -1005,6 +1036,12 @@ export class BotService {
         return { closed: false, activeAgentId: existing.activeAgentId, activeWorkspaceId: existing.activeWorkspaceId };
       }
       const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+      if (agent && (agent.id !== agentId || agent.workspaceId !== existing.workspaceId ||
+          boundBotId(agent) !== id || isExcludedBotSession(agent))) throw new Error("话题归属已变化，无法结束");
+      if (archive && agent && existing.workspaceId) {
+        const owner = findBot(await this.store.read(), id);
+        if (owner.backgroundHomes?.[existing.workspaceId]) await readWorkspace(owner, existing.workspaceId, paseo);
+      }
       if (agent && isBusyBotThread(agent)) {
         throw new Error("当前话题正在运行或等待审批，请完成后再结束。");
       }
@@ -1079,6 +1116,8 @@ export class BotService {
           const agent = (await paseo.agents.ref(bot.activeAgentId).refresh())?.agent;
           if (!agent || agent.archivedAt) {
             endedAgentIds.add(bot.activeAgentId);
+          } else if (agent.id !== bot.activeAgentId || agent.internal) {
+            throw new Error("无法确认 Bot 会话可用");
           } else if (agent.workspaceId && !isExcludedBotSession(agent) && boundBotId(agent) === bot.id) {
             const expected = bot.threads.find(thread => thread.agentId === agent.id)?.workspaceId ?? bot.activeWorkspaceId;
             if (expected && agent.workspaceId !== expected) throw new Error("话题工作区已变化，无法复用");
@@ -1103,8 +1142,9 @@ export class BotService {
             endedAgentIds.add(candidate.agentId);
             continue;
           }
-          if (agent.workspaceId !== candidate.workspaceId || isExcludedBotSession(agent) || boundBotId(agent) !== bot.id) continue;
-          const workspaceSnapshot = await paseo.workspaces.ref(agent.workspaceId).refresh();
+          if (agent.id !== candidate.agentId || agent.internal || agent.status === "closed" ||
+              agent.workspaceId !== candidate.workspaceId || isExcludedBotSession(agent) || boundBotId(agent) !== bot.id) continue;
+          const workspaceSnapshot = await readWorkspace(bot, agent.workspaceId, paseo);
           if (!isWorkspacePermitted(bot, workspaceSnapshot)) continue;
           const fallbackAgentId = agent.id;
           const fallbackWorkspaceId = agent.workspaceId;
@@ -1113,6 +1153,7 @@ export class BotService {
             const time = now();
             for (const deadId of endedAgentIds) markThreadEnded(current, deadId, time);
             const target = current.threads.find((entry) => entry.agentId === fallbackAgentId);
+            assertHome(current, workspaceSnapshot);
             if (!target || target.endedAt || !isWorkspacePermitted(current, workspaceSnapshot)) return null;
             return recordThread(current, fallbackAgentId, fallbackWorkspaceId);
           });
@@ -1170,15 +1211,17 @@ export class BotService {
           }
           const snapshot = (await paseo.agents.ref(agentId).refresh())?.agent;
           if (snapshot) {
-            if (boundBotId(snapshot) !== bot.id || snapshot.workspaceId !== workspaceId || isExcludedBotSession(snapshot)) {
+            if (snapshot.id !== agentId || snapshot.internal ||
+                boundBotId(snapshot) !== bot.id || snapshot.workspaceId !== workspaceId || isExcludedBotSession(snapshot)) {
               throw new Error("无法恢复 Bot 会话");
             }
             if (snapshot.archivedAt) continue;
             await assertReplacingIdle();
-            const workspaceSnapshot = await paseo.workspaces.ref(workspaceId).refresh();
+            const workspaceSnapshot = await readWorkspace(findBot(await this.store.read(), id), workspaceId, paseo);
             const bound = await this.store.transaction((bots) => {
               const current = findBot(bots, id);
               assertWorkspacePermitted(current, workspaceSnapshot);
+              assertNewHome(current, workspaceId);
               const time = now();
               for (const deadId of endedAgentIds) markThreadEnded(current, deadId, time);
               if (current.threads.some((entry) => entry.agentId === agentId && Boolean(entry.endedAt))) {
@@ -1198,13 +1241,16 @@ export class BotService {
             metadata: { [BOT_ID_METADATA_KEY]: bot.id },
             config: { ...runtime, provider: botProviderModel(bot.runtime) },
           });
+          if (created.id !== agentId) throw new Error("无法确认 Bot 会话");
+          const owner = findBot(await this.store.read(), id);
+          await verifyHomeAgent(owner, agentId, workspaceId, paseo);
           try {
             await assertReplacingIdle();
           } catch (error) {
             await paseo.agents.ref(created.id).archive?.().catch(() => {});
             throw error;
           }
-          const workspaceSnapshot = await paseo.workspaces.ref(workspaceId).refresh();
+          const workspaceSnapshot = await readWorkspace(owner, workspaceId, paseo);
           let shouldArchiveCreated = false;
           try {
             return await this.store.transaction((bots) => {
@@ -1215,6 +1261,7 @@ export class BotService {
               }
               try {
                 assertWorkspacePermitted(current, workspaceSnapshot);
+                assertNewHome(current, workspaceId);
               } catch (error) {
                 shouldArchiveCreated = true;
                 throw error;
@@ -1258,6 +1305,7 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   const removePrompt = registerBotPrompt(server, () => store.read(), (id, file) => store.readHandoff(id, file),
     (id) => store.readMemory(id));
   const bridge: FactoryBotsBridge = {
+    checkWorkspace: checkFactoryHome,
     resolveBotById: async (botId) => (await store.read()).find((bot) => bot.id === botId),
     resolveBotForAgent: async (agentId) => (await store.read()).find((bot) => isActiveBotAgent(bot, agentId)),
     isKnownBotAgent: async (agentId) =>
@@ -1318,8 +1366,25 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
       ? { botId, kind: "schedule" as const } : undefined;
     bridge.autonomy.identifyTurn(agent.id, turnId, user.messageId, inspection);
   });
+  async function notifyBackground(agentId: string, botId: string, key: string, body: string, paseo: Paseo) {
+    if (!server.notifications) return;
+    const bot = findBot(await store.read(), botId);
+    const thread = bot.threads.find(item => item.agentId === agentId && !item.endedAt);
+    const home = thread && bot.backgroundHomes?.[thread.workspaceId];
+    if (!home?.confirmed || !thread) return;
+    const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+    if (!agent || agent.id !== agentId || agent.workspaceId !== thread.workspaceId || !usable(agent) ||
+        isExcludedBotSession(agent) || boundBotId(agent) !== botId) return;
+    await readWorkspace(bot, thread.workspaceId, paseo);
+    await server.notifications.send({ title: bot.name, body, key: `bots:${agentId}:${key}`,
+      open: { type: "screen", screenId: "bots", params: { hostId: home.hostId, botId, chatId: agentId } } });
+  }
   const removePermission = server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
-    if (!isInspection(agent.id)) return;
+    if (!isInspection(agent.id)) {
+      const botId = boundBotId(agent);
+      if (botId) await notifyBackground(agent.id, botId, "approval:" + request.id, "有待处理的审批", paseo).catch(() => {});
+      return;
+    }
     const classified = classifyOperation(request, agent.cwd);
     if ("operation" in classified && classified.operation.kind === "inspect" && !classified.operation.outsideSandbox) return;
     const denyId = onceActions(request)?.deny ?? request.actions?.find((action) => action.behavior === "deny")?.id;
@@ -1339,6 +1404,10 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
       console.warn("[bots] 无法记录巡检结果");
     });
     if (!botId || mark?.kind === "schedule" || user?.text.startsWith(BOT_SCHEDULE_MARKER + "\n")) return;
+    if (turnId && outcome.kind !== "canceled") {
+      await notifyBackground(agent.id, botId, "turn:" + turnId,
+        outcome.kind === "completed" ? "有新回复" : "会话执行失败", paseo).catch(() => {});
+    }
     void service.autoHandoff(agent.id, paseo).catch(() => console.warn("[bots] 自动续命失败"));
   });
   const removeTurnCleanup = [
@@ -1399,7 +1468,7 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   });
   server.handle(updateBotRpc, async (input, context) => {
     await requireBotAccess?.(context);
-    return service.update(input);
+    return botRecordSchema.parse(await service.update(input));
   });
   server.handle(deleteBotRpc, async ({ id }, context) => {
     await requireBotAccess?.(context);
@@ -1407,7 +1476,8 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   });
   server.handle(adoptBotAgentRpc, async (input, context) => {
     await requireBotAccess?.(context);
-    return service.adopt(input, context.paseo);
+    const result = await service.adopt(input, context.paseo);
+    return { ...result, bot: botRecordSchema.parse(result.bot) };
   });
   server.handle(commitBotDraftRpc, async (input, context) => {
     await requireBotAccess?.(context);
@@ -1463,7 +1533,8 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   });
   server.handle(handoffBotThreadRpc, async (input, context) => {
     await requireBotAccess?.(context);
-    return service.handoff(input, context.paseo);
+    const result = await service.handoff(input, context.paseo);
+    return { ...result, bot: botRecordSchema.parse(result.bot) };
   });
   server.handle(readBotHandoffRpc, async ({ id, file }, context) => {
     await requireBotAccess?.(context);

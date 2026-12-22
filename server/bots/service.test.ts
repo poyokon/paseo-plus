@@ -1892,3 +1892,191 @@ test("chat serializes a double send, queues during a run and checks ambiguous re
   assert.equal((await service.chat({ ...input, submission: { ...input.submission, checkOnly: true } }, paseo)).status, "sent");
   assert.equal(send.mock.callCount(), 2);
 });
+
+const backgroundDraft = { ...draft, chatWorkspace: "background" as const,
+  runtime: { provider: "codex", model: "demo" }, scope: { mode: "home_only" as const, projectIds: [] } };
+
+test("background homes share only within one host, Bot and scope and survive restart, handoff and archive", async t => {
+  const h = await fixture(t);
+  const bot = await h.service.create(backgroundDraft);
+  const id = bot.id;
+  const [a, b] = await Promise.all([1, 2].map(() => h.service.createThread({ id }, h.paseo)));
+  assert.equal(h.calls.workspaces, 1);
+  assert.equal(a.workspaceId, b.workspaceId);
+  assert.notEqual(a.agentId, b.agentId);
+  const ws = h.workspaces.get(a.workspaceId)!;
+  assert.equal(ws.background, true);
+  assert.equal(ws.metadata?.[BOT_TOPIC_WORKSPACE_METADATA_KEY], undefined);
+  assert.equal(ws.workspaceDirectory, join(h.root, "bot-workspaces", id));
+  assert.equal("backgroundHomes" in (await h.service.list()).bots[0], false);
+  const restarted = new BotService(new BotStore(h.file, h.root));
+  const c = await restarted.createThread({ id }, h.paseo);
+  assert.equal(c.workspaceId, a.workspaceId);
+  const other = await restarted.create(backgroundDraft);
+  assert.notEqual((await restarted.createThread({ id: other.id }, h.paseo)).workspaceId, a.workspaceId);
+  const next = await restarted.handoff({ id, agentId: a.agentId, archivePrevious: true }, h.paseo);
+  assert.equal(next.workspaceId, a.workspaceId);
+  assert.ok(h.agents.get(a.agentId)?.archivedAt);
+  await restarted.update({ id, patch: { chatWorkspace: "visible" } });
+  const visible = await restarted.createThread({ id }, h.paseo);
+  assert.notEqual(visible.workspaceId, a.workspaceId);
+  assert.ok(!h.workspaces.get(visible.workspaceId)?.background);
+  const input = { id, hostId: "test-host", agentId: next.agentId, submission: { requestId: "test-background-chat", text: "hello" } };
+  assert.equal((await restarted.chat(input, h.paseo)).status, "sent");
+  assert.deepEqual(h.sent.map(item => item.agentId), [next.agentId]);
+  for (const { agentId } of [next, b, c]) await restarted.closeThread({ id, agentId, archive: true }, h.paseo);
+  assert.deepEqual(h.archivedWorkspaces, []);
+  assert.ok(!ws.archivingAt);
+  await restarted.update({ id, patch: { chatWorkspace: "background", scope: { mode: "all_projects", projectIds: [] } } });
+  assert.notEqual((await restarted.createThread({ id }, h.paseo)).workspaceId, a.workspaceId);
+});
+
+test("background draft resumes a lost workspace reply and rejects foreign host, folder, metadata and project", async t => {
+  const h = await fixture(t);
+  const { id } = await h.service.create(backgroundDraft);
+  const input = { id, hostId: "test-host", provider: "codex", model: "demo", draftId: "draft-background-test",
+    submission: { kind: "text" as const, text: "first" } };
+  h.onWorkspaceCreate(async (_, create) => { await create(); throw new Error("lost response"); });
+  await assert.rejects(h.service.commitDraft(input, h.paseo), /lost response/);
+  assert.equal(h.calls.create, 0);
+  h.onWorkspaceCreate();
+  const service = new BotService(new BotStore(h.file, h.root));
+  const [one, two] = await Promise.all([service.commitDraft(input, h.paseo), service.commitDraft(input, h.paseo)]);
+  assert.deepEqual(one, two);
+  assert.equal(h.calls.workspaces, 1);
+  assert.equal(h.sent.length, 1);
+  const ws = h.workspaces.get(h.agents.get(one.agentId)!.workspaceId)!;
+  const topic = { id, hostId: input.hostId, agentId: one.agentId };
+  const foreign = { ...h.paseo, hosts: { list: async () => ({ self: { serverId: "other" } }) } } as unknown as Paseo;
+  await assert.rejects(service.chat(topic, foreign), /后台工作区/);
+  const original = { ...ws };
+  for (const patch of [{ workspaceDirectory: h.root }, { projectId: "other" }, { background: false },
+    { metadata: { [BOT_ID_METADATA_KEY]: id } }, { archivingAt: "now" }]) {
+    Object.assign(ws, patch);
+    await assert.rejects(service.chat(topic, h.paseo), /后台工作区/);
+    await assert.rejects(service.createThread({ id }, h.paseo), /后台工作区/);
+    Object.assign(ws, original, { archivingAt: undefined });
+  }
+  assert.equal(h.calls.create, 1);
+  assert.equal(h.sent.length, 1);
+  assert.deepEqual(h.archivedWorkspaces, []);
+});
+
+test("default project is a placement source only and unverified creation cannot bind to a manual workspace", async t => {
+  const h = await fixture(t);
+  const { id } = await h.service.create({ ...backgroundDraft, scope: draft.scope });
+  const source = h.workspaces.get("project-workspace")!;
+  Object.assign(source, { workspaceDirectory: "/allowed/sub", projectRootPath: "/allowed" });
+  const before = structuredClone(source);
+  h.onWorkspaceCreate(async () => source);
+  await assert.rejects(h.service.createThread({ id }, h.paseo), /后台工作区/);
+  assert.equal(h.calls.create, 0);
+  h.onWorkspaceCreate();
+  const result = await h.service.createThread({ id }, h.paseo);
+  const ws = h.workspaces.get(result.workspaceId)!;
+  assert.notEqual(ws.id, source.id);
+  assert.equal(ws.workspaceDirectory, source.workspaceDirectory);
+  assert.equal(ws.projectId, source.projectId);
+  await h.service.update({ id, patch: { scope: backgroundDraft.scope } });
+  await assert.rejects(h.service.chat({ id, hostId: "test-host", agentId: result.agentId }, h.paseo), /后台工作区/);
+  assert.deepEqual(source, before);
+});
+
+test("background approval and turn notifications use pinned screen params and never contain message content", async t => {
+  const h = await fixture(t);
+  const { id } = await h.service.create(backgroundDraft);
+  const { agentId } = await h.service.createThread({ id }, h.paseo);
+  const agent = h.agents.get(agentId)!;
+  const hooks = new Map<string, (event: object, context: { paseo: Paseo }) => Promise<void>>();
+  const notices: { key: string; body: string; open: object }[] = [];
+  const registration = registerBots({
+    handle() {}, addHook(name: string, hook: Parameters<typeof hooks.set>[1]) { hooks.set(name, hook); return () => hooks.delete(name); },
+    notifications: { async send(value: typeof notices[number]) { notices.push(value); } },
+  } as unknown as Parameters<typeof registerBots>[0], h.store);
+  t.after(registration);
+  const fire = (event: string) => hooks.get(event)!({ agent, request: { id: "approval" }, turnId: "turn",
+    outcome: { kind: "completed" } }, { paseo: h.paseo });
+  Object.assign(agent, { pendingPermissions: [{}] });
+  await fire("agent.permission.before");
+  await assert.rejects(h.service.chat({ id, hostId: "test-host", agentId, submission: {
+    text: "private text", requestId: "approval-test-1" } }, h.paseo), /审批/);
+  await assert.rejects(h.service.handoff({ id, agentId }, h.paseo), /审批/);
+  Object.assign(agent, { pendingPermissions: [] });
+  await fire("agent.turn.after");
+  assert.equal(notices.length, 2);
+  assert.deepEqual(notices[0].open, { type: "screen", screenId: "bots", params: { hostId: "test-host", botId: id, chatId: agentId } });
+  assert.doesNotMatch(JSON.stringify(notices), /private text/);
+  assert.notEqual(notices[0].key, notices[1].key);
+  agent.metadata = {};
+  await fire("agent.turn.after");
+  assert.equal(notices.length, 2);
+  assert.equal(h.sent.length, 0);
+});
+
+test("unsupported background hosts require explicit fallback, and an agent rebound during creation is never claimed or archived", async t => {
+  const h = await fixture(t);
+  const { id } = await h.service.create(backgroundDraft);
+  h.onWorkspaceCreate(async () => { throw new Error("Update the host to use background workspaces."); });
+  await assert.rejects(h.service.createThread({ id }, h.paseo), /切回可见模式/);
+  assert.equal(h.calls.create, 0);
+  h.onWorkspaceCreate();
+  h.onAgentCreate(async ({ agentId }) => { h.agents.get(agentId)!.metadata = { [BOT_ID_METADATA_KEY]: "foreign" }; });
+  await assert.rejects(h.service.createThread({ id }, h.paseo), /后台工作区/);
+  assert.equal([...h.agents.values()][0].archivedAt, undefined);
+  assert.equal((await h.service.list()).bots[0].threads.length, 0);
+  h.onAgentCreate();
+  await h.service.update({ id, patch: { chatWorkspace: "visible" } });
+  const thread = await h.service.createThread({ id }, h.paseo);
+  assert.ok(!h.workspaces.get(thread.workspaceId)!.background);
+  assert.equal(h.sent.length, 0);
+});
+
+test("background inspections and handoffs verify the reservation before dispatch or reading history", async t => {
+  const { BotScheduler } = await import("./scheduler");
+  const { createBotAutonomy } = await import("./autonomy");
+  const h = await fixture(t);
+  const { id } = await h.service.create({ ...backgroundDraft, scope: { mode: "all_projects", projectIds: [] } });
+  const { agentId, workspaceId } = await h.service.createThread({ id }, h.paseo);
+  const notices: unknown[] = [];
+  const scheduler = new BotScheduler(h.store, createBotAutonomy(), {
+    async send(input) { notices.push(input.open); return { status: "sent", notificationId: "isolated" }; },
+  });
+  t.after(() => scheduler.close());
+  const rule = await scheduler.upsert(id, { name: "isolated", kind: "interval", intervalMs: 60_000,
+    prompt: "Read fixture", notifyOnResult: true });
+  await scheduler.runNow(id, rule.id, h.paseo);
+  assert.equal(h.sent.length, 1);
+  await scheduler.finish(agentId, h.sent[0].messageId, { kind: "completed" });
+  assert.deepEqual(notices, [{ type: "screen", screenId: "bots", params: { hostId: "test-host", botId: id, chatId: agentId } }]);
+  h.workspaces.get(workspaceId)!.metadata = {};
+  const denied = await scheduler.runNow(id, rule.id, h.paseo);
+  assert.equal(denied.lastStatus, "failed");
+  assert.equal(h.sent.length, 1);
+  let summarized = false;
+  const service = new BotService(h.store, { async summarize() { summarized = true; return "unexpected"; } });
+  await assert.rejects(service.handoff({ id, agentId, archivePrevious: true }, h.paseo), /后台工作区/);
+  assert.equal(summarized, false);
+  assert.equal(h.agents.get(agentId)!.archivedAt, undefined);
+  assert.equal(h.calls.create, 1);
+});
+
+test("a scope change during background creation cannot register an in-flight draft on reconciliation", async t => {
+  const h = await fixture(t);
+  const { id } = await h.service.create(backgroundDraft);
+  const input = { id, hostId: "test-host", provider: "codex", model: "demo", draftId: "scope-change-draft",
+    submission: { kind: "text" as const, text: "scoped" } };
+  h.onAgentCreate(async () => {
+    await h.service.update({ id, patch: { scope: { mode: "all_projects", projectIds: [] } } });
+  });
+  await assert.rejects(h.service.commitDraft(input, h.paseo), /作用域/);
+  assert.equal((await h.service.commitDraft({ ...input, checkOnly: true }, h.paseo)).status, "pending");
+  await assert.rejects(h.service.commitDraft(input, h.paseo), /作用域/);
+  assert.equal((await h.service.list()).bots[0].threads.length, 0);
+  assert.equal(h.sent.length, 0);
+  h.onAgentCreate();
+  await h.service.update({ id, patch: { scope: backgroundDraft.scope } });
+  const restored = await h.service.commitDraft(input, h.paseo);
+  assert.equal(restored.status, "sent");
+  assert.equal(h.calls.create, 1);
+  assert.deepEqual(h.sent.map(item => item.agentId), [restored.agentId]);
+});

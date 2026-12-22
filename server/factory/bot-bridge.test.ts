@@ -9,9 +9,10 @@ import { registerLocalTs } from "../../test-support/local-ts.mjs";
 
 const loader = registerLocalTs();
 after(() => loader.deregister());
-const { BOT_ID_METADATA_KEY, botRecordSchema, isActiveBotAgent } = await import("../../shared/bots");
+const { BOT_ID_METADATA_KEY, botDraftSchema, botRecordSchema, isActiveBotAgent } = await import("../../shared/bots");
 const { DEFAULT_FACTORY_SETTINGS, FactoryRunSchema } = await import("../../shared/factory");
-const { BotService } = await import("../bots/service");
+const { mockBotHost } = await import("../../test-support/bot-host");
+const { BotService, registerBots } = await import("../bots/service");
 const { BotStore } = await import("../bots/store");
 const { createBotAutonomy } = await import("../bots/autonomy");
 const { FactoryRunner } = await import("./runner");
@@ -864,4 +865,27 @@ test("all 7 autopilot tools allow normal interactive sessions while rejecting ex
   }
 
   await runner.close();
+});
+
+test("background factory actions recheck the live owner, agent and reserved workspace before revision checks", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "bot-factory-background-"));
+  const h = mockBotHost();
+  const botStore = new BotStore(join(dir, "bots.json"), dir);
+  const service = new BotService(botStore);
+  const { id } = await service.create(botDraftSchema.parse({ ...draft, chatWorkspace: "background" }));
+  const { agentId, workspaceId } = await service.createThread({ id }, h.paseo);
+  const registration = registerBots({ addHook: () => () => {}, handle() {} } as unknown as Parameters<typeof registerBots>[0], botStore);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  await store.save([{ ...makeRun("bg", agentId), originWorkspaceId: workspaceId, originBotId: id }]);
+  const runner = new FactoryRunner({ store, now, bots: registration.bridge, settings: async () => DEFAULT_FACTORY_SETTINGS });
+  t.after(async () => { await runner.close(); await registration(); await rm(dir, { recursive: true, force: true }); });
+  const control = { action: "retry" as const, runId: "bg", originAgentId: agentId, originWorkspaceId: workspaceId, expectedRevision: 99 };
+  await assert.rejects(runner.handleConversationAction(control, h.paseo), /任务状态已变更/);
+  await assert.rejects(runner.handleConversationAction({ ...control, originWorkspaceId: "original" }, h.paseo), /后台工作区/);
+  h.agents.get(agentId)!.workspaceId = "original";
+  await assert.rejects(runner.handleConversationAction(control, h.paseo), /后台工作区/);
+  h.agents.get(agentId)!.workspaceId = workspaceId;
+  h.workspaces.get(workspaceId)!.metadata = {};
+  await assert.rejects(runner.handleConversationAction(control, h.paseo), /后台工作区/);
+  assert.equal(h.sent.length, 0);
 });

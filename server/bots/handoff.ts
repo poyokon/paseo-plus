@@ -1,3 +1,4 @@
+import { readWorkspace, verifyHomeAgent } from "./background";
 import { randomUUID } from "node:crypto";
 import { unlink } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
@@ -18,7 +19,7 @@ export interface HandoffOptions {
 }
 
 export function isBusyBotThread(agent: Agent) {
-  return agent.status === "running" || agent.status === "initializing" ||
+  return agent.status === "running" || agent.status === "initializing" || agent.attentionReason === "permission" ||
     Boolean(agent.activeTurn || agent.pendingPermissions?.length);
 }
 
@@ -87,9 +88,12 @@ export async function handoffBotThread(
     const previous = paseo.agents.ref(previousId);
     async function refreshIdle() {
       const agent = (await previous.refresh())?.agent;
-      if (!agent || !agent.workspaceId || boundBotId(agent) !== input.id || isExcludedBotSession(agent)) {
+      const target = bot.threads.find(item => item.agentId === targetAgentId);
+      if (!agent || agent.id !== targetAgentId || agent.internal || agent.archivedAt || agent.status === "closed" ||
+          (target && target.workspaceId !== agent.workspaceId) || !agent.workspaceId || boundBotId(agent) !== input.id || isExcludedBotSession(agent)) {
         throw new Error("无法确认旧线程的 Bot 归属");
       }
+      if (bot.backgroundHomes?.[agent.workspaceId]) await readWorkspace(bot, agent.workspaceId, paseo);
       if (isBusyBotThread(agent)) throw new Error("旧线程正在处理消息或等待审批，请等待完成后再续命");
       if (expectedAgentId && !shouldAutoHandoff(bot, agent)) throw new Error("自动续命条件已变更");
       return agent;
@@ -148,10 +152,12 @@ export async function handoffBotThread(
       metadata: { [BOT_ID_METADATA_KEY]: bot.id, [BOT_HANDOFF_METADATA_KEY]: handoffFile },
       config: { ...config, provider: botProviderModel(runtime) },
     });
+    if (created.id !== nextAgentId) throw new Error("无法确认续命会话");
+    await verifyHomeAgent(bot, created.id, workspaceId, paseo);
     createdId = created.id;
     await refreshIdle();
-    const workspace = await paseo.workspaces.ref(workspaceId).refresh();
-    if (!workspace || workspace.id !== workspaceId || workspace.archivingAt || workspace.background) {
+    const workspace = await readWorkspace(bot, workspaceId, paseo);
+    if (!workspace || workspace.id !== workspaceId || workspace.archivingAt) {
       throw new Error("无法确认续命工作区可用");
     }
     if (!isWorkspacePermitted(bot, workspace)) {
@@ -204,7 +210,10 @@ export async function handoffBotThread(
     try {
       const previous = paseo.agents.ref(previousId);
       const agent = (await previous.refresh())?.agent;
-      if (!agent || boundBotId(agent) !== input.id || isBusyBotThread(agent)) {
+      const prior = result.bot.threads.find(thread => thread.agentId === previousId);
+      if (prior && result.bot.backgroundHomes?.[prior.workspaceId]) await readWorkspace(result.bot, prior.workspaceId, paseo);
+      if (!agent || agent.id !== previousId || agent.internal || prior?.workspaceId !== agent.workspaceId ||
+          isExcludedBotSession(agent) || boundBotId(agent) !== input.id || isBusyBotThread(agent)) {
         console.warn("[bots] 续命已完成，旧线程当前无法归档");
       } else if (!agent.archivedAt) {
         await previous.archive();

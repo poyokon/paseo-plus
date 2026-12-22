@@ -22,7 +22,12 @@ function project(entries: Entry[], epoch: string, running: boolean) {
     switch (item.type) {
       case "user_message": return [{ id, role: "user", text: item.text }];
       case "assistant_message": return [{ id, role: "assistant", text: item.text, pending: running && index === entries.length - 1 }];
-      case "tool_call": return [{ id, role: "tool", text: item.name + " · " + item.status }];
+      case "tool_call": {
+        const detail = item.detail;
+        const extra = detail?.type === "shell" && typeof detail.exitCode === "number"
+          ? "退出码 " + detail.exitCode : detail?.type;
+        return [{ id, role: "tool", text: item.name + " · " + item.status + (extra ? "\n" + extra : "") }];
+      }
       case "error":
       case "notification": return [{ id, role: "system", text: item.message }];
       default: return [];
