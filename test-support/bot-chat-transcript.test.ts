@@ -505,3 +505,36 @@ test("native inverted list keeps pagination at footer and never pulls scrolled-u
   assert.deepEqual(h.scrollCalls, []);
   assert.equal(h.hasJumpToBottomButton(), true);
 });
+
+test("tool summaries toggle once with accessible expansion state, failures stay distinct", () => {
+  let toggles = 0;
+  const h = mountTranscript({ theme: lightTheme, loading: false, botName: "Test", messages: [
+    { id: "group", role: "tool", text: "工具调用 · 8 次", group: { expanded: false, toggle: () => { toggles++; } } },
+    { id: "bad", role: "tool", text: "执行命令 · 失败\nshell", tool: { name: "shell", label: "执行命令", status: "failed" } },
+  ] });
+  const [summary, failure] = h.renderRows();
+  const button = findAll(summary, node => node.type === "Pressable")[0];
+  assert.deepEqual(button.props.accessibilityState, { expanded: false });
+  (button.props.onPress as () => void)();
+  assert.equal(toggles, 1);
+  assert.match(collectText(failure), /执行命令 · 失败/);
+  assert.ok(findAll(failure, node => node.type === "Icon" && node.props.name === "TriangleAlert").length);
+});
+
+test("web bulk expansion from short or bottom-aligned lists preserves position and collapse clears jump button", () => {
+  const props = { theme: lightTheme, loading: false, botName: "Test", messages: [{ id: "a", role: "tool" as const, text: "工具调用" }] };
+  const h = mountTranscript({ ...props, foldState: new Set<string>() });
+  h.emitLayout(700, 600);
+  h.emitContentSize(700, 400);
+  h.clearCalls();
+  for (const height of [1500, 350, 1600]) {
+    h.render({ ...props, foldState: new Set(height > 600 ? ["a"] : []) });
+    h.emitContentSize(700, height);
+    assert.equal(h.hasJumpToBottomButton(), height > 600);
+    assert.deepEqual(h.scrollCalls, []);
+  }
+  h.emitScroll(1000, 1600, 600);
+  h.render({ ...props, foldState: new Set(["a", "b"]) });
+  h.emitContentSize(700, 2500);
+  assert.deepEqual(h.scrollCalls, []);
+});

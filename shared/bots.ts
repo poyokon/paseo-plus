@@ -3,6 +3,15 @@ import { z } from "zod";
 import { nextBotCron } from "./bot-cron";
 import { FACTORY_RUN_LABEL, FACTORY_SLOT_LABEL } from "./factory";
 
+export const botChatDisplaySettings = defineSettings({
+  id: "bots-chat-display",
+  scope: "device",
+  version: 1,
+  schema: z.object({
+    mode: z.enum(["full", "collapseToolCalls", "collapseTurns", "native"]).default("collapseToolCalls"),
+  }),
+});
+
 export const botsSettings = defineSettings({
   id: "bots",
   scope: "host",

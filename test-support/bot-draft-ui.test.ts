@@ -55,7 +55,7 @@ async function until<T>(read: () => T | undefined): Promise<T> {
   throw new Error("UI fixture did not reach the expected state");
 }
 
-async function setup(t: TestContext, theme = light, width = 375) {
+async function setup(t: TestContext, theme = light, width = 375, nativeChat = true) {
   const root = await mkdtemp(join(tmpdir(), "bot-draft-ui-"));
   let disposeUi: (() => Promise<void>) | undefined;
   t.after(async () => {
@@ -121,6 +121,12 @@ async function setup(t: TestContext, theme = light, width = 375) {
   let settingsPage = false;
   const errors: string[] = [];
   const reloads: string[] = [];
+  const displayPrefs = { status: "ready", values: shared.botChatDisplaySettings.schema.parse({}), revision: "device",
+    async save(values: { mode: string }, revision: string) {
+      assert.equal(revision, "device");
+      this.values = shared.botChatDisplaySettings.schema.parse(values);
+      return true;
+    }, async reload() { reloads.push("display"); }, async reset() { reloads.push("reset"); return true; } };
   const prefs = { status: "ready", values: shared.botsSettings.schema.parse({}), revision: "test", async reload() { reloads.push("reload"); },
     async save(values: typeof shared.DEFAULT_BOTS_SETTINGS) {
       z.json().parse(values);
@@ -241,6 +247,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
   const watched = new Set<string>();
   let watchedStarts = 0;
   let richMessages = false;
+  let failedTool = false;
   let missingHandle = false;
   const handles = new Map<string, unknown>();
   function useBotHandle(id: string, hostId: string) {
@@ -260,7 +267,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
           },
           async refetch() {
             const page = await handle.timeline.refetch();
-            return { ...page, agentId: id, epoch: "fixture", entries: page.entries.map((e, i) => ({ ...e, seqStart: i, seqEnd: i })) };
+            return { ...page, agentId: id, epoch: "fixture", entries: [...page.entries, ...(failedTool ? [{ item: { type: "tool_call", name: "shell", status: "failed" } }] : [])].map((e, i) => ({ ...e, seqStart: i, seqEnd: i })) };
           },
         },
       });
@@ -276,6 +283,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
         loop: () => ({ start() {}, stop() {} }), timing() {} }, Easing: { linear() {} },
       useWindowDimensions: () => ({ width, height: 812 }) },
     "@getpaseo/plugin/client/ui": {
+      ...(nativeChat ? widgets(["AgentChat"]) : {}),
       ...widgets(["Combobox", "Icon", "TextInput", "ScrollView", "SettingsCard", "SettingsSelect", "SettingsSection", "SettingsInput"]),
       SidebarRow: ({ id, icon, label, onPress, active, trailing }: VNode["props"]) => ({
         type: "SidebarRow", key: null, props: { id, label, active, children: [
@@ -289,7 +297,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
     },
     "@getpaseo/plugin/client": {
       useProjects: () => [], useWorkspaces: () => [], useProject: () => null, useWorkspace: () => null,
-      useSettings: () => prefs,
+      useSettings: (contract: unknown) => contract === shared.botChatDisplaySettings ? displayPrefs : prefs,
       useAgents: (query: { orderBy?: unknown; hosts: string[]; where(agent: typeof liveAgents[number]): boolean; groupBy(agent: typeof liveAgents[number]): unknown }) => {
         probes.lists++;
         assert.deepEqual(query.hosts, query.orderBy ? [host.id] : store.hostId ? [store.hostId] : []);
@@ -381,6 +389,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
   };
   load("./avatar-strip", "../client/bots/avatar-strip.tsx");
   const { BotsSection } = load("./sidebar-section", "../client/bots/sidebar-section.tsx");
+  load("./chat-display", "../client/bots/chat-display.ts");
   for (const name of ["Composer", "ChatPaneFrame", "FindBar", "Stream"]) load("./" + name, "../client/bots/" + name + ".tsx");
   load("./draft", "../client/bots/draft.tsx");
   load("./use-open-topic", "../client/bots/use-open-topic.ts");
@@ -442,8 +451,8 @@ async function setup(t: TestContext, theme = light, width = 375) {
   return {
     launcher, provider, host, bot, service, requests, opened, watched, verified, probes, allBots, liveAgents, store,
     commands(callback: typeof loadCommands) { loadCommands = callback; },
-    pointers, watchedStarts: () => watchedStarts, withMessages() { richMessages = true; },
-    prefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
+    pointers, watchedStarts: () => watchedStarts, withMessages() { richMessages = true; }, withFailure() { failedTool = true; },
+    prefs, displayPrefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
     companions() { companions = true; },
     submitEditor: (value: typeof bot) => submitEditor(value),
     delayTopics() { delayTopics = true; },
@@ -1366,8 +1375,8 @@ test("chat unmounts on loss of access, ignores foreign routes and disables sendi
   assert.equal(h.provider.sent.length, 0);
 });
 
-async function inlineFixture(t: TestContext) {
-  const h = await setup(t, light, 1100);
+async function inlineFixture(t: TestContext, nativeChat = true) {
+  const h = await setup(t, light, 1100, nativeChat);
   const a = await h.service.createThread({ id: h.bot.id }, h.provider.paseo);
   Object.assign(h.bot, (await h.service.list()).bots[0]);
   const params = { hostId: h.host.id, botId: h.bot.id, chatId: a.agentId };
@@ -1796,4 +1805,86 @@ test("thread card reports synchronous rename and async close failures while pres
   await until(() => collectText(h.render()).includes("fixture close") ? true : undefined);
   assert.notEqual(h.button("确认结束").props.disabled, true);
   assert.equal(h.provider.sent.length, 0);
+});
+
+test("device display selector persists across Bots and embeds native chat only for the verified target", async t => {
+  const h = await inlineFixture(t);
+  h.withFailure();
+  const native = () => findAll(h.render(), n => n.type === "AgentChat");
+  const change = async (label: string) => {
+    h.press("聊天显示");
+    h.press(label);
+    await Promise.resolve();
+  };
+  h.navigate(h.params);
+  await h.ready();
+  h.type("未发草稿");
+  assert.equal(h.displayPrefs.values.mode, "collapseToolCalls");
+  h.press("聊天显示");
+  for (const label of ["完整", "折叠工具调用", "折叠轮次", "跟随 Paseo"]) {
+    assert.equal((h.button(label).props.accessibilityState as { selected: boolean }).selected, label === "折叠工具调用");
+  }
+  h.press("折叠工具调用");
+  const starts = h.watchedStarts();
+  await change("折叠轮次");
+  assert.equal(h.displayPrefs.values.mode, "collapseTurns");
+  await change("跟随 Paseo");
+  assert.equal(native()[0].props.agentId, h.a.agentId);
+  assert.equal(native()[0].props.hostId, h.host.id);
+  assert.equal(native()[0].props.composer, false);
+  await until(() => /1\s+次工具调用失败/.test(collectText(h.render())) ? true : undefined);
+  h.press("本次收藏");
+  assert.equal(native().length, 0);
+  h.press("本次收藏");
+  assert.equal(native().length, 1);
+  h.press("查找消息");
+  const find = findAll(h.render(), n => n.props.placeholder === "查找消息")[0];
+  (find.props.onChangeText as Action)("shell");
+  assert.equal(native().length, 0);
+  h.press("关闭查找");
+  assert.equal(native().length, 1);
+  assert.equal(h.watchedStarts(), starts);
+  await change("完整");
+  assert.equal(native().length, 0);
+  assert.equal(h.field().props.value, "未发草稿");
+  const other = { ...h.bot, id: "other", name: "Second", threads: [], activeAgentId: null };
+  h.allBots.push(other);
+  h.navigate({ hostId: h.host.id, botId: other.id });
+  assert.equal(h.displayPrefs.values.mode, "full");
+  await change("跟随 Paseo");
+  assert.equal(native().length, 0);
+  h.navigate({ ...h.params, hostId: "wrong" });
+  assert.equal(native().length, 0);
+  assert.equal(h.provider.sent.length, 0);
+});
+
+test("chat display write conflicts retain the current selection and offer reload", async t => {
+  const h = await inlineFixture(t);
+  h.navigate(h.params);
+  await h.ready();
+  h.displayPrefs.save = async () => false;
+  h.press("聊天显示");
+  h.press("完整");
+  await Promise.resolve();
+  assert.equal(h.displayPrefs.values.mode, "collapseToolCalls");
+  assert.match(h.errors.at(-1)!, /保存失败/);
+  assert.deepEqual(h.reloads, ["display"]);
+});
+
+test("unavailable native chat falls back to tools and recovery distinguishes invalid from offline", async t => {
+  const h = await inlineFixture(t, false);
+  h.displayPrefs.values.mode = "native";
+  h.navigate(h.params);
+  await h.ready();
+  h.press("聊天显示");
+  assert.ok(!h.button("跟随 Paseo"));
+  assert.equal((h.button("折叠工具调用").props.accessibilityState as { selected: boolean }).selected, true);
+  h.press("完整");
+  await Promise.resolve();
+  h.displayPrefs.status = "invalid";
+  h.press("重置显示设置");
+  await Promise.resolve();
+  h.displayPrefs.status = "error";
+  h.press("重试显示设置");
+  assert.deepEqual(h.reloads, ["reset", "display"]);
 });
