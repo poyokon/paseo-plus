@@ -237,6 +237,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
   };
   const widget = (type: string) => (props: VNode["props"]): VNode => ({ type, props, key: null });
   const widgets = (names: string[]) => Object.fromEntries(names.map(name => [name, widget(name)]));
+  let loadCommands = async () => [{ name: "explain", kind: "skill", description: "Explain", argumentHint: "" }];
   const watched = new Set<string>();
   let watchedStarts = 0;
   let richMessages = false;
@@ -249,9 +250,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
       const handle = provider.paseo.agents.ref(id);
       handles.set(id, {
         ...handle, id,
-        commands: async () => ({ agentId: id, commands: [
-          { name: "explain", kind: "skill", description: "Explain", argumentHint: "" },
-        ] }),
+        commands: async () => ({ agentId: id, commands: await loadCommands() }),
         subscribe: () => () => {},
         timeline: {
           subscribe() {
@@ -343,7 +342,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
     "../rich-reply/card": { RichReplyCardContent: widget("RichCard") },
     "../factory/conversation-card": { ConversationCard: widget("FactoryCard") },
     "../factory/store": { useFactoryFeed: () => ({ runs: [] }) },
-    "./inspector-pane": { InspectorPane: widget("Inspector") },
+    "./management-tabs": { BotMemoryTab: widget("Memory"), BotSchedulesTab: widget("Schedules") },
     "../../shared/bots": shared, "./tokens": tokens, "../ui/tokens": tokens,
     "../ui/settings-page": { SettingsFeedback: widget("SettingsFeedback") },
     "./store": { useBots: () => store, useBotHandle }, "./chat-transcript": { ChatTranscript: (props: VNode["props"]) => {
@@ -385,6 +384,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
   for (const name of ["Composer", "ChatPaneFrame", "FindBar", "Stream"]) load("./" + name, "../client/bots/" + name + ".tsx");
   load("./draft", "../client/bots/draft.tsx");
   load("./use-open-topic", "../client/bots/use-open-topic.ts");
+  load("./inspector-pane", "../client/bots/inspector-pane.tsx");
   load("./activity", "../client/bots/activity.tsx");
   const { BotsSidebarItem } = load("./panel-header", "../client/bots/panel-header.tsx");
   load("./chat-stream", "../client/bots/chat-stream.ts");
@@ -441,6 +441,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
   };
   return {
     launcher, provider, host, bot, service, requests, opened, watched, verified, probes, allBots, liveAgents, store,
+    commands(callback: typeof loadCommands) { loadCommands = callback; },
     pointers, watchedStarts: () => watchedStarts, withMessages() { richMessages = true; },
     prefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
     companions() { companions = true; },
@@ -1732,4 +1733,67 @@ test("first-message Meta+Enter and repeated clicks submit one request through th
   await until(() => h.getParams().chatId);
   assert.equal(h.requests.length, 1);
   assert.deepEqual(h.provider.sent.map(item => item.text), ["meta"]);
+});
+
+test("open skills reauthorize on scope and runtime changes and discard old actions and late commands", async t => {
+  const h = await inlineFixture(t);
+  h.navigate(h.params);
+  await h.ready();
+  h.type("keep");
+  const block = h.gate();
+  let reads = 0;
+  h.commands(async () => {
+    const n = ++reads;
+    if (n === 2) await block.promise;
+    return [{ name: "skill" + n, kind: "skill", description: "Fixture", argumentHint: "" }];
+  });
+  h.press("Bot 档案与配置");
+  h.press("技能与命令");
+  const stale = (await until(() => h.button("/skill1"))).props.onPress as Action;
+  h.bot.scope = { mode: "all_projects", projectIds: [] };
+  assert.equal(h.button("/skill1"), undefined);
+  await until(() => reads === 2 ? true : undefined);
+  h.bot.runtime = { ...h.bot.runtime, model: "fast" };
+  await until(() => h.button("/skill3"));
+  block.release();
+  await tick(2);
+  stale();
+  assert.equal(h.button("/skill2"), undefined);
+  assert.ok(h.button("/skill3"));
+  assert.equal(h.field().props.value, "keep");
+  const runtime = { ...h.bot.runtime, modeId: "readonly" };
+  await h.service.update({ id: h.bot.id, patch: { runtime } });
+  h.bot.runtime = runtime;
+  await until(() => collectText(h.render()).includes("权限") ? true : undefined);
+  assert.equal(h.button("/skill3"), undefined);
+  const changedProvider = { ...runtime, provider: "other" };
+  await h.service.update({ id: h.bot.id, patch: { runtime: changedProvider } });
+  h.bot.runtime = changedProvider;
+  await until(() => collectText(h.render()).includes("服务商与 Bot 配置不一致") ? true : undefined);
+  assert.equal(reads, 3);
+  assert.equal(h.provider.sent.length, 0);
+});
+
+test("thread card reports synchronous rename and async close failures while preserving retry state", async t => {
+  const h = await inlineFixture(t);
+  h.navigate(h.params);
+  await h.ready();
+  Object.assign(h.store, {
+    renameThread() { throw new Error("fixture rename"); },
+    async closeThread() { throw new Error("fixture close"); },
+  });
+  h.press("Bot 档案与配置");
+  h.press("话题与历史");
+  h.press("重命名");
+  const name = () => findAll(h.render(), n => n.props.accessibilityLabel === "话题名称")[0];
+  (name().props.onChangeText as Action)("keep title");
+  h.press("保存");
+  await until(() => collectText(h.render()).includes("fixture rename") ? true : undefined);
+  assert.equal(name().props.value, "keep title");
+  h.press("取消");
+  h.press("结束话题");
+  h.press("确认结束");
+  await until(() => collectText(h.render()).includes("fixture close") ? true : undefined);
+  assert.notEqual(h.button("确认结束").props.disabled, true);
+  assert.equal(h.provider.sent.length, 0);
 });

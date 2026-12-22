@@ -8,7 +8,7 @@ import { useFactoryFeed } from "../factory/store";
 import { Button, SearchField } from "../ui/primitives";
 import { useCommands } from "./Composer";
 import { appendDraftText } from "./logic";
-import { BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS } from "./model";
+import { BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, formatBotRpcError } from "./model";
 import { botRuns } from "./identity";
 import { InspectorPane } from "./inspector-pane";
 import { nativeTokens, useHover } from "./native";
@@ -46,11 +46,16 @@ export function BotPanel({ theme, bot, compact, hostId, store, launcher, activeT
   const needle = query.trim().toLowerCase();
   const matches = SECTIONS.filter(entry => (entry.label + " " + entry.keywords).toLowerCase().includes(needle));
   const tab = section?.id;
+  async function threadAction(run: () => Promise<unknown>) {
+    try { await run(); }
+    catch (error) { return formatBotRpcError(error); }
+  }
   return <View style={{ flex: 1, backgroundColor: colors.surface0 }}>
     <PanelHeader colors={colors} compact={compact} title={section?.label ?? bot.name}
       onBack={section ? () => onSection(undefined) : undefined} onClose={onClose} />
     {tab ? tab === "commands" ? (
-      activeThreadId ? <CommandList key={JSON.stringify([hostId, bot.id, activeThreadId])}
+      activeThreadId ? <CommandList key={JSON.stringify([hostId, bot.id, activeThreadId, bot.scope, bot.runtime, bot.chatWorkspace,
+        bot.threads.find(thread => thread.agentId === activeThreadId)?.workspaceId ?? bot.activeWorkspaceId])}
         theme={theme} hostId={hostId} botId={bot.id} agentId={activeThreadId} store={store} launcher={launcher} close={onClose} />
         : <Text style={{ padding: 16, color: colors.foregroundMuted }}>进入已有话题后，可读取服务商提供的命令和技能。</Text>
     ) : tab === "model" || tab === "workspace" ?
@@ -69,8 +74,8 @@ export function BotPanel({ theme, bot, compact, hostId, store, launcher, activeT
       </ScrollView>
       : <InspectorPane key={tab} section={tab} theme={theme} bot={bot} hostId={hostId} activeThreadId={activeThreadId ?? null}
         onEdit={onEdit} runs={botRuns(bot, feed.runs)} readHandoff={store.readHandoff} openAgent={open}
-        onSelectThread={select} onCloseThread={async agentId => { await store.closeThread({ id: bot.id, agentId }); }}
-        onRenameThread={async (agentId, title) => { await store.renameThread({ id: bot.id, agentId, title }); }}
+        onSelectThread={select} onCloseThread={agentId => threadAction(() => store.closeThread({ id: bot.id, agentId }))}
+        onRenameThread={(agentId, title) => threadAction(() => store.renameThread({ id: bot.id, agentId, title }))}
         openRun={runId => launcher.openScreen({ screenId: FACTORY_SCREEN_ID, params: { runId } })} />
       : <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 12, gap: 12 }}>
         <SearchField theme={theme} value={query} onChangeText={setQuery} placeholder="搜索设置" accessibilityLabel="搜索设置" />
@@ -102,12 +107,12 @@ function CommandList({ theme, hostId, botId, agentId, store, launcher, close }: 
     const result = await store.chat({ hostId, agentId, id: botId });
     if (result.status !== "ready" || result.agentId !== agentId) throw new Error("无法确认当前会话");
   }, [hostId, botId, agentId, store.chat]);
-  const result = useCommands(handle, authorize);
+  const result = useCommands(handle?.id === agentId ? handle : null, authorize);
   const revision = launcher.revision();
   const needle = query.trim().toLowerCase();
   const matches = result?.commands.filter(c => [c.name, c.description, ...(c.aliases ?? [])]
     .some(value => value.toLowerCase().includes(needle))) ?? [];
-  const hint = error || (!handle ? "无法连接会话" : result?.error || (!result ? "正在读取命令…" :
+  const hint = error || (handle?.id !== agentId ? "无法连接会话" : result?.error || (!result ? "正在读取命令…" :
     !matches.length ? "没有匹配的命令或技能" : "选择后填入输入框，确认后发送。"));
   return <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 10, padding: 12 }}>
     <SearchField theme={theme} value={query} onChangeText={search} placeholder="搜索技能与命令" accessibilityLabel="搜索技能与命令" />

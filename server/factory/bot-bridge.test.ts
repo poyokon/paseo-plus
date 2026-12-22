@@ -889,3 +889,75 @@ test("background factory actions recheck the live owner, agent and reserved work
   await assert.rejects(runner.handleConversationAction(control, h.paseo), /后台工作区/);
   assert.equal(h.sent.length, 0);
 });
+
+test("status, Docker and project MVP reads require a live Bot binding before querying data", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "bot-factory-reads-"));
+  const h = mockBotHost();
+  const botStore = new BotStore(join(dir, "bots.json"), dir);
+  const service = new BotService(botStore);
+  const { id } = await service.create(botDraftSchema.parse({ ...draft, chatWorkspace: "background",
+    runtime: { ...draft.runtime, modeId: "default" }, scope: { mode: "all_projects", projectIds: [] } }));
+  const { agentId, workspaceId } = await service.createThread({ id }, h.paseo);
+  const registration = registerBots({ addHook: () => () => {}, handle() {} } as unknown as Parameters<typeof registerBots>[0], botStore);
+  const runner = new FactoryRunner({ store: new FactoryStore(join(dir, "runs.json")), now, bots: registration.bridge,
+    settings: async () => DEFAULT_FACTORY_SETTINGS });
+  t.after(async () => { await runner.close(); await registration(); await rm(dir, { recursive: true, force: true }); });
+  const handlers = runner.getToolHandlers();
+  handlers.bots = registration.bridge;
+  let reads = 0;
+  handlers.autopilot!.onGetStatus = async () => { reads++; return []; };
+  handlers.autopilot!.onListDockerEnvs = async () => { reads++; return []; };
+  handlers.autopilot!.onListProjectGroups = async () => [];
+  handlers.autopilot!.onProjectMvp = async () => { reads++; return undefined; };
+  const tools = createFactoryTools(handlers).autopilotTools;
+  const live = h.agents.get(agentId)!;
+  const caller = { ...live };
+  async function expectReads(agent: object, allowed: boolean) {
+    const before = reads;
+    for (const [name, input] of [["factory_autopilot_status", {}], ["factory_list_docker_envs", {}],
+      ["factory_list_docker_envs", { projectId: "project" }]] as const) {
+      const result = await tools.find(tool => tool.name === name)!.execute(input, { agent, paseo: h.paseo } as unknown as AgentToolContext);
+      assert.equal(result.isError, allowed ? undefined : true, name + " " + result.text);
+    }
+    assert.equal(reads - before, allowed ? 3 : 0);
+  }
+  await expectReads({ id: "human", workspaceId: "manual" }, true);
+  await expectReads(caller, true);
+  handlers.bots = undefined;
+  await expectReads(caller, false);
+  await expectReads({ id: "human", workspaceId: "manual" }, true);
+  handlers.bots = registration.bridge;
+  await expectReads({ ...caller, workspaceId: "forged" }, false);
+  for (const change of [{ currentModeId: "full-access" }, { provider: "other" }, { internal: true },
+    { status: "closed" }, { metadata: {} }, { metadata: { [BOT_ID_METADATA_KEY]: "other" } }]) {
+    h.agents.set(agentId, Object.assign({ ...live }, change));
+    await expectReads(caller, false);
+  }
+  h.agents.set(agentId, live);
+  const ws = h.workspaces.get(workspaceId)!;
+  h.workspaces.delete(workspaceId);
+  await expectReads(caller, false);
+  for (const metadata of [{}, { ...ws.metadata, [BOT_ID_METADATA_KEY]: "other" }]) {
+    h.workspaces.set(workspaceId, { ...ws, metadata });
+    await expectReads(caller, false);
+  }
+  h.workspaces.set(workspaceId, ws);
+  const [original] = await botStore.read();
+  await service.update({ id, patch: { scope: { mode: "home_only", projectIds: [] } } });
+  await expectReads(caller, false);
+  await service.update({ id, patch: { scope: original.scope } });
+  registration.bridge.autonomy.markAutomatedTurn(agentId, { kind: "schedule", messageId: "fixture", botId: id });
+  await expectReads(caller, true);
+  await botStore.transaction(([bot]) => { delete bot.backgroundHomes; });
+  await expectReads(caller, false);
+  const [bot] = await botStore.read();
+  await assert.rejects(registration.bridge.checkWorkspace!(bot, agentId, workspaceId, h.paseo), /后台工作区/);
+  await service.update({ id, patch: { chatWorkspace: "visible" } });
+  const visible = await service.createThread({ id }, h.paseo);
+  await expectReads(h.agents.get(visible.agentId)!, true);
+  const [current] = await botStore.read();
+  await registration.bridge.checkWorkspace!(current, visible.agentId, visible.workspaceId, h.paseo);
+  await assert.rejects(registration.bridge.checkWorkspace!(current, visible.agentId, workspaceId, h.paseo), /后台工作区/);
+  await expectReads({ ...h.agents.get(visible.agentId), workspaceId }, false);
+  assert.equal(h.sent.length, 0);
+});

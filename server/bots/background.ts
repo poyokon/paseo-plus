@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { BOT_BACKGROUND_METADATA_KEY, botBindingIssue, boundBotId, isExcludedBotSession, BOT_ID_METADATA_KEY, BOT_TOPIC_WORKSPACE_METADATA_KEY,
-  allowsBotProject, type BotsSettingsValues } from "../../shared/bots";
+  allowsBotProject, type BotRecord, type BotsSettingsValues } from "../../shared/bots";
 import type { BotStore, StoredBot } from "./store";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -46,37 +46,66 @@ export function assertNewHome(bot: StoredBot, workspaceId: string) {
   if (!canRegisterHome(bot, workspaceId)) throw new Error("Bot 后台工作区设置或作用域已更改，请核对原话题");
 }
 
+export function isWorkspacePermitted(bot: BotRecord, workspace: Workspace | null): boolean {
+  if (!workspace || workspace.archivingAt) return false;
+  const owner = workspace.metadata?.[BOT_ID_METADATA_KEY];
+  if (owner != null) return owner === bot.id;
+  return !!workspace.projectId && allowsBotProject(bot.scope, workspace.projectId);
+}
+
 export function assertHome(bot: StoredBot, workspace: Workspace | null) {
-  if (!workspace?.id) return;
+  if (!workspace?.id) throw new Error("无法确认该会话所属工作区，请稍后重试。");
   const home = bot.backgroundHomes?.[workspace.id];
-  if (home && (!home.confirmed || !matches(bot, workspace, home))) throw invalid();
+  const owner = workspace.metadata?.[BOT_ID_METADATA_KEY];
+  if (home || workspace.background || workspace.metadata?.[BOT_BACKGROUND_METADATA_KEY] != null) {
+    if (!home?.confirmed || !matches(bot, workspace, home)) throw invalid();
+  } else if ((owner != null && owner !== bot.id) ||
+      (workspace.metadata?.[BOT_TOPIC_WORKSPACE_METADATA_KEY] != null && owner !== bot.id)) {
+    throw new Error("工作区归属不匹配");
+  }
 }
 
 export async function verifyHomeAgent(bot: StoredBot, agentId: string, workspaceId: string, paseo: Paseo) {
-  if (!bot.backgroundHomes?.[workspaceId]) return;
   const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
   if (!agent || agent.id !== agentId || agent.workspaceId !== workspaceId || agent.archivedAt || agent.internal ||
       agent.status === "closed" || isExcludedBotSession(agent) || boundBotId(agent) !== bot.id) throw invalid();
   return agent;
 }
 
-export async function checkFactoryHome(bot: StoredBot, agentId: string, workspaceId: string, paseo: Paseo) {
-  const thread = bot.threads.find(t => t.agentId === agentId && !t.endedAt);
-  const target = thread?.workspaceId ?? (bot.activeAgentId === agentId ? bot.activeWorkspaceId : null);
-  if (!target || !bot.backgroundHomes?.[target]) return;
-  if (workspaceId !== target) throw invalid();
-  await readWorkspace(bot, target, paseo);
-  const agent = await verifyHomeAgent(bot, agentId, target, paseo);
-  if (!agent || botBindingIssue(bot, agent)) throw invalid();
+export function boundWorkspaceId(bot: BotRecord, agentId: string) {
+  const thread = bot.threads.find(t => t.agentId === agentId);
+  if (thread) return thread.endedAt ? null : thread.workspaceId;
+  return bot.activeAgentId === agentId ? bot.activeWorkspaceId : null;
+}
+
+export async function verifyBoundHome(store: BotStore, bot: StoredBot, agentId: string, workspaceId: string, paseo: Paseo) {
+  if (!workspaceId || boundWorkspaceId(bot, agentId) !== workspaceId) throw invalid();
+  const workspace = await readWorkspace(bot, workspaceId, paseo);
+  const agent = await verifyHomeAgent(bot, agentId, workspaceId, paseo);
+  return store.transaction(bots => {
+    const latest = bots.find(entry => entry.id === bot.id);
+    if (!latest || boundWorkspaceId(latest, agentId) !== workspaceId) throw invalid();
+    assertHome(latest, workspace);
+    const home = latest.backgroundHomes?.[workspaceId];
+    if (!isWorkspacePermitted(latest, workspace) || home?.hostId !== bot.backgroundHomes?.[workspaceId]?.hostId) throw invalid();
+    const issue = botBindingIssue(latest, agent);
+    if (issue) throw new Error(issue);
+    return { latest, home };
+  });
+}
+
+export async function checkFactoryHome(store: BotStore, bot: StoredBot, agentId: string, workspaceId: string, paseo: Paseo) {
+  const { latest, home } = await verifyBoundHome(store, bot, agentId, workspaceId, paseo);
+  if (scopeKey(bot) !== scopeKey(latest) || (home && home.scopeKey !== scopeKey(latest))) throw invalid();
 }
 
 export async function readWorkspace(bot: StoredBot, id: string, paseo: Paseo) {
   const workspace = await paseo.workspaces.ref(id).refresh();
   const home = bot.backgroundHomes?.[id];
-  if (home || workspace?.background || workspace?.metadata?.[BOT_BACKGROUND_METADATA_KEY] != null) {
-    if (!home?.confirmed || !workspace || workspace.id !== id || !matches(bot, workspace, home) ||
-        home.hostId !== (await paseo.hosts.list()).self.serverId) throw invalid();
-  }
+  if (!workspace && !home) return null;
+  if (!workspace || workspace.id !== id) throw invalid();
+  assertHome(bot, workspace);
+  if (home && home.hostId !== (await paseo.hosts.list()).self.serverId) throw invalid();
   return workspace;
 }
 

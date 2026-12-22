@@ -22,7 +22,8 @@ import type {
 
 const loader = registerLocalTs();
 
-const { BOT_ID_METADATA_KEY } = await import("../../shared/bots");
+const { BOT_ID_METADATA_KEY, botRecordSchema } = await import("../../shared/bots");
+const { createBotAutonomy } = await import("../bots/autonomy");
 const { FACTORY_RUN_LABEL, FACTORY_SLOT_LABEL, FactoryStopAtSchema: SharedFactoryStopAtSchema } = await import(
   "../../shared/factory"
 );
@@ -2736,7 +2737,29 @@ test("waiting status and batch discard enforce Bot ownership and notification re
 
   const botLabeledCtx = makeToolContext("bot-other", "ws-bot-other");
   botLabeledCtx.agent.metadata = { [BOT_ID_METADATA_KEY]: "bot-other" };
+  const unverified = await status.execute({ scope: "waiting" }, botLabeledCtx);
+  assert.equal(unverified.isError, true);
+  assert.doesNotMatch(unverified.text!, /Pending|private|other-bot/);
+  const time = "2026-12-19T00:00:00Z";
+  const owner = botRecordSchema.parse({
+    id: "bot-other", name: "Other", roleTitle: "", avatar: { kind: "icon", value: "Bot", accent: "#aabbcc" },
+    scope: { mode: "all_projects", projectIds: [] }, persona: { systemPrompt: "", tone: "" },
+    runtime: { provider: "codex", model: "demo" }, createdAt: time, updatedAt: time,
+    activeAgentId: "bot-other", activeWorkspaceId: "ws-bot-other",
+  });
+  let verified = false;
+  handlers.bots = {
+    autonomy: createBotAutonomy(),
+    resolveBotForAgent: async id => id === owner.activeAgentId ? owner : undefined,
+    resolveActiveAgentForBot: async id => id === owner.id ? owner : undefined,
+    async checkWorkspace(bot, agentId, workspaceId) {
+      assert.deepEqual([bot.id, agentId, workspaceId], [owner.id, owner.activeAgentId, owner.activeWorkspaceId]);
+      verified = true;
+    },
+  };
   const botWaiting = await status.execute({ scope: "waiting" }, botLabeledCtx);
+  handlers.bots = undefined;
+  assert.equal(verified, true);
   assert.equal(botWaiting.isError, undefined);
   assert.equal(
     (JSON.parse(botWaiting.text!) as { runs: Array<{ id: string }> }).runs.some((entry) => entry.id === "bot"),

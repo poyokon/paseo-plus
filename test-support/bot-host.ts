@@ -14,7 +14,7 @@ export function mockBotHost() {
   ]);
   const projects = [{ projectId: "allowed", projectRootPath: "/allowed" }];
   const agents = new Map<string, {
-    id: string; workspaceId: string; status: string; title?: string; archivedAt?: string; activeTurn?: object;
+    id: string; workspaceId: string; provider?: string; currentModeId?: string; status: string; title?: string; archivedAt?: string; activeTurn?: object;
     metadata: Record<string, unknown>; labels?: Record<string, string>; timeline: string[];
   }>();
   const sent: { agentId: string; text: string; messageId: string }[] = [];
@@ -95,7 +95,8 @@ export function mockBotHost() {
             await beforeAgentCreate?.(input);
             calls.create++;
             calls.config = JSON.stringify(input.config);
-            agents.set(input.agentId, { id: input.agentId, workspaceId: id, status: "idle", title: input.title, metadata: input.metadata, timeline: [] });
+            agents.set(input.agentId, { id: input.agentId, workspaceId: id, status: "idle", title: input.title,
+              provider: input.config.provider.split("/")[0], currentModeId: input.config.modeId, metadata: input.metadata, timeline: [] });
             await afterCreate?.(input);
             return { id: input.agentId };
           },
