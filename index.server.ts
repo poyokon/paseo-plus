@@ -1,3 +1,4 @@
+import { registerDispatchMode } from "./server/dispatch-mode";
 import { registerInsights } from "./server/insights/service";
 import { registerObservatoryStats } from "./server/observatory-stats/service";
 import { botsSettings, DEFAULT_BOTS_SETTINGS } from "./shared/bots";
@@ -35,6 +36,7 @@ export default function contribute(server: PluginServerContext) {
       readNextPromptSettings = reader;
     },
   });
+  const cleanupDispatchMode = registerDispatchMode(server);
   const cleanupAutoTitle = registerAutoTitle(server, {
     readBackendSettings: () => readNextPromptSettings(),
   });
@@ -104,6 +106,7 @@ export default function contribute(server: PluginServerContext) {
     await cleanupStats();
     await cleanupQuota();
     await tokenStats.close();
+    cleanupDispatchMode();
     await cleanupAutoTitle();
     await cleanupNextPrompt();
   };
