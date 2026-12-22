@@ -10,6 +10,8 @@ import type { SupervisorSettings } from "../../shared/supervisor-workspaces";
 
 const loader = registerLocalTs();
 const { taskOwnerLookup, TASK_BOT } = await import("../../shared/bot-workspaces");
+const { registerBotCleanup } = await import("./bot-cleanup");
+const { botCleanupHistory, cleanupBotTask } = await import("../../shared/bot-cleanup");
 const { createGrantStore } = await import("./grants");
 const { registerSupervisorWorkspaces } = await import("./supervisor");
 const {
@@ -22,7 +24,7 @@ const defaults = supervisorSchema.parse({});
 test("defaults separate naming, visibility, reminders and opt-in cleanup", () => {
   assert.deepEqual(defaults, {
     autoName: true, prefix: "主管｜", label: "主管创建", showInRecent: true, remindAfterMerge: true, autoArchive: false,
-    autoArchiveBot: false, archiveClosedTasks: false, deleteMergedBranch: false,
+    autoArchiveBotLocal: false, autoArchiveBot: false, archiveClosedTasks: false, deleteMergedBranch: false,
   });
   assert.equal(supervisorTitle("主管｜主管｜查找", defaults), "主管｜查找");
   assert.equal(supervisorTitle("主管｜查找", { ...defaults, prefix: "任务｜" }), "任务｜查找");
@@ -40,7 +42,8 @@ test("defaults separate naming, visibility, reminders and opt-in cleanup", () =>
   }
 });
 
-function harness(options: Partial<SupervisorSettings> = {}, grants = createGrantStore(), resolver?: Parameters<typeof registerSupervisorWorkspaces>[3]) {
+function harness(options: Partial<SupervisorSettings> = {}, grants = createGrantStore(), resolver?: Parameters<typeof registerSupervisorWorkspaces>[3],
+  cleanup?: Parameters<typeof registerSupervisorWorkspaces>[4]) {
   const config = { status: "ready", revision: "v1", values: { ...defaults, ...options } };
   const calls = { deleteBranch: false, notices: 0, archives: 0, released: 0, streams: 0, labels: [] as string[] };
   const hooks = new Map<string, (payload: unknown, context: unknown) => Promise<typeof request | undefined>>();
@@ -96,7 +99,7 @@ function harness(options: Partial<SupervisorSettings> = {}, grants = createGrant
     calls.deleteBranch = !!await remove?.();
     calls.archives++;
     return true;
-  }, grants, resolver);
+  }, grants, resolver, cleanup);
   const call = (name: string, input: unknown) => hooks.get(name)!(input, { paseo });
   const emit = () => update({ type: "workspace_update", payload: { kind: "upsert", workspace: ws } });
   async function create() {
@@ -280,4 +283,70 @@ test("Bot cleanup requires independent consent, live ownership and no takeover",
     assert.equal(h.calls.deleteBranch, false);
     await h.stop();
   }
+});
+
+test("Bot local automatic cleanup uses separate consent, creation proof and a live topic", async () => {
+  for (const mode of ["disabled", "reassigned", "pinned", "enabled"]) {
+    const calls: string[] = [];
+    const cleanup: NonNullable<Parameters<typeof registerSupervisorWorkspaces>[4]> = {
+      clean: async (_p, ws, automatic, authorize) => {
+        assert.equal(automatic, true);
+        if (await authorize(ws)) calls.push(ws.id);
+        return "";
+      },
+      record: async () => { calls.push("log"); return {} as never; },
+      flush: async () => {},
+    };
+    const h = harness({ autoArchiveBot: true, autoArchiveBotLocal: mode !== "disabled" },
+      createGrantStore(), async () => taskBot, cleanup);
+    h.actor.metadata["paseo-plus.bot-id"] = "bot";
+    Object.assign(h.request, { source: { kind: "directory" }, metadata: {} });
+    Object.assign(h.ws, { workspaceKind: "directory", gitRuntime: undefined, status: "running" });
+    await h.create();
+    if (mode === "reassigned") h.ws.parentWorkspaceId = "other";
+    if (mode === "pinned") Object.assign(h.ws, { pinnedAt: "now" });
+    h.ws.status = "done";
+    h.emit();
+    await tick();
+    assert.deepEqual(calls, mode === "enabled" ? ["child", "log"] : []);
+    await h.stop();
+  }
+});
+
+test("manual cleanup validates legacy parent ownership and creation time, persists and filters history", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "task-history-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "history.json");
+  const handlers = new Map<string, (input: unknown, context: unknown) => Promise<unknown>>();
+  const server = { handle(contract: { name: string }, fn: never) { handlers.set(contract.name, fn); } } as unknown as PluginServerContext;
+  const parent = { id: "parent", metadata: { "paseo-plus.bot-id": "different" } };
+  const ws = { id: "task", createdAt: "now", name: "sample", status: "done", workspaceKind: "directory",
+    parentWorkspaceId: "parent", projectId: "project", metadata: source, pinnedAt: null as string | null };
+  const context = { paseo: { workspaces: { ref: (id: string) => ({ refresh: async () => id === ws.id ? ws : parent }) } } };
+  let calls = 0;
+  const start = () => registerBotCleanup(server, async () => ({ ...taskBot, scope: { ...taskBot.scope } }),
+    async (_p, fresh, auto, authorize) => {
+      assert.equal(auto, false);
+      assert.ok(await authorize(fresh));
+      calls++;
+      return "";
+    }, file);
+  const first = start();
+  const input = { id: "task", createdAt: "now", projectId: "project", kind: "directory", botId: "bot" };
+  const clean = (body = input) => handlers.get(cleanupBotTask.name)!(body, context);
+  await assert.rejects(clean(), /归属/);
+  parent.metadata["paseo-plus.bot-id"] = "bot";
+  await assert.rejects(clean({ ...input, createdAt: "old" }), /归属/);
+  ws.pinnedAt = "now";
+  await assert.rejects(clean(), /归属/);
+  ws.pinnedAt = null;
+  assert.equal(calls, 0);
+  const result = await clean();
+  assert.ok(cleanupBotTask.output.parse(result).archived);
+  await first.flush();
+  start();
+  const history = handlers.get(botCleanupHistory.name)!;
+  assert.deepEqual(await history({ botId: "other" }, context), []);
+  assert.deepEqual(await history({ botId: "bot" }, context), [result]);
+  assert.equal(calls, 1);
 });

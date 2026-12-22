@@ -9,6 +9,7 @@ import {
 import { pluginDataFile } from "../data-dir";
 import { CREATION_KEY, createGrantStore, fingerprint, type Grant } from "./grants";
 import { boundedProbe } from "./cleanup-safety";
+import type { registerBotCleanup } from "./bot-cleanup";
 import type { createWorktreeManager } from "./service";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -33,6 +34,7 @@ export function registerSupervisorWorkspaces(
   server: PluginServerContext, archive: Archive,
   grants = createGrantStore(pluginDataFile("worktree-grants.json")),
   resolveBot?: (agentId: string) => Promise<BotRecord | undefined>,
+  botCleanup?: ReturnType<typeof registerBotCleanup>,
 ) {
   const settings = server.registerSettings(supervisorSettings);
   const issuing = new Map<string, Issued>();
@@ -74,6 +76,20 @@ export function registerSupervisorWorkspaces(
     if (result.status === "rate_limited") alerts.delete(ws.id);
   }
 
+  async function localCompletion(paseo: Paseo, id: string) {
+    const grant = grants.get(id);
+    if (process.env.PREVIEW_MODE === "true" || !botCleanup || !grant?.local || !grant.botId) return;
+    const ws = await paseo.workspaces.ref(id).refresh();
+    const version = permissionVersion;
+    const authorized = async (fresh: Workspace) => !!await taskTopic(fresh) && !!(await read())?.autoArchiveBotLocal &&
+      !closed && version === permissionVersion && grants.get(id) === grant &&
+      fresh.createdAt === ws?.createdAt && fingerprint(fresh) === grant.proof && fresh.metadata?.[TASK_BOT] === grant.botId;
+    if (!ws || ws.id !== id || ws.pinnedAt || ws.status !== "done" || !await authorized(ws)) return;
+    const message = await botCleanup.clean(paseo, ws, true, authorized).catch(() => "归档结果待核对");
+    if (!message) await grants.forget(id);
+    if (message !== "尚无已结束的执行会话") await botCleanup.record(ws, grant.botId, true, message);
+  }
+
   async function handleCompletion(paseo: Paseo, id: string, url: string | null) {
     const config = await read();
     if (!config || (!config.remindAfterMerge && !config.autoArchive && !config.autoArchiveBot)) return;
@@ -81,7 +97,7 @@ export function registerSupervisorWorkspaces(
     const ws = await handle.refresh();
     if (!ws || ws.id !== id || !eligible(ws) || mergedUrl(ws) !== url || ws.status !== "done" || closed) return;
     const task = ws.metadata?.[TASK_BOT];
-    if (task && (ws.pinnedAt || !await taskTopic(ws))) return;
+    if (task && (process.env.PREVIEW_MODE === "true" || ws.pinnedAt || !await taskTopic(ws))) return;
     const grant = grants.get(id);
     if (grant && grant.botId === task && (grant.botId ? config.autoArchiveBot : config.autoArchive) && fingerprint(ws) === grant.proof &&
         (!grant.prNumber || (url && ws.githubRuntime?.pullRequest?.number === grant.prNumber)) &&
@@ -98,6 +114,9 @@ export function registerSupervisorWorkspaces(
         return !grant.botId && version === permissionVersion && !grant.checkout && grant.deleteBranch && !!current?.autoArchive && current.deleteMergedBranch;
       };
       const archived = await archive(paseo, ws, url, authorized, deleteBranch, grant.checkout).catch(() => false);
+      if (grant.botId && botCleanup) {
+        await botCleanup.record(ws, grant.botId, true, archived ? "" : "合并、会话或文件安全检查未通过");
+      }
       if (archived) {
         await grants.forget(id);
         return;
@@ -127,18 +146,19 @@ export function registerSupervisorWorkspaces(
       }
     } else alerts.delete(ws.id);
     const url = mergedUrl(ws);
-    if (!eligible(ws)) return;
+    const local = grants.get(ws.id)?.local;
+    if (!local && !eligible(ws)) return;
     if (ws.status !== "done") {
       attempted.delete(ws.id);
       return;
     }
     const grant = grants.get(ws.id);
-    if (pending.has(ws.id) || (!url && (!grant?.closedTasks || ws.githubRuntime?.pullRequest || ws.githubRuntime?.error)) ||
+    if (pending.has(ws.id) || (!local && !url && (!grant?.closedTasks || ws.githubRuntime?.pullRequest || ws.githubRuntime?.error)) ||
         (url && !grant && (ws.metadata?.[NOTICE_KEY] === url || notices.get(ws.id) === url))) return;
     const key = JSON.stringify([url, ws.activityAt, ws.pinnedAt, ws.setupStatus, ws.scripts, ws.gitRuntime?.currentBranch]);
     if (attempted.get(ws.id) === key) return;
     attempted.set(ws.id, key);
-    const job = handleCompletion(paseo, ws.id, url)
+    const job = (local ? localCompletion(paseo, ws.id) : handleCompletion(paseo, ws.id, url))
       .catch(() => { console.warn("[workspace-management] merge check unavailable"); })
       .finally(() => pending.delete(ws.id));
     pending.set(ws.id, job);
@@ -212,8 +232,17 @@ export function registerSupervisorWorkspaces(
     if (actor) metadata[SUPERVISOR_AGENT] = actor.id;
     if (task) {
       metadata[TASK_BOT] = bot.id;
-      if (request.source.kind !== "worktree") return { ...request, metadata };
       metadata[WORKSPACE_SOURCE] = "supervisor";
+      if (request.source.kind !== "worktree") {
+        if (config.autoArchiveBotLocal && version === permissionVersion && actor.workspaceId) {
+          const key = randomUUID();
+          if (issuing.size >= 100) issuing.delete(issuing.keys().next().value!);
+          issuing.set(key, { local: true, botId: bot.id, caller: actor.id, parent: actor.workspaceId,
+            checkout: false, closedTasks: false, deleteBranch: false });
+          metadata[CREATION_KEY] = key;
+        }
+        return { ...request, metadata };
+      }
     }
     if (request.source.kind !== "worktree") return;
     const checkout = request.source.action === "checkout";
@@ -244,17 +273,19 @@ export function registerSupervisorWorkspaces(
     if (!config) return;
     const handle = paseo.workspaces.ref(workspace.id);
     const ws = await handle.refresh();
-    if (!ws || ws.id !== workspace.id || ws.projectId !== workspace.projectId || !eligible(ws) || closed) return;
+    if (!ws || ws.id !== workspace.id || ws.projectId !== workspace.projectId || closed ||
+        (!eligible(ws) && !(ws.metadata?.[TASK_BOT] && ["local_checkout", "directory"].includes(ws.workspaceKind)))) return;
     const key = workspace.metadata[CREATION_KEY];
     if (typeof key === "string") {
       const issued = issuing.get(key);
       issuing.delete(key);
       const proof = fingerprint(ws);
-      if (proof && issued && (issued.botId ? config.autoArchiveBot : config.autoArchive) &&
+      if (proof && issued && (issued.local ? config.autoArchiveBotLocal : issued.botId ? config.autoArchiveBot : config.autoArchive) &&
+        !!issued.local === (ws.workspaceKind !== "worktree") &&
         issued.botId === ws.metadata?.[TASK_BOT] && ws.metadata?.[CREATION_KEY] === key &&
         issued.caller === ws.metadata[SUPERVISOR_AGENT] && issued.parent === ws.parentWorkspaceId &&
         (!issued.branch || ws.gitRuntime?.currentBranch === issued.branch) && ws.workspaceDirectory === workspace.cwd) {
-        await grants.put({ botId: issued.botId, revision: config.revision, id: ws.id, proof, checkout: issued.checkout, prNumber: issued.prNumber,
+        await grants.put({ local: issued.local, botId: issued.botId, revision: config.revision, id: ws.id, proof, checkout: issued.checkout, prNumber: issued.prNumber,
           closedTasks: issued.closedTasks, deleteBranch: issued.deleteBranch });
       }
     }
@@ -307,6 +338,7 @@ export function registerSupervisorWorkspaces(
     await Promise.allSettled(pending.values());
     await restore;
     await grants.flush();
+    await botCleanup?.flush().catch(() => console.warn("[bot-tasks] history unavailable"));
   }
   return Object.assign(close, { observe });
 }

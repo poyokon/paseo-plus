@@ -41,7 +41,7 @@ export function SupervisorSettingsScreen({ theme, layout, navigation }: PluginSu
       setSaving(false);
     }
   }
-  const toggle = (key: "autoArchiveBot" | "autoName" | "showInRecent" | "remindAfterMerge" | "autoArchive" | "archiveClosedTasks" | "deleteMergedBranch", label: string, hint: string) => (
+  const toggle = (key: "autoArchiveBotLocal" | "autoArchiveBot" | "autoName" | "showInRecent" | "remindAfterMerge" | "autoArchive" | "archiveClosedTasks" | "deleteMergedBranch", label: string, hint: string) => (
     <SettingsSwitch label={label} hint={hint} value={values[key]} disabled={saving}
       onValueChange={(next) => edit({ [key]: next })} />
   );
@@ -50,6 +50,7 @@ export function SupervisorSettingsScreen({ theme, layout, navigation }: PluginSu
       <SettingsSection title="Bot 任务工作区">
         <SettingsCard>
           {toggle("autoArchiveBot", "自动归档 Bot 已合并任务", "保存后授权移除此后由 Bot 新建且已安全合并的工作树。保留分支、历史工作区和已置顶任务。")}
+          {toggle("autoArchiveBotLocal", "自动归档 Bot 本地目录任务", "仅处理开启后新建且执行会话已全部结束的任务。只归档工作区，保留项目目录。")}
           <TaskWorkspaces theme={theme} open={navigation && ((workspaceId, serverId) => navigation.openWorkspace({ workspaceId, serverId }))} />
         </SettingsCard>
       </SettingsSection>

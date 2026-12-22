@@ -1,3 +1,4 @@
+import { TaskCleanup } from "./task-cleanup";
 import { useTaskOwner } from "./use-task-owner";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { usePaseo, useWorkspace, useWorkspaces, type WorkspaceRef } from "@getpaseo/plugin/client";
@@ -19,6 +20,7 @@ export function TaskWorkspaces(props: Props) {
   if (error) return <Notice theme={props.theme} tone="danger" message={error} />;
   return <View style={{ gap: 10 }}>
     <Text style={{ color: props.theme.colors.foreground }}>任务工作区 · {snapshot ? refs.length : "加载中"}</Text>
+    {snapshot && <TaskCleanup key={JSON.stringify([snapshot.hostId, props.botId])} theme={props.theme} botId={props.botId} lookup={lookup} />}
     {refs.map(ref => <TaskRow key={ref.key} {...props} reference={ref} lookup={lookup} />)}
   </View>;
 }

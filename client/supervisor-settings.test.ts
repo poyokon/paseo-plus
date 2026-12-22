@@ -4,6 +4,7 @@ import { setImmediate as tick } from "node:timers/promises";
 import { registerLocalTs } from "../test-support/local-ts.mjs";
 
 const loader = registerLocalTs();
+const contracts = await import("../shared/bot-cleanup");
 const shared = await import("../shared/supervisor-workspaces");
 const tokens = await import("./ui/tokens");
 const { compileTsx, createTestRenderer, collectText, findAll } = await import("../test-support/component-renderer");
@@ -82,6 +83,7 @@ test("Bot task row opens on its host, pins for takeover and unpins for handback"
   const modules: Record<string, unknown> = {
     react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
     "react-native": { View: "View", Text: "Text" },
+    "./task-cleanup": { TaskCleanup: "TaskCleanup" },
     "./store": { useBotList: () => ({ snapshot: { hostId: "host", bots: [] } }) },
     "./use-task-owner": { useTaskOwner: () => () => ({ bot: { id: "one", name: "小星" }, topic: { title: "话题一" } }) },
     "@getpaseo/plugin/client": {
@@ -112,4 +114,45 @@ test("Bot task row opens on its host, pins for takeover and unpins for handback"
   await press("交还 Bot 并取消置顶");
   assert.deepEqual(pins, [true, false]);
   assert.deepEqual(opened, [["task", "host"]]);
+});
+
+test("Bot cleanup requires confirmation, scopes candidates and supports exclusions", async () => {
+  const renderer = createTestRenderer();
+  const calls: string[] = [];
+  const tasks = ["first", "second", "pinned", "running", "other"].map(id => ({
+    id, name: id, kind: "worktree", createdAt: "now", projectId: "project",
+    status: id === "running" ? "running" : "done", pinnedAt: id === "pinned" ? "now" : null,
+  }));
+  const modules: Record<string, unknown> = {
+    react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
+    "react-native": { View: "View", Text: "Text" },
+    "../../shared/bot-cleanup": contracts,
+    "@getpaseo/plugin/client": {
+      useWorkspaces: ({ groupBy }: { groupBy: (ws: unknown) => string[] }) => tasks.flatMap(groupBy).map(key => ({ key })),
+      useRpc: (contract: unknown) => async ({ id }: { id: string }) => {
+        assert.equal(contract, contracts.cleanupBotTask);
+        calls.push(id);
+        return { name: id, message: "分支保留", time: new Date().toISOString() };
+      },
+    },
+    "../ui/primitives": { Button: "Button", ConfirmBar: "Confirm", Notice: "Notice", row: {} },
+  };
+  const entry: Record<string, unknown> = {};
+  compileTsx("./bots/task-cleanup.tsx", import.meta.url)(entry, id => modules[id]);
+  let tree = renderer.render({ type: entry.TaskCleanup, key: null, props: { theme: { colors: {} }, botId: "bot",
+    lookup: ({ id }: { id: string }) => ({ bot: { id: id === "other" ? id : "bot", name: "Bot" } }) } });
+  function click(label: string, action = "onPress") {
+    const control = findAll(tree, item => item.props.label === label)[0];
+    assert.ok(control, label);
+    (control.props[action] as () => void)();
+    tree = renderer.rerender();
+  }
+  click("清理已完成");
+  assert.doesNotMatch(collectText(tree), /pinned|running|other/);
+  click("排除");
+  assert.deepEqual(calls, []);
+  click("确认清理", "onConfirm");
+  await tick();
+  assert.deepEqual(calls, ["second"]);
+  assert.match(collectText(renderer.rerender()), /分支保留/);
 });

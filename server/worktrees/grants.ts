@@ -10,7 +10,7 @@ type Workspace = Awaited<ReturnType<PluginHandlerContext["paseo"]["workspaces"][
 export const CREATION_KEY = "paseo-plus.supervisorCreation";
 
 const schema = z.object({
-  botId: z.string().optional(), revision: z.string(), id: z.string().min(1), proof: z.string().regex(/^[a-f0-9]{64}$/),
+  local: z.boolean().optional(), botId: z.string().optional(), revision: z.string(), id: z.string().min(1), proof: z.string().regex(/^[a-f0-9]{64}$/),
   checkout: z.boolean(), prNumber: z.number().int().positive().optional(),
   closedTasks: z.boolean(), deleteBranch: z.boolean(),
 });
@@ -19,8 +19,10 @@ export type Grant = z.infer<typeof schema>;
 export function fingerprint(ws: Workspace) {
   const key = ws.metadata?.[CREATION_KEY];
   const caller = ws.metadata?.[SUPERVISOR_AGENT];
-  const branch = ws.gitRuntime?.currentBranch;
-  if (!isSupervisorSource(ws.metadata) || !ws.gitRuntime?.isPaseoOwnedWorktree ||
+  const local = ["local_checkout", "directory"].includes(ws.workspaceKind) && ws.metadata?.[TASK_BOT] &&
+    !ws.worktreeSlug && !ws.gitRuntime?.isPaseoOwnedWorktree;
+  const branch = local ? "local:" + ws.workspaceKind : ws.gitRuntime?.currentBranch;
+  if (!isSupervisorSource(ws.metadata) || (!local && !ws.gitRuntime?.isPaseoOwnedWorktree) ||
       typeof key !== "string" || !key || typeof caller !== "string" || !caller ||
       !ws.parentWorkspaceId || !ws.createdAt || !ws.workspaceDirectory || !ws.projectRootPath || !branch) return null;
   return createHash("sha256").update(JSON.stringify([
@@ -62,7 +64,7 @@ export function createGrantStore(file?: string) {
       await ready;
       let changed = false;
       for (const [id, grant] of entries) {
-        if (!(grant.botId ? config?.autoArchiveBot : enabled) || (grant.checkout && !closedTasks) || (restoring && grant.revision !== revision)) {
+        if (!(grant.local ? config?.autoArchiveBotLocal : grant.botId ? config?.autoArchiveBot : enabled) || (grant.checkout && !closedTasks) || (restoring && grant.revision !== revision)) {
           entries.delete(id);
           changed = true;
         } else if (grant.revision !== revision || (grant.closedTasks && !closedTasks) || (grant.deleteBranch && !deleteBranch)) {
