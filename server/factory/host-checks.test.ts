@@ -266,6 +266,13 @@ test("parseHostCheckOutput verifies Python unittest summary counts", () => {
     { output: "Ran 5 tests in 0.1s\r\n---\r\n\r\nOK (skipped=2, expected failures=1)", counts: [3, 0, 2] },
     { output: "Ran 2 tests in 0.1s\n\nOK (skipped=2)", counts: [0, 0, 2], issue: EMPTY_TEST_EVIDENCE },
     { output: "Ran 0 tests in 0.000s\n\nOK", counts: [0, 0, 0], issue: EMPTY_TEST_EVIDENCE },
+    { output: "Ran 0 tests in 0.000s\n\nNO TESTS RAN", counts: [0, 0, 0], issue: EMPTY_TEST_EVIDENCE },
+    {
+      output: "Ran 0 tests in 0.000s\n\nNO TESTS RAN",
+      counts: [0, 0, 0],
+      exitCode: 5,
+      issue: "exit 5",
+    },
     { output: "Ran 0 tests in 0.000s\n\nOK (skipped=1)", counts: [0, 0, 1], issue: EMPTY_TEST_EVIDENCE },
     {
       output: "Ran 0 tests in 0.000s\n\nFAILED (errors=1)",
@@ -293,6 +300,10 @@ test("parseHostCheckOutput prefers unittest summaries over incidental counts", (
   const now = "2026-12-16T15:40:00.000Z";
   for (const line of [
     "Verify retry after 2 failed attempts. ... ok",
+    "Tests that retry works. ... ok",
+    "Tests: retry works. ... ok",
+    "Tests 2 failed retries recover. ... ok",
+    "Tests: 2 failed retries recover. ... ok",
     "0 failed tasks before restart",
     "99 passed through the filter",
     "pass 42 was logged",
@@ -321,6 +332,7 @@ test("parseHostCheckOutput requires a complete Python unittest summary block", (
     "Ran 5 tests in 0.1s\nOK to continue",
     "Ran 5 tests in 0.1s\nSome unrelated output\nOK",
     "Ran 5 tests in 0.1s\nOK (reported by the logger)",
+    "Ran 2 tests in 0.1s\n\nNO TESTS RAN",
   ]) {
     const parsed = parseHostCheckOutput(output, 0, 1, now, undefined, "test");
     assert.deepEqual(parsed, { summary: UNKNOWN_TEST_EVIDENCE }, output);
@@ -332,6 +344,7 @@ test("explicit empty test results remain distinct from uncounted successful chec
   const now = "2026-12-16T15:40:00.000Z";
   const samples = [
     ["Tests: 0 total", 0],
+    ["Ran 0 tests in 0.000s\n\nNO TESTS RAN", 0],
     ["No tests found, exiting with code 0", 0],
     ["No test files found, exiting with code 0\r\n", 0],
     ["Tests: 2 skipped, 2 total", 2],
