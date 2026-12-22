@@ -1397,6 +1397,14 @@ export class FactoryRunner {
       return [];
     });
     if (!agent || ready.length === 0) return outcomes;
+    if (latestBot && this.bots?.checkWorkspace) {
+      try {
+        await this.bots.checkWorkspace(latestBot, originAgentId, agent.workspaceId ?? "", paseo);
+      } catch (error) {
+        for (const item of ready) outcomes.set(item.key, { error });
+        return outcomes;
+      }
+    }
     if (isAgentBusy(agent)) {
       this.waitForNotificationIdle(originAgentId, handle);
       return outcomes;
@@ -2718,6 +2726,7 @@ export class FactoryRunner {
       if (!owner || !isActiveBotAgent(owner, input.originAgentId)) {
         throw new Error("仅归属 Bot 的当前活跃线程可以控制此任务");
       }
+      await this.bots.checkWorkspace?.(owner, input.originAgentId, input.originWorkspaceId, paseo);
     } else {
       assertConversationOrigin(current, input.originAgentId, input.originWorkspaceId);
     }

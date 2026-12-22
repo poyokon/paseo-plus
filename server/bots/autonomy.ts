@@ -1,3 +1,4 @@
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { BotRecord } from "../../shared/bots";
 
 export interface AutomatedTurn {
@@ -113,6 +114,7 @@ export function evaluateBotToolAction(bot: Pick<BotRecord, "autonomy">, toolName
 }
 
 export interface FactoryBotsBridge {
+  checkWorkspace?(bot: BotRecord, agentId: string, workspaceId: string, paseo: PluginHandlerContext["paseo"]): Promise<void>;
   resolveBotById?(botId: string): Promise<BotRecord | undefined>;
   resolveBotForAgent(agentId: string): Promise<BotRecord | undefined>;
   isKnownBotAgent?(agentId: string): Promise<boolean>;

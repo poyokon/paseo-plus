@@ -42,9 +42,15 @@ To follow a task in the same chat, confirm your plan and tell the supervisor, �
 
 Open Bots below Token & Speed. Only pinned Bots appear in the host sidebar. Select a row to resume the latest available conversation in Bots, or start an unsent draft when there is no history. Select the status to jump to a pending approval, a failed task, an active run or an unread reply, in that order. The sidebar shows all pins by default. Settings → Plugins → Bots lets you limit the list to one through six.
 
-On wide screens, the list stays on the left while the conversation opens on the right. Search by name or role. Select a Bot to resume its latest available conversation, expand the arrow to choose a topic, or use + to start a blank draft. Sending the first message creates the topic and opens it in place. Unsent replies stay in memory for each host, Bot and topic while you switch. Load older messages above the live transcript. Messages sent during a run join its queue. If delivery is unclear, check the receipt before sending again. Open the native conversation for approvals, attachments and full tool details.
+Search the list by name, role or topic. Select a name to resume the latest available conversation, the arrow to expand its topics, **+** for a draft, or **…** for the profile, pin and edit actions. Hover or focus the row to reveal actions. Touch layouts keep them visible. In the profile you can search topics and generate an avatar.
 
-The three-dot button opens the profile, where you can pin the Bot, edit its details, search topics or generate an avatar. Pinned topics appear above recent activity. On narrow screens, use the Bots back button to return to the list.
+The chat gear opens searchable settings for identity, model and permissions, workspace, memory, inspections, Factory tasks and topic history. On desktop, drag a divider to resize the list or settings. At 840 px and above, settings open beside the chat. At 600–839 px they open in a drawer. Narrow or compact layouts use separate views. Closing settings keeps the conversation and its input in place.
+
+New topics and replies share a composer. On desktop web, **Enter** sends and **Shift+Enter** adds a line. Select a model for the topic. An existing topic uses its own model selector when the host exposes a matching composer and model catalog. Type `/` in a connected conversation or search skills and commands in settings. Quotes and structured choices fill the draft for review. Search and bookmarks work on loaded messages. Load older messages for more history. Bookmarks retain up to 500 message identifiers for this plugin session. Unsent replies stay in memory per host, Bot and topic.
+
+Sending the first message creates the topic in place. Sending during a run queues the message. If delivery is unclear, check the receipt before trying again. The attachment action on a new topic creates a native conversation and transfers the draft for review. Use the native conversation for attachment selection, approvals, stopping a run, detailed tool output and model control when unavailable here.
+
+**New topic workspace** in the Bot editor's advanced settings defaults to visible. On hosts with background workspace support, opt in to reuse a private workspace for the same host, Bot, scope, directory and project. A selected default workspace supplies the location and stays untouched. Changing modes leaves existing topics in place. If support or ownership cannot be verified, creation stops. Switch back to visible mode for new topics. Closing a topic leaves a shared background workspace intact.
 
 ## White companion avatars
 
@@ -110,7 +116,7 @@ For local iterations, preview the selection with `npm run test:changed -- --list
 | `npm run test:ui` | Client tests and the dashboard rendering suite |
 | `npm run test:factory-ui` | Factory screens and client models |
 | `npm run test:sidebar` | Sidebar views and state |
-| `npm run test:bots` | Bot client, server, contracts, draft UI and factory bridge |
+| `npm run test:bots` | Bot client, column widths 0–2560, composer, receipts, contracts, background workspaces, inspections and Factory bridge |
 | `npm run test:shared` | Shared contracts and helpers |
 | `npm run test:git` | Files that exercise real Git repositories and worktrees |
 

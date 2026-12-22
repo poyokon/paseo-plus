@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { FlatList, Icon, Markdown } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Platform,
@@ -33,6 +33,9 @@ export type ChatTranscriptProps = {
   onLoadOlder?: () => void;
   loadingOlder?: boolean;
   botName: string;
+  renderAssistant?(message: ChatTranscriptMessage, compact: boolean): ReactNode;
+  actions?(message: ChatTranscriptMessage): ReactNode;
+  empty?: ReactNode;
 };
 
 type TranscriptRowItem = {
@@ -40,7 +43,7 @@ type TranscriptRowItem = {
   gapAbove: number;
 };
 
-type RowContext = {
+type RowContext = Pick<ChatTranscriptProps, "renderAssistant" | "actions"> & {
   theme: PluginTheme;
   botName: string;
   compact: boolean;
@@ -66,7 +69,7 @@ const EMPTY_OLDER_ANCHOR: OlderAnchorState = {
 
 const WEB_NEAR_BOTTOM_PX = 64;
 const NATIVE_NEAR_BOTTOM_PX = 32;
-const CONTENT_MAX_WIDTH = 780;
+const CONTENT_MAX_WIDTH = 820;
 const COMPACT_WIDTH_BREAKPOINT = 520;
 const TOOL_SUMMARY_EXPAND_LENGTH = 72;
 const CODE_FONT_SIZE = 13;
@@ -269,6 +272,7 @@ const TranscriptRow = memo(function TranscriptRow({
             {message.text}
           </Text>
         </View>
+        {context.actions?.(message)}
         {message.pending ? (
           <Text style={{ color: t.muted, fontSize: font.small }}>发送中…</Text>
         ) : null}
@@ -299,9 +303,10 @@ const TranscriptRow = memo(function TranscriptRow({
           </View>
         ) : (
           <View style={{ width: "100%", minWidth: 0, flexShrink: 1 }}>
-            <Markdown>{message.text}</Markdown>
+            {context.renderAssistant?.(message, context.compact) ?? <Markdown>{message.text}</Markdown>}
           </View>
         )}
+        {context.actions?.(message)}
         {message.pending && !emptyPending ? (
           <Text style={{ color: t.muted, fontSize: font.small }}>生成中…</Text>
         ) : null}
@@ -362,7 +367,7 @@ export function ChatTranscript({
   error,
   onRetry,
   onLoadOlder,
-  loadingOlder = false,
+  loadingOlder = false, actions, renderAssistant, empty,
   botName,
 }: ChatTranscriptProps) {
   const t = createUiTokens(theme);
@@ -525,8 +530,8 @@ export function ChatTranscript({
   );
 
   const rowContext = useMemo<RowContext>(
-    () => ({ theme, botName, compact }),
-    [theme, botName, compact],
+    () => ({ theme, botName, compact, actions, renderAssistant }),
+    [theme, botName, compact, actions, renderAssistant],
   );
 
   const renderItem = useCallback(
@@ -693,7 +698,7 @@ export function ChatTranscript({
           renderItem={renderItem}
           ListHeaderComponent={inverted ? null : topChrome}
           ListFooterComponent={inverted ? topChrome : null}
-          ListEmptyComponent={emptyContent}
+          ListEmptyComponent={!loading && !error && empty ? <>{empty}</> : emptyContent}
           style={{ flex: 1 }}
           contentContainerStyle={contentContainerStyle}
           onScroll={handleScroll}

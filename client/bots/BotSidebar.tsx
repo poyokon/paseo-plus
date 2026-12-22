@@ -1,0 +1,117 @@
+import { useState, type ReactNode } from "react";
+import { Platform, Pressable, Text, View } from "react-native";
+import type { PluginTheme } from "@getpaseo/plugin";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { Button, SearchField, row } from "../ui/primitives";
+import { BotAvatar } from "./identity";
+import { BotActivity } from "./activity";
+import { nativeTokens } from "./native";
+import { isTouchLayout } from "./columns";
+import type { BotRecord } from "../../shared/bots";
+import type { aggregateBotSignals, BotThreadSignal } from "./model";
+
+export function BotSidebar({ theme, query, setQuery, children, footer }: {
+  theme: PluginTheme; query: string; setQuery(text: string): void; children: ReactNode; footer: ReactNode;
+}) {
+  const { colors } = theme;
+  const tokens = nativeTokens(colors);
+  return (
+    <View style={{ flex: 1, backgroundColor: tokens.surfaceSidebar }}>
+      <View style={{ paddingHorizontal: 8, paddingTop: 8, paddingBottom: 6 }}>
+        <SearchField theme={theme} value={query} onChangeText={setQuery} placeholder="搜索 Bot 或话题" accessibilityLabel="搜索 Bot" />
+      </View>
+      <ScrollView testID="bots-chat-list" style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 8, paddingTop: 2, paddingBottom: 16 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingLeft: 8, paddingRight: 4, paddingTop: 4, paddingBottom: 4 }}>
+          <Text accessibilityRole="header" style={{ fontSize: 12, color: colors.foregroundMuted }}>Bots</Text>
+        </View>
+        {children}
+      </ScrollView>
+      <View style={{ ...row, flexWrap: "wrap", gap: 4, paddingHorizontal: 8, paddingVertical: 12, borderTopWidth: 1, borderTopColor: colors.border }}>
+        {footer}
+      </View>
+    </View>
+  );
+}
+
+export function BotGroup({ theme, bot, compact, active, isOpen, aggregate, disabled, canCreate,
+  onToggle, onSelect, onCreate, onProfile, onEdit, onPin, children }: {
+  theme: PluginTheme; bot: BotRecord; compact: boolean; active: boolean; isOpen: boolean;
+  aggregate: ReturnType<typeof aggregateBotSignals>; disabled: boolean; canCreate: boolean;
+  onToggle(): void; onSelect(): void; onCreate(): void; onProfile(): void; onEdit(): void; onPin(): void; children: ReactNode;
+}) {
+  const { colors } = theme;
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [menu, setMenu] = useState(false);
+  const touch = isTouchLayout({ compact, platform: Platform.OS }, !!(globalThis.navigator as { maxTouchPoints?: number } | undefined)?.maxTouchPoints);
+  const actionsVisible = hovered || touch || focused || menu;
+  const focus = { onFocus: () => setFocused(true), onBlur: () => setFocused(false) };
+  const act = (callback: () => void) => () => { setMenu(false); callback(); };
+  return <View>
+    <View onPointerEnter={() => setHovered(true)} onPointerLeave={() => setHovered(false)}
+      style={{ position: "relative", minHeight: 36, paddingVertical: 3, paddingHorizontal: 4, borderRadius: 8,
+        marginBottom: 4, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 4,
+        backgroundColor: hovered ? colors.surface1 : "transparent" }}>
+      <Pressable accessibilityRole="button" accessibilityState={{ expanded: isOpen }} {...focus}
+        accessibilityLabel={(isOpen ? "收起 " : "展开 ") + bot.name + " 的话题"} onPress={onToggle}
+        style={{ width: 22, minHeight: touch ? 44 : 32, justifyContent: "center", alignItems: "center" }}>
+        <Icon name={isOpen ? "ChevronDown" : "ChevronRight"} size={14} color={colors.foregroundMuted} />
+      </Pressable>
+      <Pressable accessibilityRole="button" accessibilityLabel={`继续 ${bot.name}，${aggregate.label}，${aggregate.unreadCount} 个未读话题`}
+        {...focus} disabled={disabled} onPress={act(onSelect)}
+        style={({ pressed }) => ({ ...row, flex: 1, minWidth: 0, flexWrap: "nowrap", gap: 6, minHeight: touch ? 44 : 32,
+          backgroundColor: pressed ? colors.surface2 : "transparent", borderRadius: 8 })}>
+        <View style={{ position: "relative" }}>
+          <BotAvatar bot={bot} size={20} surface={colors.surface1} />
+          <View style={{ position: "absolute", right: -5, bottom: -4 }}>
+            <BotActivity theme={theme} tone={aggregate.tone} unread={aggregate.unreadCount} />
+          </View>
+        </View>
+        <Text numberOfLines={1} style={{ minWidth: 0, flexShrink: 1, fontSize: 14, color: active ? colors.foreground : colors.foregroundMuted,
+          fontWeight: aggregate.unreadCount || active ? "600" : "400" }}>{bot.name}</Text>
+        {bot.pinned && <Icon name="Pin" size={11} color={colors.foregroundMuted} />}
+      </Pressable>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0, opacity: actionsVisible ? 1 : 0 }}>
+        {(["Plus", "Ellipsis"] as const).map(icon => <Pressable key={icon} accessibilityRole="button" {...focus}
+          accessibilityLabel={(icon === "Plus" ? "新话题 " : "操作菜单 ") + bot.name}
+          accessibilityState={icon === "Ellipsis" ? { expanded: menu } : {}}
+          disabled={icon === "Plus" && !canCreate} onPress={icon === "Plus" ? act(onCreate) : () => setMenu(v => !v)}
+          style={({ pressed }) => ({ width: touch ? 32 : 24, height: touch ? 44 : 28, borderRadius: 6, alignItems: "center",
+            justifyContent: "center", backgroundColor: pressed ? colors.surface2 : "transparent" })}>
+          <Icon name={icon} size={16} color={colors.foregroundMuted} />
+        </Pressable>)}
+      </View>
+    </View>
+    {menu && <View style={{ ...row, flexWrap: "wrap", borderRadius: 8, padding: 6, backgroundColor: colors.surface1 }}>
+      <Button theme={theme} label="档案" size="sm" accessibilityLabel={"查看档案 " + bot.name} onPress={act(onProfile)} />
+      <Button theme={theme} label="编辑" size="sm" disabled={disabled} onPress={act(onEdit)} />
+      <Button theme={theme} label={bot.pinned ? "取消置顶" : "置顶"} size="sm" disabled={disabled} onPress={act(onPin)} />
+    </View>}
+    {children}
+  </View>;
+}
+
+export function ChatRow({ theme, title, selected, disabled, live, onPress }: {
+  theme: PluginTheme; title: string; selected: boolean; disabled: boolean;
+  live?: BotThreadSignal & { issue?: string }; onPress(): void;
+}) {
+  const { colors } = theme;
+  const [hovered, setHovered] = useState(false);
+  const tokens = nativeTokens(colors);
+  const background = selected ? tokens.surfaceSidebarSelected : hovered ? colors.surface1 : "transparent";
+  return <Pressable accessibilityRole="button" accessibilityLabel={"进入会话 " + title} accessibilityState={{ selected }}
+    onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
+    disabled={disabled || !!live?.issue} onPress={onPress}
+    style={({ pressed }) => ({ position: "relative", minHeight: 36, marginBottom: 2, paddingVertical: 8,
+      paddingLeft: 8, paddingRight: 12, borderRadius: 8, justifyContent: "center", backgroundColor: pressed ? colors.surface2 : background })}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, width: "100%" }}>
+      <View style={{ width: 16, alignItems: "center" }}>
+        {live?.issue ? <Icon name="TriangleAlert" size={14} color={colors.statusWarning} />
+          : live && <BotActivity theme={theme} tone={live.tone} unread={Number(live.unread)} />}
+      </View>
+      <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 14, fontWeight: live?.unread ? "600" : "400",
+        lineHeight: 20, color: colors.foreground, opacity: hovered || selected ? 1 : 0.76 }}>{title}</Text>
+    </View>
+  </Pressable>;
+}

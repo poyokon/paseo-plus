@@ -158,7 +158,7 @@ function SectionRow({
   );
 }
 
-function RichReplyCardContent({
+export function RichReplyCardContent({
   spec,
   code,
   stateKey,

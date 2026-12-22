@@ -44,6 +44,7 @@ async function fixture(t: TestContext, options: { projectMode?: "per_bot" | "sha
     id: string; projectId: string; projectRootPath?: string; workspaceDirectory?: string;
     archivingAt?: string; metadata?: Record<string, unknown>; title?: string;
   }>();
+  workspaces.set(old.workspaceId, { id: old.workspaceId, projectId: "old-project", metadata: old.metadata });
   const projects: Array<{ projectId: string; projectRootPath: string }> = [];
   const archived: string[] = [];
   const archivedWorkspaces: string[] = [];
@@ -106,7 +107,7 @@ async function fixture(t: TestContext, options: { projectMode?: "per_bot" | "sha
         agents: { create: async (input: Omit<typeof created[number], "workspaceId">) => {
           created.push({ ...input, workspaceId });
           agents.set(input.agentId, {
-            ...old, id: input.agentId, workspaceId, metadata: input.metadata,
+            ...old, id: input.agentId, workspaceId, metadata: input.metadata, provider: input.config.provider.split("/")[0],
           });
           try {
             await onCreate();
@@ -343,7 +344,7 @@ test("per_bot handoff creates a fresh topic workspace when the source workspace 
   assert.equal(createdWs?.projectId, "bot-proj");
   assert.equal(typeof createdWs?.metadata?.[BOT_TOPIC_WORKSPACE_METADATA_KEY], "string");
 
-  f.workspaces.delete(result.workspaceId);
+  f.workspaces.get(result.workspaceId)!.archivingAt = now;
   let inTransaction = 0;
   let archiveInTx: boolean | undefined;
   const origTx = f.store.transaction.bind(f.store);
@@ -450,6 +451,10 @@ test("handoff releases the store during timeline reads and cleans up after a con
     const thread = await f.service.createThread({ id: other.id }, f.paseo);
     await f.service.selectThread({ id: other.id, agentId: thread.agentId }, f.paseo);
     assert.equal((await f.service.list()).bots.length, 2);
+    f.setProvidersSnapshot(async () => {
+      f.workspaces.get(f.old.workspaceId)!.archivingAt = new Date().toISOString();
+      return { entries: [{ provider: "codex", status: "ready" }] };
+    });
     await f.service.update({ id: f.bot.id, patch: { name: "Changed" } });
   } finally {
     release();
@@ -463,4 +468,45 @@ test("handoff releases the store during timeline reads and cleans up after a con
   assert.deepEqual(f.archived, [orphan.agentId]);
   assert.deepEqual(f.archivedWorkspaces, [orphan.workspaceId]);
   assert.deepEqual(await readdir(await f.store.handoffsDir(f.bot.id)), []);
+});
+
+test("legacy handoff pins activeWorkspaceId before reading any history", async t => {
+  const f = await fixture(t);
+  let reads = 0;
+  const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+  f.paseo.agents.ref = id => {
+    const handle = ref(id);
+    const refetch = handle.timeline.refetch.bind(handle.timeline);
+    handle.timeline.refetch = (...args) => { reads++; return refetch(...args); };
+    return handle;
+  };
+  for (const workspace of ["other", null, f.old.workspaceId]) {
+    await f.store.transaction(([bot]) => { bot.activeWorkspaceId = workspace; });
+    if (workspace === f.old.workspaceId) f.workspaces.delete(workspace);
+    await assert.rejects(f.service.handoff({ id: f.bot.id }, f.paseo), /归属|工作区/);
+  }
+  assert.equal(reads, 0);
+  assert.deepEqual(f.created, []);
+});
+
+test("handoff revalidates the original visible workspace after registration before archiving", async t => {
+  const f = await fixture(t);
+  const ref = f.paseo.workspaces.ref.bind(f.paseo.workspaces);
+  let changed = false;
+  f.paseo.workspaces.ref = id => {
+    const handle = ref(id);
+    const refresh = handle.refresh.bind(handle);
+    handle.refresh = async () => {
+      if (id === f.old.workspaceId && f.created.length && (await f.store.read())[0].activeAgentId !== f.old.id) {
+        changed = true;
+        Object.assign(f.workspaces.get(id)!, { background: true });
+      }
+      return refresh();
+    };
+    return handle;
+  };
+  const result = await f.service.handoff({ id: f.bot.id, archivePrevious: true }, f.paseo);
+  assert.equal(changed, true);
+  assert.equal((await f.store.read())[0].activeAgentId, result.agentId);
+  assert.deepEqual(f.archived, []);
 });

@@ -26,7 +26,7 @@ async function fixture(t: TestContext) {
   const bot = botRecordSchema.parse({
     id: "bot", name: "Bot", roleTitle: "", avatar: { kind: "icon", value: "Bot", accent: "#112233" },
     persona: { systemPrompt: "", tone: "" }, runtime: { provider: "codex", model: "test" },
-    scope: { mode: "home_only", projectIds: [] }, activeAgentId: "agent",
+    scope: { mode: "home_only", projectIds: [] }, activeAgentId: "agent", activeWorkspaceId: "ws-bot",
     createdAt: new Date(start).toISOString(), updatedAt: new Date(start).toISOString(),
   });
   await store.transaction((bots) => { bots.push(bot); });
@@ -189,7 +189,7 @@ test("scheduler skips restricted-scope threads whose workspace is out-of-scope o
   const scheduler = f.scheduler(f.store);
   const rule = await scheduler.upsert(f.bot.id, draft);
 
-  f.setWorkspace({ id: "ws-outside", projectId: "outside" });
+  f.setWorkspace({ id: "ws-bot", projectId: "outside" });
   assert.equal((await scheduler.runNow(f.bot.id, rule.id, f.paseo)).lastStatus, "skipped_unavailable");
   assert.equal(f.sent.length, 0);
 
@@ -197,7 +197,43 @@ test("scheduler skips restricted-scope threads whose workspace is out-of-scope o
   assert.equal((await scheduler.runNow(f.bot.id, rule.id, f.paseo)).lastStatus, "skipped_unavailable");
   assert.equal(f.sent.length, 0);
 
-  f.setWorkspace({ id: "ws-allowed", projectId: "allowed" });
+  f.setWorkspace({ id: "ws-bot", projectId: "allowed" });
   assert.equal((await scheduler.runNow(f.bot.id, rule.id, f.paseo)).lastStatus, "queued");
   assert.equal(f.sent.length, 1);
+});
+
+test("scheduled results never fall through to ordinary notifications after the workspace changes", async t => {
+  const f = await fixture(t);
+  const scheduler = f.scheduler(f.store);
+  await f.store.transaction(([bot]) => { bot.scope = { mode: "all_projects", projectIds: [] }; });
+  const rule = await scheduler.upsert(f.bot.id, { ...draft, notifyOnResult: true });
+  await scheduler.runNow(f.bot.id, rule.id, f.paseo);
+  assert.equal(f.sent.length, 1);
+  f.setWorkspace({ id: "ws-bot", projectId: "project", metadata: { [BOT_ID_METADATA_KEY]: "another" } });
+  await scheduler.finish("agent", f.sent[0].messageId, { kind: "completed" });
+  assert.deepEqual(f.notices, []);
+  assert.equal((await f.store.read())[0].schedules[0].lastStatus, "completed");
+});
+
+test("inspection dispatch checks the live agent and pinned legacy workspace after the host lookup", async t => {
+  for (const change of ["agent", "workspace"]) {
+    const f = await fixture(t);
+    const scheduler = f.scheduler(f.store);
+    const rule = await scheduler.upsert(f.bot.id, draft);
+    const ref = f.paseo.workspaces.ref.bind(f.paseo.workspaces);
+    f.paseo.workspaces.ref = target => {
+      const handle = ref(target);
+      const refresh = handle.refresh.bind(handle);
+      handle.refresh = async () => {
+        if (change === "agent") f.setBusy();
+        else await f.store.transaction(([bot]) => { bot.activeWorkspaceId = "other"; });
+        return refresh();
+      };
+      return handle;
+    };
+    const result = await scheduler.runNow(f.bot.id, rule.id, f.paseo);
+    assert.equal(result.lastStatus, change === "agent" ? "skipped_busy" : "skipped_unavailable");
+    assert.equal(result.pendingRun, undefined);
+    assert.deepEqual(f.sent, []);
+  }
 });

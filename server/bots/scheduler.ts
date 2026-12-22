@@ -1,8 +1,9 @@
+import { assertHome, boundWorkspaceId, isWorkspacePermitted, readWorkspace, verifyBoundHome } from "./background";
 import { randomUUID } from "node:crypto";
 import { setTimeout, clearTimeout } from "node:timers";
 import type { PluginHandlerContext, PluginNotifications, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import { nextBotCron } from "../../shared/bot-cron";
-import { BOT_ID_METADATA_KEY, botBindingIssue, allowsBotProject, botScheduleSchema, botScheduleEditSchema, isExcludedBotSession, type BotRecord, type BotSchedule } from "../../shared/bots";
+import { BOT_ID_METADATA_KEY, botBindingIssue, botScheduleSchema, botScheduleEditSchema, isExcludedBotSession, type BotRecord, type BotSchedule } from "../../shared/bots";
 import type { createBotAutonomy } from "./autonomy";
 import { isBusyBotThread } from "./handoff";
 import type { BotStore } from "./store";
@@ -227,41 +228,37 @@ export class BotScheduler {
       rule.lastStatus = "queued";
       rule.lastError = null;
       rule.pendingRun = { agentId, messageId };
-      return { rule, dispatch: { agentId, messageId, previousRunAt } };
+      return { rule, dispatch: { agentId, messageId, previousRunAt, bot } };
     });
     if (!claim?.dispatch) return claim?.rule;
     const { agentId, messageId, previousRunAt } = claim.dispatch;
     const handle = paseo.agents.ref(agentId);
     let status: Status;
     try {
+      const target = boundWorkspaceId(claim.dispatch.bot, agentId);
+      const workspace = target ? await readWorkspace(claim.dispatch.bot, target, paseo) : null;
       const agent = (await handle.refresh())?.agent;
-      let bot = (await this.store.read()).find((entry) => entry.id === id);
-      let current = bot?.schedules.find((rule) => rule.id === scheduleId);
-      const valid = () => !this.disposed && Boolean(current?.enabled) &&
-        current!.updatedAt === claim.rule.updatedAt && current!.pendingRun?.messageId === messageId &&
-        bot?.activeAgentId === agentId && Boolean(agent) && !agent!.archivedAt && agent!.status !== "closed" &&
-        !botBindingIssue(bot!, agent!) && !isExcludedBotSession(agent!) && agent!.metadata?.[BOT_ID_METADATA_KEY] === id;
-      let workspaceAllowed = true;
-      if (valid() && bot!.scope.mode !== "all_projects") {
-        const ws = agent!.workspaceId ? await paseo.workspaces?.ref(agent!.workspaceId)?.refresh() : null;
-        bot = (await this.store.read()).find((entry) => entry.id === id);
-        current = bot?.schedules.find((rule) => rule.id === scheduleId);
-        workspaceAllowed = Boolean(bot && (bot.scope.mode === "all_projects" ||
-          (ws && (ws.metadata?.[BOT_ID_METADATA_KEY] === id || allowsBotProject(bot.scope, ws.projectId ?? null)))));
-      }
-      if (!valid() || !workspaceAllowed) {
+      const bot = await this.store.transaction(bots => bots.find(entry => entry.id === id));
+      const current = bot?.schedules.find(rule => rule.id === scheduleId);
+      if (bot && workspace) assertHome(bot, workspace);
+      if (this.disposed || !current?.enabled || current.updatedAt !== claim.rule.updatedAt ||
+          current.pendingRun?.messageId !== messageId || bot?.activeAgentId !== agentId || !workspace ||
+          boundWorkspaceId(bot, agentId) !== target || !isWorkspacePermitted(bot, workspace) ||
+          agent?.id !== agentId || agent.workspaceId !== target || agent.internal || agent.archivedAt ||
+          agent.status === "closed" || botBindingIssue(bot, agent) || isExcludedBotSession(agent) ||
+          agent.metadata?.[BOT_ID_METADATA_KEY] !== id) {
         status = "skipped_unavailable";
-      } else if (inBotQuietHours(current!.quietHours, this.now())) {
+      } else if (inBotQuietHours(current.quietHours, this.now())) {
         status = "skipped_quiet";
-      } else if (current!.skipIfBusy && isBusyBotThread(agent!)) {
+      } else if (current.skipIfBusy && isBusyBotThread(agent)) {
         status = "skipped_busy";
       } else {
         this.autonomy.markAutomatedTurn(agentId, { botId: id, messageId, kind: "schedule" });
         await handle.send(
-          `${BOT_SCHEDULE_MARKER}\n自动巡检轮次。仅做只读检查和汇报，不得 push、merge、创建 PR、部署、验收、归档或扩大权限。需要写操作时请请求用户确认。\n\n${current!.prompt}`,
+          `${BOT_SCHEDULE_MARKER}\n自动巡检轮次。仅做只读检查和汇报，不得 push、merge、创建 PR、部署、验收、归档或扩大权限。需要写操作时请请求用户确认。\n\n${current.prompt}`,
           { activeTurnBehavior: "queue", messageId },
         );
-        return current!;
+        return current;
       }
     } catch {
       this.autonomy.clearAutomatedTurn(agentId, messageId);
@@ -288,16 +285,22 @@ export class BotScheduler {
         delete rule.pendingRun;
         rule.lastStatus = outcome.kind === "completed" ? "completed" : "failed";
         rule.lastError = outcome.kind === "failed" ? "巡检执行失败" : outcome.kind === "canceled" ? "巡检已取消" : null;
-        return { notify: rule.notifyOnResult, completed: outcome.kind === "completed" };
+        return { notify: rule.notifyOnResult, completed: outcome.kind === "completed", bot };
       }
     });
     if (!this.disposed && result?.notify) {
       try {
+        const { bot } = result;
+        const target = boundWorkspaceId(bot, agentId);
+        if (!target || !this.paseo) return;
+        const { home } = await verifyBoundHome(this.store, bot, agentId, target, this.paseo);
+        if (this.disposed) return;
         await this.notifications?.send({
           title: "Bot 巡检结果",
           body: result.completed ? "定时巡检已完成。" : "定时巡检未完成，请查看会话。",
           key: messageId,
-          open: { type: "agent", agentId },
+          open: home ? { type: "screen", screenId: "bots", params: { hostId: home.hostId, botId: bot.id, chatId: agentId } }
+            : { type: "agent", agentId },
         });
       } catch {
         return;

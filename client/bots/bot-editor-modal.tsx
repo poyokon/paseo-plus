@@ -941,6 +941,13 @@ export function BotForm({
       </View>
 
       {advancedOpen && <View style={{ gap: space.md }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: font.body }}>新话题工作区</Text>
+        <SegmentedControl theme={theme} value={draft.chatWorkspace ?? "visible"}
+          options={[["visible", "可见"], ["background", "后台"]]}
+          onChange={mode => set("chatWorkspace", mode)} />
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>
+          后台模式需要主机支持。同一 Bot 在相同作用域、目录和项目下复用后台工作区。切回可见模式不会迁移已有话题。
+        </Text>
         <BotRuntimeAdvancedFields
           theme={theme}
           value={draft.runtime}

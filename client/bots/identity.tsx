@@ -40,7 +40,10 @@ function avatarForeground(accent: string, surface: string | undefined, minimum: 
 
 export function BotAvatar({ bot, size = 40, surface }: { bot: Pick<BotRecord, "avatar">; size?: number; surface?: string }) {
   const { accent, kind, value } = bot.avatar;
-  if (kind === "generated") return <GeneratedAvatar id={value} size={size} accent={accent} />;
+  if (kind === "generated") return <View style={{ width: size, height: size, overflow: "hidden",
+    borderRadius: size * 0.32, alignItems: "center", justifyContent: "center", backgroundColor: "#fff" }}>
+    <GeneratedAvatar id={value} size={size} accent={accent} />
+  </View>;
   const ink = avatarForeground(accent, surface, kind === "icon" ? 3 : 4.5);
   return <View style={{ width: size, height: size, borderRadius: size * 0.32, borderWidth: 1,
     borderColor: alphaHex(accent, 0.55), backgroundColor: alphaHex(accent, 0.14),

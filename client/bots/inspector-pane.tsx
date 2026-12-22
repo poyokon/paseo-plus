@@ -137,20 +137,38 @@ export function ThreadPreview({ thread, hostId, theme, active, openAgent, readHa
   </Card>;
 }
 
+type ThreadAction = void | Promise<void | string>;
+
 function OpenThreadCard({ thread, index, botName, hostId, theme, current, openAgent, onSelectThread, onCloseThread, onRenameThread }: {
   thread: BotThreadRef; index: number; botName: string; hostId: string; theme: PluginTheme; current: boolean;
   openAgent?: OpenAgent; onSelectThread?: (agentId: string) => void;
-  onCloseThread?: (agentId: string) => void | Promise<void>;
-  onRenameThread?: (agentId: string, title: string) => void | Promise<void>;
+  onCloseThread?: (agentId: string) => ThreadAction;
+  onRenameThread?: (agentId: string, title: string) => ThreadAction;
 }) {
   const agent = useBotAgent(thread.agentId, hostId);
   const [confirmClose, setConfirmClose] = useState(false);
-  const [closing, setClosing] = useState(false);
-  const closingLock = useRef(false);
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+  const locked = useRef(false);
   const [renaming, setRenaming] = useState(false);
   const [draftTitle, setDraftTitle] = useState("");
-  const [savingRename, setSavingRename] = useState(false);
-  const renameLock = useRef(false);
+  async function submit(run: () => ThreadAction) {
+    if (locked.current) return;
+    locked.current = true;
+    setPending(true);
+    setError("");
+    try {
+      const failure = await run();
+      if (failure) return setError(failure);
+      setRenaming(false);
+      setConfirmClose(false);
+    } catch (cause) {
+      setError(formatBotRpcError(cause));
+    } finally {
+      locked.current = false;
+      setPending(false);
+    }
+  }
   const title = threadDisplayTitle(thread, index, agent?.title, botName, agent?.metadata);
   const status = agent?.attentionReason === "permission"
     ? { label: "待审批", tone: "warning" as const }
@@ -166,12 +184,13 @@ function OpenThreadCard({ thread, index, botName, hostId, theme, current, openAg
     <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>
       {status.label} · {new Date(thread.createdAt).toLocaleString("zh-CN")}
     </Text>
+    {!!error && <Notice theme={theme} tone="danger" message={error} />}
     {renaming && onRenameThread && (
       <View style={{ gap: 6 }}>
         <TextInput
           value={draftTitle}
           onChangeText={setDraftTitle}
-          editable={!savingRename}
+          editable={!pending}
           maxLength={120}
           placeholder="输入话题名称（留空恢复默认）"
           placeholderTextColor={theme.colors.foregroundMuted}
@@ -179,18 +198,9 @@ function OpenThreadCard({ thread, index, botName, hostId, theme, current, openAg
           style={{ ...fieldStyle(theme), minHeight: 36, paddingVertical: 6 }}
         />
         <View style={row}>
-          <Button theme={theme} size="sm" variant="primary" label="保存" busy={savingRename} disabled={savingRename}
-            onPress={() => {
-              if (renameLock.current) return;
-              renameLock.current = true;
-              setSavingRename(true);
-              void Promise.resolve(onRenameThread(thread.agentId, draftTitle.trim())).finally(() => {
-                renameLock.current = false;
-                setSavingRename(false);
-                setRenaming(false);
-              });
-            }} />
-          <Button theme={theme} size="sm" label="取消" disabled={savingRename} onPress={() => setRenaming(false)} />
+          <Button theme={theme} size="sm" variant="primary" label="保存" busy={pending} disabled={pending}
+            onPress={() => void submit(() => onRenameThread(thread.agentId, draftTitle.trim()))} />
+          <Button theme={theme} size="sm" label="取消" disabled={pending} onPress={() => { setError(""); setRenaming(false); }} />
         </View>
       </View>
     )}
@@ -217,44 +227,36 @@ function OpenThreadCard({ thread, index, botName, hostId, theme, current, openAg
         theme={theme}
         message="确定结束此话题吗？历史消息仍会保留。"
         label="确认结束"
-        disabled={closing}
-        onCancel={() => setConfirmClose(false)}
-        onConfirm={() => {
-          if (closingLock.current) return;
-          closingLock.current = true;
-          setClosing(true);
-          void Promise.resolve(onCloseThread(thread.agentId)).finally(() => {
-            closingLock.current = false;
-            setClosing(false);
-            setConfirmClose(false);
-          });
-        }}
+        disabled={pending}
+        onCancel={() => { setError(""); setConfirmClose(false); }}
+        onConfirm={() => void submit(() => onCloseThread(thread.agentId))}
       />
     )}
   </Card>;
 }
 
 export function InspectorPane({
-  bot, theme, hostId, runs, openAgent, onEdit, openRun, readHandoff,
+  section, bot, theme, hostId, runs, openAgent, onEdit, openRun, readHandoff,
   activeThreadId, onCreateThread, onSelectThread, onCloseThread, onRenameThread,
 }: {
-  bot: BotRecord; theme: PluginTheme; hostId: string; runs: readonly FactoryRun[]; readHandoff: Bots["readHandoff"];
+  section?: (typeof tabs)[number][0]; bot: BotRecord; theme: PluginTheme; hostId: string; runs: readonly FactoryRun[]; readHandoff: Bots["readHandoff"];
   openAgent?: OpenAgent; onEdit(): void; openRun(runId: string): void;
   activeThreadId?: string | null; onCreateThread?: () => void;
-  onSelectThread?: (agentId: string) => void; onCloseThread?: (agentId: string) => void | Promise<void>;
-  onRenameThread?: (agentId: string, title: string) => void | Promise<void>;
+  onSelectThread?: (agentId: string) => void; onCloseThread?: (agentId: string) => ThreadAction;
+  onRenameThread?: (agentId: string, title: string) => ThreadAction;
 }) {
-  const [tab, setTab] = useState<(typeof tabs)[number][0]>("profile");
+  const [selectedTab, setTab] = useState<(typeof tabs)[number][0]>("profile");
+  const tab = section ?? selectedTab;
   const openThreads = getOpenBotThreads(bot);
   const historyThreads = [...bot.threads].filter((thread) => thread.endedAt != null).reverse();
   const currentThreadId = activeThreadId !== undefined ? activeThreadId : bot.activeAgentId;
   return <View style={{ flex: 1, minHeight: 0 }}>
-    <View style={{ borderBottomWidth: 1, borderColor: theme.colors.border }}>
+    {!section && <View style={{ borderBottomWidth: 1, borderColor: theme.colors.border }}>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}
         contentContainerStyle={{ paddingHorizontal: 10, paddingVertical: 8, flexGrow: 0 }}>
         <SegmentedControl<(typeof tabs)[number][0]> theme={theme} options={tabs} value={tab} onChange={setTab} />
       </ScrollView>
-    </View>
+    </View>}
     <ScrollView style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ padding: 12, gap: 10 }}>
       {tab === "profile" && <BotProfile bot={bot} hostId={hostId} theme={theme} onEdit={onEdit} />}
       {tab === "tasks" && (runs.length ? runs.map((run) => <Card key={run.id} theme={theme} compact>

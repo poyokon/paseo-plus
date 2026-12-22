@@ -771,10 +771,10 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
   async function guard(context: AgentToolContext, name: string, input: Parameters<typeof evaluateBotToolAction>[2]) {
     const agentId = context.agent.id;
     const bots = handlers.bots;
-    const mark = bots?.autonomy.getAutomatedTurn(agentId);
-    if (!bots) return;
-    if (isExcludedBotSession(context.agent)) return EXCLUDED_SESSION_TOOL_ERROR;
     const owner = boundBotId(context.agent);
+    if (!bots) return owner ? "无法确认当前 Bot 会话的归属或项目范围，请通过该 Bot 的最新会话重试。" : undefined;
+    const mark = bots.autonomy.getAutomatedTurn(agentId);
+    if (isExcludedBotSession(context.agent)) return EXCLUDED_SESSION_TOOL_ERROR;
     try {
       const active = await bots.resolveBotForAgent(agentId);
       const bot = active ?? (owner && !mark ? await bots.resolveActiveAgentForBot(owner) : undefined);
@@ -794,6 +794,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
           (boundBotId(agent) && boundBotId(agent) !== bot.id)) {
         return "Bot 会话已关闭或归属已变化。";
       }
+      await bots.checkWorkspace?.(bot, agentId, agent.workspaceId ?? "", context.paseo);
       const issue = botBindingIssue(bot, agent);
       if (issue) return issue + "，请核对原话题或新建话题。";
     } catch {
@@ -1153,6 +1154,8 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
               return toolError("无效的 archived 参数：必须为布尔值");
             }
             const offset = input.offset ?? 0;
+            const denied = await guard(context, FACTORY_TOOL_NAMES.autopilotStatus, {});
+            if (denied) return toolError(denied);
             try {
               const resolvedCaller = await resolveToolCaller(context, caller);
               if (resolvedCaller.error) {
@@ -1353,9 +1356,11 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
           input: z.object({ projectId: z.string().trim().min(1).optional() }),
           execute: async (_input, context) => {
             try {
+              const denied = await guard(context, FACTORY_TOOL_NAMES.listDockerEnvs, {});
+              if (denied) return toolError(denied);
               if (_input?.projectId) {
                 const caller = requireCallerOrigin(context);
-                if (!caller || (!handlers.bots && boundBotId(context.agent))) return toolError(BOT_SCOPE_DENIED);
+                if (!caller) return toolError(BOT_SCOPE_DENIED);
                 const { scopedBot, error } = await resolveToolCaller(context, caller);
                 if (error) return toolError(error);
                 const id = _input.projectId;

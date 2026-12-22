@@ -30,7 +30,7 @@ const {
   readPaseoTitlePromptRpc,
   renameAgentTitleRpc,
 } = await import("../../shared/auto-title");
-const { BOT_ID_METADATA_KEY, BOT_TOPIC_WORKSPACE_METADATA_KEY } = await import("../../shared/bots");
+const { BOT_BACKGROUND_METADATA_KEY, BOT_ID_METADATA_KEY, BOT_TOPIC_WORKSPACE_METADATA_KEY } = await import("../../shared/bots");
 const { DEFAULT_NEXT_PROMPT_SETTINGS } = await import("../../shared/next-prompt");
 const {
   buildPaseoAutoTitleInstruction,
@@ -95,7 +95,7 @@ function createFakePaseo(config: {
   onRefresh?: () => { title: string | null; metadata?: Record<string, unknown> };
   onWorkspaceTitle?: (title: string) => void;
   onSetMetadata?: (patch: Record<string, unknown>) => void;
-  workspace?: { id: string; metadata?: Record<string, unknown> } | null;
+  workspace?: { id: string; background?: boolean; metadata?: Record<string, unknown> } | null;
   listedAgents?: Array<{ id: string; workspaceId: string; archivedAt?: string | null }>;
 }) {
   const turnId = config.turnId ?? "turn-1";
@@ -501,6 +501,17 @@ test("auto-title syncs dedicated or sole-agent Bot workspace titles without touc
     });
     await turnAfter({ agent: { id: "ag-sole", metadata: { [BOT_ID_METADATA_KEY]: "bot-a" } }, turnId: "turn-1", outcome: { kind: "completed" } }, soleHomeCtx);
     await waitTick();
+
+    for (const background of [true, false]) {
+      const agent = { id: "bg-" + background, title: null, metadata: { [BOT_ID_METADATA_KEY]: "bot-a" } };
+      const context = createFakePaseo({
+        agent, userText: "Bot 话题", assistantText: "完成",
+        workspace: { id: "ws-1", background, metadata: { ...agent.metadata, [BOT_BACKGROUND_METADATA_KEY]: "reservation" } },
+        listedAgents: [{ id: agent.id, workspaceId: "ws-1" }],
+      });
+      await turnAfter({ agent, turnId: agent.id, outcome: { kind: "completed" } }, context);
+      await waitTick();
+    }
 
     const sharedCtx = createFakePaseo({
       agent: { id: "ag-shared", title: null, metadata: { [BOT_ID_METADATA_KEY]: "bot-a" } },

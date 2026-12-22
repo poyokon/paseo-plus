@@ -22,6 +22,7 @@ export const DEFAULT_BOTS_SETTINGS = botsSettings.schema.parse({});
 export type BotsSettingsValues = typeof DEFAULT_BOTS_SETTINGS;
 
 export const BOT_ID_METADATA_KEY = "paseo-plus.bot-id";
+export const BOT_BACKGROUND_METADATA_KEY = "paseo-plus.bot-background";
 export const BOT_TOPIC_WORKSPACE_METADATA_KEY = "paseo-plus.bot-topic-workspace";
 export const BOT_HANDOFF_METADATA_KEY = "paseo-plus.bot-handoff";
 export const BOT_HANDOFF_MARKER = "[paseo-plus:bot-handoff]";
@@ -166,6 +167,7 @@ export const botDraftSchema = z.object({
   }),
   runtime: botRuntimeSchema,
   scope: botScopeSchema,
+  chatWorkspace: z.enum(["visible", "background"]).optional(),
   autonomy: botAutonomySchema.prefault({}),
   pinned: z.boolean().default(false),
   memory: botMemorySettingsSchema.optional(),
