@@ -869,6 +869,33 @@ function clipCheckSummary(value: string, limit: number): string {
   return value.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
 }
 
+function parseUnittestCounts(output: string) {
+  const okCounter = /(?:skipped|expected failures)=\d+/.source;
+  const failedCounter = /(?:failures|errors|skipped|expected failures|unexpected successes)=\d+/.source;
+  const summary = new RegExp(
+    String.raw`^Ran (\d+) tests? in \d+(?:\.\d+)?s[ \t]*\r?\n(?:(?:-{3,})?[ \t]*\r?\n)*` +
+    String.raw`(?:OK(?: \((${okCounter}(?:, ${okCounter})*)\))?|` +
+    String.raw`(FAILED)(?: \((${failedCounter}(?:, ${failedCounter})*)\))?)[ \t]*\r?$`,
+    "gm",
+  );
+  const match = [...output.matchAll(summary)].at(-1);
+  if (!match) return;
+
+  const [, totalText, okCounters, failureStatus, failureCounters] = match;
+  const total = Number(totalText);
+  const counters = new Map(
+    [...(failureCounters ?? okCounters ?? "").matchAll(/([a-z ]+)=([0-9]+)/g)]
+      .map(([, name, count]) => [name.trim(), Number(count)]),
+  );
+  const skipped = counters.get("skipped") ?? 0;
+  const failed = failureStatus ? Math.max(1,
+    (counters.get("failures") ?? 0) +
+    (counters.get("errors") ?? 0) +
+    (counters.get("unexpected successes") ?? 0),
+  ) : 0;
+  return { passed: Math.max(0, total - failed - skipped), failed, skipped };
+}
+
 export function parseHostCheckOutput(
   rawOutput: string,
   exitCode: number,
@@ -895,6 +922,7 @@ export function parseHostCheckOutput(
   const goVerbosePass = [...clean.matchAll(/^---\s+PASS:/gm)].length;
   const goVerboseFail = [...clean.matchAll(/^---\s+FAIL:/gm)].length;
   const goVerboseSkip = [...clean.matchAll(/^---\s+SKIP:/gm)].length;
+  const unittestCounts = parseUnittestCounts(clean);
   const goCoverage = /coverage: (?:\d+(?:\.\d+)?% of statements(?: in [^,\s]+(?:, [^,\s]+)*)?|\[no statements\])/.source;
   const goFilteredSummary = new RegExp(
     String.raw`^ok[ \t]+\S+[ \t]+(?:\d+(?:\.\d+)?s|\(cached\))(?:[ \t]+${goCoverage})?[ \t]+\[no tests to run\][ \t]*$`, "gm",
@@ -940,6 +968,8 @@ export function parseHostCheckOutput(
     passed = goVerbosePass;
     failed = goVerboseFail;
     skipped = goVerboseSkip;
+  } else if (unittestCounts) {
+    ({ passed, failed, skipped } = unittestCounts);
   } else if (!hasStandardCounts && (goPkgPass + goPkgFail + goPkgFiltered > 0 || goPkgNoFiles)) {
     passed = goPkgPass;
     failed = goPkgFail;
