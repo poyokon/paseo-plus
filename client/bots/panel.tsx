@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
-import { useAgents } from "@getpaseo/plugin/client";
-import { useMemo, useState, type ReactNode } from "react";
+import { useAgents, type PluginClientContext } from "@getpaseo/plugin/client";
+import { useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { boundBotId, isExcludedBotSession, botBindingIssue, BOT_MAX_OPEN_THREADS, botDraftSchema, getOpenBotThreads, type BotRecord } from "../../shared/bots";
 import { Button, Notice, SearchField, StatusDot, row } from "../ui/primitives";
@@ -10,7 +10,9 @@ import { formatCompactTime } from "../factory/model";
 import { AdoptModal } from "./adopt-modal";
 import { BotEditorModal, CompanionPicker } from "./bot-editor-modal";
 import { BotActivity } from "./activity";
-import type { BotLauncher } from "./launch";
+import { ChatPane } from "./chat-pane";
+import { BotTopicDraft } from "./draft";
+import type { BotLauncher, TopicDraft } from "./launch";
 import { useOpenTopic } from "./use-open-topic";
 import { BotAvatar } from "./identity";
 import { aggregateBotSignals, botAgentIndicator, formatBotRpcError, isBotAgentUnread, isVisibleUnarchivedAgent, newBotDraft,
@@ -34,14 +36,14 @@ function useTopicSignals(hostId: string | null, bots: BotRecord[]) {
     where: agent => agent.hostId === hostId && byAgent.has(agent.id),
     groupBy: agent => {
       const { bot, topic, index } = byAgent.get(agent.id)!;
-      const binding = boundBotId(agent);
+      const bound = boundBotId(agent) === bot.id && !isExcludedBotSession(agent);
       const signal: Signal = {
-        title: threadDisplayTitle(topic, index, agent.title, bot.name, agent.metadata),
+        title: threadDisplayTitle(topic, index, bound ? agent.title : undefined, bot.name, bound ? agent.metadata : undefined),
         time: agent.lastActivityAt || topic.createdAt,
         tone: botAgentIndicator(agent).tone,
         unread: isBotAgentUnread(agent),
         issue: agent.status === "closed" || !isVisibleUnarchivedAgent(agent) ? "会话已关闭"
-          : isExcludedBotSession(agent) || (binding && binding !== bot.id) ? "会话归属不匹配"
+          : !bound ? "会话归属不匹配"
           : botBindingIssue(bot, agent) ?? undefined,
       };
       return { key: agent.id, title: JSON.stringify(signal) };
@@ -51,13 +53,14 @@ function useTopicSignals(hostId: string | null, bots: BotRecord[]) {
     [group.key, JSON.parse(group.title!) as Signal] as const)), [groups]);
 }
 
-export function BotsPanel({ theme, store, launcher, initialId, action, agentId, open, createTopic, settings, children }: {
-  theme: PluginTheme; store: Bots; launcher?: BotLauncher; initialId?: string; action?: string; agentId?: string;
+export function BotsPanel({ theme, store, launcher, initialId, chatId, draft, composers, compactLayout, action, agentId, open, createTopic, settings, children }: {
+  theme: PluginTheme; store: Bots; launcher: BotLauncher; chatId?: string; draft?: TopicDraft;
+  composers: PluginClientContext["composers"]; compactLayout: boolean; initialId?: string; action?: string; agentId?: string;
   open?(id: string): void; createTopic?(bot: BotRecord): void; settings(): void; children?: ReactNode;
 }) {
   const t = createUiTokens(theme);
   const [width, setWidth] = useState(0);
-  const [selection, select] = useState(initialId);
+  const [fallback, setFallback] = useState<{ botId: string; chatId?: string }>();
   const [expanded, expand] = useState<string[]>([]);
   const [query, search] = useState("");
   const [term, filter] = useState("");
@@ -66,9 +69,11 @@ export function BotsPanel({ theme, store, launcher, initialId, action, agentId, 
   const [editor, edit] = useState<Editor | null>(action === "edit" && initialId
     ? { kind: "edit", id: initialId } : action === "create" || action === "adopt" ? { kind: action } : null);
   const { hostId, bots } = store;
-  const { opening, openTopic } = useOpenTopic(store, launcher, selection ?? "", open, setError);
+  const route = JSON.stringify([initialId, chatId, draft?.id, action]);
+  const { opening, openTopic } = useOpenTopic(store, launcher, route,
+    (id, owner) => { if (hostId) launcher.open(id, hostId, owner); }, setError);
   const signals = useTopicSignals(hostId, bots);
-  const compact = width > 0 && width < 670;
+  const compact = compactLayout || (width > 0 && width < 670);
   const narrow = width > 0 && width < 400;
   const entries = sortBots(bots).map(bot => {
     const topics = sidebarBotTopics(bot);
@@ -78,11 +83,28 @@ export function BotsPanel({ theme, store, launcher, initialId, action, agentId, 
     })
       .sort((a, b) => (Date.parse(b.live?.time ?? b.createdAt ?? "") || 0) - (Date.parse(a.live?.time ?? a.createdAt ?? "") || 0));
     const status = aggregateBotSignals(chats.flatMap(({ live }) => live && !live.issue ? [live] : []));
-    return { bot, topics, status, chats };
+    const latest = chats.find(chat => chat.live && !chat.live.issue) ?? chats.find(chat => !chat.live?.issue);
+    return { bot, topics, status, chats, latest };
   });
   const visible = entries.filter(({ bot }) => (bot.name + " " + bot.roleTitle).toLowerCase().includes(query.trim().toLowerCase()));
-  const selected = visible.find(entry => entry.bot.id === selection) ?? (compact ? undefined : visible[0]);
+  const selected = entries.find(entry => entry.bot.id === (initialId ?? (compact ? undefined : fallback?.botId))) ??
+    (initialId || compact ? undefined : entries[0]);
+  const profile = action === "profile";
+  const automatic = !chatId && !draft && !profile;
+  const previousId = selected?.bot.id === fallback?.botId ? fallback?.chatId : undefined;
+  const previous = selected?.chats.find(chat => chat.agentId === previousId);
+  const pinnedInput = previousId && hostId && selected && launcher.hasReply(hostId, selected.bot.id, previousId);
+  const automaticId = pinnedInput || (previous && !previous.live?.issue) ? previousId : selected?.latest?.agentId;
+  const currentId = chatId ?? (automatic ? automaticId : undefined);
+  const current = selected?.chats.find(chat => chat.agentId === currentId);
+  useLayoutEffect(() => {
+    if (automatic && selected && (fallback?.botId !== selected.bot.id || fallback.chatId !== currentId)) {
+      setFallback({ botId: selected.bot.id, chatId: currentId });
+    }
+  }, [automatic, selected?.bot.id, currentId]);
+  useLayoutEffect(() => { filter(""); setError(""); }, [route]);
   const bot = selected?.bot;
+  const awaitingTopic = !!chatId && !current && !bot?.threads.some(thread => thread.agentId === chatId && thread.endedAt);
   const editing = editor && "id" in editor ? bots.find(entry => entry.id === editor.id) : undefined;
   const topics = (selected?.topics ?? []).map((topic, index) => {
     const live = signals.get(topic.agentId);
@@ -91,7 +113,8 @@ export function BotsPanel({ theme, store, launcher, initialId, action, agentId, 
       time: live?.time ?? topic.createdAt, pinned: !!saved?.pinned, canPin: !!saved };
   }).filter(topic => topic.title.toLowerCase().includes(term.trim().toLowerCase()))
     .sort((a, b) => (Date.parse(b.time ?? "") || 0) - (Date.parse(a.time ?? "") || 0));
-  const choose = (id?: string) => { select(id); filter(""); setError(""); };
+  const choose = (id?: string) => launcher.openScreen({ screenId: "bots", params: id && hostId ? { botId: id, hostId, action: "profile" } : {} });
+  const back = <Button theme={theme} label="Bots" icon="ChevronLeft" variant="ghost" onPress={() => choose()} />;
   const close = () => edit(null);
   async function change(operation: () => Promise<unknown>) {
     if (busy) return;
@@ -117,7 +140,7 @@ export function BotsPanel({ theme, store, launcher, initialId, action, agentId, 
       <Button theme={theme} label="关闭" onPress={() => setError("")} />
     </Notice>}
     <View style={{ flex: 1, minHeight: 0, flexDirection: "row" }}>
-      {(!compact || !bot) && <View style={{ width: compact ? "100%" : Math.min(316, Math.max(236, width * 0.32)),
+      {(!compact || (!bot && !draft)) && <View style={{ width: compact ? "100%" : Math.min(316, Math.max(236, width * 0.32)),
         borderRightWidth: compact ? 0 : 1, borderColor: t.border, backgroundColor: t.surface1 }}>
         <View style={{ padding: 16, gap: 14 }}>
           <View style={{ ...row, justifyContent: "space-between" }}>
@@ -131,15 +154,15 @@ export function BotsPanel({ theme, store, launcher, initialId, action, agentId, 
         <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingHorizontal: 10, gap: 4 }} keyboardShouldPersistTaps="handled">
           {store.loading && <Text style={muted}>正在加载 Bots…</Text>}
           {!store.loading && !visible.length && <Text style={muted}>{query ? "没有匹配的 Bot" : "新建 Bot 或收编已有会话"}</Text>}
-          {visible.map(({ bot: item, status, chats }) => {
+          {visible.map(({ bot: item, status, chats, latest }) => {
             const active = item.id === bot?.id;
             const unfolded = expanded.includes(item.id);
-            const latest = chats.find(chat => chat.live && !chat.live.issue);
+            const unsent = hostId && launcher.getActive(hostId, item.id);
             const atLimit = getOpenBotThreads(item).length >= BOT_MAX_OPEN_THREADS;
             const toggle = () => expand(ids => ids.includes(item.id) ? ids.filter(id => id !== item.id) : [...ids, item.id]);
             const resume = () => {
               if (latest) openChat(item, latest.agentId);
-              else if (!chats.length && createTopic) createTopic(item);
+              else if (!atLimit && hostId) launcher.openDraft(hostId, item.id, item.runtime);
               else choose(item.id);
             };
             return <View key={item.id}>
@@ -150,7 +173,7 @@ export function BotsPanel({ theme, store, launcher, initialId, action, agentId, 
                   <Icon name={unfolded ? "ChevronDown" : "ChevronRight"} size={14} color={t.foregroundMuted} />
                 </Pressable>
                 <Pressable accessibilityRole="button" accessibilityLabel={`继续 ${item.name}，${status.label}，${status.unreadCount} 个未读话题`}
-                  disabled={disabled || (!!latest && !open)} onPress={resume}
+                  disabled={disabled} onPress={resume}
                   style={({ pressed }) => ({ ...row, flex: 1, minWidth: 0, flexWrap: "nowrap", gap: 7, minHeight: 40,
                     backgroundColor: pressed ? t.surface2 : "transparent", borderRadius: 6 })}>
                   <BotAvatar bot={item} size={22} surface={t.surface1} />
@@ -160,17 +183,19 @@ export function BotsPanel({ theme, store, launcher, initialId, action, agentId, 
                   <BotActivity theme={theme} tone={status.tone} unread={status.unreadCount} />
                 </Pressable>
                 <Button theme={theme} icon="Plus" label="" variant="ghost" size="sm" accessibilityLabel={"新话题 " + item.name}
-                  disabled={disabled || !createTopic || atLimit} onPress={() => createTopic?.(item)} />
+                  disabled={disabled || !createTopic || atLimit || (active && awaitingTopic)} onPress={() => createTopic?.(item)} />
                 <Button theme={theme} icon="Ellipsis" label="" variant="ghost" size="sm" accessibilityLabel={"查看档案 " + item.name}
                   onPress={() => choose(item.id)} />
               </View>
+              {unsent && unsent !== draft && unsent.text && !unsent.operation ? <Button theme={theme} size="sm"
+                variant="ghost" icon="FileText" label={item.name + " · 继续草稿"} onPress={() => launcher.showDraft(unsent)} /> : null}
               {unfolded && <View style={{ paddingLeft: 28, gap: 2 }}>
                 {!chats.length && <Text style={muted}>暂无话题</Text>}
                 {chats.map(chat => <Pressable key={chat.agentId} accessibilityRole="button"
-                  accessibilityLabel={"进入会话 " + chat.title}
-                  disabled={!open || disabled || !!chat.live?.issue} onPress={() => openChat(item, chat.agentId)}
+                  accessibilityLabel={"进入会话 " + chat.title} accessibilityState={{ selected: active && chat.agentId === currentId }}
+                  disabled={disabled || !!chat.live?.issue} onPress={() => openChat(item, chat.agentId)}
                   style={({ pressed }) => ({ ...row, gap: 6, minHeight: 34, flexWrap: "nowrap", paddingHorizontal: 6,
-                    backgroundColor: pressed ? t.surface2 : "transparent", borderRadius: 6 })}>
+                    backgroundColor: active && chat.agentId === currentId ? t.accentSoft : pressed ? t.surface2 : "transparent", borderRadius: 6 })}>
                   <Text numberOfLines={1} style={{ ...muted, flex: 1, color: chat.live?.unread ? t.foreground : t.foregroundMuted }}>
                     {chat.title}
                   </Text>
@@ -188,15 +213,43 @@ export function BotsPanel({ theme, store, launcher, initialId, action, agentId, 
             disabled={disabled} onPress={() => edit({ kind: "adopt" })} />
         </View>
       </View>}
-      {bot && selected ? <ScrollView key={bot.id} style={{ flex: 1, minWidth: 0 }}
+      {hostId && !profile && (bot || draft) ? <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
+        <View style={{ ...row, paddingHorizontal: 12, minHeight: 58, borderBottomWidth: 1, borderColor: t.border, flexWrap: "nowrap" }}>
+          {compact && back}
+          {bot && <BotAvatar bot={bot} size={30} surface={t.surface0} />}
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text accessibilityRole="header" numberOfLines={1} style={{ color: t.foreground, fontSize: t.font.body, fontWeight: "700" }}>
+              {bot?.name ?? "Bot"}
+            </Text>
+            <Text numberOfLines={1} style={muted}>{draft ? "新话题" : current?.title ?? (awaitingTopic ? "正在同步话题…" : "暂无可用话题")}</Text>
+          </View>
+          {bot && <Button theme={theme} size="sm" label="" icon="Ellipsis" variant="ghost" accessibilityLabel="Bot 档案与配置"
+            onPress={() => choose(bot.id)} />}
+        </View>
+        {draft ? <BotTopicDraft key={draft.id} draft={draft} store={store} launcher={launcher} theme={theme} composers={composers}
+          leave={cancelled => cancelled
+            ? launcher.openScreen({ screenId: "bots", params: { hostId, botId: draft.botId } })
+            : choose()} enter={id => launcher.open(id, hostId, draft.botId)} open={open} />
+          : awaitingTopic ? <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
+            <Text accessibilityLiveRegion="polite" style={muted}>正在等待宿主同步会话…</Text>
+          </View> : bot && current && !current.live?.issue ? <ChatPane
+            key={JSON.stringify([hostId, bot.id, current.agentId, bot.scope, bot.runtime.provider, bot.runtime.modeId,
+              bot.threads.find(thread => thread.agentId === current.agentId)?.workspaceId ?? bot.activeWorkspaceId])}
+            theme={theme} hostId={hostId} agentId={current.agentId} bot={bot} store={store} launcher={launcher}
+            approval={current.live?.tone === "warning"} open={open} />
+          : bot && <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 12, padding: 16 }}>
+            <Text style={muted}>{current?.live?.issue ?? (currentId ? "话题已结束" : limit ? "请先关闭已结束的话题" : "新建话题开始聊天")}</Text>
+            <Button theme={theme} variant="primary" icon="Plus" label="新话题" accessibilityLabel={`为 ${bot.name} 新建话题`}
+              disabled={disabled || !createTopic || !!limit} onPress={() => createTopic?.(bot)} />
+          </View>}
+      </View> : bot && selected ? <ScrollView key={bot.id} style={{ flex: 1, minWidth: 0 }}
         contentContainerStyle={{ padding: compact ? 16 : 24, gap: 16, maxWidth: 980, width: "100%", alignSelf: "center" }}
         keyboardShouldPersistTaps="handled">
         <View style={{ ...row, justifyContent: "space-between", flexWrap: "wrap" }}>
-          {compact ? <Button theme={theme} label="Bots" icon="ChevronLeft" variant="ghost" onPress={() => choose()} />
+          {compact ? back
             : <Text numberOfLines={1} style={{ ...muted, flex: 1 }}>Bots　/　{bot.name}</Text>}
           <Button theme={theme} label={bot.pinned ? "取消置顶" : "置顶"} size="sm" icon="Pin" variant="ghost" selected={bot.pinned}
             disabled={disabled} onPress={() => {
-              select(bot.id);
               void change(() => store.update({ id: bot.id, patch: { pinned: !bot.pinned } }));
             }} />
           <Button theme={theme} label="编辑" size="sm" icon="Pencil" variant="ghost" accessibilityLabel={`编辑 ${bot.name}`}
@@ -232,7 +285,7 @@ export function BotsPanel({ theme, store, launcher, initialId, action, agentId, 
           return group.length > 0 && <View key={String(pinned)} style={{ gap: 4 }}>
             <Text style={muted}>{pinned ? "置顶" : "最近"}</Text>
             {group.map(topic => <View key={topic.id} style={{ ...row, gap: 4, borderBottomWidth: 1, borderColor: t.border }}>
-              <Pressable accessibilityRole="button" accessibilityLabel={`打开话题 ${topic.title}`} disabled={!open || disabled || !!topic.live?.issue}
+              <Pressable accessibilityRole="button" accessibilityLabel={`打开话题 ${topic.title}`} disabled={disabled || !!topic.live?.issue}
                 onPress={() => openChat(bot, topic.id)} style={({ pressed }) => ({ flex: 1, flexDirection: "row",
                   alignItems: "center", minWidth: 0, minHeight: 46, gap: 10, backgroundColor: pressed ? t.surface2 : "transparent" })}>
                 <Icon name="MessageSquare" size={16} color={t.foregroundMuted} />
@@ -266,7 +319,7 @@ export function BotsPanel({ theme, store, launcher, initialId, action, agentId, 
           } else {
             const created = await store.create(draft);
             search("");
-            choose(created.id);
+            launcher.openDraft(hostId, created.id, created.runtime);
           }
         }}
         onDelete={editing ? async () => { await store.remove({ id: editing.id }); choose(); } : undefined} />}

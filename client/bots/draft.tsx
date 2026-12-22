@@ -7,7 +7,6 @@ import { Button, Notice, row } from "../ui/primitives";
 import { matchesCatalogModel, useBotRuntimeCatalog } from "./bot-editor-modal";
 import { focusTopicComposer, isDraftRoute, isDraftSendShortcut, readDraftRoute, resolveTopicComposer, subscribeDraftRoute, trackDraftRoute, waitForTopicComposer, type BotLauncher, type TopicDraft } from "./launch";
 import { formatBotRpcError, normalizeProviderId, transitionBotRuntime } from "./model";
-import { BotAvatar } from "./identity";
 import type { Bots } from "./store";
 
 type DraftWebInput = {
@@ -39,14 +38,15 @@ function ComposerUpdates({ agentId, notify }: { agentId: string; notify(): void 
   return null;
 }
 
-export function BotTopicDraft({ draft, theme, store, launcher, composers, open, leave }: {
+export function BotTopicDraft({ draft, theme, store, launcher, composers, open, enter, leave }: {
   draft: TopicDraft;
   theme: PluginHostProps["theme"];
   store: Bots;
   launcher: BotLauncher;
   composers: PluginClientContext["composers"];
   open?: (agentId: string) => void;
-  leave(): void;
+  enter(agentId: string): void;
+  leave(cancelled?: boolean): void;
 }) {
   const paseo = usePaseo();
   const { height } = useWindowDimensions();
@@ -189,9 +189,9 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
       launcher.publish();
       if (result.status === "sent") {
         draft.error = undefined;
-        if (current() && open) {
+        if (current()) {
           try {
-            open(result.agentId);
+            enter(result.agentId);
           } catch (error) {
             launcher.complete(draft, true);
             throw error;
@@ -248,7 +248,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
   function abandon() {
     if (!owns() || draft.busy) return;
     launcher.discard(draft);
-    leave();
+    leave(true);
   }
 
   const resultStatus = draft.result?.status;
@@ -272,15 +272,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
       contentContainerStyle={{ padding: 16, paddingBottom: Platform.OS === "web"
         ? ("max(28px, env(safe-area-inset-bottom))" as unknown as number) : 28, gap: 14, width: "100%", maxWidth: 680, alignSelf: "center" }}>
       {target && draft.operation === "attachment" && <ComposerUpdates agentId={target} notify={() => composerUpdate.current()} />}
-      <View style={{ ...row, flexWrap: "nowrap", gap: 12 }}>
-        {bot && <BotAvatar bot={bot} size={40} />}
-        <View style={{ flex: 1, minWidth: 0 }}>
-          <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 22, fontWeight: "700" }}>
-            {bot ? `${bot.name} · 新话题` : "Bot 新话题"}
-          </Text>
-          {!!bot?.roleTitle && <Text style={muted}>{bot.roleTitle}</Text>}
-        </View>
-      </View>
+      {!!bot?.roleTitle && <Text style={{ color: colors.foreground, fontSize: 16, fontWeight: "600" }}>{bot.roleTitle}</Text>}
       <Text style={muted}>首次发送或添加附件时创建话题。附件在原生会话中选择和发送。</Text>
       {!bot && <Notice theme={theme} tone="danger" message={store.loading ? "正在加载 Bot…" : formatBotRpcError(store.error, "当前 Bot 不可用，草稿仍保留。")} />}
       {capacity && editable && <Notice theme={theme} tone="warning" message="此 Bot 已达到 12 个进行中话题上限，请先结束一个话题。" />}
@@ -387,8 +379,9 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
       </View>}
       <View style={actions}>
         {hasText && <Button theme={theme} variant="ghost" label="复制草稿" onPress={() => void copy()} />}
+        {target && draft.completed && <Button theme={theme} label="进入话题" onPress={() => { if (owns()) enter(target); }} />}
         {target && open && <Button theme={theme} label="打开原生会话" onPress={() => { if (owns()) open(target); }} />}
-        {draft.operation && !draft.completed && <Button theme={theme} variant="ghost" label="返回 Bot 管理台" onPress={leave} />}
+        {draft.operation && !draft.completed && <Button theme={theme} variant="ghost" label="返回 Bot 管理台" onPress={() => leave()} />}
         <Button theme={theme} variant="ghost" disabled={!!draft.busy}
           label={draft.completed ? "关闭回执" : draft.operation ? "放弃草稿" : "取消草稿"}
           onPress={() => draft.text ? setConfirmCancel(true) : abandon()} />

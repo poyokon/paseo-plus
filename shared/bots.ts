@@ -250,6 +250,21 @@ export const commitBotDraftRpc = defineRpc({
     z.object({ status: z.literal("unstarted"), error: z.string() }),
   ]),
 });
+export const botChatRpc = defineRpc({
+  name: "bots.thread.chat",
+  input: byId.extend({
+    hostId: entityId, agentId: entityId,
+    submission: z.object({
+      requestId: z.string().regex(/^[A-Za-z0-9-]{12,80}$/),
+      text: z.string().max(100_000).refine(text => Boolean(text.trim())),
+      checkOnly: z.boolean().optional(),
+    }).optional(),
+  }),
+  output: z.union([
+    z.object({ agentId: entityId, workspaceId: entityId, status: z.enum(["ready", "sent", "uncertain"]) }),
+    z.object({ agentId: entityId, status: z.literal("unstarted"), error: z.string() }),
+  ]),
+});
 export const selectBotThreadRpc = defineRpc({
   name: "bots.thread.select",
   input: byId.extend({ agentId: entityId }),

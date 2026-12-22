@@ -58,8 +58,34 @@ export function trackDraftRoute(
   return { current, dispose() { unsubscribe(); clearInterval(timer); } };
 }
 
+let requestSequence = 0;
+export function newChatRequestId() {
+  const random = globalThis.crypto;
+  return random?.getRandomValues
+    ? Array.from(random.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("")
+    : [Date.now(), ++requestSequence, ...Array.from({ length: 4 }, () => Math.floor(Math.random() * 2 ** 32))]
+      .map(value => value.toString(36)).join("-");
+}
+
+function createReply() {
+  let version = 0;
+  const listeners = new Set<() => void>();
+  const state: { text: string; busy?: boolean; uncertain?: string; error?: string } = { text: "" };
+  return Object.assign(state, {
+    snapshot: () => version,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    publish() {
+      version++;
+      listeners.forEach(listener => listener());
+    },
+  });
+}
+
 export function createBotLauncher(openScreen: PluginClientContext["openScreen"]) {
-  let sequence = 0;
+  const replies = new Map<string, ReturnType<typeof createReply>>();
   let version = 0;
   let navigation = 0;
   const drafts = new Map<string, TopicDraft>();
@@ -76,12 +102,16 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
     version++;
     listeners.forEach(listener => listener());
   };
+  const advance = () => {
+    navigation++;
+    publish();
+  };
   const getActive = (hostId: string, botId: string) => drafts.get(active.get(draftKey(hostId, botId)) ?? "");
   let focusOrigin: { draftId: string; revision: number; element: unknown; route?: string } | undefined;
   const showDraft = (draft: TopicDraft) => {
-    navigation++;
+    advance();
     focusOrigin = { draftId: draft.id, revision: navigation, element: browser.document?.activeElement };
-    openScreen({ screenId: "bots", params: { botId: draft.botId, draftId: draft.id } });
+    openScreen({ screenId: "bots", params: { hostId: draft.hostId, botId: draft.botId, draftId: draft.id } });
   };
   const discard = (draft: TopicDraft) => {
     const key = draftKey(draft.hostId, draft.botId);
@@ -93,11 +123,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
     const key = draftKey(hostId, botId);
     let draft = getActive(hostId, botId);
     if (!draft || separate || draft.operation) {
-      const random = globalThis.crypto;
-      const id = random?.getRandomValues
-        ? Array.from(random.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("")
-        : [Date.now(), ++sequence, ...Array.from({ length: 4 }, () => Math.floor(Math.random() * 2 ** 32))]
-          .map(value => value.toString(36)).join("-");
+      const id = newChatRequestId();
       const previous = draft;
       draft = { id: `draft-${id}`, hostId, botId, provider: normalizeProviderId(runtime.provider), model: runtime.model,
         thinkingOptionId: runtime.thinkingOptionId ?? null, text };
@@ -106,9 +132,8 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
       if (previous && !previous.text && !previous.operation) discard(previous);
     }
     showDraft(draft);
-    publish();
   };
-  let pending: { token: string; agentId: string; serverId: string } | undefined;
+
   return {
     openDraft, getActive, showDraft, discard, snapshot, subscribe, publish,
     revision: () => navigation,
@@ -119,9 +144,9 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
     consumeFocus(draft: TopicDraft) {
       if (focusOrigin?.draftId === draft.id) focusOrigin = undefined;
     },
-    leave: () => { navigation++; },
+    leave: advance,
     openScreen(input: Parameters<PluginClientContext["openScreen"]>[0], returnFocusTo?: unknown) {
-      navigation++;
+      advance();
       const route = readDraftRoute();
       const view = [...views.values()].at(-1);
       const draftId = view?.draftId;
@@ -164,17 +189,19 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
       if (active.get(key) === draft.id) active.delete(key);
       publish();
     },
-    open(agentId: string, serverId: string) {
-      navigation++;
-      const token = String(++sequence);
-      pending = { token, agentId, serverId };
-      openScreen({ screenId: "bots", params: { launch: token } });
+    open(agentId: string, hostId: string, botId: string) {
+      advance();
+      openScreen({ screenId: "bots", params: { hostId, botId, chatId: agentId } });
     },
-    take(token: string, hostId: string) {
-      if (!pending || pending.token !== token || pending.serverId !== hostId) return;
-      const { agentId, serverId } = pending;
-      pending = undefined;
-      return { agentId, serverId };
+    hasReply(hostId: string, botId: string, agentId: string) {
+      const reply = replies.get(JSON.stringify([hostId, botId, agentId]));
+      return !!(reply?.text || reply?.busy || reply?.uncertain);
+    },
+    reply(hostId: string, botId: string, agentId: string) {
+      const key = JSON.stringify([hostId, botId, agentId]);
+      let reply = replies.get(key);
+      if (!reply) replies.set(key, reply = createReply());
+      return reply;
     },
   };
 }
@@ -211,7 +238,7 @@ export async function launchBot(input: {
     if (!input.current() || message.draft() !== message.text) return;
     message.clear();
   }
-  input.open(agentId, hostId);
+  input.open(agentId, hostId, input.id);
 }
 
 

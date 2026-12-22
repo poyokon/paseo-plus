@@ -144,7 +144,7 @@ export function BotAgentPanel({ params, theme, host, navigation, openScreen, ope
             }} />
           <Button theme={theme} size="sm" variant="ghost" icon="LayoutGrid" label="管理台"
             accessibilityLabel="打开 Bot 管理台"
-            onPress={() => openScreen({ screenId: BOTS_SCREEN_ID, params: { botId: bot.id } })} />
+            onPress={() => openScreen({ screenId: BOTS_SCREEN_ID, params: { hostId: host.id, botId: bot.id, action: "profile" } })} />
         </ScrollView>
       </View>
       {navigationError && <View style={{ paddingHorizontal: 10, paddingTop: 8 }}>

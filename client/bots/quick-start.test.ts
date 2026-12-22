@@ -27,7 +27,11 @@ function renderBotPicker(compact: boolean, composer = false, layer?: unknown) {
     open(id: string) { calls.push("open:" + id); },
   };
   const runtime = { provider: "codex", model: "fast" };
-  const store = { error: "", async findAgent({ id }: { id: string }) { calls.push("ensure:" + id); return { agentId: id }; }, hostId: "host", bots: [
+  const store = { error: "", async chat({ agentId, submission }: { agentId: string; submission?: { text: string } }) {
+    if (!submission) { calls.push("ensure:" + agentId); return { agentId, status: "ready" }; }
+    await transport.send(submission.text);
+    return { agentId, status: "sent" };
+  }, hostId: "host", bots: [
     { id: "a", name: "Avery", roleTitle: "Design", activeAgentId: "a", runtime, threads: [{ agentId: "a" }] },
     { id: "b", name: "Blair", roleTitle: "Engineering", activeAgentId: null, runtime, threads: [{ agentId: "b" }] },
   ] };

@@ -701,7 +701,7 @@ test("buildBotWorkspaceLookup and resolveWorkspaceBot match by metadata or threa
 
 const { createBotLauncher, focusTopicComposer, isDraftSendShortcut, launchBot, trackDraftRoute, waitForTopicComposer } = await import("./launch");
 
-test("Bot shortcuts navigate once on the correct host without putting message data in URLs", async () => {
+test("Bot shortcuts target a host-scoped inline chat without putting message data in URLs", async () => {
   const screens: unknown[] = [];
   const launcher = createBotLauncher(screen => screens.push(screen));
   await launchBot({
@@ -709,10 +709,10 @@ test("Bot shortcuts navigate once on the correct host without putting message da
     ensure: async ({ id }) => { assert.equal(id, "bot"); return { agentId: "active" }; },
     open: launcher.open,
   });
-  assert.deepEqual(screens, [{ screenId: "bots", params: { launch: "1" } }]);
-  assert.equal(launcher.take("1", "other"), undefined);
-  assert.deepEqual(launcher.take("1", "h"), { agentId: "active", serverId: "h" });
-  assert.equal(launcher.take("1", "h"), undefined);
+  assert.deepEqual(screens, [{ screenId: "bots", params: { hostId: "h", botId: "bot", chatId: "active" } }]);
+  launcher.reply("h", "bot", "active").text = "private";
+  assert.equal(launcher.reply("other", "bot", "active").text, "");
+  assert.equal(launcher.reply("h", "bot", "next").text, "");
 });
 
 function botLaunchFixture() {

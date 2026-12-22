@@ -1,4 +1,4 @@
-import { useComposer, useNewWorkspace, usePaseo, type PluginHostProps } from "@getpaseo/plugin/client";
+import { useComposer, useNewWorkspace, type PluginHostProps } from "@getpaseo/plugin/client";
 import { Combobox, Modal, Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -6,7 +6,7 @@ import { getOpenBotThreads } from "../../shared/bots";
 import { Button, row } from "../ui/primitives";
 import { fieldStyle, font, radius, space } from "../ui/tokens";
 import { BotAvatar } from "./identity";
-import { launchBot, type BotLauncher, type TopicDraft, type TopicRuntime } from "./launch";
+import { launchBot, newChatRequestId, type BotLauncher, type TopicDraft, type TopicRuntime } from "./launch";
 import { formatBotRpcError, sortBots } from "./model";
 import { useBots } from "./store";
 import { TopicPicker } from "./topic-picker";
@@ -27,7 +27,6 @@ export function BotComposer(props: Props) {
 
 function BotActions({ host, theme, layout, launcher, composer }: Props & { composer?: ReturnType<typeof useComposer> }) {
   const store = useBots();
-  const paseo = usePaseo();
   const toast = useToast();
   const [visible, setVisible] = useState(false);
   const [choice, setChoice] = useState<{ draft: TopicDraft; text: string; runtime: TopicRuntime }>();
@@ -40,13 +39,14 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
   const sending = !!composer || (layout.compact && mode === "send");
   const prompt = composer?.prompt ?? localDraft;
   const locked = useRef(false);
+  const pending = useRef<{ agentId: string; id: string; text: string; requestId: string } | undefined>(undefined);
   const live = useRef<{ prompt?: string; hostId: string | null } | null>(null);
   useLayoutEffect(() => {
-    live.current = { prompt, hostId: store.error ? null : store.hostId };
+    live.current = { prompt, hostId: store.error || store.layoutPreview ? null : store.hostId };
     return () => { live.current = null; };
-  }, [prompt, store.hostId, store.error]);
+  }, [prompt, store.hostId, store.error, store.layoutPreview]);
 
-  if (store.error || store.hostId !== host.id || (composer && !store.bots.length)) return null;
+  if (store.error || store.layoutPreview || store.hostId !== host.id || (composer && !store.bots.length)) return null;
   const needle = query.trim().toLowerCase();
   const bots = sortBots(store.bots);
   const selected = bots.find(bot => bot.id === recipient);
@@ -92,7 +92,8 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
       launcher.openDraft(host.id, id, bot.runtime, prompt);
       if (live.current?.prompt === prompt) clearSource();
     };
-    const opensDraft = !bot.activeAgentId && !getOpenBotThreads(bot).length;
+    const target = bot.activeAgentId ?? getOpenBotThreads(bot).at(-1)?.agentId;
+    const opensDraft = !target;
     locked.current = true;
     setBusy(id);
     let sent = false;
@@ -103,15 +104,30 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
         return;
       }
       await launchBot({
-        id, hostId: host.id, botHostId: store.hostId, ensure: store.findAgent, draftTopic,
+        id, hostId: host.id, botHostId: store.hostId, draftTopic,
+        async ensure() {
+          const result = await store.chat({ id, hostId: host.id, agentId: target });
+          if (result.agentId !== target || result.status !== "ready") throw new Error("话题归属发生变化");
+          return { agentId: target };
+        },
         current: () => live.current?.hostId === host.id,
         message: {
           text: prompt,
           draft: () => live.current?.prompt ?? "",
           clear: clearSource,
           async send(agentId, text) {
-            const hostId = host.id;
-            await paseo.agents.ref({ kind: "agent", id: agentId, hostId, key: JSON.stringify([hostId, agentId]) }).send(text);
+            const previous = pending.current;
+            const checkOnly = previous?.id === id && previous.agentId === agentId && previous.text === text;
+            const requestId = checkOnly ? previous.requestId : newChatRequestId();
+            pending.current = { agentId, id, text, requestId };
+            const result = await store.chat({ id, hostId: host.id, agentId, submission: { requestId, text, checkOnly } });
+            if (result.agentId !== agentId) throw new Error("会话回执不匹配");
+            if (result.status === "unstarted") {
+              if (!checkOnly) pending.current = undefined;
+              throw new Error(result.error);
+            }
+            if (result.status !== "sent") throw new Error("回执未确认，原文已保留，请先核对会话和队列。");
+            pending.current = undefined;
             sent = true;
           },
         },

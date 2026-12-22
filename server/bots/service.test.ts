@@ -571,6 +571,7 @@ test("layout preview blocks Bot RPCs even if its host identity changes", async (
   const context = { paseo, signal: new AbortController().signal };
   await rpcs.get("bots.create")!(draft, context);
   assert.equal((await store.read()).length, 1);
+  await assert.rejects(rpcs.get("bots.thread.chat")!({ hostId: "wrong" }, context), /宿主/);
   await disabled();
 
   process.env.PREVIEW_MODE = "true";
@@ -578,7 +579,8 @@ test("layout preview blocks Bot RPCs even if its host identity changes", async (
   t.after(registerBots(server, previewStore));
   assert.deepEqual(await snapshot(), { bots: [], hostId: null, error: null, layoutPreview: true });
   const calls = [...rpcs.entries()];
-  assert.equal(calls.length, 29);
+  assert.equal(calls.length, 30);
+  assert.ok(rpcs.has("bots.thread.chat"));
   for (const [name, call] of calls) {
     await assert.rejects(async () => call(name === "bots.create" ? draft : { id: "sample" }, context), /隔离预览/, name);
   }
@@ -1820,4 +1822,73 @@ test("adopt leaves other Bots free during metadata RPC and rolls back on conflic
   await rejected;
   assert.equal(agents.get(agentId)?.metadata[BOT_ID_METADATA_KEY], undefined);
   assert.equal((await store.read()).find(({ id }) => id === bot.id)?.name, "Changed");
+});
+
+test("chat never follows a promoted thread, and rejects changed binding, permissions and excluded sessions", async t => {
+  const { service, paseo, agents, sent } = await fixture(t);
+  const bot = await service.create(draft);
+  const other = await service.createThread({ id: bot.id }, paseo);
+  const target = await service.createThread({ id: bot.id }, paseo);
+  const agent = agents.get(target.agentId)!;
+  Object.assign(agent, { currentModeId: "default", provider: "codex" });
+  const input = { hostId: "test-host", id: bot.id, agentId: target.agentId, submission: { requestId: "request-target-a", text: "A only" } };
+  assert.equal((await service.chat({ ...input, submission: undefined }, paseo)).status, "ready");
+  const original = { ...agent };
+  for (const change of [
+    { currentModeId: "full-access" }, { provider: "other" }, { background: true }, { parentAgentId: "parent" },
+    { metadata: { [BOT_ID_METADATA_KEY]: "different" } }, { workspaceId: "original" }, { pendingPermissions: [{}] },
+  ]) {
+    agents.set(agent.id, { ...original, ...change });
+    await assert.rejects(service.chat(input, paseo));
+  }
+  agents.set(agent.id, { ...original, archivedAt: new Date().toISOString() });
+  assert.equal((await service.ensure(bot.id, paseo, true))?.agentId, other.agentId);
+  await assert.rejects(service.chat(input, paseo), /已结束/);
+  assert.deepEqual(sent, []);
+});
+
+test("chat rechecks current scope and deletion after async workspace lookup", async t => {
+  for (const remove of [true, false]) {
+    const { service, paseo, agents } = await fixture(t);
+    const bot = await service.create(draft);
+    const { agentId } = await service.createThread({ id: bot.id }, paseo);
+    Object.assign(agents.get(agentId)!, { currentModeId: "default" });
+    const original = paseo.workspaces.ref.bind(paseo.workspaces);
+    const wrapped = { ...paseo, workspaces: { ...paseo.workspaces, ref: (id: string) => ({
+      async refresh() {
+        const workspace = await original(id).refresh();
+        if (remove) await service.delete(bot.id);
+        else await service.update({ id: bot.id, patch: { scope: { ...bot.scope, projectIds: ["denied"] } } });
+        return { ...workspace, metadata: {} };
+      },
+    }) } } as unknown as Paseo;
+    await assert.rejects(service.chat({ id: bot.id, hostId: "test-host", agentId,
+      submission: { requestId: "request-race", text: "stop" } }, wrapped), remove ? /不存在/ : /允许范围/);
+  }
+});
+
+test("chat serializes a double send, queues during a run and checks ambiguous receipts without repeating delivery", async t => {
+  const { service, paseo, agents, sent, onSend } = await fixture(t);
+  const bot = await service.create(draft);
+  const { agentId } = await service.createThread({ id: bot.id }, paseo);
+  Object.assign(agents.get(agentId)!, { currentModeId: "default", status: "running" });
+  const input = { id: bot.id, hostId: "test-host", agentId, submission: { requestId: "request-repeat", text: "  original  " } };
+  const handle = paseo.agents.ref(agentId);
+  const send = t.mock.method(handle, "send");
+  t.mock.method(paseo.agents, "ref", () => handle);
+  const results = await Promise.all([service.chat(input, paseo), service.chat(input, paseo)]);
+  assert.deepEqual(results.map(result => result.status), ["sent", "sent"]);
+  assert.equal(send.mock.calls[0].arguments[1]?.activeTurnBehavior, "queue");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].text, input.submission.text);
+  await assert.rejects(service.chat({ ...input, submission: { ...input.submission, text: "different" } }, paseo), /已使用/);
+  onSend(async () => { throw new Error("timeout"); });
+  input.submission.requestId = "request-timeout";
+  assert.equal((await service.chat(input, paseo)).status, "uncertain");
+  assert.equal((await service.chat(input, paseo)).status, "uncertain");
+  const messageId = send.mock.calls[1].arguments[1]?.messageId;
+  assert.ok(messageId && messageId !== sent[0].messageId);
+  sent.push({ agentId, text: input.submission.text, messageId });
+  assert.equal((await service.chat({ ...input, submission: { ...input.submission, checkOnly: true } }, paseo)).status, "sent");
+  assert.equal(send.mock.callCount(), 2);
 });

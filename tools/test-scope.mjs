@@ -14,7 +14,7 @@ if (node !== "node" || flag !== "--test" || !tests.length ||
 }
 
 const dashboard = "test-support/dashboard-ui.test.ts";
-const botDraft = "test-support/bot-draft-ui.test.ts";
+const botUi = ["test-support/bot-draft-ui.test.ts", "test-support/bot-chat-transcript.test.ts"];
 const invariants = "server/repo-invariants.test.ts";
 const gitTests = new Set([
   "server/auto-review/feature.test.ts",
@@ -30,7 +30,7 @@ const groups = {
   ui: file => file.startsWith("client/") || file === dashboard,
   "factory-ui": file => file.startsWith("client/factory/"),
   sidebar: file => file.startsWith("client/sidebar-view/"),
-  bots: file => /^(client|server)\/bots\//.test(file) || file === botDraft ||
+  bots: file => /^(client|server)\/bots\//.test(file) || botUi.includes(file) ||
     file === "shared/bots.test.ts" || file === "server/factory/bot-bridge.test.ts",
   shared: file => file.startsWith("shared/"),
   git: file => gitTests.has(file) || file.includes(".git.test."),
@@ -108,10 +108,10 @@ function relatedFiles(path, consumers) {
 function clientTests(file) {
   const area = file.split("/")[1];
   if (area === "ui" || file === "index.client.tsx" || file === "client/web.ts") {
-    return [...groupFiles("ui"), botDraft];
+    return [...groupFiles("ui"), ...botUi];
   }
   const matches = tests.filter(test => test.startsWith("client/" + area + "/") || test === moduleId(file) + ".test.ts");
-  if (area === "bots") matches.push(botDraft);
+  if (area === "bots") matches.push(...botUi);
   if (["observatory", "insights", "live-speed", "fingerprint"].includes(area)) matches.push(dashboard);
   return matches.length ? matches : groupFiles("ui");
 }
