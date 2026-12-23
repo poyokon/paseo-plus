@@ -10,7 +10,7 @@ import { StatsDirectory } from "./stats-directory";
 import { buildStatsSnapshot } from "./stats-snapshot";
 import { extractTurnContent } from "./turn-content";
 import { STATS_HOUR_MS as HOUR, statsDayText, statsHour, statsLocalDay, statsZone,
-  type StatsAgentRecord, type StatsAttribution, type StatsHour, type StatsToolHour } from "./stats-types";
+  type StatsAgentMetadata, type StatsAgentRecord, type StatsAttribution, type StatsHour, type StatsToolHour } from "./stats-types";
 const MAX_HOURS = 92 * 24, MAX_AGENTS = 2_000;
 const MAX_ATTRIBUTIONS = 30_000;
 const MAX_HOUR_TOOLS = 60, MAX_TOOL_NAMES = 30_000;
@@ -18,7 +18,12 @@ const MAX_TURN_MS = 12 * HOUR, WRITE_DELAY = 20_000, MAX_FILE_BYTES = 64 * 1024 
 const id = z.string().min(1).max(256), time = z.number().finite().nonnegative();
 const iso = z.iso.datetime();
 const toolList = (maximum: number) => z.array(statsToolSchema).max(maximum);
-const recordSchema = z.object({ agentId: id, lastKey: z.string().nullable(), maxTurnMs: time, maxTurnAt: iso.nullable(), updatedAt: time });
+const recordSchema = z.object({
+  agentId: id, lastKey: z.string().nullable(), maxTurnMs: time, maxTurnAt: iso.nullable(), updatedAt: time,
+  provider: z.string().max(1024).optional(), model: z.string().max(1024).optional(),
+  projectKey: z.string().max(1024).optional(), projectName: z.string().max(240).optional(), title: z.string().max(240).optional(),
+});
+const metadataKeys = ["provider", "model", "projectKey", "projectName", "title"] as const;
 
 const savedSchema = z.object({ version: z.literal(1), change: z.number().int().nonnegative(),
   observedSince: iso.nullable(), contentSince: iso,
@@ -41,10 +46,11 @@ function hourKey(stamp: string): string | null {
   const at = Date.parse(stamp);
   return Number.isFinite(at) ? statsHour(at) : null;
 }
-export type StatsObservation =
+export type StatsObservation = (
   | { type: "turn_started"; agentId: string; turnId: string | null }
   | { type: "turn_ended"; agentId: string; turnId: string | null; outcome: "completed" | "failed" | "canceled" }
-  | { type: "permission_requested" | "permission_resolved"; agentId: string; requestId: string };
+  | { type: "permission_requested" | "permission_resolved"; agentId: string; requestId: string }
+) & { metadata?: StatsAgentMetadata };
 export interface StatsStoreOptions {
   directory?: string; now?: () => number;
   agents?: StatsDirectory;
@@ -93,8 +99,11 @@ export class StatsStore {
     });
   }
 
-  recordContent(agentId: string, at: number, items: readonly AgentTimelineItem[]) {
-    if (this.closed || !items.length || this.now() - at >= (MAX_HOURS - 1) * HOUR) return;
+  recordContent(agentId: string, at: number, items: readonly AgentTimelineItem[], metadata?: StatsAgentMetadata) {
+    if (this.closed || this.now() - at >= (MAX_HOURS - 1) * HOUR) return;
+    const record = this.records.get(agentId);
+    if (record && metadata) this.updateMetadata(record, metadata, true);
+    if (!items.length) return;
     const content = extractTurnContent(items);
     this.add(agentId, at, content.metrics);
     this.addTools(at, content.tools);
@@ -129,6 +138,7 @@ export class StatsStore {
 
       this.advance(at);
       const agentId = observation.agentId, state = this.agent(agentId, at);
+      if (observation.metadata) this.updateMetadata(state, observation.metadata, true);
       switch (observation.type) {
         case "turn_started":
           this.running.set(agentId, at);
@@ -178,6 +188,10 @@ export class StatsStore {
     this.advance(now);
     if (this.directoryCache.loaded) {
       const known = new Map(this.directoryCache.agents.map(agent => [agent.id, agent]));
+      for (const record of this.records.values()) {
+        const agent = known.get(record.agentId);
+        if (agent) this.updateMetadata(record, agent);
+      }
       for (const [agentId, start] of this.running) {
         const agent = known.get(agentId);
         if (agent && agent.status !== "running" && !agent.activeTurn && start < this.directoryCache.refreshedAt - 30_000) {
@@ -203,6 +217,19 @@ export class StatsStore {
       while (this.memo.size > 12) this.memo.delete(this.memo.keys().next().value!);
     }
     return { ...snapshot, generatedAt: new Date(now).toISOString(), mode: "full", unchanged: false, revision };
+  }
+
+  private updateMetadata(record: StatsAgentRecord, metadata: StatsAgentMetadata, keepProject = false): void {
+    let updated = false;
+    const hasProject = keepProject && !!record.projectKey;
+    for (const key of metadataKeys) {
+      const value = metadata[key];
+      if (!value || value === "unknown" || value === "未知" || record[key] === value) continue;
+      if (hasProject && (key === "projectKey" || key === "projectName")) continue;
+      record[key] = value;
+      updated = true;
+    }
+    if (updated) this.changed();
   }
 
   private agent(agentId: string, at: number): StatsAgentRecord {

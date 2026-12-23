@@ -5,7 +5,8 @@ export type StatsHour = StatsMetrics & { hour: string };
 export type StatsAttribution = StatsMetrics & { agentId: string; hour: string; lastActiveAt: string };
 
 export interface StatsToolHour { hour: string; tools: StatsTool[]; kinds?: StatsTool[] }
-export interface StatsAgentRecord {
+export type StatsAgentMetadata = Partial<Pick<StatsDirectoryAgent, "provider" | "model" | "projectKey" | "projectName" | "title">>;
+export interface StatsAgentRecord extends StatsAgentMetadata {
   agentId: string; lastKey: string | null; maxTurnMs: number; maxTurnAt: string | null; updatedAt: number;
 }
 export interface StatsDirectoryAgent {

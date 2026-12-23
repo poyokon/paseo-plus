@@ -4,7 +4,7 @@ import {
 } from "../../shared/observatory-stats";
 import {
   statsDayText, statsLocalDay, statsLocalHour, statsZone,
-  type StatsAgentRecord, type StatsAttribution, type StatsDirectoryAgent, type StatsHour, type StatsToolHour,
+  type StatsAgentMetadata, type StatsAgentRecord, type StatsAttribution, type StatsDirectoryAgent, type StatsHour, type StatsToolHour,
 } from "./stats-types";
 
 export interface StatsSnapshotInput {
@@ -22,7 +22,7 @@ const dayString = statsDayText;
 const weekday = (day: number) => ((day + 3) % 7 + 7) % 7;
 const active = (metrics: StatsMetrics) => metrics.sessions > 0 || metrics.turns > 0;
 const text = (value: string | null | undefined, fallback: string, maximum = 240) => (value?.trim() || fallback).slice(0, maximum);
-const titleOf = (agent: StatsDirectoryAgent | undefined) => text(agent?.title, "未命名 Agent");
+const titleOf = (agent: StatsAgentMetadata | undefined) => text(agent?.title, "未命名 Agent");
 
 function add(target: StatsMetrics, delta: StatsMetrics, includeSessions = true): void {
   for (const key of metricKeys) {
@@ -35,15 +35,16 @@ interface Group { row: StatsBreakdownRow; days: Set<number> }
 type Dimension = "models" | "providers" | "vendors" | "projects";
 const dimensions: readonly Dimension[] = ["models", "providers", "vendors", "projects"];
 
-function identity(dimension: Dimension, agent: StatsDirectoryAgent | undefined) {
-  if (!agent) return { key: "unknown", label: "未知", vendor: dimension === "projects" ? null : "other" };
-  const provider = text(agent.provider, "unknown", 1024), model = text(agent.model, provider, 1024);
-  const vendor = vendorOf(agent.model, agent.provider);
+function identity(dimension: Dimension, agent: StatsAgentMetadata | undefined) {
+  const provider = text(agent?.provider, "unknown", 1024), model = text(agent?.model, provider, 1024);
+  const vendor = vendorOf(agent?.model, agent?.provider);
   switch (dimension) {
-    case "models": return { key: model, label: model.slice(0, 240), vendor };
-    case "providers": return { key: provider, label: provider.slice(0, 240), vendor: vendorOf(null, agent.provider) };
-    case "vendors": return { key: vendor, label: vendorNames[vendor] ?? vendor, vendor };
-    case "projects": return { key: text(agent.projectKey, "unknown", 1024), label: text(agent.projectName, "未知"), vendor: null };
+    case "models": return { key: model, label: model === "unknown" ? "未知" : model.slice(0, 240), vendor };
+    case "providers": return { key: provider, label: provider === "unknown" ? "未知" : provider.slice(0, 240), vendor: vendorOf(null, agent?.provider) };
+    case "vendors": return model === "unknown"
+      ? { key: "unknown", label: "未知", vendor }
+      : { key: vendor, label: vendorNames[vendor] ?? vendor, vendor };
+    case "projects": return { key: text(agent?.projectKey, "unknown", 1024), label: text(agent?.projectName, "未知"), vendor: null };
   }
 }
 
@@ -92,6 +93,8 @@ export function buildStatsSnapshot(input: StatsSnapshotInput): StatsSnapshot {
   };
   const inRange = (day: number) => day >= first && day <= today;
   const directory = new Map(input.directory.map(agent => [agent.id, agent]));
+  const records = new Map(input.records.map(record => [record.agentId, record]));
+  const metadataFor = (id: string) => directory.get(id) ?? records.get(id);
   const isRunning = (agent: StatsDirectoryAgent) => ((agent.status === "running" || agent.activeTurn) && !input.ended?.has(agent.id))
     || input.running.has(agent.id);
   const punchcard = { sessions: Array<number>(168).fill(0), turns: Array<number>(168).fill(0) };
@@ -160,7 +163,7 @@ export function buildStatsSnapshot(input: StatsSnapshotInput): StatsSnapshot {
   }
   const agentTurns = new Map<string, number>();
   for (const [agentId, total] of agentTotals) {
-    const agent = directory.get(agentId), lastActiveAt = Number.isFinite(total.lastActiveAt) ? new Date(total.lastActiveAt).toISOString() : null;
+    const agent = metadataFor(agentId), lastActiveAt = Number.isFinite(total.lastActiveAt) ? new Date(total.lastActiveAt).toISOString() : null;
     agentTurns.set(agentId, total.metrics.turns);
     for (const dimension of dimensions) {
       const group = groupFor(groups[dimension], identity(dimension, agent));
@@ -171,7 +174,7 @@ export function buildStatsSnapshot(input: StatsSnapshotInput): StatsSnapshot {
   }
   for (const [agentId, start] of input.running) if (!directory.has(agentId)) {
     if (input.walkedAt !== undefined && start <= input.walkedAt) continue;
-    for (const dimension of dimensions) groupFor(groups[dimension], identity(dimension, undefined)).row.running++;
+    for (const dimension of dimensions) groupFor(groups[dimension], identity(dimension, metadataFor(agentId))).row.running++;
     if (input.walkedAt !== undefined) {
       live.open++; live.running++;
       if (scopes.filter(row => row.scope === "running").length < 40) scopes.push({ scope: "running", id: agentId, title: "运行中的会话" });
@@ -205,13 +208,13 @@ export function buildStatsSnapshot(input: StatsSnapshotInput): StatsSnapshot {
   let longestTurn: StatsSnapshot["records"]["longestTurn"] = null;
   for (const record of input.records) {
     if (record.maxTurnAt === null || !Number.isFinite(Date.parse(record.maxTurnAt))) continue;
-    const at = new Date(record.maxTurnAt).toISOString(), agent = directory.get(record.agentId);
+    const at = new Date(record.maxTurnAt).toISOString(), agent = metadataFor(record.agentId);
     if (!longestTurn || record.maxTurnMs > longestTurn.ms || (record.maxTurnMs === longestTurn.ms && (at < longestTurn.at || (at === longestTurn.at && record.agentId < longestTurn.agentId)))) {
       longestTurn = { ms: record.maxTurnMs, agentId: record.agentId, title: titleOf(agent), model: agent?.model?.slice(0, 240) ?? null, at };
     }
   }
   const busiest = [...agentTurns].filter(([, turns]) => turns > 0).sort(([a, aTurns], [b, bTurns]) => bTurns - aTurns || a.localeCompare(b))[0];
-  const busiestSession = busiest ? { agentId: busiest[0], title: titleOf(directory.get(busiest[0])), turns: busiest[1] } : null;
+  const busiestSession = busiest ? { agentId: busiest[0], title: titleOf(metadataFor(busiest[0])), turns: busiest[1] } : null;
   const tools = new Map<string, { row: StatsTool; kinds: Map<StatsTool["kind"], number> }>();
   const kinds = new Map(TOOL_KINDS.map(kind => [kind, { name: kind, kind, calls: 0, failures: 0 } satisfies StatsTool]));
   for (const hour of input.toolHours) {
