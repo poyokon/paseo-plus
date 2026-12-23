@@ -10,7 +10,7 @@ export function FactoryPlanDisclosure({ theme, run, view = "full", summaryVisibl
   view?: "full" | "conversation-list" | "details";
   summaryVisible?: boolean;
   theme: PluginHostProps["theme"];
-  run: Pick<FactoryRun, "plan" | "phase" | "status">;
+  run: Pick<FactoryRun, "plan" | "phase" | "status"> & { activeSlot?: FactoryRun["activeSlot"] };
 }) {
   const { plan } = run;
   const [collapsed, setCollapsed] = useState(false);
@@ -20,9 +20,23 @@ export function FactoryPlanDisclosure({ theme, run, view = "full", summaryVisibl
   const connector = alphaHex(t.muted, 0.42);
   const linkColor = readableTextColor(t.info, t.surface0, t.surface1);
   const items = plan?.items ?? [];
+  const isTerminal = run.phase === "done" || run.phase === "canceled" || run.status === "done" || run.status === "canceled";
+  const inBuild = run.phase === "build" && run.activeSlot !== "reviewer" && !isTerminal;
   const verified = items.filter(item => item.state === "verified").length;
+  const developed = items.filter(item => item.state === "ready" || item.state === "verified").length;
+  const showDeveloped = inBuild && developed > verified;
+  const remainingDeveloped = items.length - developed;
+  const remainingVerified = items.length - verified;
+  const progressLabel = showDeveloped
+    ? verified > 0
+      ? `已开发 ${developed}/${items.length} · 已验收 ${verified} · 剩余 ${remainingDeveloped} 项`
+      : `已开发 ${developed}/${items.length} · 剩余 ${remainingDeveloped} 项`
+    : `已验收 ${verified}/${items.length} · 剩余 ${remainingVerified} 项`;
+  const badgeText = showDeveloped ? `已开发 ${developed}/${items.length}` : `${verified}/${items.length}`;
+  const badgeBase = showDeveloped ? t.statusInfo : t.success;
+  const badgeColor = readableTextColor(badgeBase, t.surface0, t.surface1);
   const visible = !compact && collapsed ? items.filter(item => item.state !== "verified") : items;
-  const current = run.phase === "build" && run.status === "running"
+  const current = inBuild && run.status === "running"
     ? items.find(item => item.state === "pending") : undefined;
   const body = { color: t.foreground, fontSize: font.body, lineHeight: 21 };
   const caption = { color: t.muted, fontSize: font.small, lineHeight: 18 };
@@ -33,10 +47,12 @@ export function FactoryPlanDisclosure({ theme, run, view = "full", summaryVisibl
           const active = item === current;
           const accepted = item.state === "verified";
           const ready = item.state === "ready";
-          const label = accepted ? "已验收" : ready ? "待复核" : active ? "当前" : "未开始";
-          const color = accepted ? t.success : ready ? t.warning : active ? t.accent : t.muted;
+          const developedItem = ready && inBuild;
+          const detail = item.detail?.trim();
+          const label = accepted ? "已验收" : developedItem ? "已开发" : ready ? "待复核" : active ? "当前" : "未开始";
+          const color = accepted ? t.success : developedItem ? t.statusInfo : ready ? t.warning : active ? t.accent : t.muted;
           const line = compact && accepted ? t.success : connector;
-          const icon = accepted ? "CheckCircle2" : ready ? "Clock" : active ? "CircleDot" : "Circle";
+          const icon = accepted ? "CheckCircle2" : developedItem ? "Check" : ready ? "Clock" : active ? "CircleDot" : "Circle";
           return (
             <View key={item.id} style={{ flexDirection: "row", gap: space.sm, paddingHorizontal: space.sm,
               borderRadius: radius.medium, backgroundColor: active ? t.accentSoft : "transparent" }}>
@@ -54,6 +70,11 @@ export function FactoryPlanDisclosure({ theme, run, view = "full", summaryVisibl
                   style={{ ...body, color: active || ready || accepted && compact ? t.foreground : t.muted, fontWeight: active ? "600" : "400" }}>
                   {item.criterion}
                 </Text>
+                {developedItem && detail ? (
+                  <Text selectable numberOfLines={compact ? 2 : 3} style={{ ...caption, marginTop: 2 }}>
+                    {detail}
+                  </Text>
+                ) : null}
               </View>
             </View>
           );
@@ -79,9 +100,9 @@ export function FactoryPlanDisclosure({ theme, run, view = "full", summaryVisibl
           onPress={() => setCollapsed(value => !value)}
           style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm, minHeight: 32 }}>
           <Text style={{ ...body, fontWeight: "700" }}>MVP 执行清单</Text>
-          <Text accessibilityLabel={`已验收 ${verified}/${items.length} · 剩余 ${items.length - verified} 项`}
-            style={{ ...caption, color: t.success, fontWeight: "700", backgroundColor: t.tint(t.success),
-              paddingHorizontal: space.sm, borderRadius: radius.small }}>{`${verified}/${items.length}`}</Text>
+          <Text accessibilityLabel={progressLabel}
+            style={{ ...caption, color: badgeColor, fontWeight: "700", backgroundColor: t.tint(badgeBase),
+              paddingHorizontal: space.sm, borderRadius: radius.small }}>{badgeText}</Text>
           <Icon name={collapsed ? "ChevronDown" : "ChevronUp"} size={16} color={t.muted} />
         </Pressable>
         {!collapsed ? timeline : null}
@@ -97,7 +118,7 @@ export function FactoryPlanDisclosure({ theme, run, view = "full", summaryVisibl
           </Text>
           <View style={{ gap: space.xs }}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: space.xs }}>
-              <Text style={caption}>{`已验收 ${verified}/${items.length} · 剩余 ${items.length - verified} 项`}</Text>
+              <Text style={caption}>{progressLabel}</Text>
               {verified > 0 ? (
                 <Pressable
                   accessibilityRole="button"
@@ -111,7 +132,11 @@ export function FactoryPlanDisclosure({ theme, run, view = "full", summaryVisibl
                 </Pressable>
               ) : null}
             </View>
-            <CompactProgressBar theme={theme} percent={100 * verified / items.length} tone="success" />
+            <CompactProgressBar
+              theme={theme}
+              percent={100 * (showDeveloped ? developed : verified) / items.length}
+              tone={showDeveloped ? "info" : "success"}
+            />
           </View>
           {timeline}
         </View>

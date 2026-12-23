@@ -920,21 +920,73 @@ test("static PR status retains context without host actions and uses readable pr
   assert.equal(findPressables(recovery, /刷新 PR 状态|同步远端 HEAD|确认外部已/).length, 0);
 });
 
-test("会话清单切换到丢弃或完成时清除当前项，保持真实验收进度", () => {
+test("会话清单区分开发期已开发、复核期待复核与终态真实验收进度", () => {
   const plan = sharedFactory.FactoryPlanSchema.parse({
     summary: "完成借阅", steps: ["查询"], acceptance: ["检索", "登记"],
-    items: [{ id: "M1", criterion: "检索", state: "ready" }, { id: "M2", criterion: "登记", state: "pending" }],
+    items: [
+      { id: "M1", criterion: "检索", state: "ready", detail: "已完成检索接口与列表渲染" },
+      { id: "M2", criterion: "登记", state: "pending" },
+    ],
   });
-  const run = makeReviewRun({ phase: "build", status: "running", plan, review: null });
+  const tokens = uiTokens.createUiTokens(theme);
+  const lightTheme: PluginHostProps["theme"] = {
+    colors: {
+      surface0: "#FFFFFF", surface1: "#F8FAFC", surface2: "#F1F5F9", border: "#E2E8F0",
+      foreground: "#0F172A", foregroundMuted: "#475569", accent: "#4F46E5", accentForeground: "#FFFFFF",
+      statusWarning: "#D97706", statusSuccess: "#059669", statusDanger: "#DC2626",
+    },
+  };
+  const lightTokens = uiTokens.createUiTokens(lightTheme);
+  for (const activeSlot of ["builder", null] as const) {
+    const run = makeReviewRun({ phase: "build", status: "running", activeSlot, plan, review: null });
+    const h = createHarness({ runs: [run] });
+    const tree = h.renderCard("agent-main");
+    const text = collectText(tree);
+    assert.match(text, /已开发 1\/2.*M1 · 已开发.*检索.*已完成检索接口与列表渲染.*M2 · 当前/);
+    assert.doesNotMatch(text, /待复核|0\/2/);
+    const [badge] = findAll(tree, node => node.type === "Text" && node.props.children === "已开发 1/2");
+    assert.equal((badge?.props.style as { color: string }).color, uiTokens.readableTextColor(tokens.statusInfo, tokens.surface0, tokens.surface1));
+    assert.equal((badge?.props.style as { backgroundColor: string }).backgroundColor, tokens.tint(tokens.statusInfo));
+    const [itemLabel] = findAll(tree, node => node.type === "Text" && node.props.children === "M1 · 已开发");
+    assert.equal((itemLabel?.props.style as { color: string }).color, uiTokens.readableTextColor(tokens.statusInfo, tokens.surface0, tokens.surface1));
+    assert.ok(findAll(tree, node => node.type === "Icon" && node.props.name === "Check" && node.props.color === tokens.statusInfo).length >= 1);
+  }
+
+  const lightTree = createHarness({
+    runs: [makeReviewRun({ phase: "build", status: "running", activeSlot: "builder", plan, review: null })],
+  }).renderCard("agent-main", "run-1", lightTheme);
+  const [lightBadge] = findAll(lightTree, node => node.type === "Text" && node.props.children === "已开发 1/2");
+  assert.equal((lightBadge?.props.style as { color: string }).color, uiTokens.readableTextColor(lightTokens.statusInfo, lightTokens.surface0, lightTokens.surface1));
+  assert.equal((lightBadge?.props.style as { backgroundColor: string }).backgroundColor, lightTokens.tint(lightTokens.statusInfo));
+  const [lightItemLabel] = findAll(lightTree, node => node.type === "Text" && node.props.children === "M1 · 已开发");
+  assert.equal((lightItemLabel?.props.style as { color: string }).color, uiTokens.readableTextColor(lightTokens.statusInfo, lightTokens.surface0, lightTokens.surface1));
+
+  const run = makeReviewRun({ phase: "build", status: "running", activeSlot: "builder", plan, review: null });
   const h = createHarness({ runs: [run] });
-  assert.match(collectText(h.renderCard("agent-main")), /M1 · 待复核.*M2 · 当前/);
+  assert.match(collectText(h.renderCard("agent-main")), /已开发 1\/2.*M1 · 已开发.*M2 · 当前/);
+
+  for (const reviewerStatus of ["running", "interrupted", "failed"] as const) {
+    h.feed.runs = [{ ...run, phase: "build", status: reviewerStatus, activeSlot: "reviewer" }];
+    const tree = h.rerender();
+    const text = collectText(tree);
+    assert.match(text, /0\/2.*M1 · 待复核.*M2 · 未开始/);
+    assert.doesNotMatch(text, /已开发|M2 · 当前|已完成检索接口与列表渲染/);
+    const [clock] = findAll(tree, node => node.type === "Icon" && node.props.name === "Clock" && node.props.color === tokens.warning);
+    assert.ok(clock);
+  }
+
+  h.feed.runs = [{ ...run, phase: "review", status: "ready", activeSlot: null, review: null }];
+  const reviewPending = collectText(h.rerender());
+  assert.match(reviewPending, /0\/2.*M1 · 待复核.*M2 · 未开始/);
+  assert.doesNotMatch(reviewPending, /已开发|M2 · 当前/);
+
   for (const status of ["canceled", "done"] as const) {
-    h.feed.runs = [{ ...run, phase: status, status }];
+    h.feed.runs = [{ ...run, phase: status, status, activeSlot: null }];
     const tree = h.rerender();
     assert.match(collectText(tree), /0\/2.*M1 · 待复核.*M2 · 未开始/);
-    assert.doesNotMatch(collectText(tree), /M2 · 当前/);
+    assert.doesNotMatch(collectText(tree), /已开发|M2 · 当前/);
   }
-  h.feed.runs = [{ ...run, phase: "done", status: "done",
+  h.feed.runs = [{ ...run, phase: "done", status: "done", activeSlot: null,
     plan: { ...plan, items: plan.items!.map(item => ({ ...item, state: "verified" })) } }];
   assert.match(collectText(h.rerender()), /2\/2.*检索.*登记/);
 });
