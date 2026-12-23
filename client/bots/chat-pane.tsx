@@ -1,6 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useComposers, type PluginClientContext } from "@getpaseo/plugin/client";
 import { Modal } from "@getpaseo/plugin/client/ui";
+import { matchesCatalogModel, RuntimeFields, useProviderModels } from "./bot-editor-modal";
 import { TopicModelPicker } from "./topic-model";
 import { ChatPane, EmptyChat } from "./ChatPaneFrame";
 import { Ring, RoundButton } from "./Composer";
@@ -8,7 +9,7 @@ import { ChatStream } from "./Stream";
 import { appendDraftText, contextUsage, formatTokenCount, meterTone } from "./logic";
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
-import { botBindingIssue, boundBotId, isExcludedBotSession, type BotRecord } from "../../shared/bots";
+import { botRuntimeSchema, botBindingIssue, boundBotId, isExcludedBotSession, type BotRecord } from "../../shared/bots";
 import { Button, Notice, StatusDot, row } from "../ui/primitives";
 import { createUiTokens } from "../ui/tokens";
 import type { ChatDisplay } from "./chat-display";
@@ -31,6 +32,8 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
   const reader = useRef<ReturnType<typeof observeChat> | null>(null);
   const [state, update] = useState<ChatState>(loading);
   const [pending, confirm] = useState<BotRecord["runtime"]>();
+  const pendingModels = useProviderModels(hostId, pending?.provider ?? null);
+  const pendingModel = pendingModels.data?.find(model => matchesCatalogModel(model, pending?.model ?? ""));
   const [attempt, retry] = useState(0);
   const reply = launcher.reply(hostId, bot.id, agentId);
   useSyncExternalStore(reply.subscribe, reply.snapshot);
@@ -92,6 +95,9 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
   const thread = bot.threads.find(item => item.agentId === agentId);
   const provider = normalizeProviderId(thread?.provider ?? bot.runtime.provider);
   const currentModel = state.agent?.model ?? thread?.model ?? bot.runtime.model;
+  const currentRuntime = { provider, model: currentModel, modeId: state.agent?.currentModeId ?? undefined,
+    options: botRuntimeSchema.shape.options.safeParse(state.agent?.options).data,
+    thinkingOptionId: state.agent?.thinkingOptionId ?? undefined };
   const hasModelControl = target && liveComposers.length === 1 && typeof target.setModel === "function" &&
     normalizeProviderId(target.agent.provider ?? "") === provider;
   const switchDisabled = !editable || !!reply.reading || running || waiting || state.agent?.status === "initializing";
@@ -130,7 +136,59 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
           latest.pendingPermissions?.length || latest.attentionReason === "permission" || botBindingIssue(bot, latest) ||
           !target || normalizeProviderId(target.agent.provider ?? "") !== provider ||
           resolveTopicComposer(composers, agentId, bot.id) !== target) throw new Error("会话已变更，未切换模型");
-      await target.setModel(runtime.model);
+      if (latest.model !== state.agent?.model || latest.currentModeId !== state.agent?.currentModeId) {
+        throw new Error("会话设置已变更，请重新选择");
+      }
+      if (runtime.model !== currentModel) {
+        await target.setModel(runtime.model);
+        if (runtime.thinkingOptionId) {
+          const updated = resolveTopicComposer(composers, agentId, bot.id);
+          if (!updated || reader.current !== active || !active.canSend() || revision !== launcher.revision() ||
+              normalizeProviderId(updated.agent.provider ?? "") !== provider ||
+              (updated !== target && updated.agent.model !== runtime.model)) {
+            throw new Error("会话已变更，请核对思考档位");
+          }
+          await updated.setThinking(runtime.thinkingOptionId);
+        }
+      } else if (runtime.modeId && runtime.modeId !== currentRuntime.modeId) {
+        if (latest.status !== "idle" || (latest.availableModes?.length &&
+            !latest.availableModes.some(mode => mode.id === runtime.modeId))) throw new Error("会话忙碌或模式不可用");
+        const change = { id: bot.id, hostId, agentId, workspaceId: result.workspaceId, modeId: runtime.modeId,
+          previousModeId: thread?.modeId === undefined ? bot.runtime.modeId ?? null : thread.modeId };
+        await target.setMode(runtime.modeId);
+        try {
+          await store.syncMode(change);
+        } catch {
+          await new Promise(resolve => setTimeout(resolve, 200));
+          try {
+            await store.syncMode(change);
+          } catch (error) {
+            if (!currentRuntime.modeId) throw new Error("权限同步失败，原模式未知，请前往原生会话核对。");
+            try {
+              const snapshot = (await handle?.refresh())?.agent;
+              const updated = resolveTopicComposer(composers, agentId, bot.id);
+              if (!snapshot || snapshot.id !== agentId || snapshot.workspaceId !== result.workspaceId ||
+                  snapshot.archivedAt || snapshot.internal || isExcludedBotSession(snapshot) ||
+                  snapshot.status !== "idle" || snapshot.activeTurn ||
+                  snapshot.pendingPermissions?.length || snapshot.attentionReason === "permission" ||
+                  boundBotId(snapshot) !== bot.id || snapshot.currentModeId !== runtime.modeId ||
+                  !updated || normalizeProviderId(updated.agent.provider ?? "") !== provider ||
+                  (updated !== target && updated.agent.mode !== runtime.modeId)) throw new Error("会话已变更");
+              await updated.setMode(currentRuntime.modeId);
+            } catch {
+              throw new Error("权限同步失败，无法恢复原模式，请前往原生会话核对。");
+            }
+            active.refresh();
+            throw new Error("权限同步失败，已恢复原模式。" + formatBotRpcError(error));
+          }
+        }
+      } else if (runtime.thinkingOptionId && runtime.thinkingOptionId !== currentRuntime.thinkingOptionId) {
+        await target.setThinking(runtime.thinkingOptionId);
+      } else {
+        const patch = Object.fromEntries(Object.entries(runtime.options ?? {}).filter(([key, value]) =>
+          value !== currentRuntime.options?.[key]));
+        if (Object.keys(patch).length) await target.setOptions(patch);
+      }
       active.refresh();
     } catch (error) {
       reply.error = formatBotRpcError(error);
@@ -166,9 +224,8 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
     </>,
     controls: <View style={{ ...row, flexWrap: "wrap" }}>
       <View style={{ flex: 1, minWidth: 0 }}>
-        <TopicModelPicker hostId={hostId} theme={theme} label="当前话题模型"
-          value={{ provider, model: currentModel, modeId: state.agent?.currentModeId ?? undefined,
-            thinkingOptionId: state.agent?.thinkingOptionId ?? undefined }}
+        <TopicModelPicker hostId={hostId} theme={theme} label="当前话题模型" live={state.agent}
+          value={currentRuntime}
           disabled={switchDisabled} sameProviderDisabled={!hasModelControl}
           onSelect={next => {
             if (normalizeProviderId(next.provider) === provider) void changeModel(next);
@@ -193,7 +250,7 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
         : <RoundButton theme={theme} busy={reply.busy} disabled={!canSend} onPress={() => void send()} />}
     </>,
   }}>
-    {state.error ? <View style={{ ...row, padding: 12 }}>{newTopic}</View> : reason ? <Notice theme={theme} tone="warning" message={reason + "。仅可查看历史，请前往原生会话处理。"}>
+    {state.error ? <View style={{ ...row, padding: 12 }}>{newTopic}</View> : reason ? <Notice theme={theme} tone="warning" message={[reply.error, reason + "。仅可查看历史，请前往原生会话处理。"].filter(Boolean).join(" ")}>
       {open && <Button theme={theme} size="sm" label="前往原生会话" disabled={!connected} onPress={() => open(agentId)} />}
       {endTopic}
     </Notice> : <View style={{ ...row, paddingHorizontal: 14, paddingVertical: 6 }}>
@@ -211,6 +268,13 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
           <Text style={{ color: t.foreground, fontWeight: "600" }}>{pending.provider} · {pending.model}</Text>
           <Text style={{ color: t.foregroundMuted, lineHeight: 22 }}>
             当前话题将结束。新会话会把对话摘要提供给目标服务商，交接完成后自动打开。未发送的文字将保留在新输入框中。
+          </Text>
+          <RuntimeFields theme={theme} hostId={hostId} value={pending} onChange={confirm}
+            cwd={state.agent?.cwd} thinkingOptions={pendingModel?.thinkingOptions ?? []} disabled={switchDisabled} />
+          <Text style={{ color: t.foregroundMuted }}>
+            思考档位 {pending.thinkingOptionId ?? "默认"} · 审核模式 {pending.modeId ?? "安全默认"}
+            {Object.entries(pending.options ?? {}).map(([key, value]) =>
+              " · " + key + " " + (typeof value === "boolean" ? (value ? "开" : "关") : String(value))).join("")}
           </Text>
           <View style={{ ...row, justifyContent: "flex-end", flexWrap: "wrap" }}>
             <Button theme={theme} label="取消" onPress={() => confirm(undefined)} />

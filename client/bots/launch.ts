@@ -1,10 +1,10 @@
 import { resolveEnterKey } from "./logic";
-import { type BotImage, BOT_ID_METADATA_KEY, normalizeProviderId } from "../../shared/bots";
+import { type BotRecord, type BotImage, BOT_ID_METADATA_KEY, normalizeProviderId } from "../../shared/bots";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 
 export const BOTS_SCREEN_ID = "bots";
 
-export type TopicRuntime = { provider: string; model: string; modeId?: string; thinkingOptionId?: string };
+export type TopicRuntime = BotRecord["runtime"];
 
 export type ImageQueue = {
   images?: BotImage[];
@@ -25,6 +25,7 @@ export type TopicDraft = ImageQueue & {
   provider: string;
   model: string;
   modeId?: string;
+  options?: TopicRuntime["options"];
   selection?: { start: number; end: number };
   operation?: "text" | "attachment";
   result?: { agentId: string; status: "ready" | "sent" | "uncertain" | "pending" };
@@ -172,7 +173,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
       const id = newChatRequestId();
       const previous = draft;
       draft = { id: `draft-${id}`, hostId, botId, provider: normalizeProviderId(runtime.provider), model: runtime.model,
-        modeId: runtime.modeId, thinkingOptionId: runtime.thinkingOptionId ?? null, text, returnChatId };
+        modeId: runtime.modeId, options: runtime.options, thinkingOptionId: runtime.thinkingOptionId ?? null, text, returnChatId };
       drafts.set(draft.id, draft);
       active.set(key, draft.id);
       if (previous && !previous.text && !hasImages(previous) && !previous.operation) discard(previous);

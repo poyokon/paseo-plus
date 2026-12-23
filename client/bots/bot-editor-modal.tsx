@@ -5,7 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Image, KeyboardAvoidingView, Modal as NativeModal, Platform, Pressable, Text, View, useWindowDimensions } from "react-native";
 import {
-  generateAvatarRpc, previewAvatarRpc, applyAvatarRpc, BOT_AVATAR_ICONS, BOT_DEFAULT_ACTIONS, allowsBotProject, botDraftSchema,
+  botProviderModel, generateAvatarRpc, previewAvatarRpc, applyAvatarRpc, BOT_AVATAR_ICONS, BOT_DEFAULT_ACTIONS, allowsBotProject, botDraftSchema,
   type BotDraft, type BotRecord,
 } from "../../shared/bots";
 import { Button, ConfirmBar, Notice, SegmentedControl, row } from "../ui/primitives";
@@ -294,7 +294,7 @@ function BotRuntimePickerView({
         provider,
         model: keepModel ? value.model : (nextModel?.id ?? value.model),
         thinkingOptionId: keepModel ? undefined : nextModel?.defaultThinkingOptionId,
-        allowedThinkingOptionIds: nextModel?.thinkingOptions?.map((option) => option.id),
+        allowedThinkingOptionIds: nextModel?.thinkingOptions?.map((option) => option.id) ?? [],
       }));
       return;
     }
@@ -434,7 +434,7 @@ function BotRuntimePickerView({
             onChange(transitionBotRuntime(value, {
               model: next,
               thinkingOptionId: picked?.defaultThinkingOptionId,
-              allowedThinkingOptionIds: picked?.thinkingOptions?.map((option) => option.id),
+              allowedThinkingOptionIds: picked?.thinkingOptions?.map((option) => option.id) ?? [],
             }));
           }}
         />
@@ -460,6 +460,8 @@ function BotRuntimePickerView({
     )}
 
     {showAdvancedOptions && <BotRuntimeAdvancedFields
+      hostId={hostId}
+      manual={usingCustomProvider}
       theme={theme}
       value={value}
       disabled={disabled}
@@ -480,9 +482,89 @@ export function BotRuntimePicker(props: BotRuntimePickerProps) {
   />;
 }
 
+type LiveAgent = NonNullable<import("./chat-stream").ChatState["agent"]>;
+
+export function RuntimeFields({ theme, hostId, value, onChange, disabled, live, thinkingOptions, manual, cwd = "." }: Theme & {
+  hostId?: string;
+  value: BotDraft["runtime"];
+  onChange(next: BotDraft["runtime"]): void;
+  disabled?: boolean;
+  live?: LiveAgent;
+  thinkingOptions?: CatalogModel["thinkingOptions"];
+  manual?: boolean;
+  cwd?: string;
+}) {
+  const paseo = usePaseo();
+  const provider = normalizeProviderId(value.provider);
+  const modes = useQuery({
+    queryKey: ["paseo-plus", "bot-provider-modes", hostId, provider],
+    enabled: !!provider && !live?.availableModes?.length && !manual,
+    queryFn: async () => {
+      const result = await paseo.providers.listModes(provider);
+      if (result.error) throw new Error(result.error);
+      return result.modes ?? [];
+    },
+    retry: false, staleTime: 60_000,
+  });
+  const input = { provider: botProviderModel(value), cwd, modeId: value.modeId,
+    thinkingOptionId: value.thinkingOptionId, providerOptions: value.options };
+  const catalog = useQuery({
+    queryKey: ["paseo-plus", "bot-provider-controls", hostId, input],
+    enabled: !live && !manual && !!provider && !!value.model.trim() && typeof paseo.providers.listControls === "function",
+    queryFn: async () => {
+      const result = await paseo.providers.listControls(input);
+      if (result.error) throw new Error(result.error);
+      return result;
+    },
+    retry: false, staleTime: 60_000,
+  });
+  const choices = live?.availableModes?.length ? live.availableModes : modes.data ?? [];
+  const controls = live ? live.controls : catalog.data?.controls;
+  const label = { color: theme.colors.foreground, fontSize: font.body, fontWeight: "500" as const };
+  return <View style={{ gap: space.sm, minWidth: 0 }}>
+    {!!thinkingOptions?.length && <>
+      <Text style={label}>思考档位 · {value.thinkingOptionId ?? "默认"}</Text>
+      <View style={row}>{thinkingOptions.map(item =>
+        <Button key={item.id} theme={theme} size="sm" label={item.label} disabled={disabled}
+          selected={item.id === value.thinkingOptionId} onPress={() => onChange({ ...value, thinkingOptionId: item.id })} />)}
+      </View>
+    </>}
+    {manual || (!choices.length && !live && !modes.isPending) ?
+      <BotField theme={theme} label="运行模式（可选）" value={value.modeId ?? ""} editable={!disabled}
+        autoCapitalize="none" placeholder="留空则使用默认模式"
+        onChangeText={next => onChange({ ...value, modeId: next.trim() || undefined })} /> :
+      <>
+        <Text style={label}>审核模式 · {value.modeId ?? "默认"}</Text>
+        <View style={row}>
+          {!live && <Button theme={theme} size="sm" label="默认模式" disabled={disabled} selected={!value.modeId}
+            onPress={() => onChange({ ...value, modeId: undefined })} />}
+          {choices.map(mode => <Button key={mode.id} theme={theme} size="sm" label={mode.label || mode.id}
+            selected={mode.id === value.modeId} disabled={disabled} onPress={() => onChange({ ...value, modeId: mode.id })} />)}
+        </View>
+      </>}
+    {controls?.map(control => {
+      const key = control.key;
+      const current = value.options?.[key] ?? (live ? live.options : catalog.data?.options)?.[key] ?? control.defaultValue;
+      const set = (next: boolean | string) => onChange({ ...value, options: { ...value.options, [key]: next } });
+      return control.type === "toggle"
+        ? <FormSwitch key={key} theme={theme} label={control.label} value={current === true}
+            disabled={!!disabled} onValueChange={set} />
+        : <View key={key} style={{ gap: space.xs }}>
+            <Text style={label}>{control.label}</Text>
+            <View style={row}>{control.choices.map(choice =>
+              <Button key={choice.value} theme={theme} size="sm" label={choice.label} selected={current === choice.value}
+                disabled={disabled} onPress={() => set(choice.value)} />)}</View>
+          </View>;
+    })}
+    {!live && !manual && catalog.isError && <Button theme={theme} size="sm" label="重试服务商选项" onPress={() => void catalog.refetch()} />}
+  </View>;
+}
+
 function BotRuntimeAdvancedFields({
-  theme, value, disabled, thinkingOptions, onChange,
+  theme, hostId, value, disabled, thinkingOptions, onChange, manual,
 }: Theme & {
+  hostId?: string;
+  manual: boolean;
   value: BotDraft["runtime"];
   disabled?: boolean;
   thinkingOptions: readonly { id: string; label: string }[];
@@ -511,15 +593,8 @@ function BotRuntimeAdvancedFields({
         onChangeText={(next) => onChange({ ...value, thinkingOptionId: next.trim() || undefined })}
       />
     )}
-    <BotField
-      theme={theme}
-      label="运行模式（可选）"
-      value={value.modeId ?? ""}
-      editable={!disabled}
-      autoCapitalize="none"
-      placeholder="留空则使用默认模式"
-      onChangeText={(next) => onChange({ ...value, modeId: next.trim() || undefined })}
-    />
+    <RuntimeFields theme={theme} hostId={hostId} value={value} onChange={onChange}
+      disabled={disabled} manual={manual} />
   </View>;
 }
 
@@ -971,6 +1046,8 @@ export function BotForm({
           后台模式需要主机支持。同一 Bot 在相同作用域、目录和项目下复用后台工作区。切回可见模式不会迁移已有话题。
         </Text>
         <BotRuntimeAdvancedFields
+          hostId={hostId}
+          manual={customProvider || (!catalog.providersQuery.isPending && !catalog.matchedProvider)}
           theme={theme}
           value={draft.runtime}
           disabled={busy}

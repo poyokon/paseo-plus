@@ -2411,3 +2411,69 @@ test("image-only submissions respect approval, mode and provider guards for draf
     assert.deepEqual(h.sent, []);
   }
 });
+
+test("draft text and attachment commits preserve explicit mode and options across restart and reject changed retries", async t => {
+  const h = await fixture(t);
+  const bot = await h.service.create(draft);
+  h.setProvidersSnapshot(async () => ({ entries: ["codex", "other"].map(provider =>
+    ({ provider, status: "ready" as const, modes: [{ id: "full-access" }, { id: "ask" }] })) }));
+  for (const provider of ["codex", "other"]) {
+    const runtime = { provider, model: "wide", thinkingOptionId: "medium", modeId: "full-access",
+      options: { fast: true, nested: { size: "large" } } };
+    const input = { ...runtime, id: bot.id, draftId: "draft-runtime-" + provider, hostId: "test-host",
+      submission: provider === "codex" ? { kind: "text" as const, text: "hello" } : { kind: "attachment" as const } };
+    const first = await h.service.commitDraft(input, h.paseo);
+    const { model, ...config } = runtime;
+    assert.deepEqual(JSON.parse(h.calls.config), { ...config, provider: provider + "/" + model });
+    const fresh = new BotStore(h.file, h.root);
+    const [record] = await fresh.read();
+    assert.deepEqual(record.draftReceipts?.[input.draftId].runtime, runtime);
+    assert.equal(record.threads.find(thread => thread.agentId === first.agentId)?.modeId, "full-access");
+    const service = new BotService(fresh);
+    assert.deepEqual(await service.commitDraft({ ...input, options: { nested: { size: "large" }, fast: true } }, h.paseo), first);
+    for (const patch of [{ modeId: "ask" }, { options: { fast: false } }, { options: undefined }, { modeId: undefined }]) {
+      await assert.rejects(service.commitDraft({ ...input, ...patch }, h.paseo), /已提交/);
+    }
+  }
+  assert.equal(h.calls.create, 2);
+  assert.equal(h.sent.length, 1);
+});
+
+test("mode sync requires idle owned thread, expected binding and valid native mode, then chat stays writable", async t => {
+  const h = await fixture(t);
+  const { id } = await h.service.create(draft);
+  const { agentId, workspaceId } = await h.service.createThread({ id }, h.paseo);
+  const original = h.agents.get(agentId)!;
+  const input = { id, agentId, workspaceId, hostId: "test-host", previousModeId: "default", modeId: "full-access" };
+  const changed = { ...original, currentModeId: input.modeId, availableModes: [{ id: "full-access" }] };
+  for (const patch of [{ status: "running" }, { activeTurn: {} }, { pendingPermissions: [{}] }, { internal: true },
+    { currentModeId: "default" }, { availableModes: [{ id: "ask" }] }, { workspaceId: "original" }, { provider: "other" },
+    { metadata: { [BOT_ID_METADATA_KEY]: "other" } }]) {
+    h.agents.set(agentId, { ...changed, ...patch });
+    await assert.rejects(h.service.syncMode(input, h.paseo));
+    assert.equal((await h.store.read())[0].threads[0].modeId, "default");
+  }
+  h.agents.set(agentId, changed);
+  await assert.rejects(h.service.syncMode({ ...input, previousModeId: null }, h.paseo));
+  await Promise.all([h.service.syncMode(input, h.paseo), h.service.syncMode(input, h.paseo)]);
+  const fresh = new BotService(new BotStore(h.file, h.root));
+  assert.equal((await fresh.chat(input, h.paseo)).status, "ready");
+  assert.equal((await fresh.list()).bots[0].runtime.modeId, "default");
+});
+
+test("draft commit blocks sessions that default to an unattended mode when no mode was explicitly selected", async t => {
+  const h = await fixture(t);
+  const bot = await h.service.create(draft);
+  h.onAgentCreate(async ({ agentId }) => {
+    Object.assign(h.agents.get(agentId)!, {
+      currentModeId: "auto-approve",
+      availableModes: [{ id: "auto-approve", isUnattended: true }],
+    });
+  });
+  await assert.rejects(h.service.commitDraft({
+    id: bot.id, hostId: "test-host", draftId: "draft-unattended-default",
+    provider: "codex", model: "gpt-5", modeId: null,
+    submission: { kind: "text", text: "should not send" },
+  }, h.paseo), /无人值守/);
+  assert.deepEqual(h.sent, []);
+});

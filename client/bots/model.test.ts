@@ -140,7 +140,6 @@ test("transitionBotRuntime handles cross-provider, same-provider, manual model, 
       model: "o3-pro",
       thinkingOptionId: "high",
       modeId: "auto",
-      options: { reasoning: true, effort: 3 },
     },
   );
 
@@ -151,7 +150,6 @@ test("transitionBotRuntime handles cross-provider, same-provider, manual model, 
       model: "gpt-5-mini",
       thinkingOptionId: "high",
       modeId: "auto",
-      options: { reasoning: true, effort: 3 },
     },
   );
 
@@ -161,7 +159,6 @@ test("transitionBotRuntime handles cross-provider, same-provider, manual model, 
       provider: "codex/gpt-5",
       model: "gpt-5-mini",
       modeId: "auto",
-      options: { reasoning: true, effort: 3 },
     },
   );
 
@@ -170,9 +167,8 @@ test("transitionBotRuntime handles cross-provider, same-provider, manual model, 
     {
       provider: "codex/gpt-5",
       model: "gpt-5-mini",
-      thinkingOptionId: "medium",
+      thinkingOptionId: "high",
       modeId: "auto",
-      options: { reasoning: true, effort: 3 },
     },
   );
 
@@ -987,4 +983,13 @@ test("cross-provider transitions select only safe target modes", () => {
   assert.deepEqual(transitionBotRuntime(current, { ...next, modes: [{ id: "full-access" }] }), next);
   assert.deepEqual(transitionBotRuntime(current, { ...next, modes: [{ id: "default", isUnattended: true }, { id: "ask" }] }),
     { ...next, modeId: "ask" });
+});
+
+test("same-provider model changes discard old options and preserve compatible thinking and mode", () => {
+  const current = { provider: "codex", model: "old", thinkingOptionId: "high", modeId: "full-access", options: { fast: false } };
+  const next = { model: "new", thinkingOptionId: "low" };
+  for (const allowed of [["low"], ["low", "high"]]) {
+    assert.deepEqual(transitionBotRuntime(current, { ...next, allowedThinkingOptionIds: allowed }),
+      { provider: current.provider, modeId: current.modeId, model: "new", thinkingOptionId: allowed.includes("high") ? "high" : "low" });
+  }
 });

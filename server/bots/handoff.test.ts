@@ -533,3 +533,60 @@ test("handoff rejects elevation, pending approval and a successor with unexpecte
   assert.deepEqual(f.archived, [f.created[0].agentId]);
   assert.deepEqual(await readdir(await f.store.handoffsDir(f.bot.id)), []);
 });
+
+test("implicit handoff never adopts an unbound native unattended mode", async t => {
+  for (const currentModeId of ["full-access", "auto-approve"]) {
+    for (const fallback of ["ask", undefined]) {
+      const f = await fixture(t);
+      Object.assign(f.old, { currentModeId, availableModes: [
+        { id: currentModeId, isUnattended: currentModeId !== "full-access" },
+        ...(fallback ? [{ id: fallback }] : []),
+      ] });
+      const next = await f.service.handoff({ id: f.bot.id }, f.paseo);
+      assert.equal(f.created[0].config.modeId, fallback);
+      const thread = (await f.store.read())[0].threads.find(item => item.agentId === next.agentId);
+      assert.equal(thread?.modeId, fallback ?? null);
+    }
+  }
+});
+
+test("implicit handoff still rejects a native override of a bound mode or provider", async t => {
+  for (const change of ["mode", "provider"]) {
+    const f = await fixture(t);
+    f.old.currentModeId = "full-access";
+    if (change === "mode") await f.store.transaction(([bot]) => { bot.runtime.modeId = "ask"; });
+    else f.old.provider = "other";
+    await assert.rejects(f.service.handoff({ id: f.bot.id }, f.paseo), /不一致/);
+    assert.equal(f.created.length, 0);
+  }
+});
+
+test("implicit handoff rejects a provider that defaults the successor to unattended access", async t => {
+  const f = await fixture(t);
+  Object.assign(f.old, { currentModeId: "auto", availableModes: [{ id: "auto", isUnattended: true }] });
+  f.setOnCreate(async () => { f.agents.get(f.created[0].agentId)!.currentModeId = "auto"; });
+  await assert.rejects(f.service.handoff({ id: f.bot.id }, f.paseo), /无人值守/);
+  assert.deepEqual(f.archived, [f.created[0].agentId]);
+  assert.equal((await f.store.read())[0].activeAgentId, f.old.id);
+});
+
+test("implicit handoff ignores malformed native options instead of failing", async t => {
+  const f = await fixture(t);
+  Object.assign(f.old, { options: { invalid: () => {} } });
+  const next = await f.service.handoff({ id: f.bot.id }, f.paseo);
+  assert.equal(f.created[0].agentId, next.agentId);
+  assert.equal("options" in f.created[0].config, false);
+});
+
+test("cross-provider handoff keeps explicit unattended modes and target controls, defaulting only omitted modes", async t => {
+  for (const modeId of ["full-access", undefined]) {
+    const f = await fixture(t);
+    f.setProvidersSnapshot(async () => ({ entries: [{ provider: "target", status: "ready",
+      modes: [{ id: "full-access", isUnattended: true }, { id: "ask" }] }] }));
+    const runtime = { provider: "target", model: "next", modeId, thinkingOptionId: "high", options: { fast: false, size: "large" } };
+    const next = await f.service.handoff({ id: f.bot.id, agentId: f.old.id, runtime }, f.paseo);
+    const { model, ...rest } = runtime;
+    assert.deepEqual(f.created[0].config, { ...rest, provider: "target/" + model, modeId: modeId ?? "ask" });
+    assert.equal((await f.store.read())[0].threads.find(thread => thread.agentId === next.agentId)?.modeId, modeId ?? "ask");
+  }
+});

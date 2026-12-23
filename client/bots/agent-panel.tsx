@@ -2,7 +2,7 @@ import type { PluginAgentPanelProps, PluginClientContext } from "@getpaseo/plugi
 import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState, useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
-import { botDraftSchema, boundBotId, getOpenBotThreads, isActiveBotAgent } from "../../shared/bots";
+import { botRuntimeSchema, botDraftSchema, boundBotId, getOpenBotThreads, isActiveBotAgent } from "../../shared/bots";
 import { FACTORY_SCREEN_ID } from "../../shared/factory";
 import { useFactoryFeed } from "../factory/store";
 import { Button, Notice } from "../ui/primitives";
@@ -175,6 +175,7 @@ export function BotAgentPanel({ params, theme, host, navigation, openScreen, ope
           }),
           thinkingOptionId: activeRuntime.thinkingOptionId ?? undefined,
           modeId: activeRuntime.currentModeId ?? undefined,
+          ...(activeDetail?.options ? { options: botRuntimeSchema.shape.options.safeParse(activeDetail.options).data } : {}),
         } : bot.runtime}
         threadLoading={threadLoading}
         threadError={threadError}

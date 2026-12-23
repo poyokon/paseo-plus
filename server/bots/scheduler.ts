@@ -4,6 +4,7 @@ import { setTimeout, clearTimeout } from "node:timers";
 import type { PluginHandlerContext, PluginNotifications, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import { nextBotCron } from "../../shared/bot-cron";
 import { BOT_ID_METADATA_KEY, botBindingIssue, botScheduleSchema, botScheduleEditSchema, isExcludedBotSession, type BotRecord, type BotSchedule } from "../../shared/bots";
+import { isUnattendedBotMode } from "./provider";
 import type { createBotAutonomy } from "./autonomy";
 import { isBusyBotThread } from "./handoff";
 import type { BotStore } from "./store";
@@ -246,6 +247,7 @@ export class BotScheduler {
           boundWorkspaceId(bot, agentId) !== target || !isWorkspacePermitted(bot, workspace) ||
           agent?.id !== agentId || agent.workspaceId !== target || agent.internal || agent.archivedAt ||
           agent.status === "closed" || botBindingIssue(bot, agent) || isExcludedBotSession(agent) ||
+          (agent.currentModeId !== bot.runtime.modeId && isUnattendedBotMode(agent)) ||
           agent.metadata?.[BOT_ID_METADATA_KEY] !== id) {
         status = "skipped_unavailable";
       } else if (inBotQuietHours(current.quietHours, this.now())) {

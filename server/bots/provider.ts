@@ -40,14 +40,36 @@ export async function ensureProviderConfigured(paseo: Paseo, rawProvider: string
   return entries?.find(item => item.provider === provider);
 }
 
+export async function validateBotMode(paseo: Paseo, provider: string, modeId: string,
+  available?: readonly { id: string }[]) {
+  let modes = available;
+  if (!modes?.length) {
+    const listed = await paseo.providers.listModes?.(normalizeProviderId(provider)).catch(() => undefined);
+    modes = listed && !listed.error ? listed.modes : undefined;
+    if (!modes?.length) modes = (await ensureProviderConfigured(paseo, provider, true))?.modes;
+  }
+  if (!modes?.some(mode => mode.id === modeId)) throw new Error("服务商不支持所选权限模式");
+}
+
+export function isUnattendedBotMode(agent: {
+  currentModeId?: string | null;
+  availableModes?: readonly { id: string; isUnattended?: boolean }[] | null;
+}) {
+  return agent.currentModeId === "full-access" ||
+    agent.availableModes?.some(mode => mode.id === agent.currentModeId && mode.isUnattended === true) === true;
+}
+
 export async function crossProviderRuntime(paseo: Paseo, selection: BotDraft["runtime"]) {
   const provider = normalizeProviderId(selection.provider);
   const entry = await ensureProviderConfigured(paseo, provider, true);
   const result = await paseo.providers.listModes?.(provider).catch(() => undefined);
   const modes = result && !result.error ? result.modes ?? entry?.modes : entry?.modes;
-  const modeId = safeBotMode(modes ?? []);
+  if (selection.modeId && !modes?.some(mode => mode.id === selection.modeId)) {
+    throw new Error("目标服务商不支持所选权限模式");
+  }
+  const modeId = selection.modeId ?? safeBotMode(modes ?? []);
   if (!modeId && (entry?.defaultModeId === "full-access" || modes?.length)) {
     throw new Error("目标服务商没有可确认的安全模式");
   }
-  return { provider, model: selection.model, thinkingOptionId: selection.thinkingOptionId, modeId };
+  return { ...selection, provider, modeId };
 }
