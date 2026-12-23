@@ -7,6 +7,7 @@ export type ChatMessage = {
   id: string;
   role: "user" | "assistant" | "system" | "tool";
   text: string;
+  imageCount?: number;
   pending?: boolean;
   messageId?: string;
   tool?: { name: string; label: string; status: "running" | "completed" | "failed" | "canceled" };

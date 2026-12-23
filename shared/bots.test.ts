@@ -8,7 +8,7 @@ const {
   BOT_DEFAULT_ACTIONS, BOT_MAX_OPEN_THREADS, allowsBotProject, botAvatarSchema, botDraftSchema, botIdSchema,
   botBindingIssue, botProviderModel, botThreadRefSchema, botsSettings, botRecordSchema, closeBotThreadRpc, createBotThreadRpc,
   getOpenBotThreads, handoffBotThreadRpc, isActiveBotAgent, isOpenBotThread, renameBotThreadRpc,
-  botChatRpc, selectBotThreadRpc, updateBotRpc, adoptBotAgentRpc,
+  BOT_IMAGE_BYTES, BOT_MAX_IMAGES, botChatRpc, commitBotDraftRpc, selectBotThreadRpc, updateBotRpc, adoptBotAgentRpc,
 } = await import("./bots");
 
 const draft = {
@@ -149,4 +149,25 @@ test("binding honors topic permissions, legacy defaults, and explicit provider d
   bot.threads[0].modeId = null;
   assert.equal(botBindingIssue(bot, live), null);
   assert.match(botBindingIssue(bot, { ...live, currentModeId: "full-access" })!, /权限/);
+});
+
+test("both Bot submissions accept pictures with or without text and enforce decoded byte, MIME and count limits", () => {
+  const base = { id: "bot-1", hostId: "host" };
+  const validate = (text: string, images: unknown, expected: boolean) => {
+    assert.equal(botChatRpc.input.safeParse({ ...base, agentId: "agent",
+      submission: { requestId: "image-request", text, images } }).success, expected);
+    assert.equal(commitBotDraftRpc.input.safeParse({ ...base, provider: "codex", model: "test", draftId: "draft-image-request",
+      submission: { kind: "text", text, images } }).success, expected);
+  };
+  const images = ["png", "jpeg", "webp", "gif"].map(format => ({ mimeType: "image/" + format, data: "AQ==" }));
+  validate("", images, true);
+  validate("caption", images, true);
+  validate("  ", [], false);
+  validate("", undefined, false);
+  validate("caption", Array(BOT_MAX_IMAGES + 1).fill(images[0]), false);
+  validate("caption", [{ mimeType: "image/svg+xml", data: "AQ==" }], false);
+  for (const data of ["", "!", "data:image/png;base64,AQ=="]) validate("", [{ ...images[0], data }], false);
+  for (const extra of [0, 1]) {
+    validate("", [{ ...images[0], data: Buffer.alloc(BOT_IMAGE_BYTES + extra).toString("base64") }], !extra);
+  }
 });

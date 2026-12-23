@@ -1,14 +1,75 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useId, useLayoutEffect, useState, type ComponentProps, type ComponentRef, type ReactNode, type Ref } from "react";
-import { ActivityIndicator, Platform, Pressable, Text, View, useWindowDimensions } from "react-native";
+import { ActivityIndicator, Image, Platform, Pressable, Text, View, useWindowDimensions } from "react-native";
 import { Button, row } from "../ui/primitives";
 import { CONTENT_MAX_WIDTH, nativeTokens, errorText } from "./native";
 import { multilineStyle } from "./theme";
 import { applyCommand, clampHeight, commandQuery, commandsAt, filterCommands, MIN_INPUT_HEIGHT_WEB, ringRotations,
   resolveMaxInputHeight, type SlashCommand } from "./logic";
 import type { BotHandle } from "./store";
-import { isDraftSendShortcut } from "./launch";
+import { isDraftSendShortcut, type ImageQueue } from "./launch";
+import { BOT_IMAGE_BYTES, BOT_MAX_IMAGES, botImageMime, botImageSchema, type BotImage } from "../../shared/bots";
+
+type PasteEvent = {
+  clipboardData?: {
+    files?: ArrayLike<File>;
+    items?: ArrayLike<{ kind: string; type: string; getAsFile(): File | null }>;
+  };
+  preventDefault(): void;
+};
+
+type ImageEditor = { queue: ImageQueue; writable(): boolean; publish(): void };
+
+function readImage(file: File) {
+  return new Promise<BotImage>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onabort = reader.onerror = () => reject();
+    reader.onload = () => {
+      const data = typeof reader.result === "string" ? reader.result.split(",")[1] : undefined;
+      const parsed = botImageSchema.safeParse({ mimeType: file.type, data });
+      if (parsed.success) resolve(parsed.data);
+      else reject();
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function pasteImages(event: PasteEvent, { queue, writable, publish }: ImageEditor) {
+  const clipboard = event.clipboardData;
+  if (!clipboard || !writable()) return;
+  const items = Array.from(clipboard.items ?? []).filter(item => item.kind === "file" && item.type.startsWith("image/"));
+  const files = items.length ? items.map(item => item.getAsFile())
+    : Array.from(clipboard.files ?? []).filter(file => file.type.startsWith("image/"));
+  if (!files.length) return;
+  event.preventDefault();
+  const pending = queue.pendingImages ?? 0;
+  if ((queue.images?.length ?? 0) + pending + files.length > BOT_MAX_IMAGES) {
+    queue.imageError = `每条消息最多粘贴 ${BOT_MAX_IMAGES} 张图片。`;
+  } else if (files.some(file => !file?.size)) {
+    queue.imageError = "无法读取剪贴板图片，请重新复制。";
+  } else if (files.some(file => !botImageMime.safeParse(file?.type).success)) {
+    queue.imageError = "仅支持 PNG、JPEG、WebP 和 GIF 图片。";
+  } else if (files.some(file => file!.size > BOT_IMAGE_BYTES)) {
+    queue.imageError = `单张图片不能超过 ${BOT_IMAGE_BYTES / 1024 / 1024} MiB。`;
+  } else {
+    queue.imageError = undefined;
+    queue.pendingImages = pending + files.length;
+    queue.reading = Promise.resolve(queue.reading).then(async () => {
+      try {
+        const images = await Promise.all(files.map(file => readImage(file!)));
+        queue.images = [...queue.images ?? [], ...images];
+      } catch {
+        queue.imageError = "图片读取失败，请重新粘贴。";
+      } finally {
+        queue.pendingImages = (queue.pendingImages ?? 0) - files.length;
+        if (!queue.pendingImages) queue.reading = undefined;
+        publish();
+      }
+    });
+  }
+  publish();
+}
 
 export function useCommands(handle?: BotHandle | null, authorize?: () => Promise<void>) {
   const [state, setState] = useState<{ commands: SlashCommand[]; error?: string | null }>();
@@ -29,7 +90,8 @@ export function useCommands(handle?: BotHandle | null, authorize?: () => Promise
   return state;
 }
 
-export function Composer({ theme, inputId, inputRef, field, handle, notices, controls, actions, onSubmit }: {
+export function Composer({ theme, inputId, inputRef, imageEditor, field, handle, notices, controls, actions, onSubmit }: {
+  imageEditor: ImageEditor;
   theme: PluginTheme; inputId?: string; inputRef?: Ref<ComponentRef<typeof TextInput>>;
   field: ComponentProps<typeof TextInput> & { "aria-describedby"?: string; value: string; onChangeText(text: string): void };
   handle?: BotHandle | null; notices?: ReactNode; controls?: ReactNode; actions: ReactNode; onSubmit(): void;
@@ -38,6 +100,16 @@ export function Composer({ theme, inputId, inputRef, field, handle, notices, con
   const tokens = nativeTokens(colors);
   const { width, height } = useWindowDimensions();
   const compact = width < 600;
+  const slot = useId();
+  const wrapperId = inputId ?? slot;
+  const { queue } = imageEditor;
+  useLayoutEffect(() => {
+    if (Platform.OS !== "web" || !field.editable) return;
+    const wrapper = browser.document?.getElementById(wrapperId);
+    const paste = (event: PasteEvent) => pasteImages(event, imageEditor);
+    wrapper?.addEventListener?.("paste", paste);
+    return () => wrapper?.removeEventListener?.("paste", paste);
+  }, [wrapperId, field.editable, imageEditor]);
   const [focused, setFocused] = useState(false);
   const [inputHeight, setInputHeight] = useState(MIN_INPUT_HEIGHT_WEB);
   const [cursor, setCursor] = useState<number>();
@@ -70,7 +142,25 @@ export function Composer({ theme, inputId, inputRef, field, handle, notices, con
             borderColor: focused ? colors.accent : tokens.borderAccent, borderRadius: 16, paddingVertical: 10,
             paddingHorizontal: compact ? 12 : 16,
           }}>
-            <View nativeID={inputId} style={{ flexShrink: 1 }}>
+            {queue.imageError && <Text accessibilityRole="alert" style={{ color: colors.foreground }}>{queue.imageError}</Text>}
+            {queue.reading && <Text style={{ color: colors.foregroundMuted }}>正在读取图片…</Text>}
+            {!!queue.images?.length && <ScrollView horizontal keyboardShouldPersistTaps="handled"
+              style={{ flexGrow: 0 }} contentContainerStyle={{ gap: 8 }}>
+              {queue.images.map((image, index) => <View key={index} style={{ width: 72, height: 72 }}>
+                <Image source={{ uri: `data:${image.mimeType};base64,${image.data}` }} resizeMode="cover"
+                  accessibilityLabel={`待发图片 ${index + 1}`} style={{ width: 72, height: 72, borderRadius: 8 }} />
+                <Pressable accessibilityRole="button" accessibilityLabel={`移除图片 ${index + 1}`}
+                  disabled={!field.editable} onPress={() => {
+                    if (!imageEditor.writable()) return;
+                    queue.images = queue.images?.filter(item => item !== image);
+                    queue.imageError = undefined;
+                    imageEditor.publish();
+                  }} style={{ position: "absolute", right: 0, top: 0, padding: 6, borderRadius: 12, backgroundColor: colors.surface2 }}>
+                  <Icon name="X" size={14} color={colors.foreground} />
+                </Pressable>
+              </View>)}
+            </ScrollView>}
+            <View nativeID={wrapperId} style={{ flexShrink: 1 }}>
               <View aria-hidden accessibilityElementsHidden importantForAccessibility="no-hide-descendants" pointerEvents="none"
                 style={{ position: "absolute", top: 0, left: 0, right: 0, height: 1, overflow: "hidden", opacity: 0 }}>
                 <Text onLayout={event => setInputHeight(event.nativeEvent.layout.height + 4)}
@@ -137,7 +227,10 @@ export function Ring({ size, stroke, percent, track, progress }: { size: number;
 }
 
 const browser = globalThis as unknown as {
-  document?: { getElementById(id: string): { closest(selector: string): { setAttribute(key: string, value: string): void } | null } | null };
+  document?: { getElementById(id: string): {
+    addEventListener?(name: "paste", listener: (event: PasteEvent) => void): void;
+    removeEventListener?(name: "paste", listener: (event: PasteEvent) => void): void;
+    closest(selector: string): { setAttribute(key: string, value: string): void } | null } | null };
 };
 
 export function RoundButton({ theme: { colors }, disabled, busy, onPress }: {

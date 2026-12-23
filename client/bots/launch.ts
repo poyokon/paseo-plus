@@ -1,12 +1,23 @@
 import { resolveEnterKey } from "./logic";
-import { BOT_ID_METADATA_KEY, normalizeProviderId } from "../../shared/bots";
+import { type BotImage, BOT_ID_METADATA_KEY, normalizeProviderId } from "../../shared/bots";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 
 export const BOTS_SCREEN_ID = "bots";
 
 export type TopicRuntime = { provider: string; model: string; modeId?: string; thinkingOptionId?: string };
 
-export type TopicDraft = {
+export type ImageQueue = {
+  images?: BotImage[];
+  reading?: Promise<void>;
+  pendingImages?: number;
+  imageError?: string;
+};
+
+export function hasImages(queue: ImageQueue) {
+  return Boolean(queue.images?.length || queue.reading);
+}
+
+export type TopicDraft = ImageQueue & {
   id: string;
   hostId: string;
   botId: string;
@@ -97,9 +108,9 @@ type SyncTarget = { hostId: string; botId: string; agentId?: string; expires: nu
 function createReply(release: () => void) {
   let version = 0;
   const listeners = new Set<() => void>();
-  const state: { text: string; busy?: boolean; uncertain?: string; error?: string } = { text: "" };
+  const state: ImageQueue & { text: string; busy?: boolean; uncertain?: string; error?: string } = { text: "" };
   const releaseIfEmpty = () => {
-    if (!listeners.size && !state.text && !state.busy && !state.uncertain && !state.error) release();
+    if (!listeners.size && !state.text && !hasImages(state) && !state.busy && !state.uncertain && !state.error) release();
   };
   return Object.assign(state, {
     snapshot: () => version,
@@ -164,7 +175,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
         modeId: runtime.modeId, thinkingOptionId: runtime.thinkingOptionId ?? null, text, returnChatId };
       drafts.set(draft.id, draft);
       active.set(key, draft.id);
-      if (previous && !previous.text && !previous.operation) discard(previous);
+      if (previous && !previous.text && !hasImages(previous) && !previous.operation) discard(previous);
     }
     showDraft(draft);
   };
@@ -232,7 +243,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
         if ([...views.keys()].at(-1) === view) saveSelection?.(true);
         views.delete(view);
         queueMicrotask(() => {
-          if (drafts.has(draft.id) && ![...views.values()].some(view => view.draftId === draft.id) && !draft.text && !draft.operation && !draft.completed) {
+          if (drafts.has(draft.id) && ![...views.values()].some(view => view.draftId === draft.id) && !draft.text && !hasImages(draft) && !draft.operation && !draft.completed) {
             discard(draft);
           } else publish();
         });
@@ -244,6 +255,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
     complete(draft: TopicDraft, retainReceipt: boolean) {
       draft.completed = true;
       draft.text = "";
+      draft.images = draft.imageError = undefined;
       if (!retainReceipt) return discard(draft);
       const key = draftKey(draft.hostId, draft.botId);
       if (active.get(key) === draft.id) active.delete(key);
@@ -255,7 +267,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
     },
     hasReply(hostId: string, botId: string, agentId: string) {
       const reply = replies.get(JSON.stringify([hostId, botId, agentId]));
-      return !!(reply?.text || reply?.busy || reply?.uncertain);
+      return !!reply && !!(reply.text || hasImages(reply) || reply.busy || reply.uncertain);
     },
     reply(hostId: string, botId: string, agentId: string) {
       const key = JSON.stringify([hostId, botId, agentId]);

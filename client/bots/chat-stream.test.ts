@@ -261,3 +261,18 @@ test("decision tables stay interactive and a single successful call needs no sum
   assert.deepEqual(["functions.mcp__paseo__list_models", "fetch", "sub_agent", "plan", "worktree_setup"]
     .map(name => toolMessage("a", name, "completed").tool?.label), ["查看模型列表", "获取网页", "子代理", "制定计划", "配置工作树"]);
 });
+
+test("pure and captioned user images preserve text and expose only counts from uploaded metadata", async t => {
+  const h = fixture();
+  t.after(h.reader.dispose);
+  const image = { id: "id", fileName: "private.png", mimeType: "image/png", size: 12, path: "/private/path" };
+  h.pages.push({ ...page(2, ""), entries: ["", "caption"].map((text, index) => ({
+    seqStart: index + 1, seqEnd: index + 1, item: { type: "user_message", text, images: [image] },
+  })) });
+  h.ready.resolve();
+  await flush();
+  assert.deepEqual(h.state().messages, [
+    { id: "same:1", role: "user", text: "", imageCount: 1 },
+    { id: "same:2", role: "user", text: "caption", imageCount: 1 },
+  ]);
+});

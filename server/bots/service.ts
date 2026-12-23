@@ -15,7 +15,7 @@ import {
   pinBotThreadRpc, renameBotThreadRpc, selectBotThreadRpc,
   upsertBotScheduleRpc, deleteBotScheduleRpc, toggleBotScheduleRpc, runBotScheduleRpc,
   handoffBotThreadRpc, readBotHandoffRpc, updateBotRpc, watchBotsSubscription,
-  type BotDraft, type BotRecord, type BotThreadRef,
+  botChatSubmission, botDraftSubmission, type BotDraft, type BotImage, type BotRecord, type BotThreadRef,
 } from "../../shared/bots";
 import { createBotAutonomy, type FactoryBotsBridge } from "./autonomy";
 import {
@@ -52,6 +52,12 @@ function recordThread(bot: BotRecord, agentId: string, workspaceId: string) {
     bot.threads.push({ agentId, workspaceId, createdAt: bot.updatedAt });
   }
   return { agentId, workspaceId };
+}
+
+function messageDigest({ text, images }: { text: string; images?: BotImage[] }, draftId?: string) {
+  const parts = draftId ? [draftId, text] : [text];
+  if (images?.length) parts.push(...images.flatMap(image => [image.mimeType, image.data]));
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
 function stableId(...parts: string[]): string {
@@ -836,10 +842,10 @@ export class BotService {
     }
   }
 
-  commitDraft({ id, hostId, draftId, provider, model, thinkingOptionId, checkOnly, submission }: RpcInput<typeof commitBotDraftRpc>, paseo: Paseo) {
+  commitDraft({ id, hostId, draftId, provider, model, thinkingOptionId, checkOnly, submission: input }: RpcInput<typeof commitBotDraftRpc>, paseo: Paseo) {
     return this.withBotLock(id, async () => {
-      const identity = submission.kind === "attachment" ? submission.kind
-        : createHash("sha256").update(JSON.stringify([draftId, submission.text])).digest("hex");
+      const submission = botDraftSubmission.parse(input);
+      const identity = submission.kind === "attachment" ? submission.kind : messageDigest(submission, draftId);
       const before = findBot(await this.store.read(), id).draftReceipts?.[draftId];
       if (before && (before.hostId !== hostId || before.submission !== identity || before.runtime.model !== model ||
           normalizeProviderId(before.runtime.provider) !== normalizeProviderId(provider) ||
@@ -900,7 +906,7 @@ export class BotService {
       if (state === "sent") return { agentId, status: "sent" as const };
       const messageId = stableId("bot-draft-message", agentId);
       const delivered = state === "ready"
-        ? await handle.send(submission.text, { activeTurnBehavior: "queue", messageId }).then(() => true, () => false)
+        ? await handle.send(submission.text, { activeTurnBehavior: "queue", messageId, images: submission.images }).then(() => true, () => false)
         : await this.hasDraftMessage(handle, messageId);
       if (!delivered) return { agentId, status: "uncertain" as const };
       await this.store.transaction(bots => {
@@ -983,7 +989,7 @@ export class BotService {
     return { agent, handle, workspaceId, issue };
   }
 
-  chat({ id, agentId, submission }: RpcInput<typeof botChatRpc>, paseo: Paseo) {
+  chat({ id, agentId, submission: input }: RpcInput<typeof botChatRpc>, paseo: Paseo) {
     return this.withBotLock(id, async () => {
       const { agent, handle, workspaceId, issue } = await this.verifyChat(id, agentId, paseo).catch(error => {
         if (error instanceof EndedChatError) throw error;
@@ -991,12 +997,13 @@ export class BotService {
       });
       const target = { agentId, workspaceId };
       if (issue) {
-        if (submission) throw new ChatPreflightError(issue);
+        if (input) throw new ChatPreflightError(issue);
         return { ...target, status: "readonly" as const, reason: issue };
       }
-      if (!submission) return { ...target, status: "ready" as const };
+      if (!input) return { ...target, status: "ready" as const };
+      const submission = botChatSubmission.parse(input);
       const messageId = stableId("bot-chat", id, agentId, submission.requestId);
-      const digest = createHash("sha256").update(submission.text).digest("hex");
+      const digest = messageDigest(submission);
       const prior = this.chatReceipts.get(messageId);
       if (prior && prior.digest !== digest) throw new Error("消息请求已使用，请确认原文");
       if (prior || submission.checkOnly) {
@@ -1010,7 +1017,7 @@ export class BotService {
       const receipt = { digest, sent: false };
       this.chatReceipts.set(messageId, receipt);
       if (this.chatReceipts.size > 2048) this.chatReceipts.delete(this.chatReceipts.keys().next().value!);
-      receipt.sent = await handle.send(submission.text, { messageId, activeTurnBehavior: "queue" }).then(() => true, () => false);
+      receipt.sent = await handle.send(submission.text, { messageId, activeTurnBehavior: "queue", images: submission.images }).then(() => true, () => false);
       return { ...target, status: receipt.sent ? "sent" as const : "uncertain" as const };
     });
   }

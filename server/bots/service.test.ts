@@ -2358,3 +2358,56 @@ test("legacy v1 draft receipts and topics without binding fields resume without 
   assert.equal(await readFile(h.file, "utf8"), before);
   assert.equal(h.calls.create, 1);
 });
+
+test("image sends forward ordered SDK payloads once and reject mismatched draft and chat receipts", async t => {
+  const h = await fixture(t);
+  const { service, paseo } = h;
+  const bot = await service.create(draft);
+  const image = { mimeType: "image/png" as const, data: "aW1hZ2UtYnl0ZXM=" };
+  const images = [image, { ...image, data: "Ag==" }];
+  const input = { id: bot.id, hostId: "test-host", draftId: "draft-image-request", provider: "codex", model: "gpt-5",
+    submission: { kind: "text" as const, text: "", images } };
+  const deliveries: unknown[] = [];
+  h.onAgentCreate(async ({ agentId }) => {
+    const handle = paseo.agents.ref(agentId);
+    const send = handle.send.bind(handle);
+    t.mock.method(handle, "send", (...args: Parameters<typeof send>) => {
+      deliveries.push([args[0], args[1]?.images, args[1]?.activeTurnBehavior]);
+      return send(...args);
+    });
+    t.mock.method(paseo.agents, "ref", () => handle);
+  });
+  await assert.rejects(service.commitDraft({ ...input, submission: { ...input.submission, images: [] } }, paseo));
+  assert.equal(h.calls.create, 0);
+  const result = await service.commitDraft(input, paseo);
+  assert.equal(result.status, "sent");
+  const restarted = new BotService(new BotStore(h.file, h.root));
+  assert.deepEqual(await restarted.commitDraft(input, paseo), result);
+  assert.ok(!(await readFile(h.file, "utf8")).includes(image.data));
+  const chat = { id: bot.id, hostId: input.hostId, agentId: result.agentId,
+    submission: { requestId: "image-request", text: "caption", images } };
+  await assert.rejects(service.chat({ ...chat, submission: { ...chat.submission, images: [{ ...image, data: "!" }] } }, paseo));
+  await Promise.all([service.chat(chat, paseo), service.chat(chat, paseo)]);
+  for (const changed of [[], [...images].reverse(), [image, image], [image, { ...images[1], mimeType: "image/jpeg" as const }]]) {
+    if (changed.length) await assert.rejects(restarted.commitDraft({ ...input, checkOnly: true,
+      submission: { ...input.submission, images: changed } }, paseo), /已提交/);
+    await assert.rejects(service.chat({ ...chat, submission: { ...chat.submission, checkOnly: true, images: changed } }, paseo), /已使用/);
+  }
+  assert.deepEqual(deliveries, [["", images, "queue"], ["caption", images, "queue"]]);
+});
+
+test("image-only submissions respect approval, mode and provider guards for draft and chat", async t => {
+  for (const change of [{ pendingPermissions: [{}] }, { currentModeId: "full-access" }, { provider: "other" }]) {
+    const h = await fixture(t);
+    const bot = await h.service.create(draft);
+    const images = [{ mimeType: "image/png" as const, data: "AQ==" }];
+    h.onAgentCreate(async ({ agentId }) => { Object.assign(h.agents.get(agentId)!, change); });
+    const base = { hostId: "test-host", id: bot.id };
+    await assert.rejects(h.service.commitDraft({ ...base, draftId: "draft-image-blocked", provider: "codex", model: "gpt-5",
+      submission: { kind: "text", text: "", images } }, h.paseo), /审批|权限|服务商/);
+    const [agentId] = h.agents.keys();
+    await assert.rejects(h.service.chat({ ...base, agentId,
+      submission: { requestId: "image-blocked", text: "", images } }, h.paseo), /审批|权限|服务商/);
+    assert.deepEqual(h.sent, []);
+  }
+});

@@ -241,6 +241,35 @@ export const createBotThreadRpc = defineRpc({
   input: byId.extend({ title: z.string().trim().max(120).optional() }),
   output: z.object({ agentId: entityId, workspaceId: entityId, thread: botThreadRefSchema }),
 });
+export const BOT_MAX_IMAGES = 4;
+export const BOT_IMAGE_BYTES = 4 * 1024 * 1024;
+export const botImageMime = z.enum(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+export const botImageSchema = z.object({
+  mimeType: botImageMime,
+  data: z.string().min(1).max(Math.ceil(BOT_IMAGE_BYTES / 3) * 4).base64().refine(data => {
+    const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+    return data.length * 3 / 4 - padding <= BOT_IMAGE_BYTES;
+  }),
+});
+export type BotImage = z.infer<typeof botImageSchema>;
+
+const botMessage = {
+  text: z.string().max(100_000),
+  images: z.array(botImageSchema).max(BOT_MAX_IMAGES).optional(),
+};
+const hasMessage = ({ text, images }: { text: string; images?: BotImage[] }) =>
+  Boolean(text.trim() || images?.length);
+
+export const botDraftSubmission = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("text"), ...botMessage }).refine(hasMessage),
+  z.object({ kind: z.literal("attachment"), images: z.never().optional() }),
+]);
+export const botChatSubmission = z.object({
+  requestId: z.string().regex(/^[A-Za-z0-9-]{12,80}$/),
+  ...botMessage,
+  checkOnly: z.boolean().optional(),
+}).refine(hasMessage);
+
 export const commitBotDraftRpc = defineRpc({
   name: "bots.draft.commit",
   input: byId.extend({
@@ -250,10 +279,7 @@ export const commitBotDraftRpc = defineRpc({
     model: z.string().trim().min(1).max(256),
     thinkingOptionId: z.string().trim().min(1).max(128).nullable().optional(),
     checkOnly: z.boolean().optional(),
-    submission: z.discriminatedUnion("kind", [
-      z.object({ kind: z.literal("text"), text: z.string().max(100_000).refine(text => Boolean(text.trim())) }),
-      z.object({ kind: z.literal("attachment") }),
-    ]),
+    submission: botDraftSubmission,
   }),
   output: z.union([
     z.object({ agentId: entityId, status: z.enum(["ready", "sent", "uncertain", "pending"]) }),
@@ -264,11 +290,7 @@ export const botChatRpc = defineRpc({
   name: "bots.thread.chat",
   input: byId.extend({
     hostId: entityId, agentId: entityId,
-    submission: z.object({
-      requestId: z.string().regex(/^[A-Za-z0-9-]{12,80}$/),
-      text: z.string().max(100_000).refine(text => Boolean(text.trim())),
-      checkOnly: z.boolean().optional(),
-    }).optional(),
+    submission: botChatSubmission.optional(),
   }),
   output: z.union([
     z.object({ agentId: entityId, workspaceId: entityId, status: z.enum(["ready", "sent", "uncertain"]) }),

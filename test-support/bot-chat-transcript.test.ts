@@ -538,3 +538,13 @@ test("web bulk expansion from short or bottom-aligned lists preserves position a
   h.emitContentSize(700, 2500);
   assert.deepEqual(h.scrollCalls, []);
 });
+
+test("image-only and mixed user bubbles show metadata placeholders separately from the original text", () => {
+  const h = mountTranscript({ theme: lightTheme, botName: "Bot", loading: false,
+    messages: [{ id: "one", role: "user", text: "", imageCount: 2 },
+      { id: "two", role: "user", text: "caption", imageCount: 1 }] });
+  const rows = h.renderRows();
+  assert.match(collectText(rows[0]), /2 张图片.*不提供预览/);
+  assert.match(collectText(rows[1]), /1 张图片/);
+  assert.match(collectText(rows[1]), /caption/);
+});
