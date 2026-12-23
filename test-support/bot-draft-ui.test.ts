@@ -134,7 +134,12 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     } };
   let inputReady = true;
   const keyboard = new Set<KeyListener>();
-  const elements = new Map<string, { querySelector(): unknown; closest(): { setAttribute(name: string, value: string): void } }>();
+  type PasteListener = (event: unknown) => void;
+  const pasteListeners = new Set<PasteListener>();
+  const elements = new Map<string, {
+    addEventListener(name: string, listener: PasteListener): void;
+    removeEventListener(name: string, listener: PasteListener): void;
+    querySelector(): unknown; closest(): { setAttribute(name: string, value: string): void } }>();
   let selection: Selection | undefined;
   let inputValue = "";
   const webDocument = {
@@ -165,6 +170,8 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       if (input?.props.accessibilityLabel === "首条消息") inputValue = String(input.props.value);
       const button = findAll(tree, item => item.type === "Pressable" && findAll(item, child => child === node).length > 0)[0];
       elements.set(node.props.nativeID as string, {
+        addEventListener(name, listener) { if (name === "paste" && input) pasteListeners.add(listener); },
+        removeEventListener(name, listener) { if (name === "paste") pasteListeners.delete(listener); },
         querySelector: () => input ? inputElement : null,
         closest: () => ({ setAttribute: (name, value) => { if (button) button.props[name] = value; } }),
       });
@@ -245,6 +252,14 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       if (pointers.get(name) === callback) pointers.delete(name);
     },
   },
+    FileReader: class {
+      result = "";
+      onload?: () => void;
+      readAsDataURL(file: { type: string; data: string }) {
+        this.result = "data:" + file.type + ";base64," + file.data;
+        queueMicrotask(() => this.onload?.());
+      }
+    },
     requestAnimationFrame: (fn: () => void) => setTimeout(fn, 0),
     cancelAnimationFrame: clearTimeout,
     setTimeout: (fn: () => void, delay: number) => setTimeout(fn, Math.min(delay, 5)),
@@ -463,6 +478,16 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     source: () => source,
     setSource(value: string) { source = value; },
     selection: () => selection,
+    paste(files: { type: string; data: string; size: number }[], items = true) {
+      render();
+      let prevented = false;
+      const clipboardData = { files, items: items ? files.map(file => ({
+        kind: "file", type: file.type, getAsFile: () => file,
+      })) : [{ kind: "string", type: "text/plain" }] };
+      assert.ok(pasteListeners.size <= 1);
+      for (const listener of pasteListeners) listener({ clipboardData, preventDefault() { prevented = true; } });
+      return prevented;
+    },
     key(event: Key) {
       let prevented = false;
       for (const listener of keyboard) listener({ ...event, target: inputElement, preventDefault() { prevented = true; } });
@@ -897,7 +922,7 @@ test("rendered draft retries the catalog and sends the selected model once via k
   const dimensions = geometry(send);
   assert.equal(h.key({ key: "Enter" }), true);
   (send.props.onPress as Action)();
-  observeBusy(h, "发送", dimensions, "正在创建话题并发送首条文字");
+  observeBusy(h, "发送", dimensions, "正在创建话题并发送首条消息");
   assert.equal(h.requests.length, 1);
   assert.equal(h.provider.calls.create, 0);
   wait.release();
@@ -977,6 +1002,8 @@ test("light 320px recovery renders stable check and continue controls through pe
   const h = await setup(t, light, 320);
   h.openDraft();
   h.change("recover original");
+  assert.equal(h.paste([screenshot]), true);
+  await h.draft().reading;
   h.provider.onBeforeAgentCreate(async () => { throw new Error("fixture create timeout"); });
   h.press("发送");
   await until(() => h.button("核对请求结果")?.props.disabled === false ? true : undefined);
@@ -1020,6 +1047,8 @@ test("light 320px recovery renders stable check and continue controls through pe
   assert.ok(h.button("打开原生会话"));
   assert.ok(h.button("核对请求结果"));
   assert.equal(h.provider.calls.create, 1);
+  assert.equal(h.button("移除图片 1").props.disabled, true);
+  assert.equal(h.paste([screenshot]), false);
   assert.equal(deliveries, 1);
   assert.equal(h.provider.sent.length, 0);
   h.press("核对请求结果");
@@ -1038,8 +1067,10 @@ test("light 320px recovery renders stable check and continue controls through pe
   assert.equal(h.provider.sent.length, 1);
   assert.equal(h.provider.sent[0].text, "recover original");
   assert.equal(saved.completed, true);
+  assert.equal(saved.images, undefined);
+  assert.ok(h.requests.every(request => request.submission.images?.[0].data === screenshot.data));
   h.press(`${h.bot.name} · 查看首发回执`);
-  assert.match(collectText(h.render()), /首条文字已确认发送/);
+  assert.match(collectText(h.render()), /首条消息已确认发送/);
 });
 
 test("light attachment views show progress and recover ready after a lost create reply without overwriting native input", async t => {
@@ -1329,6 +1360,8 @@ test("known refusal stays editable, ambiguous sends can be checked during approv
     throw new Error("timeout");
   });
   h.type("ambiguous");
+  assert.equal(h.paste([screenshot]), true);
+  await h.launcher.reply(h.host.id, h.bot.id, h.a.agentId).reading;
   h.press("发送");
   await until(() => h.button("核对发送回执"));
   h.liveAgents.push({ id: h.a.agentId, hostId: h.host.id, title: "Waiting", workspaceId: h.a.workspaceId,
@@ -1341,11 +1374,15 @@ test("known refusal stays editable, ambiguous sends can be checked during approv
   h.press("核对发送回执");
   await until(() => !reply.busy ? true : undefined);
   assert.equal(reply.uncertain, request);
+  assert.equal(h.button("移除图片 1").props.disabled, true);
+  assert.equal(h.paste([screenshot]), false);
+  assert.equal(reply.images?.length, 1);
   assert.equal(h.field().props.value, "ambiguous");
   acknowledge();
   h.press("核对发送回执");
   await until(() => !reply.busy ? true : undefined);
   assert.equal(reply.uncertain, undefined);
+  assert.equal(reply.images, undefined);
   assert.equal(h.field().props.value, "");
   assert.equal(sends, 1);
 });
@@ -2019,6 +2056,32 @@ test("conversation confirms cross-provider handoff once and opens a writable suc
   assert.equal(h.provider.sent[0].agentId, h.getParams().chatId);
 });
 
+const screenshot = { type: "image/png", size: 3, data: "AQID" };
+
+test("cross-provider handoff carries pasted images to the successor topic", async t => {
+  const h = await inlineFixture(t);
+  h.provider.setProvidersSnapshot(async () => ({ entries: [{ provider: "antigravity", status: "ready", modes: [{ id: "ask" }] }] }));
+  h.catalogReady();
+  h.navigate(h.params);
+  await h.ready();
+  const reply = h.launcher.reply(h.host.id, h.bot.id, h.a.agentId);
+  assert.equal(h.paste([screenshot]), true);
+  await reply.reading;
+  h.press("当前话题模型");
+  h.press("antigravity");
+  await until(() => h.button("Gemini")?.props.disabled === false ? true : undefined);
+  h.press("Gemini");
+  h.press("确认交接");
+  await until(() => h.getParams().chatId !== h.a.agentId ? true : undefined);
+  await h.ready();
+  assert.equal(reply.images, undefined);
+  const nextReply = h.launcher.reply(h.host.id, h.bot.id, h.getParams().chatId!);
+  assert.deepEqual(nextReply.images, [{ mimeType: screenshot.type, data: screenshot.data }]);
+  h.press("发送");
+  await until(() => h.provider.sent[0]);
+  assert.equal(h.provider.sent[0].agentId, h.getParams().chatId);
+});
+
 test("conversation disables model switching while running or waiting on approval", async t => {
   for (const state of [{ status: "running" }, { pendingPermissions: [{}] }]) {
     const h = await inlineFixture(t);
@@ -2028,4 +2091,56 @@ test("conversation disables model switching while running or waiting on approval
     await h.ready();
     assert.equal(h.button("当前话题模型").props.disabled, true);
   }
+});
+
+test("draft paste leaves text to the browser, validates images, previews and restores image-only drafts", async t => {
+  const h = await setup(t);
+  h.openDraft();
+  const draft = h.draft();
+  assert.equal(h.paste([], false), false);
+  assert.equal(h.paste([{ ...screenshot, type: "image/svg+xml" }]), true);
+  assert.match(collectText(h.render()), /仅支持 PNG/);
+  h.paste([{ ...screenshot, size: shared.BOT_IMAGE_BYTES + 1 }]);
+  assert.match(collectText(h.render()), /单张图片不能超过/);
+  h.paste(Array(shared.BOT_MAX_IMAGES + 1).fill(screenshot));
+  assert.match(collectText(h.render()), /最多粘贴/);
+  assert.equal(draft.images, undefined);
+  assert.equal(h.paste([screenshot]), true);
+  assert.equal(h.paste([{ ...screenshot, data: "BAUG" }], false), true);
+  assert.equal(h.button("发送").props.disabled, true);
+  await draft.reading;
+  assert.deepEqual(draft.images, [{ mimeType: screenshot.type, data: screenshot.data }, { mimeType: screenshot.type, data: "BAUG" }]);
+  const preview = findAll(h.render(), n => n.type === "Image" && n.props.accessibilityLabel === "待发图片 1")[0];
+  assert.deepEqual(preview.props.source, { uri: "data:image/png;base64,AQID" });
+  h.press("移除图片 2");
+  assert.equal(h.button("添加附件").props.disabled, true);
+  h.backToManagement();
+  await tick();
+  h.press(h.bot.name + " · 继续草稿");
+  assert.equal(h.draft(), draft);
+  await until(() => h.input()?.props.editable ? true : undefined);
+  assert.equal(h.button("发送").props.disabled, false);
+  h.press("发送");
+  await until(() => h.getParams().chatId);
+  assert.deepEqual(h.requests[0].submission, { kind: "text", text: "", images: [{ mimeType: "image/png", data: "AQID" }] });
+  assert.equal(draft.images, undefined);
+});
+
+test("inline paste can send just a screenshot and clears it only after acknowledgement", async t => {
+  const h = await inlineFixture(t);
+  h.navigate(h.params);
+  await h.ready();
+  const reply = h.launcher.reply(h.host.id, h.bot.id, h.a.agentId);
+  assert.equal(h.paste([screenshot]), true);
+  await reply.reading;
+  assert.equal(h.launcher.hasReply(h.host.id, h.bot.id, h.a.agentId), true);
+  const block = h.gate();
+  h.provider.onSend(() => block.promise);
+  h.press("发送");
+  assert.equal(h.button("移除图片 1").props.disabled, true);
+  block.release();
+  await until(() => !reply.busy ? true : undefined);
+  assert.equal(reply.images, undefined);
+  assert.deepEqual(h.provider.sent.map(item => item.text), [""]);
+  assert.equal(h.button("发送").props.disabled, true);
 });

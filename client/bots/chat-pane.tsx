@@ -53,25 +53,27 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
   const reason = state.readOnlyReason ?? readOnlyReason;
   const writable = connected && !reason;
   const canCheck = writable && !!reply.uncertain && !reply.busy;
-  const canSend = writable && !waiting && !reply.uncertain && !reply.busy && !!reply.text.trim() && reply.text.length <= 100_000;
+  const hasMessage = () => !reply.reading && !!(reply.text.trim() || reply.images?.length) && reply.text.length <= 100_000;
+  const canSend = writable && !waiting && !reply.uncertain && !reply.busy && hasMessage();
   const revision = launcher.revision();
   async function send(checkOnly = false) {
     const active = reader.current;
     if (!(checkOnly ? canCheck : canSend) || !active?.canSend(checkOnly) || reply.busy || !!reply.uncertain !== checkOnly ||
-        revision !== launcher.revision() || !reply.text.trim() || reply.text.length > 100_000) return;
+        revision !== launcher.revision() || !hasMessage()) return;
     const requestId = reply.uncertain ?? newChatRequestId();
     const text = reply.text;
     reply.busy = true;
     reply.error = undefined;
     reply.publish();
     try {
-      const result = await store.chat({ id: bot.id, hostId, agentId, submission: { requestId, text, checkOnly } });
+      const result = await store.chat({ id: bot.id, hostId, agentId, submission: { requestId, text, images: reply.images, checkOnly } });
       if (result.agentId === agentId && (result.status === "unstarted" || result.status === "ended") && !checkOnly) {
         reply.error = result.status === "ended" ? "话题已结束，请新建话题" : result.error;
         return;
       }
       if (result.agentId !== agentId || result.status !== "sent") throw new Error("未确认送达，请核对会话和队列。");
       if (reply.text === text) reply.text = "";
+      reply.images = reply.imageError = undefined;
       reply.uncertain = undefined;
       active.refresh();
     } catch (cause) {
@@ -92,7 +94,7 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
   const currentModel = state.agent?.model ?? thread?.model ?? bot.runtime.model;
   const hasModelControl = target && liveComposers.length === 1 && typeof target.setModel === "function" &&
     normalizeProviderId(target.agent.provider ?? "") === provider;
-  const switchDisabled = !editable || running || waiting || state.agent?.status === "initializing";
+  const switchDisabled = !editable || !!reply.reading || running || waiting || state.agent?.status === "initializing";
   async function changeModel(runtime: BotRecord["runtime"]) {
     const active = reader.current;
     const cross = normalizeProviderId(runtime.provider) !== provider;
@@ -105,11 +107,13 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
     try {
       if (cross) {
         const result = await store.handoff({ id: bot.id, agentId, runtime });
-        if (reply.text) {
+        if (reply.text || reply.images?.length) {
           const next = launcher.reply(hostId, bot.id, result.agentId);
-          if (!next.text && !next.busy && !next.uncertain) {
+          if (!next.text && !next.images?.length && !next.reading && !next.busy && !next.uncertain) {
             next.text = reply.text;
+            next.images = reply.images;
             reply.text = "";
+            reply.images = reply.imageError = undefined;
             next.publish();
           }
         }
@@ -142,6 +146,8 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
     reply.publish();
   }
   return <ChatPane theme={theme} bot={bot} composer={reason || (handle && state.error) ? undefined : {
+    imageEditor: { queue: reply, publish: reply.publish,
+      writable: () => editable && !!reader.current && revision === launcher.revision() && !reply.busy && !reply.uncertain },
     handle: connected ? handle : null,
     field: { accessibilityLabel: "会话消息", value: reply.text, editable,
       placeholder: waiting ? "请先在原生会话处理审批" : "发送消息给 " + bot.name, onChangeText: change },
@@ -154,7 +160,7 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
       {reply.error && <Notice theme={theme} tone="warning" message={reply.error}>
         {reply.uncertain && <><Button theme={theme} size="sm" label="核对发送回执" disabled={!canCheck} onPress={() => void send(true)} />
         <Button theme={theme} size="sm" label="已核对，返回编辑" disabled={reply.busy}
-          onPress={() => { reply.uncertain = reply.error = undefined; reply.publish(); }} /></>}
+          onPress={() => { if (reply.busy) return; reply.uncertain = reply.error = undefined; reply.publish(); }} /></>}
       </Notice>}
       {reply.text.length > 100_000 && <Notice theme={theme} tone="warning" message="最多 100,000 字符" />}
     </>,

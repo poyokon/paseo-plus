@@ -21,7 +21,8 @@ function project(entries: Entry[], epoch: string, running: boolean) {
   return entries.flatMap<Message>(({ item, seqStart }, index) => {
     const id = epoch + ":" + seqStart;
     switch (item.type) {
-      case "user_message": return [{ id, role: "user", text: item.text }];
+      case "user_message": return [{ id, role: "user", text: item.text,
+        ...(item.images?.length ? { imageCount: item.images.length } : {}) }];
       case "assistant_message": return [{ id, role: "assistant", text: item.text, messageId: item.messageId, pending: running && index === entries.length - 1 }];
       case "tool_call": {
         const detail = item.detail;

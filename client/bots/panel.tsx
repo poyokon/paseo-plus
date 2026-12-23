@@ -18,7 +18,7 @@ import { BotActivity } from "./activity";
 import { useChatDisplay } from "./Stream";
 import { Conversation } from "./chat-pane";
 import { BotTopicDraft } from "./draft";
-import { readCollapsedBots, saveCollapsedBots, type BotLauncher, type TopicDraft } from "./launch";
+import { hasImages, readCollapsedBots, saveCollapsedBots, type BotLauncher, type TopicDraft } from "./launch";
 import { useOpenTopic } from "./use-open-topic";
 import { BotAvatar } from "./identity";
 import { aggregateBotSignals, botAgentIndicator, formatBotRpcError, isBotAgentUnread, isVisibleUnarchivedAgent, newBotDraft,
@@ -219,7 +219,7 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingT
               onCreate={() => createTopic?.(item)} onProfile={() => choose(item.id)}
               onEdit={() => edit({ kind: "edit", id: item.id })}
               onPin={() => void change(() => store.update({ id: item.id, patch: { pinned: !item.pinned } }))}>
-              {unsent && unsent !== draft && unsent.text && !unsent.operation ? <Button theme={theme} size="sm"
+              {unsent && unsent !== draft && (unsent.text || hasImages(unsent)) && !unsent.operation ? <Button theme={theme} size="sm"
                 variant="ghost" icon="FileText" label={item.name + " · 继续草稿"} onPress={() => launcher.showDraft(unsent)} /> : null}
               {unfolded && <View style={{ paddingLeft: 28, gap: 2 }}>
                 {!chats.length && <Text style={muted}>暂无话题</Text>}

@@ -205,10 +205,19 @@ const TranscriptRow = memo(function TranscriptRow({
             borderBottomRightRadius: radius.small,
             paddingHorizontal: space.md,
             paddingVertical: space.sm,
+            gap: space.xs,
             opacity: message.pending ? 0.72 : 1,
           }}
         >
-          <Text
+          {message.imageCount ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+              <Icon name="Image" size={16} color={t.muted} />
+              <Text style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
+                {`${message.imageCount} 张图片 · 当前会话记录不提供预览`}
+              </Text>
+            </View>
+          ) : null}
+          {message.text.trim() ? <Text
             selectable
             style={{
               color: t.foreground,
@@ -218,7 +227,7 @@ const TranscriptRow = memo(function TranscriptRow({
             }}
           >
             {message.text}
-          </Text>
+          </Text> : null}
         </View>
         {context.actions?.(message)}
         {message.pending ? (

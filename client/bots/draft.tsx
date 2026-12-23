@@ -7,7 +7,7 @@ import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type Co
 import { Platform, Text, View } from "react-native";
 import { BOT_ID_METADATA_KEY, BOT_MAX_OPEN_THREADS, getOpenBotThreads } from "../../shared/bots";
 import { Button, Notice, row } from "../ui/primitives";
-import { focusTopicComposer, isDraftRoute, isDraftSendShortcut, readDraftRoute, resolveTopicComposer, subscribeDraftRoute, trackDraftRoute, waitForTopicComposer, type BotLauncher, type TopicDraft } from "./launch";
+import { focusTopicComposer, hasImages, isDraftRoute, isDraftSendShortcut, readDraftRoute, resolveTopicComposer, subscribeDraftRoute, trackDraftRoute, waitForTopicComposer, type BotLauncher, type TopicDraft } from "./launch";
 import { formatBotRpcError, normalizeProviderId } from "./model";
 import type { Bots } from "./store";
 
@@ -147,13 +147,13 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
   }, [editable, route, revision, draft, inputId, launcher]);
   const canAct = activeView && !!bot && !draft.busy && !draft.completed && (!capacity || !!draft.operation);
   const hasText = Boolean(draft.text.trim());
-  const canSend = canAct && hasText && draft.text.length <= 100_000 && draft.operation !== "attachment";
+  const canSend = canAct && !draft.reading && (hasText || !!draft.images?.length) && draft.text.length <= 100_000 && draft.operation !== "attachment";
   useLayoutEffect(() => { shortcut.current = () => { if (editable) void submit("text"); }; });
   const target = draft.result?.status !== "pending" ? draft.result?.agentId : undefined;
 
   async function submit(kind: "text" | "attachment", checkOnly = false) {
     if (!owns() || !canAct || draft.busy || draft.completed || revision !== launcher.revision() || (draft.operation && draft.operation !== kind)) return;
-    if (kind === "text" && !canSend) return;
+    if (draft.reading || (kind === "text" ? !canSend || !(draft.text.trim() || draft.images?.length) : hasImages(draft))) return;
     const submittedAt = launcher.revision();
     const routeGuard = trackDraftRoute();
     const current = () => routeGuard.current() && owns() && submittedAt === launcher.revision();
@@ -166,7 +166,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
       const result = kind === "attachment" && draft.result?.status === "ready" ? draft.result : await store.commitDraft({
         id: draft.botId, hostId: draft.hostId, draftId: draft.id, provider: draft.provider, model: draft.model,
         thinkingOptionId: draft.thinkingOptionId, checkOnly,
-        submission: kind === "text" ? { kind, text: draft.text } : { kind },
+        submission: kind === "text" ? { kind, text: draft.text, images: draft.images } : { kind },
       });
       if (result.status === "unstarted") {
         draft.operation = undefined;
@@ -250,8 +250,8 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
     (!draft.busy && (draft.checkRequired || !resultStatus || resultStatus === "uncertain")));
   const status = draft.busy ? (draft.busy === "check" ? "正在核对请求结果…"
     : draft.operation === "attachment" ? (resuming ? "正在继续原生接管…" : "正在准备原生会话…")
-    : resuming ? "正在继续首发…" : "正在创建话题并发送首条文字…")
-    : draft.completed ? "首条文字已确认发送。"
+    : resuming ? "正在继续首发…" : "正在创建话题并发送首条消息…")
+    : draft.completed ? "首条消息已确认发送。"
     : resultStatus === "uncertain" ? "首条消息回执未确认。请核对回执，或打开原生会话查看消息和队列。"
     : resultStatus === "pending" ? "尚未查到已登记会话。继续恢复会沿用原请求。"
     : resultStatus === "ready" ? (draft.operation === "text" ? "话题已登记，可继续首发。" : "原生话题已创建，可继续接管。")
@@ -263,6 +263,8 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
     {target && draft.operation === "attachment" && <ComposerUpdates agentId={target} notify={() => composerUpdate.current()} />}
     <ChatPane theme={theme} bot={bot} composer={{
       inputId, inputRef: editor,
+      imageEditor: { queue: draft, publish: launcher.publish,
+        writable: () => editable && owns() && !draft.operation && !draft.completed && revision === launcher.revision() },
       field: {
         accessibilityLabel: "首条消息", "aria-describedby": draft.error ? errorId : undefined,
         editable, value: draft.text, placeholder: "发送消息给 " + (bot?.name ?? "Bot"),
@@ -306,12 +308,12 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
             launcher.publish();
           }} />
         <Button theme={theme} variant="ghost" icon="Paperclip" showBusyIndicator accessibilityLabel="添加附件"
-          label="附件" busy={firstSubmit && draft.operation === "attachment"} disabled={!canAct}
+          label="附件" busy={firstSubmit && draft.operation === "attachment"} disabled={!canAct || hasImages(draft)}
           onPress={() => void submit("attachment")} />
         <View style={{ ...row, marginLeft: "auto", gap: 0 }}>
           {hasText && <Button theme={theme} size="sm" variant="ghost" icon="Copy" label="" accessibilityLabel="复制草稿" onPress={() => void copy()} />}
           <Button theme={theme} size="sm" variant="ghost" label="放弃草稿" disabled={!!draft.busy}
-            onPress={() => draft.text ? setConfirmCancel(true) : abandon()} />
+            onPress={() => draft.text || hasImages(draft) ? setConfirmCancel(true) : abandon()} />
           <RoundButton theme={theme} busy={firstSubmit && draft.operation === "text"} disabled={!canSend} onPress={() => void submit("text")} />
         </View>
         {firstSubmit && <Button theme={theme} variant="ghost" label="返回 Bot 管理台" onPress={() => leave()} />}
@@ -332,7 +334,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
         {draft.operation && !draft.completed && <Button theme={theme} variant="ghost" label="返回 Bot 管理台" onPress={() => leave()} />}
         <Button theme={theme} variant="ghost" disabled={!!draft.busy}
           label={draft.completed ? "关闭回执" : draft.operation ? "放弃草稿" : "取消草稿"}
-          onPress={() => draft.text ? setConfirmCancel(true) : abandon()} />
+          onPress={() => draft.text || hasImages(draft) ? setConfirmCancel(true) : abandon()} />
       </>,
     }} />
       {confirmCancel && <Modal open title="放弃这份草稿？" onOpenChange={setConfirmCancel}>
