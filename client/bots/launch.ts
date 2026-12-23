@@ -23,12 +23,27 @@ export type TopicDraft = {
 };
 
 const browser = globalThis as typeof globalThis & {
+  localStorage?: { getItem(key: string): string | null; setItem(key: string, value: string): void };
   document?: { activeElement?: unknown };
   location?: { href: string };
   navigation?: EventTarget;
   addEventListener?: EventTarget["addEventListener"];
   removeEventListener?: EventTarget["removeEventListener"];
 };
+
+const collapsedKey = (hostId: string) => "paseo-plus:bots:collapsed:" + hostId;
+
+export function readCollapsedBots(hostId: string): string[] {
+  try {
+    const ids: unknown = JSON.parse(browser.localStorage?.getItem(collapsedKey(hostId)) ?? "[]");
+    return Array.isArray(ids) && ids.every(id => typeof id === "string") ? ids : [];
+  } catch { return []; }
+}
+
+export function saveCollapsedBots(hostId: string, ids: string[]) {
+  try { browser.localStorage?.setItem(collapsedKey(hostId), JSON.stringify(ids)); }
+  catch { return; }
+}
 
 export const readDraftRoute = () => browser.document ? browser.location?.href : undefined;
 
@@ -101,7 +116,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
   const bookmarks = new Set<string>();
   const receipts = new Map<string, QuickReceipt>();
   let syncing: SyncTarget | undefined;
-  const sidebarViews = new Map<string, { query: string; expanded: string[]; listWidth: number; panelWidth: number }>();
+  const sidebarViews = new Map<string, { query: string; collapsed: string[]; listWidth: number; panelWidth: number }>();
   const replies = new Map<string, ReturnType<typeof createReply>>();
   let version = 0;
   let navigation = 0;

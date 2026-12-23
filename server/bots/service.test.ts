@@ -961,7 +961,18 @@ test("createThread creates multiple open threads and enforces BOT_MAX_OPEN_THREA
   );
 });
 
-test("selectThread switches active thread and rejects archived, closed, ended, or out-of-scope threads", async (t) => {
+test("ensure promotes sleeping fallback threads but adoption still requires a live agent", async t => {
+  const h = await fixture(t);
+  const { id } = await h.service.create(draft);
+  const first = await h.service.createThread({ id }, h.paseo);
+  const latest = await h.service.createThread({ id }, h.paseo);
+  h.agents.get(first.agentId)!.status = "closed";
+  h.agents.get(latest.agentId)!.archivedAt = new Date().toISOString();
+  assert.equal((await h.service.ensure(id, h.paseo, true))?.agentId, first.agentId);
+  await assert.rejects(h.service.adopt({ id, agentId: first.agentId, reloadNow: false }, h.paseo), /不可收编/);
+});
+
+test("selectThread resumes sleeping threads and rejects archived, ended, or out-of-scope threads", async (t) => {
   const { service, paseo, agents, workspaces, store } = await fixture(t);
   const bot = await service.create(draft);
   const a = await service.createThread({ id: bot.id, title: "A" }, paseo);
@@ -982,7 +993,7 @@ test("selectThread switches active thread and rejects archived, closed, ended, o
   agents.get(b.agentId)!.archivedAt = new Date().toISOString();
   await assert.rejects(
     service.selectThread({ id: bot.id, agentId: b.agentId }, paseo),
-    { message: "该话题已归档或关闭" },
+    { message: "该话题已归档或不存在" },
   );
   const afterArchive = (await store.read())[0].threads.find((item) => item.agentId === b.agentId);
   assert.ok(afterArchive?.endedAt);
@@ -993,10 +1004,8 @@ test("selectThread switches active thread and rejects archived, closed, ended, o
   );
 
   agents.get(a.agentId)!.status = "closed";
-  await assert.rejects(
-    service.selectThread({ id: bot.id, agentId: a.agentId }, paseo),
-    { message: "该话题已归档或关闭" },
-  );
+  assert.deepEqual(await service.selectThread({ id: bot.id, agentId: a.agentId }, paseo), selected);
+  assert.ok((await store.read())[0].threads.some(t => t.agentId === a.agentId && !t.endedAt));
 
   const c = await service.createThread({ id: bot.id, title: "C" }, paseo);
   workspaces.get("project-workspace")!.projectId = "outside";
@@ -1845,6 +1854,14 @@ test("chat never follows a promoted thread, and rejects changed binding, permiss
     { metadata: { [BOT_ID_METADATA_KEY]: "different" } }, { workspaceId: "original" }, { pendingPermissions: [{}] },
   ]) {
     agents.set(agent.id, { ...original, ...change });
+    const read = service.chat({ ...input, submission: undefined }, paseo);
+    if (change.currentModeId || change.provider) {
+      const result = await read;
+      assert.equal(result.status, "readonly");
+      assert.match(result.reason, change.currentModeId ? /权限/ : /服务商/);
+      await assert.rejects(service.chat({ ...input, submission: { ...input.submission, checkOnly: true } }, paseo));
+    } else if (change.pendingPermissions) assert.equal((await read).status, "ready");
+    else await assert.rejects(read);
     await assert.rejects(service.chat(input, paseo));
   }
   agents.set(agent.id, { ...original, archivedAt: new Date().toISOString() });
@@ -2205,7 +2222,7 @@ test("ensure skips a corrupt candidate, never retargets a pinned request and can
   assert.equal(h.sent.length, 0);
 });
 
-test("ready drafts reject live permission drift, closed and internal agents and replay a delivered receipt only once", async t => {
+test("sleeping drafts reject live permission drift, archived and internal agents and replay a delivered receipt only once", async t => {
   for (const kind of ["text", "attachment"] as const) {
     const h = await fixture(t);
     const { id } = await h.service.create({ ...backgroundDraft, runtime: draft.runtime });
@@ -2217,7 +2234,8 @@ test("ready drafts reject live permission drift, closed and internal agents and 
     const check = { ...input, checkOnly: true };
     const { agentId } = await h.service.commitDraft(check, h.paseo);
     const original = h.agents.get(agentId)!;
-    for (const drift of [{ status: "closed" }, { internal: true }, { currentModeId: "full-access" },
+    original.status = "closed";
+    for (const drift of [{ archivedAt: new Date().toISOString() }, { internal: true }, { currentModeId: "full-access" },
       { provider: "other" }, { provider: undefined }, { metadata: {} }, { workspaceId: "original" }]) {
       h.agents.set(agentId, { ...original, ...drift });
       await assert.rejects(h.service.commitDraft(check, h.paseo));

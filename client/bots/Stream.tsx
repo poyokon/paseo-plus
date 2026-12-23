@@ -146,7 +146,7 @@ export function ChatStream({ mode, hostId, active, connected, agentId, workspace
     </View>;
   }
   function renderAssistant(message: ChatTranscriptMessage, compact: boolean) {
-    if (message.pending) return null;
+    if (message.pending || !connected) return null;
     const card = parseFactoryCard(message.text);
     if (card && workspaceId) return <>
       {!!card.before && <Markdown>{card.before}</Markdown>}

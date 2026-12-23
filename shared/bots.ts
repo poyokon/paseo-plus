@@ -273,6 +273,7 @@ export const botChatRpc = defineRpc({
   }),
   output: z.union([
     z.object({ agentId: entityId, workspaceId: entityId, status: z.enum(["ready", "sent", "uncertain"]) }),
+    z.object({ agentId: entityId, workspaceId: entityId, status: z.literal("readonly"), reason: z.string().min(1) }),
     z.object({ agentId: entityId, status: z.literal("unstarted"), error: z.string() }),
     z.object({ agentId: entityId, status: z.literal("ended") }),
   ]),

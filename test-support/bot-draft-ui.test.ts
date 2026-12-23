@@ -183,7 +183,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   }
   const host = { id: "test-host" };
   const allBots = [bot];
-  const liveAgents: { id: string; hostId: string; title: string; status: string; workspaceId: string; attentionReason?: string; requiresAttention?: boolean; currentModeId?: string; lastActivityAt?: string; background?: boolean }[] = [];
+  const liveAgents: { id: string; hostId: string; title: string; status: string; workspaceId: string; archivedAt?: string; attentionReason?: string; requiresAttention?: boolean; currentModeId?: string; lastActivityAt?: string; background?: boolean }[] = [];
   const probes = { lists: 0, individual: 0 };
   let delayTopics = false;
   const store = {
@@ -196,6 +196,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       return bot;
     },
     chat: (input: Parameters<typeof service.chat>[0]) => track(chat(input, { paseo: provider.paseo })),
+    closeThread: (input: Parameters<typeof service.closeThread>[0]) => track(service.closeThread(input, provider.paseo)),
     selectThread: async ({ agentId }: { agentId: string }) => ({ agentId }),
     findAgent: async () => { throw new Error("Unexpected quick-start send"); },
     commitDraft(input: Commit) {
@@ -231,7 +232,11 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     return state;
   }
   const pointers = new Map<string, (event: { clientX: number }) => void>();
-  const scope = { globalThis: { document: webDocument, location, navigation: route,
+  const storage = new Map<string, string>();
+  const scope = { globalThis: { localStorage: {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+  }, document: webDocument, location, navigation: route,
     addEventListener(name: string, callback: (event: { clientX: number }) => void) { pointers.set(name, callback); },
     removeEventListener(name: string, callback: (event: { clientX: number }) => void) {
       if (pointers.get(name) === callback) pointers.delete(name);
@@ -675,7 +680,7 @@ test("companion priorities skip excluded and mismatched agents, sort by activity
   const failed = h.add("failed", "error", "3");
   const waiting = h.add("permission", "idle", "4");
   waiting.attentionReason = "permission";
-  h.add("latest", "idle", "5");
+  h.add("latest", "closed", "5");
   h.add("invalid", "error", "6").workspaceId = "other";
   h.add("hidden", "error", "7").background = true;
   h.add("unsafe", "error", "8").currentModeId = "full-access";
@@ -812,9 +817,9 @@ test("Bots list resumes latest valid chat, expands a specific chat and starts a 
   assert.equal(h.opened.length, 0);
   assert.equal(h.getParams().chatId, "newer");
   h.press("Bots");
-  h.press("展开 " + h.bot.name + " 的话题");
+  assert.ok(h.button("收起 " + h.bot.name + " 的话题"));
   assert.equal(h.button("进入会话 excluded"), undefined);
-  assert.ok(findAll(h.render(), n => n.type === "Pressable" && String(n.props.accessibilityLabel).startsWith("进入会话 ") && !!n.props.disabled).length);
+  assert.ok(findAll(h.render(), n => n.type === "Pressable" && String(n.props.accessibilityLabel).includes("会话归属不匹配") && !n.props.disabled).length);
   h.press("进入会话 older");
   await tick(0);
   assert.equal(h.opened.length, 0);
@@ -842,13 +847,13 @@ test("profile and expanded list agree on fallback titles and invalid activity", 
   h.liveAgents[0].workspaceId = "other";
   h.bot.threads.push({ agentId: "saved", createdAt: new Date().toISOString(), workspaceId: "ws" });
   const fallback = model.threadDisplayTitle(h.bot.threads[1], 1);
-  h.press("展开 " + h.bot.name + " 的话题");
+  assert.ok(h.button("收起 " + h.bot.name + " 的话题"));
   assert.ok(h.button("进入会话 " + fallback));
   h.navigate({ botId: h.bot.id, action: "profile" });
   assert.ok(h.button("打开话题 " + fallback));
   for (const prefix of ["进入会话 ", "打开话题 "]) {
-    const entry = h.button(prefix + "invalid");
-    assert.ok(entry.props.disabled);
+    const entry = h.button(prefix + "invalid，话题工作区不匹配");
+    assert.equal(entry.props.disabled, false);
     assert.equal(findAll(entry, node => node.props.accessibilityLabel === "运行中").length, 0);
   }
 });
@@ -905,8 +910,9 @@ test("Bots panel searches topics, changes layout and opens only the requested th
   layout(1024);
   h.press("操作菜单 " + h.bot.name);
   h.press("查看档案 " + h.bot.name);
-  const text = collectText(h.render());
-  assert.ok(text.indexOf("置顶示例") < text.indexOf("检查自动命名"));
+  const titles = findAll(h.render(), n => n.type === "Pressable" && String(n.props.accessibilityLabel).startsWith("打开话题 "))
+    .map(n => n.props.accessibilityLabel);
+  assert.deepEqual(titles, ["打开话题 置顶示例", "打开话题 检查自动命名"]);
   assert.ok(h.button(`为 ${h.bot.name} 生成头像`));
   assert.ok(h.button("取消置顶话题 置顶示例"));
   const field = findAll(h.render(), node => node.type === "TextInput" && node.props.accessibilityLabel === "搜索话题")[0];
@@ -1288,7 +1294,7 @@ test("desktop chat keeps drafts on search, isolates topics and returns to A with
   type("no match", "搜索 Bot");
   assert.equal(field().props.value, "A draft");
   type("", "搜索 Bot");
-  h.press("展开 " + h.bot.name + " 的话题");
+  assert.ok(h.button("收起 " + h.bot.name + " 的话题"));
   await switchTo("B");
   assert.deepEqual([...h.watched], [b.agentId]);
   assert.equal(field().props.value, "");
@@ -1568,20 +1574,121 @@ test("cancelling a new draft restores the manually selected older topic", async 
   assert.deepEqual([...h.watched], [h.a.agentId]);
 });
 
+test("sleeping topic opens from the list, reads history and sends on the original handle", async t => {
+  const h = await inlineFixture(t, false);
+  const { agentId, workspaceId } = h.a;
+  h.provider.agents.get(agentId)!.status = "closed";
+  h.provider.sent.push({ agentId, text: "history", messageId: "past" });
+  h.liveAgents.push({ id: agentId, hostId: h.host.id, workspaceId, title: "Sleeping", status: "closed" });
+  h.navigate({ botId: h.bot.id, action: "profile" });
+  h.press("进入会话 Sleeping");
+  await tick(0);
+  assert.equal(h.getParams().chatId, agentId);
+  await h.ready();
+  const transcript = findAll(h.render(), n => n.type === "Transcript")[0];
+  assert.equal((transcript.props.messages as { text: string }[])[0].text, "history");
+  h.type("resume");
+  h.press("发送");
+  await until(() => h.provider.sent[1]);
+  assert.equal(h.provider.sent[1].agentId, agentId);
+  assert.equal(h.provider.sent[1].text, "resume");
+  assert.equal(h.provider.calls.create, 1);
+});
+
+test("permission warnings open read-only history with native and end actions, RPC still rejects sends", async t => {
+  const h = await inlineFixture(t);
+  const { agentId, workspaceId } = h.a;
+  h.displayPrefs.values.mode = "native";
+  h.provider.sent.push({ agentId, text: "previous", messageId: "prior" });
+  const currentModeId = "full-access";
+  Object.assign(h.provider.agents.get(agentId)!, { currentModeId });
+  h.liveAgents.push({ id: agentId, workspaceId, hostId: h.host.id, title: "Restricted", status: "idle", currentModeId });
+  h.navigate({ botId: h.bot.id, action: "profile" });
+  h.press("进入会话 Restricted，会话权限与 Bot 配置不一致");
+  assert.equal(h.getParams().chatId, agentId);
+  await until(() => h.button("前往原生会话")?.props.disabled === false ? true : undefined);
+  assert.match(collectText(h.render()), /权限与 Bot 配置不一致。仅可查看历史/);
+  assert.equal(h.field(), undefined);
+  assert.equal(h.button("发送"), undefined);
+  const transcript = findAll(h.render(), n => n.type === "Transcript")[0];
+  assert.equal((transcript.props.messages as { text: string }[])[0].text, "previous");
+  const result = await h.store.chat({ id: h.bot.id, hostId: h.host.id, agentId,
+    submission: { requestId: "blocked-request", text: "must not send" } });
+  assert.equal(result.status, "unstarted");
+  assert.match(result.error, /权限/);
+  assert.equal(h.provider.sent.length, 1);
+  h.press("前往原生会话");
+  assert.deepEqual(h.opened, [{ agentId, serverId: h.host.id }]);
+  h.navigate(h.params);
+  h.press("结束话题");
+  await until(() => h.getParams().action === "profile" ? true : undefined);
+  assert.ok((await h.service.list()).bots[0].threads[0].endedAt);
+  assert.equal(h.provider.agents.get(agentId)!.archivedAt, undefined);
+});
+
+test("archived and mismatched rows explain the issue without opening history or changing selection", async t => {
+  for (const archived of [true, false]) {
+    const h = await inlineFixture(t);
+    const { agentId, workspaceId } = h.a;
+    const patch = archived ? { archivedAt: new Date().toISOString() } : { background: true };
+    h.liveAgents.push({ id: agentId, workspaceId, hostId: h.host.id, title: "Original", status: "closed", ...patch });
+    Object.assign(h.provider.agents.get(agentId)!, patch);
+    h.bot.threads[0].title = "Saved";
+    let calls = 0;
+    h.store.selectThread = async () => { calls++; return { agentId }; };
+    h.store.chat = async () => { calls++; throw new Error("unexpected read"); };
+    h.navigate({ botId: h.bot.id, action: "profile" });
+    const reason = archived ? "会话已归档" : "会话归属不匹配";
+    const row = h.button("进入会话 Saved，" + reason);
+    assert.equal(row.props.disabled, false);
+    assert.ok(findAll(row, node => node.props.name === "TriangleAlert").length);
+    h.press((archived ? "进入会话 " : "打开话题 ") + "Saved，" + reason);
+    assert.equal(h.getParams().chatId, agentId);
+    assert.ok(collectText(h.render()).includes(reason));
+    assert.equal(h.field(), undefined);
+    assert.equal(h.button("前往原生会话"), undefined);
+    assert.equal(h.watched.size, 0);
+    assert.equal(calls, 0);
+    assert.equal(h.button("为 " + h.bot.name + " 新建话题").props.disabled, false);
+    if (archived) {
+      h.press("结束话题");
+      await until(() => h.getParams().action === "profile" ? true : undefined);
+      assert.ok((await h.service.list()).bots[0].threads[0].endedAt);
+    } else {
+      assert.equal(h.button("结束话题"), undefined);
+      h.press("为 " + h.bot.name + " 新建话题");
+      assert.ok(h.draft());
+    }
+  }
+});
+
+test("an archived topic missing from the live index still opens a recovery view after selection fails", async t => {
+  const h = await inlineFixture(t);
+  h.bot.threads[0].title = "Gone";
+  h.provider.agents.get(h.a.agentId)!.archivedAt = new Date().toISOString();
+  h.store.selectThread = async ({ agentId }) => h.service.selectThread({ id: h.bot.id, agentId }, h.provider.paseo);
+  h.navigate({ botId: h.bot.id, action: "profile" });
+  h.press("进入会话 Gone");
+  await until(() => h.getParams().chatId);
+  await until(() => h.button("为 " + h.bot.name + " 新建话题"));
+  const transcript = findAll(h.render(), n => n.type === "Transcript")[0];
+  assert.match(String(transcript.props.error), /已归档/);
+  assert.equal(h.watched.size, 0);
+  assert.equal(h.field(), undefined);
+});
+
 test("archived and missing agents offer a new draft, binding and mode failures never allow fallback", async t => {
   const h = await inlineFixture(t);
   const agent = h.provider.agents.get(h.a.agentId)!;
   const input = { id: h.bot.id, agentId: agent.id, hostId: h.host.id };
-  for (const patch of [{ archivedAt: new Date().toISOString() }, { status: "closed" }]) {
-    h.provider.agents.set(agent.id, { ...agent, ...patch });
-    assert.equal((await h.store.chat(input)).status, "ended");
-  }
+  h.provider.agents.set(agent.id, { ...agent, archivedAt: new Date().toISOString(), status: "closed" });
+  assert.equal((await h.store.chat(input)).status, "ended");
   h.provider.agents.delete(agent.id);
   assert.equal((await h.store.chat(input)).status, "ended");
-  for (const patch of [{ metadata: {} }, { currentModeId: "full-access" }]) {
-    h.provider.agents.set(agent.id, { ...agent, ...patch });
-    await assert.rejects(h.store.chat(input), /归属|权限/);
-  }
+  h.provider.agents.set(agent.id, { ...agent, metadata: {} });
+  await assert.rejects(h.store.chat(input), /归属/);
+  h.provider.agents.set(agent.id, { ...agent, currentModeId: "full-access" });
+  assert.equal((await h.store.chat(input)).status, "readonly");
   assert.equal(h.provider.sent.length, 0);
 });
 
@@ -1709,7 +1816,7 @@ test("sidebar hover and keyboard actions stay independent, pointer drags clean u
   assert.equal(visibility(), 0);
   (h.button(plus).props.onFocus as Action)();
   assert.equal(visibility(), 1);
-  h.press("展开 " + h.bot.name + " 的话题");
+  assert.ok(h.button("收起 " + h.bot.name + " 的话题"));
   assert.equal(h.getParams().chatId, h.a.agentId);
   const begin = (label: string) => {
     const handle = findAll(h.render(), n => n.props.accessibilityLabel === label)[0];
@@ -1837,6 +1944,7 @@ test("reselecting an open Bot and topic preserves input without RPC, navigation 
     (target.props.onPress as Action)();
   };
   click("继续 " + h.bot.name);
+  click("收起 " + h.bot.name);
   click("展开 " + h.bot.name);
   click("进入会话 ");
   await Promise.resolve();
@@ -1849,7 +1957,14 @@ test("reselecting an open Bot and topic preserves input without RPC, navigation 
 test("remounting the Bots screen keeps sidebar search and expansion only on its own host", async t => {
   const h = await setup(t, dark, 1100);
   const search = () => findAll(h.render(), n => n.type === "TextInput" && n.props.accessibilityLabel === "搜索 Bot")[0];
-  h.press("展开 " + h.bot.name + " 的话题");
+  assert.ok(h.button("收起 " + h.bot.name + " 的话题"));
+  h.allBots.push({ ...h.bot, id: "second", name: "Other", threads: [] });
+  h.bot.threads.push({ agentId: "find-me", workspaceId: "ws", title: "Unique title", createdAt: new Date().toISOString() });
+  h.press("收起 " + h.bot.name + " 的话题");
+  assert.ok(h.button("收起 Other 的话题"));
+  assert.equal(h.button("进入会话 Unique title"), undefined);
+  (search().props.onChangeText as Action)("unique");
+  assert.ok(h.button("进入会话 Unique title"));
   (search().props.onChangeText as Action)(h.bot.name);
   h.render();
   const remount = (hostId: string) => {
@@ -1862,9 +1977,17 @@ test("remounting the Bots screen keeps sidebar search and expansion only on its 
   remount(h.host.id);
   assert.equal(search().props.value, h.bot.name);
   assert.ok(h.button("收起 " + h.bot.name + " 的话题"));
+  (search().props.onChangeText as Action)("");
+  assert.ok(h.button("展开 " + h.bot.name + " 的话题"));
+  h.launcher.sidebarViews.clear();
+  remount(h.host.id);
+  h.press("展开 " + h.bot.name + " 的话题");
+  h.launcher.sidebarViews.clear();
+  remount(h.host.id);
+  h.press("收起 " + h.bot.name + " 的话题");
   remount("different-host");
   assert.equal(search().props.value, "");
-  assert.ok(h.button("展开 " + h.bot.name + " 的话题"));
+  assert.ok(h.button("收起 " + h.bot.name + " 的话题"));
 });
 
 test("device display selector persists across Bots and embeds native chat only for the verified target", async t => {

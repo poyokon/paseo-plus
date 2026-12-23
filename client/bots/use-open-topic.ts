@@ -17,7 +17,7 @@ export function useOpenTopic(store: Bots, launcher: BotLauncher | undefined, scr
     };
   }, [store.hostId, valid, screenKey]);
 
-  async function openTopic(bot: BotRecord, agentId: string) {
+  async function openTopic(bot: BotRecord, agentId: string, inspectOnFailure = false) {
     if (!valid || pending.current || !navigate) return;
     const revision = launcher?.revision();
     const route = trackDraftRoute();
@@ -30,10 +30,12 @@ export function useOpenTopic(store: Bots, launcher: BotLauncher | undefined, scr
         : await store.chat({ id: bot.id, agentId, hostId: store.hostId! });
       if (!current()) return;
       if ("status" in result && (result.status === "ended" || result.status === "unstarted")) throw new Error("话题已失效");
-      if (result?.agentId !== agentId) throw new Error("话题归属已变化，请刷新后重试");
+      if (result?.agentId !== agentId) return report("话题归属已变化，请刷新后重试");
       navigate(agentId, bot.id);
     } catch (error) {
-      if (current()) report(formatBotRpcError(error, "无法打开话题"));
+      if (!current()) return;
+      if (inspectOnFailure) navigate(agentId, bot.id);
+      else report(formatBotRpcError(error, "无法打开话题"));
     } finally {
       if (pending.current === route) {
         route.dispose();

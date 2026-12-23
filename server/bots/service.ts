@@ -128,8 +128,8 @@ async function fetchWorkspaceScope(
   return { ok: isWorkspacePermitted(bot, workspace), missing: false, workspace };
 }
 
-function usable(agent: { archivedAt?: string | null; status: string } | undefined | null) {
-  return Boolean(agent && !agent.archivedAt && agent.status !== "closed");
+function usable(agent: { archivedAt?: string | null } | undefined | null) {
+  return Boolean(agent && !agent.archivedAt);
 }
 
 async function resolveDefaultWorkspace(bot: BotRecord, paseo: Paseo) {
@@ -315,7 +315,7 @@ export class BotService {
       if (input.id) await this.reconcileDraftThreads(botId, paseo);
       const original = await this.store.transaction((bots) => input.id ? findBot(bots, botId) : null);
       const agent = (await handle.refresh())?.agent;
-      if (!agent || agent.id !== input.agentId || agent.internal || !usable(agent) || !agent.workspaceId || isExcludedBotSession(agent)) {
+      if (!agent || agent.id !== input.agentId || agent.internal || !usable(agent) || agent.status === "closed" || !agent.workspaceId || isExcludedBotSession(agent)) {
         throw new Error("此会话不可收编");
       }
       const workspaceId = agent.workspaceId;
@@ -387,7 +387,7 @@ export class BotService {
     if (input.reloadNow) {
       try {
         const agent = (await handle.refresh())?.agent;
-        if (!agent || !usable(agent) || boundBotId(agent) !== bot.id) reload = "failed";
+        if (!agent || !usable(agent) || agent.status === "closed" || boundBotId(agent) !== bot.id) reload = "failed";
         else if (agent.status === "running" || agent.status === "initializing" ||
             agent.activeTurn || agent.pendingPermissions?.length) reload = "busy";
         else reload = await handle.reload() ? "done" : "failed";
@@ -703,7 +703,7 @@ export class BotService {
       const { agentId, workspaceId } = receipt;
       if (receipt.state !== "creating" || !workspaceId) continue;
       const agent = (await paseo.agents.ref(agentId).refresh().catch(() => null))?.agent;
-      if (!agent || agent.id !== agentId || agent.archivedAt || agent.internal || agent.status === "closed" || agent.workspaceId !== workspaceId ||
+      if (!agent || agent.id !== agentId || !usable(agent) || agent.internal || agent.workspaceId !== workspaceId ||
           boundBotId(agent) !== id || isExcludedBotSession(agent)) continue;
       const workspace = await readWorkspace(bot, workspaceId, paseo).catch(() => null);
       if (!workspace || workspace.archivingAt) continue;
@@ -961,26 +961,30 @@ export class BotService {
     if (!agent) throw new EndedChatError("话题已失效");
     if (agent.internal || agent.id !== agentId || !agent.workspaceId ||
         boundBotId(agent) !== id || isExcludedBotSession(agent)) throw new Error("无法确认会话归属或话题已结束");
+    if (!usable(agent)) throw new EndedChatError("话题已归档");
     const workspaceId = agent.workspaceId;
     const workspace = await readWorkspace(initial, workspaceId, paseo);
     if (!workspace || workspace.archivingAt) throw new Error("话题工作区不可用");
-    await this.store.transaction(bots => {
+    const issue = await this.store.transaction(bots => {
       const bot = findBot(bots, id);
-      const issue = botBindingIssue(bot, agent);
-      if (issue || boundWorkspaceId(bot, agentId) !== workspaceId) throw new Error(issue || "话题不存在或工作区不匹配");
+      if (boundWorkspaceId(bot, agentId) !== workspaceId) throw new Error("话题不存在或工作区不匹配");
       assertWorkspacePermitted(bot, workspace);
+      return botBindingIssue(bot, agent);
     });
-    if (!usable(agent)) throw new EndedChatError("话题已归档或关闭");
-    return { agent, handle, workspaceId };
+    return { agent, handle, workspaceId, issue };
   }
 
   chat({ id, agentId, submission }: RpcInput<typeof botChatRpc>, paseo: Paseo) {
     return this.withBotLock(id, async () => {
-      const { agent, handle, workspaceId } = await this.verifyChat(id, agentId, paseo).catch(error => {
+      const { agent, handle, workspaceId, issue } = await this.verifyChat(id, agentId, paseo).catch(error => {
         if (error instanceof EndedChatError) throw error;
         throw new ChatPreflightError(error instanceof Error ? error.message : "无法核验会话");
       });
       const target = { agentId, workspaceId };
+      if (issue) {
+        if (submission) throw new ChatPreflightError(issue);
+        return { ...target, status: "readonly" as const, reason: issue };
+      }
       if (!submission) return { ...target, status: "ready" as const };
       const messageId = stableId("bot-chat", id, agentId, submission.requestId);
       const digest = createHash("sha256").update(submission.text).digest("hex");
@@ -1016,7 +1020,7 @@ export class BotService {
           const found = bots.find((entry) => entry.id === id);
           if (found) markThreadEnded(found, agentId);
         });
-        throw new Error("该话题已归档或关闭");
+        throw new Error("该话题已归档或不存在");
       }
       if (agent.id !== agentId || agent.internal || agent.workspaceId !== thread.workspaceId || boundBotId(agent) !== bot.id || isExcludedBotSession(agent)) {
         throw new Error("话题归属或工作区已变化，无法切换");
@@ -1172,7 +1176,7 @@ export class BotService {
             endedAgentIds.add(candidate.agentId);
             continue;
           }
-          if (agent.id !== candidate.agentId || agent.internal || agent.status === "closed" ||
+          if (agent.id !== candidate.agentId || agent.internal ||
               agent.workspaceId !== candidate.workspaceId || isExcludedBotSession(agent) || boundBotId(agent) !== bot.id) continue;
           const workspaceSnapshot = await readWorkspace(bot, agent.workspaceId, paseo).catch(() => null);
           if (!workspaceSnapshot || !isWorkspacePermitted(bot, workspaceSnapshot) || botBindingIssue(bot, agent)) continue;

@@ -45,7 +45,7 @@ function LiveBotsItem({ theme, host, launcher, layout, currentScreen }: Props) {
     hosts: [host.id],
     where: agent => {
       const owner = owners.get(agent.id);
-      if (!owner || agent.hostId !== host.id || !isVisibleUnarchivedAgent(agent) || agent.status === "closed" ||
+      if (!owner || agent.hostId !== host.id || !isVisibleUnarchivedAgent(agent) ||
           isExcludedBotSession(agent) || botBindingIssue(owner, agent)) return false;
       const binding = boundBotId(agent);
       return binding === owner.id;

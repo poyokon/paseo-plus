@@ -30,7 +30,7 @@ function fixture(restore?: Promise<void>) {
   const agent = { id: "a", workspaceId: "ws", metadata: { [BOT_ID_METADATA_KEY]: bot.id }, status: "running" };
   const ready = pending<void>();
   let timeline!: (value: { event: { type: string; error?: string } }) => void;
-  let update!: (event: { kind: string; agentId: string }) => void;
+  let update!: (event: { kind: string; agentId: string; agent?: typeof agent }) => void;
   const calls: string[] = [];
   const stops: string[] = [];
   const queues: ((state: { held: boolean; items: { text: string }[] }) => void)[] = [];
@@ -62,8 +62,26 @@ function fixture(restore?: Promise<void>) {
   },
     "host", bot, "a", value => states.push(value));
   return { calls, stops, pages, reader, states, ready, queues, released: () => released, state: () => states.at(-1)!,
+    change: (patch: object) => update({ kind: "upsert", agentId: "a", agent: { ...agent, ...patch } }),
     event: (type: string) => timeline({ event: { type, error: "offline" } }), remove: () => update({ kind: "remove", agentId: "a" }) };
 }
+
+test("live mode drift keeps history but blocks submissions, ownership loss clears and disposes", async t => {
+  const h = fixture();
+  t.after(h.reader.dispose);
+  h.pages.push(page(1, "history"));
+  h.ready.resolve();
+  await flush();
+  assert.equal(h.reader.canSend(), true);
+  h.change({ currentModeId: "full-access" });
+  assert.match(h.state().readOnlyReason!, /权限/);
+  assert.equal(h.state().messages[0].text, "history");
+  assert.equal(h.reader.canSend(), false);
+  assert.equal(h.reader.canSend(true), false);
+  h.change({ metadata: {} });
+  assert.deepEqual(h.state().messages, []);
+  assert.deepEqual(h.stops.sort(), ["agent", "timeline"]);
+});
 
 test("timeline waits for ready, merges streaming replacements, pages back and repairs gaps, restore and same-epoch rewind", async t => {
   const h = fixture();

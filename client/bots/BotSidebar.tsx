@@ -100,9 +100,9 @@ export function ChatRow({ theme, title, selected, disabled, live, onPress }: {
   const [hovered, setHovered] = useState(false);
   const tokens = nativeTokens(colors);
   const background = selected ? tokens.surfaceSidebarSelected : hovered ? colors.surface1 : "transparent";
-  return <Pressable accessibilityRole="button" accessibilityLabel={"进入会话 " + title} accessibilityState={{ selected }}
+  return <Pressable accessibilityRole="button" accessibilityLabel={"进入会话 " + title + (live?.issue ? "，" + live.issue : "")} accessibilityState={{ selected }}
     onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
-    disabled={disabled || !!live?.issue} onPress={onPress}
+    disabled={disabled} onPress={onPress}
     style={({ pressed }) => ({ position: "relative", minHeight: 36, marginBottom: 2, paddingVertical: 8,
       paddingLeft: 8, paddingRight: 12, borderRadius: 8, justifyContent: "center", backgroundColor: pressed ? colors.surface2 : background })}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8, width: "100%" }}>
