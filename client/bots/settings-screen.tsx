@@ -196,29 +196,6 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
     {errorMessage && <Notice theme={theme} tone="danger" message={errorMessage}>
       <Button theme={theme} label="重新加载" disabled={settings.saving} onPress={reload} />
     </Notice>}
-    <SettingsSection title="Bots 侧栏">
-      <SettingsCard>
-        <View style={{ padding: space.md, gap: space.sm }}>
-          <Text style={{ color: theme.colors.foreground }}>显示的置顶 Bot 数量</Text>
-          <SegmentedControl theme={theme} value={String(settings.values.companionLimit ?? 0)}
-            options={[["0", "全部"], ...["1", "2", "3", "4", "5", "6"].map(n => [n, n] as const)]}
-            disabled={settings.saving || isDirty} onChange={value => {
-              const companionLimit = Number(value);
-              if (saving.current || settings.saving || isDirty || companionLimit === (settings.values.companionLimit ?? 0)) return;
-              setError(null);
-              saving.current = true;
-              const values = { ...settings.values };
-              if (companionLimit) values.companionLimit = companionLimit;
-              else delete values.companionLimit;
-              void settings.save(values, settings.revision)
-                .then(ok => { if (!ok) setError("Bot 数量保存失败，请重新加载后重试。"); })
-                .catch(() => setError("无法保存 Bot 数量。"))
-                .finally(() => { saving.current = false; });
-            }} />
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>置顶的 Bot 会显示在「Bots」下方，点击即可继续最近的会话。</Text>
-        </View>
-      </SettingsCard>
-    </SettingsSection>
     <AvatarKeySettings theme={theme} />
     <SettingsSection title="Bot 设置">
       <SettingsCard>

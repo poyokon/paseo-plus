@@ -116,7 +116,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   const body = {};
   const managementButton = {};
   const otherButton = {};
-  let companions = false;
+  let sidebar = false;
   let settingsPage = false;
   const errors: string[] = [];
   const reloads: string[] = [];
@@ -290,10 +290,8 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       ...(nativeChat ? widgets(["AgentChat"]) : {}),
       ...widgets(["Combobox", "Icon", "TextInput", "ScrollView", "SettingsCard", "SettingsSelect", "SettingsSection", "SettingsInput"]),
       SidebarRow: ({ id, icon, label, onPress, active, trailing }: VNode["props"]) => ({
-        type: "SidebarRow", key: null, props: { id, label, active, children: [
-          { type: "Pressable", key: null, props: { onPress, accessibilityLabel: label, children: [
-            typeof icon === "function" ? { type: icon, key: null, props: { size: 18 } } : null, label,
-          ] } }, trailing,
+        type: "SidebarRow", key: null, props: { id, icon, label, active, children: [
+          { type: "Pressable", key: null, props: { onPress, accessibilityLabel: label, children: label } }, trailing,
         ] },
       }),
       Modal: Object.assign(widget("Modal"), { Content: widget("ModalContent") }),
@@ -302,27 +300,14 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     "@getpaseo/plugin/client": {
       useProjects: () => [], useWorkspaces: () => [], useProject: () => null, useWorkspace: () => null,
       useSettings: (contract: unknown) => contract === shared.botChatDisplaySettings ? displayPrefs : prefs,
-      useAgents: (query: { orderBy?: unknown; hosts: string[]; where(agent: typeof liveAgents[number]): boolean; groupBy(agent: typeof liveAgents[number]): unknown }) => {
+      useAgents: (query: { hosts: string[]; where(agent: typeof liveAgents[number]): boolean; groupBy(agent: typeof liveAgents[number]): unknown }) => {
         probes.lists++;
-        assert.deepEqual(query.hosts, query.orderBy ? [host.id] : store.hostId ? [store.hostId] : []);
-        const buckets = new Map<string, { key: string; items: { id: string }[] }>();
+        assert.deepEqual(query.hosts, store.hostId ? [store.hostId] : []);
         const matches = liveAgents.map(a => {
           const owner = allBots.find(entry => entry.threads.some(thread => thread.agentId === a.id));
           return { metadata: { [shared.BOT_ID_METADATA_KEY]: owner?.id }, ...a };
         }).filter(a => query.where(a));
-        if (query.orderBy) {
-          assert.deepEqual(query.orderBy, ["lastActivityAt", "desc"]);
-          matches.sort((a, b) => (b.lastActivityAt ?? "").localeCompare(a.lastActivityAt ?? ""));
-        }
-        const rows = matches.map(agent => {
-          const result = query.groupBy(agent);
-          if (Array.isArray(result)) for (const key of result) {
-            if (!buckets.has(key)) buckets.set(key, { key, items: [] });
-            buckets.get(key)!.items.push(agent);
-          }
-          return result;
-        });
-        return buckets.size ? [...buckets.values()] : rows;
+        return matches.map(agent => query.groupBy(agent));
       },
       useRpc: (contract: { name: string }) => async () => {
         if (contract.name === "bots.avatar.generate") return { id: "b".repeat(32) };
@@ -416,7 +401,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   };
   const render = () => renderer.render({
     type: renderer.reactRuntime.Fragment, key: null, props: { children: [
-      companions && { type: BotsSidebarItem, key: "companions", props: { ...screenProps, currentScreen: { screenId: "bots", params } } },
+      sidebar && { type: BotsSidebarItem, key: "sidebar", props: { ...screenProps, currentScreen: mode === "screen" && !settingsPage ? { screenId: "bots", params } : undefined } },
       { key: null, type: settingsPage ? BotsSettingsScreen : mode === "screen" ? BotsScreen : mode === "new-workspace" ? BotShortcuts : BotComposer,
         props: { ...screenProps, params } },
     ] },
@@ -453,7 +438,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     commands(callback: typeof loadCommands) { loadCommands = callback; },
     pointers, watchedStarts: () => watchedStarts, withMessages() { richMessages = true; }, withFailure() { failedTool = true; },
     prefs, displayPrefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
-    companions() { companions = true; },
+    showSidebar() { sidebar = true; },
     submitEditor: (value: typeof bot) => submitEditor(value),
     delayTopics() { delayTopics = true; },
     setMissingHandle(value: boolean) { missingHandle = value; },
@@ -488,7 +473,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     focusTarget: () => webDocument.activeElement === inputElement ? "textarea" :
       webDocument.activeElement === managementButton ? "management" : webDocument.activeElement === otherButton ? "other" : "body",
     openSidebarManagement() {
-      companions = true;
+      sidebar = true;
       webDocument.activeElement = managementButton;
       press("Bots");
       render();
@@ -566,244 +551,104 @@ test("panel avatar preview only updates the avatar after explicit confirmation",
   assert.deepEqual(h.bot.avatar, { ...before, kind: "generated", value: "b".repeat(32) });
 });
 
-test("companion ordering respects pins, preferences and limits without changing the source", async t => {
-  const h = await setup(t);
-  const items = ["b", "a", "d", "c"].map((id, index) => ({
-    ...h.bot, id, name: id, pinned: false, updatedAt: new Date(index * 1000).toISOString(),
-  }));
-  assert.deepEqual(model.sidebarCompanions(items).map(bot => bot.id), []);
-  items[0].pinned = items[1].pinned = true;
-  assert.deepEqual(model.sidebarCompanions(items).map(bot => bot.id), ["a", "b"]);
-  assert.deepEqual(model.sidebarCompanions(items, 1, ["b"]).map(bot => bot.id), ["b"]);
-  assert.deepEqual(items.map(bot => bot.id), ["b", "a", "d", "c"]);
-  items.forEach(item => { item.pinned = true; });
-  assert.equal(model.sidebarCompanions(items).length, 4);
-});
-
-test("companion shortcuts route recent and pending topics separately and preserve empty drafts", async t => {
+test("host sidebar has one Bots row and opens the panel even with pinned Bots and legacy preferences", async t => {
   const h = await setup(t, dark, 1024);
+  h.showSidebar();
   h.bot.pinned = true;
-  h.companions();
-  h.press("折叠 Bots");
-  await Promise.resolve();
-  assert.equal(findAll(h.render(), n => n.type === "SidebarRow" && n.props.label === h.bot.name).length, 0);
-  h.press("展开 Bots");
-  await Promise.resolve();
-  h.press(h.bot.name);
-  assert.ok(h.draft());
-  assert.equal(h.requests.length, 0);
-  h.navigate();
-  for (const id of ["latest", "waiting"]) {
-    h.bot.threads.push({ agentId: id, createdAt: new Date().toISOString(), workspaceId: "ws" });
-    h.liveAgents.push({ id, hostId: h.host.id, workspaceId: "ws", title: id, status: "running",
-      attentionReason: id === "waiting" ? "permission" : undefined });
-  }
-  h.press(h.bot.name + " 待审批");
-  await Promise.resolve();
-  h.render();
-  assert.equal(h.opened.length, 0);
-  assert.equal(h.getParams().chatId, "waiting");
-  h.press(h.bot.name);
-  await Promise.resolve();
-  h.render();
-  assert.equal(h.opened.length, 0);
-  assert.equal(h.getParams().chatId, "latest");
-  h.store.hostId = "other";
-  assert.ok(!collectText(h.render()).includes(h.bot.name));
-  assert.equal(findAll(h.render(), n => n.type === "SidebarRow" && n.props.label === h.bot.name).length, 0);
+  h.allBots.push({ ...h.bot, id: "second", name: "Other" });
+  h.prefs.values.companionLimit = 1;
+  h.navigate({}, "new-workspace");
+  const rows = () => findAll(h.render(), n => n.type === "SidebarRow");
+  assert.deepEqual(rows().map(({ props }) => [props.id, props.icon, props.label, props.active]),
+    [["bots", "Bot", "Bots", false]]);
+  assert.equal(h.probes.lists, 0);
+  h.press("Bots");
+  assert.ok(h.button("收起 " + h.bot.name + " 的话题"));
+  assert.ok(h.button("收起 Other 的话题"));
+  h.navigate({ botId: h.bot.id, action: "profile" });
+  h.probes.lists = 0;
+  const [row] = rows();
+  assert.equal(h.probes.lists, 1);
+  assert.equal(row.props.active, true);
+  assert.deepEqual(findAll(row, n => n.type === "Pressable").map(n => n.props.accessibilityLabel), ["Bots"]);
+  assert.equal(findAll(row, n => n.type === "Icon").length, 0);
+  assert.equal(h.button("折叠 Bots"), undefined);
+  assert.equal(h.button("展开 Bots"), undefined);
+  assert.equal(h.button(h.bot.name + " 更多操作"), undefined);
+  h.press("Bots");
+  assert.deepEqual(h.getParams(), {});
 });
 
-async function companionFixture(t: TestContext) {
+test("Bots settings omit sidebar controls and preserve legacy values when saving", async t => {
+  const h = await setup(t);
+  h.settings();
+  const legacy = { companionLimit: 4, companionOrder: [h.bot.id], companionsCollapsed: true };
+  Object.assign(h.prefs.values, legacy);
+  const tree = h.render();
+  assert.equal(findAll(tree, n => n.type === "SettingsSection" && n.props.title === "Bots 侧栏").length, 0);
+  assert.doesNotMatch(collectText(tree), /显示的置顶 Bot 数量|置顶的 Bot 会显示/);
+  const before = { ...h.prefs.values };
+  h.press("每个 Bot 独立项目");
+  h.press("保存设置");
+  await tick(0);
+  assert.deepEqual(h.prefs.values, { ...before, projectMode: "per_bot" });
+});
+
+async function panelFixture(t: TestContext) {
   const h = await setup(t, dark, 220);
   h.bot.pinned = true;
-  h.companions();
+  h.showSidebar();
   const add = (id: string, status: string, time: string) => {
     h.bot.threads.push({ agentId: id, createdAt: new Date().toISOString(), workspaceId: "ws" });
     const agent = { id, hostId: h.host.id, workspaceId: "ws", title: id, status, lastActivityAt: time };
     h.liveAgents.push(agent);
     return h.liveAgents.at(-1)!;
   };
-  const label = h.bot.name;
-  const sidebar = () => findAll(h.render(), n => n.props.testID === "bots-sidebar")[0];
-  return { ...h, add, label, sidebar };
-}
-
-test("companion open recovers after lost subscription and ignores stale results and navigation", async t => {
-  const h = await companionFixture(t);
-  h.add("one", "idle", "1");
-  const gate = h.gate();
-  h.store.selectThread = async () => { await gate.promise; return { agentId: "one" }; };
-  h.press(h.label);
-  h.store.hostId = null;
-  h.render();
-  gate.release();
-  await new Promise(resolve => setImmediate(resolve));
-  h.store.hostId = h.host.id;
-  assert.ok(h.button(h.label));
-  assert.deepEqual(h.opened, []);
-  h.store.selectThread = async () => ({ agentId: "other" });
-  h.press(h.label);
-  await Promise.resolve();
-  assert.match(h.errors[0], /归属/);
-  h.store.selectThread = async () => ({ agentId: "one" });
-  h.press(h.label);
-  h.launcher.leave();
-  await Promise.resolve();
-  h.render();
-  h.press(h.label);
-  h.navigate({ agentId: "another" });
-  h.navigate();
-  await Promise.resolve();
-  h.render();
-  assert.deepEqual(h.opened, []);
-  assert.equal(h.errors.length, 1);
-});
-
-test("companion priorities skip excluded and mismatched agents, sort by activity and fall back to panel", async t => {
-  const h = await companionFixture(t);
-  h.add("offline", "idle", "0");
-  h.liveAgents.length = 0;
-  h.press(h.label);
-  assert.equal(h.getParams().botId, h.bot.id);
-  const running = h.add("running", "running", "1");
-  const unread = h.add("unread", "idle", "2");
-  unread.requiresAttention = true;
-  const failed = h.add("failed", "error", "3");
-  const waiting = h.add("permission", "idle", "4");
-  waiting.attentionReason = "permission";
-  h.add("latest", "closed", "5");
-  h.add("invalid", "error", "6").workspaceId = "other";
-  h.add("hidden", "error", "7").background = true;
-  h.add("unsafe", "error", "8").currentModeId = "full-access";
-  const check = async (label: string, id: string) => {
-    h.press(label);
-    await Promise.resolve();
-    h.render();
-    assert.equal(h.opened.length, 0);
-    assert.equal(h.getParams().chatId, id);
-  };
-  await check(h.label, "latest");
-  await check(h.bot.name + " 待审批", "permission");
-  waiting.attentionReason = undefined;
-  await check(h.bot.name + " 异常", "failed");
-  failed.status = "idle";
-  await check(h.bot.name + " 运行中", "running");
-  running.status = "idle";
-  await check(h.bot.name + " 1 未读", "unread");
-  unread.requiresAttention = false;
-  assert.equal(h.button(h.bot.name + " 1 未读"), undefined);
-});
-
-test("companion settings reject duplicate saves, report false and preserve other values", async t => {
-  const h = await setup(t);
-  h.bot.pinned = true;
-  h.companions();
-  let calls = 0;
-  const save = h.prefs.save.bind(h.prefs);
-  h.prefs.save = async () => { calls++; return false; };
-  const collapse = h.button("折叠 Bots").props.onPress as Action;
-  collapse(); collapse();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(calls, 1);
-  assert.equal(h.errors.length, 1);
-  assert.equal(h.reloads.length, 1);
-  h.settings();
-  h.press("全部");
-  assert.equal(calls, 1);
-  const change = h.button("4").props.onPress as Action;
-  change(); change();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(calls, 2);
-  assert.ok(h.button("重新加载"));
-  h.prefs.save = save;
-  h.prefs.values.companionOrder = [h.bot.id];
-  const before = { ...h.prefs.values };
-  h.press("5");
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(h.prefs.values, { ...before, companionLimit: 5 });
-  assert.equal(h.button("重新加载"), undefined);
-  h.press("全部");
-  await tick(0);
-  assert.equal(Object.hasOwn(h.prefs.values, "companionLimit"), false);
-  assert.deepEqual(h.prefs.values.companionOrder, [h.bot.id]);
-});
-
-test("native sidebar shows only pinned Bots, tracks selection, and detaches the context menu", async t => {
-  const h = await companionFixture(t);
-  h.add("idle", "idle", "1").requiresAttention = true;
-  const rows = () => findAll(h.sidebar(), n => n.type === "SidebarRow");
-  h.bot.pinned = false;
-  assert.deepEqual(rows().map(row => row.props.label), ["Bots"]);
-  h.bot.pinned = true;
-  h.navigate({ botId: h.bot.id });
-  assert.deepEqual(rows().map(row => [row.props.label, row.props.active]), [["Bots", false], [h.bot.name, true]]);
-  assert.ok(h.button(h.bot.name + " 1 未读"));
-  const row = findAll(h.sidebar(), n => n.props.testID === "bots-pin-" + h.bot.id)[0];
-  assert.equal(findAll(row, n => n.type === "Avatar")[0].props.surface, dark.colors.surface0);
-  const element = new EventTarget();
-  const detach = (row.props.ref as (element: EventTarget) => () => void)(element);
-  assert.equal(element.dispatchEvent(new Event("contextmenu", { cancelable: true })), false);
-  assert.match(collectText(h.sidebar()), /置顶/);
-  detach();
-  assert.equal(element.dispatchEvent(new Event("contextmenu", { cancelable: true })), true);
-  h.press(h.bot.name + " 更多操作");
-  assert.doesNotMatch(collectText(h.sidebar()), /置顶/);
-  h.prefs.status = "invalid";
-  h.press("设置不可用，重新加载");
-  assert.equal(h.reloads.length, 1);
-});
-
-test("companion menu pin, reorder and repeated edit/create actions", async t => {
-  const h = await companionFixture(t);
-  const more = h.bot.name + " 更多操作";
-  h.press(more);
-  h.press("取消置顶");
-  assert.equal(h.bot.pinned, false);
-  h.press("操作菜单 " + h.bot.name);
-  h.press("查看档案 " + h.bot.name);
-  h.press("置顶");
-  assert.equal(h.bot.pinned, true);
-  h.press("Bots");
-  h.press(more);
-  assert.equal(h.button("移到首位"), undefined);
-  h.allBots.push({ ...h.bot, id: "another", name: "Another" });
-  h.prefs.values.companionOrder = ["another", h.bot.id];
-  h.press("移到首位");
-  await Promise.resolve();
-  assert.deepEqual(h.prefs.values.companionOrder, [h.bot.id, "another"]);
-  for (const action of ["编辑", "编辑", "新建 Bot", "新建 Bot"]) {
-    if (action === "编辑") h.press(more);
-    else if (!h.button("新建 Bot")) h.press("Bots");
-    h.press(action);
-    assert.doesNotMatch(collectText(h.sidebar()), /取消置顶/);
-    if (action === "编辑") assert.equal(h.getParams().action, "edit");
-    h.press("取消");
-    assert.equal(h.button("取消"), undefined);
-  }
-});
-
-test("Bots list resumes latest valid chat, expands a specific chat and starts a draft without sending", async t => {
-  const h = await companionFixture(t);
   const resume = () => {
     const target = findAll(h.render(), n => n.type === "Pressable" &&
       String(n.props.accessibilityLabel).startsWith("继续 " + h.bot.name + "，"))[0];
     assert.ok(target);
     (target.props.onPress as Action)();
   };
-  resume();
+  return { ...h, add, resume };
+}
+
+test("panel ignores stale topic selections and rejects mismatched results", async t => {
+  const h = await panelFixture(t);
+  h.add("one", "idle", "1");
+  const gate = h.gate();
+  h.store.selectThread = async () => { await gate.promise; return { agentId: "one" }; };
+  h.resume();
+  h.store.hostId = null;
+  h.render();
+  gate.release();
+  await tick(0);
+  h.store.hostId = h.host.id;
+  assert.deepEqual(h.getParams(), {});
+  h.store.selectThread = async () => ({ agentId: "other" });
+  h.resume();
+  await tick(0);
+  assert.match(collectText(h.render()), /话题归属已变化/);
+  assert.deepEqual(h.getParams(), {});
+});
+
+test("Bots list resumes latest valid chat, expands a specific chat and starts a draft without sending", async t => {
+  const h = await panelFixture(t);
+  h.resume();
   const draft = h.draft();
-  h.press(h.bot.name);
+  h.press("Bots");
+  h.resume();
   assert.equal(h.draft(), draft);
   assert.equal(h.requests.length, 0);
   h.navigate();
   h.add("older", "idle", "2026-01-01");
   h.add("newer", "running", "2026-01-02");
   h.add("excluded", "idle", "2026-01-03").background = true;
-  resume();
+  h.resume();
   h.launcher.leave();
   await tick(0);
   assert.equal(h.opened.length, 0);
-  resume();
+  h.resume();
   await tick(0);
   assert.equal(h.opened.length, 0);
   assert.equal(h.getParams().chatId, "newer");
@@ -821,10 +666,11 @@ test("Bots list resumes latest valid chat, expands a specific chat and starts a 
 });
 
 test("stale draft links do not prevent resuming a pinned Bot", async t => {
-  const h = await companionFixture(t);
+  const h = await panelFixture(t);
   h.add("latest", "idle", "2026-01-01");
   h.navigate({ botId: h.bot.id, draftId: "expired" });
-  h.press(h.label);
+  h.press("Bots");
+  h.resume();
   await tick(0);
   h.render();
   assert.equal(h.opened.length, 0);
@@ -849,18 +695,24 @@ test("profile and expanded list agree on fallback titles and invalid activity", 
   }
 });
 
-test("desktop pinned Bot exposes actions without pointer hover", async t => {
+test("pinning stays in the panel and moves the Bot above unpinned entries", async t => {
   const h = await setup(t, light, 1024);
-  h.bot.pinned = true;
-  h.companions();
-  const more = h.bot.name + " 更多操作";
-  h.press(more);
-  h.press("档案");
-  assert.equal(h.getParams().botId, h.bot.id);
-  assert.equal(h.opened.length, 0);
-  assert.ok(h.button(more));
-  h.press("Bots");
-  assert.deepEqual(h.getParams(), {});
+  h.showSidebar();
+  h.bot.pinned = false;
+  h.allBots.push({ ...h.bot, id: "other", name: "000" });
+  const order = () => findAll(h.render(), n => n.type === "Pressable" &&
+    String(n.props.accessibilityLabel).startsWith("收起 ")).map(n => n.props.accessibilityLabel);
+  const original = order();
+  assert.equal(original[0], "收起 000 的话题");
+  h.press("操作菜单 " + h.bot.name);
+  h.press("置顶");
+  await tick(0);
+  assert.deepEqual(order(), [...original].reverse());
+  assert.equal(findAll(h.render(), n => n.type === "SidebarRow").length, 1);
+  h.press("操作菜单 " + h.bot.name);
+  h.press("取消置顶");
+  await tick(0);
+  assert.deepEqual(order(), original);
 });
 
 test("Bots panel projects 100 topics in one host-scoped query and drops stale signals", async t => {

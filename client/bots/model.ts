@@ -12,14 +12,6 @@ export function newBotDraft(): BotDraft {
   };
 }
 
-export function sidebarCompanions(bots: readonly BotRecord[], limit = bots.length, order: readonly string[] = []) {
-  const pinned = bots.filter(bot => bot.pinned);
-  const rank = new Map(order.map((id, index) => [id, index]));
-  return sortBots(pinned)
-    .sort((a, b) => (rank.get(a.id) ?? order.length) - (rank.get(b.id) ?? order.length))
-    .slice(0, limit);
-}
-
 export function sortBots<T extends Pick<BotRecord, "id" | "name" | "pinned">>(bots: readonly T[]) {
   return [...bots].sort((a, b) => Number(b.pinned) - Number(a.pinned) ||
     a.name.localeCompare(b.name, "zh-CN") || a.id.localeCompare(b.id));
