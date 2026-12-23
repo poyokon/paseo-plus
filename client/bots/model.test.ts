@@ -980,3 +980,11 @@ test("reply cleanup only evicts unused empty entries and runs again after late c
   draft.publish();
   assert.notEqual(read(), draft);
 });
+
+test("cross-provider transitions select only safe target modes", () => {
+  const current = { provider: "codex", model: "gpt", modeId: "full-access", options: { old: true } };
+  const next = { provider: "antigravity", model: "gemini", thinkingOptionId: "medium" };
+  assert.deepEqual(transitionBotRuntime(current, { ...next, modes: [{ id: "full-access" }] }), next);
+  assert.deepEqual(transitionBotRuntime(current, { ...next, modes: [{ id: "default", isUnattended: true }, { id: "ask" }] }),
+    { ...next, modeId: "ask" });
+});

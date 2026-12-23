@@ -195,6 +195,10 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       return bot;
     },
     chat: (input: Parameters<typeof service.chat>[0]) => track(chat(input, { paseo: provider.paseo })),
+    handoff: (input: Parameters<typeof service.handoff>[0]) => track(service.handoff(input, provider.paseo).then(result => {
+      Object.assign(bot, result.bot);
+      return result;
+    })),
     closeThread: (input: Parameters<typeof service.closeThread>[0]) => track(service.closeThread(input, provider.paseo)),
     selectThread: async ({ agentId }: { agentId: string }) => ({ agentId }),
     findAgent: async () => { throw new Error("Unexpected quick-start send"); },
@@ -318,8 +322,10 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       useComposer: () => composer, useComposers: () => composerSnapshot, useNewWorkspace: () => ({ host }),
       usePaseo: () => ({
         providers: {
-          listAvailable: async () => ({ providers: [{ provider: "codex", available: true }] }),
+          listAvailable: async () => ({ providers: [{ provider: "codex", available: true }, { provider: "antigravity", available: true }] }),
+          listModes: async () => ({ modes: [{ id: "full-access" }, { id: "ask" }] }),
           listModels: async (id: string) => {
+            if (id === "antigravity") return { models: [{ id: "gemini", label: "Gemini", defaultThinkingOptionId: "medium" }] };
             assert.equal(id, "codex");
             catalogReads++;
             if (failCatalog) throw new Error("fixture catalog unavailable");
@@ -378,6 +384,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   };
   load("./chat-display", "../client/bots/chat-display.ts");
   for (const name of ["Options", "Composer", "ChatPaneFrame", "FindBar", "Stream"]) load("./" + name, "../client/bots/" + name + ".tsx");
+  load("./topic-model", "../client/bots/topic-model.tsx");
   load("./draft", "../client/bots/draft.tsx");
   load("./use-open-topic", "../client/bots/use-open-topic.ts");
   load("./inspector-pane", "../client/bots/inspector-pane.tsx");
@@ -1669,17 +1676,18 @@ test("settings skills insert into the validated thread, and model changes target
   await until(() => h.button("/explain"));
   h.press("/explain");
   assert.equal(h.field().props.value, "keep\n\n/explain ");
-  const select = () => findAll(h.render(), node => node.type === "SettingsSelect" && node.props.label === "当前话题模型")[0];
-  const pick = (await until(select)).props.onValueChange as Action;
-  pick("fast");
+  h.press("当前话题模型");
+  await until(() => h.button("Fast"));
+  h.press("Fast");
   await until(() => models.length ? true : undefined);
   await h.ready();
   assert.deepEqual(models, ["fast"]);
   assert.equal(h.bot.runtime.model, "wide-alias");
-  const stale = select().props.onValueChange as Action;
+  h.press("当前话题模型");
+  const stale = h.button("Fast").props.onPress as Action;
   h.attach(makeNative(h.a.agentId, "other"));
-  assert.equal(select(), undefined);
-  await stale("fast");
+  assert.equal(h.button("Fast").props.disabled, true);
+  await stale();
   await h.ready();
   assert.deepEqual(models, ["fast"]);
   assert.equal(h.provider.sent.length, 0);
@@ -1771,7 +1779,9 @@ test("open skills reauthorize on scope and runtime changes and discard old actio
   const changedProvider = { ...runtime, provider: "other" };
   await h.service.update({ id: h.bot.id, patch: { runtime: changedProvider } });
   h.bot.runtime = changedProvider;
-  await until(() => collectText(h.render()).includes("服务商与 Bot 配置不一致") ? true : undefined);
+  // The topic is pinned to codex. Changing the Bot default cannot repoint it.
+  await until(() => collectText(h.render()).includes("权限") ? true : undefined);
+  assert.doesNotMatch(collectText(h.render()), /服务商与 Bot 配置不一致/);
   assert.equal(reads, 3);
   assert.equal(h.provider.sent.length, 0);
 });
@@ -1955,4 +1965,67 @@ test("unavailable native chat falls back to tools and recovery distinguishes inv
   h.displayPrefs.status = "error";
   h.press("重试显示设置");
   assert.deepEqual(h.reloads, ["reset", "display"]);
+});
+
+test("draft searches across providers and sends with target thinking and safe permissions", async t => {
+  const h = await setup(t, light, 390);
+  h.provider.setProvidersSnapshot(async () => ({ entries: [{ provider: "antigravity", status: "ready",
+    modes: [{ id: "full-access" }, { id: "ask" }] }] }));
+  h.catalogReady();
+  h.openDraft();
+  h.change("hello");
+  await until(() => h.select()?.props.accessibilityHint === models[0].label ? true : undefined);
+  h.press("本话题模型");
+  const search = findAll(h.render(), node => node.props.accessibilityLabel === "搜索服务商或模型")[0];
+  (search.props.onChangeText as Action)("gEmIni");
+  await until(() => h.button("Gemini")?.props.disabled === false ? true : undefined);
+  assert.equal(h.button("Fast"), undefined);
+  h.press("Gemini");
+  assert.equal(h.draft().modeId, "ask");
+  assert.equal(h.draft().provider, "antigravity");
+  h.press("发送");
+  await until(() => h.provider.sent[0]);
+  assert.deepEqual(JSON.parse(h.provider.calls.config), { provider: "antigravity/gemini", thinkingOptionId: "medium", modeId: "ask" });
+  assert.equal(h.bot.runtime.provider, "codex");
+});
+
+test("conversation confirms cross-provider handoff once and opens a writable successor with the unsent draft", async t => {
+  const h = await inlineFixture(t);
+  h.provider.setProvidersSnapshot(async () => ({ entries: [{ provider: "antigravity", status: "ready", modes: [{ id: "ask" }] }] }));
+  h.catalogReady();
+  h.navigate(h.params);
+  await h.ready();
+  h.type("continue here");
+  for (const cancel of [true, false]) {
+    h.press("当前话题模型");
+    h.press("antigravity");
+    await until(() => h.button("Gemini")?.props.disabled === false ? true : undefined);
+    h.press("Gemini");
+    assert.match(collectText(h.render()), /antigravity.*gemini.*对话摘要/s);
+    assert.equal(h.provider.calls.create, 1);
+    if (cancel) h.press("取消");
+  }
+  const confirm = h.button("确认交接").props.onPress as Action;
+  confirm();
+  confirm();
+  await until(() => h.getParams().chatId !== h.a.agentId ? true : undefined);
+  await h.ready();
+  assert.equal(h.provider.calls.create, 2);
+  assert.deepEqual(JSON.parse(h.provider.calls.config), { provider: "antigravity/gemini", thinkingOptionId: "medium", modeId: "ask" });
+  assert.equal(h.field().props.value, "continue here");
+  assert.equal(h.provider.sent.length, 0);
+  h.press("发送");
+  await until(() => h.provider.sent[0]);
+  assert.equal(h.provider.sent[0].agentId, h.getParams().chatId);
+});
+
+test("conversation disables model switching while running or waiting on approval", async t => {
+  for (const state of [{ status: "running" }, { pendingPermissions: [{}] }]) {
+    const h = await inlineFixture(t);
+    Object.assign(h.provider.agents.get(h.a.agentId)!, state);
+    h.catalogReady();
+    h.navigate(h.params);
+    await h.ready();
+    assert.equal(h.button("当前话题模型").props.disabled, true);
+  }
 });

@@ -23,7 +23,7 @@ import {
   type HandoffInput, type HandoffOptions, type HandoffWorkspaceContext, type WorkspaceScopeSnapshot,
 } from "./handoff";
 import { registerBotPrompt } from "./prompt";
-import { ensureProviderConfigured } from "./provider";
+import { crossProviderRuntime, ensureProviderConfigured } from "./provider";
 import { BotStore, type DraftReceipt, type StoredBot } from "./store";
 import { BotMemory, registerBotMemory } from "./memory";
 import { BOT_SCHEDULE_MARKER, BotScheduler } from "./scheduler";
@@ -724,7 +724,7 @@ export class BotService {
     const { agentId, runtime } = receipt;
     const existing = bot.threads.find(thread => thread.agentId === agentId);
     const thread: BotThreadRef = existing ?? {
-      agentId, workspaceId, provider: runtime.provider, model: runtime.model,
+      agentId, workspaceId, provider: runtime.provider, model: runtime.model, modeId: runtime.modeId ?? null,
       createdAt: now(), endedAt: null,
     };
     if (!existing) bot.threads.push(thread);
@@ -752,7 +752,7 @@ export class BotService {
     const selectedRuntime = draft?.receipt.runtime ?? bot.runtime;
     const settings = () => this.options.readSettings?.() ?? Promise.resolve(DEFAULT_BOTS_SETTINGS);
     const [, preflight] = await Promise.all([
-      !draft || draft.receipt.workspaceId ? ensureProviderConfigured(paseo, selectedRuntime.provider) : undefined,
+      !draft || draft.receipt.workspaceId ? ensureProviderConfigured(paseo, selectedRuntime.provider, normalizeProviderId(selectedRuntime.provider) !== normalizeProviderId(bot.runtime.provider)) : undefined,
       draft?.receipt.workspaceId ? { id: draft.receipt.workspaceId, snapshot: undefined } :
         bot.chatWorkspace === "background" ? settings().then(settings => ({ settings })) :
         resolveDefaultWorkspace(bot, paseo).then(async workspace => workspace
@@ -813,7 +813,7 @@ export class BotService {
         if (draft) return this.registerDraftThread(current, draft.id, workspaceId, true);
         const time = now();
         const thread: BotThreadRef = {
-          agentId: created.id, workspaceId, provider: runtime.provider, model,
+          agentId: created.id, workspaceId, provider: runtime.provider, model, modeId: runtime.modeId,
           ...(normalizedTitle ? { title: normalizedTitle } : {}),
           createdAt: time, endedAt: null,
         };
@@ -855,7 +855,7 @@ export class BotService {
       const receipt = previous ?? await this.reserveDraft(bot, hostId, draftId, provider, model, thinkingOptionId, identity, paseo);
       const { agentId } = receipt;
       if (receipt.state === "creating") {
-        if (previous && !receipt.workspaceId) await ensureProviderConfigured(paseo, receipt.runtime.provider);
+        if (previous && !receipt.workspaceId) await ensureProviderConfigured(paseo, receipt.runtime.provider, normalizeProviderId(receipt.runtime.provider) !== normalizeProviderId(bot.runtime.provider));
         await this.createThreadLocked({ id }, paseo, { id: draftId, receipt });
       }
       const handle = paseo.agents.ref(agentId);
@@ -882,8 +882,11 @@ export class BotService {
         if (before === "ready") {
           const issue = botBindingIssue(current, agent);
           if (issue) throw new Error(issue);
-          if (!agent.provider || normalizeProviderId(entry.runtime.provider) !== normalizeProviderId(current.runtime.provider) ||
-              entry.runtime.modeId !== current.runtime.modeId) throw new Error("Bot 服务商或权限已更改，请新建话题");
+          const baseMode = entry.baseProvider ? entry.baseModeId : entry.runtime.modeId;
+          if (!agent.provider || normalizeProviderId(entry.runtime.provider) !== normalizeProviderId(agent.provider) ||
+              entry.runtime.modeId !== (thread.modeId === undefined ? current.runtime.modeId : thread.modeId ?? undefined) ||
+              normalizeProviderId(entry.baseProvider ?? entry.runtime.provider) !== normalizeProviderId(current.runtime.provider) ||
+              baseMode !== current.runtime.modeId) throw new Error("Bot 服务商或权限已更改，请新建话题");
         }
         if (before === "ready" && !checkOnly) {
           if (agent.pendingPermissions?.length ||
@@ -909,31 +912,34 @@ export class BotService {
 
   private async reserveDraft(bot: StoredBot, hostId: string, draftId: string, provider: string, model: string, thinkingOptionId: string | null | undefined, submission: string, paseo: Paseo) {
     const agentId = stableId("bot-draft", hostId, bot.id, draftId);
-    const assertProvider = (current: StoredBot) => {
-      if (normalizeProviderId(current.runtime.provider) !== normalizeProviderId(provider)) {
-        throw new DraftPreflightError("Bot 的模型服务商已更改，请重新选择或确认新模型。");
-      }
-    };
+    const cross = normalizeProviderId(bot.runtime.provider) !== normalizeProviderId(provider);
+    let runtime: BotDraft["runtime"];
     try {
       assertOpenThreadCapacity(bot, agentId);
-      assertProvider(bot);
-      await ensureProviderConfigured(paseo, bot.runtime.provider);
+      if (cross) {
+        runtime = await crossProviderRuntime(paseo, { provider, model, thinkingOptionId: thinkingOptionId ?? undefined });
+      } else {
+        await ensureProviderConfigured(paseo, provider);
+        runtime = { ...bot.runtime, model };
+        if (thinkingOptionId !== undefined) runtime.thinkingOptionId = thinkingOptionId ?? undefined;
+      }
     } catch (error) {
       if (error instanceof Error) throw new DraftPreflightError(error.message);
       throw error;
     }
     return this.store.transaction(bots => {
       const current = findBot(bots, bot.id);
-      assertProvider(current);
+      if (!isDeepStrictEqual(current.runtime, bot.runtime)) {
+        throw new DraftPreflightError("Bot 的模型服务商已更改，请重新选择或确认新模型。");
+      }
       try {
         assertOpenThreadCapacity(current, agentId);
       } catch (error) {
         if (error instanceof Error) throw new DraftPreflightError(error.message);
         throw error;
       }
-      const runtime = { ...current.runtime, model };
-      if (thinkingOptionId !== undefined) runtime.thinkingOptionId = thinkingOptionId ?? undefined;
-      const receipt: DraftReceipt = { hostId, agentId, runtime, submission, state: "creating" };
+      const receipt: DraftReceipt = { hostId, agentId, runtime, submission, state: "creating",
+        baseProvider: current.runtime.provider, baseModeId: current.runtime.modeId };
       (current.draftReceipts ??= {})[draftId] = receipt;
       return receipt;
     });
@@ -969,6 +975,9 @@ export class BotService {
       const bot = findBot(bots, id);
       if (boundWorkspaceId(bot, agentId) !== workspaceId) throw new Error("话题不存在或工作区不匹配");
       assertWorkspacePermitted(bot, workspace);
+      if (!agent.provider && bot.threads.some(thread => thread.agentId === agentId && thread.provider)) {
+        return "无法确认会话服务商";
+      }
       return botBindingIssue(bot, agent);
     });
     return { agent, handle, workspaceId, issue };

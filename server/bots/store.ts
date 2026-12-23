@@ -9,6 +9,8 @@ const draftReceiptSchema = z.object({
   hostId: z.string(),
   agentId: z.string(),
   runtime: botRuntimeSchema,
+  baseProvider: z.string().optional(),
+  baseModeId: z.string().optional(),
   workspaceId: z.string().optional(),
   submission: z.string(),
   state: z.enum(["creating", "ready", "sending", "sent"]),

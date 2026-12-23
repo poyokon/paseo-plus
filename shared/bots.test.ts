@@ -6,7 +6,7 @@ const loader = registerLocalTs();
 after(() => loader.deregister());
 const {
   BOT_DEFAULT_ACTIONS, BOT_MAX_OPEN_THREADS, allowsBotProject, botAvatarSchema, botDraftSchema, botIdSchema,
-  botProviderModel, botThreadRefSchema, botsSettings, botRecordSchema, closeBotThreadRpc, createBotThreadRpc,
+  botBindingIssue, botProviderModel, botThreadRefSchema, botsSettings, botRecordSchema, closeBotThreadRpc, createBotThreadRpc,
   getOpenBotThreads, handoffBotThreadRpc, isActiveBotAgent, isOpenBotThread, renameBotThreadRpc,
   botChatRpc, selectBotThreadRpc, updateBotRpc, adoptBotAgentRpc,
 } = await import("./bots");
@@ -128,4 +128,25 @@ test("multi-thread helpers, thread schema extensions, and RPC contracts", () => 
   });
   assert.equal(renameBotThreadRpc.input.safeParse({ id: "bot-1", agentId: "a-1", title: "x".repeat(121) }).success, false);
   assert.equal(renameBotThreadRpc.output.parse(open).agentId, "a-1");
+});
+
+test("binding honors topic permissions, legacy defaults, and explicit provider defaults", () => {
+  const date = new Date().toISOString();
+  const bot = botRecordSchema.parse({ ...draft, id: "bot", createdAt: date, updatedAt: date,
+    runtime: { ...draft.runtime, modeId: "default" },
+    threads: [{ agentId: "agent", workspaceId: "ws", createdAt: date }] });
+  const agent = { id: "agent", workspaceId: "ws", provider: "codex", currentModeId: "default" };
+  assert.equal(botBindingIssue(bot, agent), null);
+  assert.match(botBindingIssue(bot, { ...agent, currentModeId: "full-access" })!, /权限/);
+  Object.assign(bot.threads[0], { provider: "antigravity", modeId: "ask" });
+  assert.match(botBindingIssue(bot, agent)!, /服务商/);
+  const live = { ...agent, provider: "antigravity/gemini", currentModeId: "ask" };
+  assert.equal(botBindingIssue(bot, live), null);
+  for (const currentModeId of [undefined, "default", "full-access"]) {
+    assert.match(botBindingIssue(bot, { ...live, currentModeId })!, /权限/);
+  }
+  bot.runtime.modeId = "full-access";
+  bot.threads[0].modeId = null;
+  assert.equal(botBindingIssue(bot, live), null);
+  assert.match(botBindingIssue(bot, { ...live, currentModeId: "full-access" })!, /权限/);
 });

@@ -155,6 +155,7 @@ export const botThreadRefSchema = z.object({
   agentId: entityId,
   workspaceId: entityId,
   provider: z.string().optional(),
+  modeId: z.string().trim().min(1).nullable().optional(),
   model: z.string().optional(),
   title: z.string().trim().max(120).optional(),
   endedAt: timestamp.nullable().optional(),
@@ -380,15 +381,22 @@ export function botBindingIssue(bot: BotRecord, agent: {
   const thread = bot.threads.find(entry => entry.agentId === agent.id);
   const workspaceId = thread?.workspaceId ?? (bot.activeAgentId === agent.id ? bot.activeWorkspaceId : null);
   if (thread?.endedAt || (workspaceId && workspaceId !== agent.workspaceId)) return "话题已结束或工作区不匹配";
-  if (agent.provider && normalizeProviderId(agent.provider) !== normalizeProviderId(bot.runtime.provider)) {
+  const provider = thread?.provider ?? bot.runtime.provider;
+  const expectedMode = thread?.modeId === undefined ? bot.runtime.modeId : thread.modeId;
+  if (agent.provider && normalizeProviderId(agent.provider) !== normalizeProviderId(provider)) {
     return "会话服务商与 Bot 配置不一致";
   }
   const mode = agent.currentModeId;
-  if (bot.runtime.modeId && !mode) return "无法确认会话权限";
-  if (mode && mode !== bot.runtime.modeId && (bot.runtime.modeId || mode === "full-access")) {
+  if (expectedMode && !mode) return "无法确认会话权限";
+  if (mode && mode !== expectedMode && (expectedMode || mode === "full-access")) {
     return "会话权限与 Bot 配置不一致";
   }
   return null;
+}
+
+export function safeBotMode(modes: readonly { id: string; isUnattended?: boolean }[]) {
+  return ["default", "ask", "read-only", "readonly", "plan"].find(id =>
+    modes.some(mode => mode.id === id) && !modes.some(mode => mode.id === id && mode.isUnattended));
 }
 
 export function normalizeProviderId(provider: string): string {

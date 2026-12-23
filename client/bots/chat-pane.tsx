@@ -1,14 +1,14 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useComposers, type PluginClientContext } from "@getpaseo/plugin/client";
-import { SettingsSelect } from "@getpaseo/plugin/client/ui";
-import { matchesCatalogModel, useBotRuntimeCatalog } from "./bot-editor-modal";
+import { Modal } from "@getpaseo/plugin/client/ui";
+import { TopicModelPicker } from "./topic-model";
 import { ChatPane, EmptyChat } from "./ChatPaneFrame";
 import { Ring, RoundButton } from "./Composer";
 import { ChatStream } from "./Stream";
 import { appendDraftText, contextUsage, formatTokenCount, meterTone } from "./logic";
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
-import type { BotRecord } from "../../shared/bots";
+import { botBindingIssue, boundBotId, isExcludedBotSession, type BotRecord } from "../../shared/bots";
 import { Button, Notice, StatusDot, row } from "../ui/primitives";
 import { createUiTokens } from "../ui/tokens";
 import type { ChatDisplay } from "./chat-display";
@@ -19,23 +19,10 @@ import { useBotHandle, type Bots } from "./store";
 
 const loading: ChatState = { messages: [], loading: true };
 
-function LiveModel({ hostId, provider, model, disabled, select, fallback }: {
-  hostId: string; provider: string; model: string; disabled: boolean; select(model: string): void; fallback: React.ReactNode;
-}) {
-  const { models } = useBotRuntimeCatalog(hostId, provider, false);
-  if (!models.length) return fallback;
-  const current = models.find(entry => matchesCatalogModel(entry, model));
-  const options = models.map(entry => ({ label: entry.label, value: entry.id }));
-  if (!current) options.unshift({ label: model, value: model });
-  return <SettingsSelect label="当前话题模型" value={current?.id ?? model}
-    options={options} disabled={disabled} onValueChange={value => {
-      if (value !== current?.id && models.some(entry => entry.id === value)) select(value);
-    }} />;
-}
-
-export function Conversation({ display, theme, hostId, bot, agentId, store, launcher, composers, open, approval, readOnlyReason, endTopic, newTopic }: {
+export function Conversation({ display, theme, hostId, bot, agentId, store, launcher, composers, open, enter, approval, readOnlyReason, endTopic, newTopic }: {
   theme: PluginTheme; hostId: string; bot: BotRecord; agentId: string; store: Bots; launcher: BotLauncher;
   composers: PluginClientContext["composers"];
+  enter(agentId: string): void;
   readOnlyReason?: string; endTopic?: React.ReactNode; newTopic?: React.ReactNode;
   open?: (agentId: string) => void; approval: boolean; display: ChatDisplay;
 }) {
@@ -43,6 +30,7 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
   const handle = useBotHandle(agentId, hostId);
   const reader = useRef<ReturnType<typeof observeChat> | null>(null);
   const [state, update] = useState<ChatState>(loading);
+  const [pending, confirm] = useState<BotRecord["runtime"]>();
   const [attempt, retry] = useState(0);
   const reply = launcher.reply(hostId, bot.id, agentId);
   useSyncExternalStore(reply.subscribe, reply.snapshot);
@@ -99,25 +87,46 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
   const editable = writable && !reply.busy && !reply.uncertain;
   const liveComposers = useComposers({ agentId });
   const target = resolveTopicComposer(composers, agentId, bot.id);
-  const currentModel = state.agent?.model ?? bot.threads.find(item => item.agentId === agentId)?.model ?? bot.runtime.model;
-  const modelLink = open ? <Button theme={theme} variant="ghost" size="sm" icon="ExternalLink"
-    label={"原生模型 · " + currentModel} disabled={!connected} onPress={() => open(agentId)} />
-    : <Text style={{ color: t.foregroundMuted }}>{currentModel}</Text>;
+  const thread = bot.threads.find(item => item.agentId === agentId);
+  const provider = normalizeProviderId(thread?.provider ?? bot.runtime.provider);
+  const currentModel = state.agent?.model ?? thread?.model ?? bot.runtime.model;
   const hasModelControl = target && liveComposers.length === 1 && typeof target.setModel === "function" &&
-    normalizeProviderId(target.agent.provider ?? "") === normalizeProviderId(bot.runtime.provider);
-  async function changeModel(model: string) {
+    normalizeProviderId(target.agent.provider ?? "") === provider;
+  const switchDisabled = !editable || running || waiting || state.agent?.status === "initializing";
+  async function changeModel(runtime: BotRecord["runtime"]) {
     const active = reader.current;
-    if (!target || !hasModelControl || !editable || reply.busy || reply.uncertain || !active?.canSend() ||
-        running || waiting || revision !== launcher.revision()) return;
+    const cross = normalizeProviderId(runtime.provider) !== provider;
+    if (switchDisabled || reply.busy || reply.uncertain || !active?.canSend() || revision !== launcher.revision() ||
+        (cross ? pending !== runtime : !hasModelControl)) return;
+    confirm(undefined);
     reply.busy = true;
     reply.error = undefined;
     reply.publish();
     try {
+      if (cross) {
+        const result = await store.handoff({ id: bot.id, agentId, runtime });
+        if (reply.text) {
+          const next = launcher.reply(hostId, bot.id, result.agentId);
+          if (!next.text && !next.busy && !next.uncertain) {
+            next.text = reply.text;
+            reply.text = "";
+            next.publish();
+          }
+        }
+        if (revision === launcher.revision()) enter(result.agentId);
+        return;
+      }
       const result = await store.chat({ id: bot.id, hostId, agentId });
+      const latest = (await handle?.refresh())?.agent;
       if (result.agentId !== agentId || result.status !== "ready" || result.workspaceId !== state.agent?.workspaceId ||
           reader.current !== active || !active.canSend() || revision !== launcher.revision() ||
+          !latest || latest.id !== agentId || latest.workspaceId !== result.workspaceId || latest.archivedAt ||
+          latest.internal || isExcludedBotSession(latest) || boundBotId(latest) !== bot.id || !latest.provider ||
+          latest.status === "running" || latest.status === "initializing" || latest.activeTurn ||
+          latest.pendingPermissions?.length || latest.attentionReason === "permission" || botBindingIssue(bot, latest) ||
+          !target || normalizeProviderId(target.agent.provider ?? "") !== provider ||
           resolveTopicComposer(composers, agentId, bot.id) !== target) throw new Error("会话已变更，未切换模型");
-      await target.setModel(model);
+      await target.setModel(runtime.model);
       active.refresh();
     } catch (error) {
       reply.error = formatBotRpcError(error);
@@ -151,8 +160,14 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
     </>,
     controls: <View style={{ ...row, flexWrap: "wrap" }}>
       <View style={{ flex: 1, minWidth: 0 }}>
-        {hasModelControl && connected ? <LiveModel hostId={hostId} provider={bot.runtime.provider} model={currentModel}
-          disabled={!editable || running || waiting} select={model => void changeModel(model)} fallback={modelLink} /> : modelLink}
+        <TopicModelPicker hostId={hostId} theme={theme} label="当前话题模型"
+          value={{ provider, model: currentModel, modeId: state.agent?.currentModeId ?? undefined,
+            thinkingOptionId: state.agent?.thinkingOptionId ?? undefined }}
+          disabled={switchDisabled} sameProviderDisabled={!hasModelControl}
+          onSelect={next => {
+            if (normalizeProviderId(next.provider) === provider) void changeModel(next);
+            else confirm(next);
+          }} />
       </View>
       {usage && <View style={{ ...row, gap: 4 }}>
         <Ring size={16} stroke={2} percent={usage.percent} track={t.border}
@@ -184,6 +199,21 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
         label={waiting ? "前往原生会话审批" : "打开原生会话"} disabled={!state.agent}
         onPress={() => open(agentId)} />}
     </View>}
+    {pending && <Modal open title="切换服务商并交接话题？" onOpenChange={show => { if (!show) confirm(undefined); }}>
+      <Modal.Content>
+        <View style={{ gap: 16 }}>
+          <Text style={{ color: t.foreground, fontWeight: "600" }}>{pending.provider} · {pending.model}</Text>
+          <Text style={{ color: t.foregroundMuted, lineHeight: 22 }}>
+            当前话题将结束。新会话会把对话摘要提供给目标服务商，交接完成后自动打开。未发送的文字将保留在新输入框中。
+          </Text>
+          <View style={{ ...row, justifyContent: "flex-end", flexWrap: "wrap" }}>
+            <Button theme={theme} label="取消" onPress={() => confirm(undefined)} />
+            <Button theme={theme} variant="primary" label="确认交接" disabled={switchDisabled}
+              onPress={() => void changeModel(pending)} />
+          </View>
+        </View>
+      </Modal.Content>
+    </Modal>}
     <ChatStream mode={display} hostId={hostId} connected={writable} active={running || waiting} key={JSON.stringify([hostId, agentId])} scope={JSON.stringify([hostId, bot.id, agentId])}
       empty={<EmptyChat theme={theme} bot={bot} />} canInsert={editable}
       bookmarks={launcher.bookmarks} agentId={agentId} workspaceId={state.agent?.workspaceId ?? ""}
