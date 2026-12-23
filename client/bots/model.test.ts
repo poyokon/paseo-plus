@@ -7,10 +7,10 @@ after(() => loader.deregister());
 const {
   BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, aggregateBotSignals, botAgentIndicator, botOnlyWorkspaceKeys, botOwnerIds,
   botProjectDisplayName, botStatus, buildBotProjectDisplayNameIndex, buildBotWorkspaceLookup, chunkBotGridRows,
-  findActiveBotId, formatBotRpcError, formatUtcOffsetLabel, idleAdoptionBots, isAdoptable, isBotAgentUnread,
-  isBotTopicActive, isBotWorkspaceProjectPath, isDedicatedBotProject, isVisibleUnarchivedAgent, localClockToUtc, newBotDraft,
-  normalizeProviderId, resolveBotProjectDisplayName, resolveExpandedBotId, resolveWorkspaceBot, sidebarBotTopics, sortBots,
-  threadDisplayTitle, toggleExpandedBotId, transitionBotRuntime, utcClockToLocal,
+  formatBotRpcError, formatUtcOffsetLabel, idleAdoptionBots, isAdoptable, isBotAgentUnread,
+  isBotWorkspaceProjectPath, isDedicatedBotProject, isVisibleUnarchivedAgent, localClockToUtc, newBotDraft,
+  normalizeProviderId, resolveBotProjectDisplayName, resolveWorkspaceBot, sidebarBotTopics, sortBots,
+  threadDisplayTitle, transitionBotRuntime, utcClockToLocal,
 } = await import("./model");
 const { BOT_DEFAULT_ACTIONS, BOT_ID_METADATA_KEY, botRecordSchema } = await import("../../shared/bots");
 
@@ -616,38 +616,6 @@ test("sidebar topics preserve an existing legacy active conversation and exclude
   assert.deepEqual(sidebarBotTopics({ ...bot, threads: [...bot.threads, endedActive] })
     .map(({ agentId }) => agentId), ["old"]);
   assert.deepEqual(sidebarBotTopics({ ...bot, activeAgentId: "old" }).map(({ agentId }) => agentId), ["old"]);
-});
-
-test("toggleExpandedBotId and resolveExpandedBotId maintain single-bot accordion invariants", () => {
-  assert.equal(toggleExpandedBotId(null, "bot-1"), "bot-1");
-  assert.equal(toggleExpandedBotId("bot-1", "bot-2"), "bot-2");
-  assert.equal(toggleExpandedBotId("bot-2", "bot-2"), null);
-
-  const visible = [{ id: "bot-1" }, { id: "bot-2" }];
-  assert.equal(resolveExpandedBotId(null, visible), null);
-  assert.equal(resolveExpandedBotId("bot-2", visible), "bot-2");
-  assert.equal(resolveExpandedBotId("bot-3", visible), null);
-  assert.equal(resolveExpandedBotId("bot-2", [{ id: "bot-1" }]), null);
-});
-
-test("findActiveBotId and isBotTopicActive resolve live focused bot and topic", () => {
-  const bots = [
-    { id: "bot-a", activeAgentId: "agent-a1", threads: [{ agentId: "agent-a1" }, { agentId: "agent-a2" }] },
-    { id: "bot-b", activeAgentId: "agent-b1", threads: [] },
-  ];
-  assert.equal(findActiveBotId(bots, null), null);
-  assert.equal(findActiveBotId(bots, "   "), null);
-  assert.equal(findActiveBotId(bots, "agent-a2"), "bot-a");
-  assert.equal(findActiveBotId(bots, "agent-b1"), "bot-b");
-  assert.equal(findActiveBotId(bots, "other-agent"), null);
-
-  // Open A, expand B without navigating, then expand A again.
-  const focused = "agent-a2";
-  assert.equal(isBotTopicActive("agent-a2", focused), true);
-  assert.equal(isBotTopicActive("agent-b1", focused), false);
-  assert.equal(isBotTopicActive("agent-a2", focused), true);
-  assert.equal(isBotTopicActive("agent-a1", focused), false);
-  assert.equal(isBotTopicActive("agent-a1", null), false);
 });
 
 test("buildBotWorkspaceLookup and resolveWorkspaceBot match by metadata or thread workspace scoped to host", () => {

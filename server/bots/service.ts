@@ -7,7 +7,7 @@ import { resolve } from "node:path";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { RpcInput } from "@getpaseo/plugin";
 import {
-  DEFAULT_BOTS_SETTINGS, type BotsSettingsValues, BOTS_PREVIEW_SERVER_ID, BOT_ID_METADATA_KEY, BOT_MAX_OPEN_THREADS,
+  DEFAULT_BOTS_SETTINGS, type BotsSettingsValues, BOT_ID_METADATA_KEY, BOT_MAX_OPEN_THREADS,
   BOT_BACKGROUND_METADATA_KEY, BOT_TOPIC_WORKSPACE_METADATA_KEY,
   adoptBotAgentRpc, allowsBotProject, botBindingIssue, botChatRpc, botProviderModel, botRecordSchema, boundBotId,
   closeBotThreadRpc, commitBotDraftRpc, createBotRpc, createBotThreadRpc, deleteBotRpc, ensureBotAgentRpc,
@@ -1328,10 +1328,6 @@ export class BotService {
 
 export function registerBots(server: PluginServerContext, store = new BotStore(), options: BotServiceOptions = {}) {
   const hostIdFor = (paseo: Paseo) => paseo.hosts.list().then(({ self }) => self.serverId, () => null);
-  const layoutPreview = process.env.PREVIEW_MODE === "true";
-  const requireBotAccess = layoutPreview ? async (_context: PluginHandlerContext) => {
-    throw new Error("Bots 隔离预览不提供真实数据接口");
-  } : undefined;
   const autonomy = createBotAutonomy();
   const service = new BotService(store, {
     ...options,
@@ -1371,7 +1367,7 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   };
   const scheduler = new BotScheduler(store, bridge.autonomy, server.notifications);
   const isInspection = (agentId: string) => bridge.autonomy.getAutomatedTurn(agentId)?.kind === "schedule";
-  const removeMemory = registerBotMemory(server, store, new BotMemory(store), isInspection, requireBotAccess);
+  const removeMemory = registerBotMemory(server, store, new BotMemory(store), isInspection);
   const removeObserve = server.addHook("agent.open.before", async (_input, { paseo }) => {
     scheduler.observe(paseo);
   });
@@ -1463,56 +1459,44 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   const subscriptions = new Set<() => void>();
 
   server.handle(listBotsRpc, async (_input, context) => {
-    await requireBotAccess?.(context);
     const { paseo } = context;
     scheduler.observe(paseo);
     return { ...await service.list(), hostId: await hostIdFor(paseo) };
   });
   const avatarKeys = new AvatarKeyStore();
-  server.handle(avatarKeyStatusRpc, async (_, context) => {
-    await requireBotAccess?.(context);
+  server.handle(avatarKeyStatusRpc, async () => {
     return avatarKeys.status();
   });
-  server.handle(saveAvatarKeyRpc, async ({ key }, context) => {
-    await requireBotAccess?.(context);
+  server.handle(saveAvatarKeyRpc, async ({ key }) => {
     return avatarKeys.save(key);
   });
   const avatars = new AvatarGenerator();
-  server.handle(generateAvatarRpc, async (input, context) => {
-    await requireBotAccess?.(context);
+  server.handle(generateAvatarRpc, async (input) => {
     return avatars.start(input, await avatarKeys.resolve());
   });
-  server.handle(previewAvatarRpc, async (input, context) => {
-    await requireBotAccess?.(context);
+  server.handle(previewAvatarRpc, async (input) => {
     return avatars.preview(input.id);
   });
-  server.handle(applyAvatarRpc, async (input, context) => {
-    await requireBotAccess?.(context);
+  server.handle(applyAvatarRpc, async (input) => {
     return avatars.apply(input.id);
   });
-  server.handle(readAvatarRpc, async (input, context) => {
-    await requireBotAccess?.(context);
+  server.handle(readAvatarRpc, async (input) => {
     return avatars.read(input.id);
   });
-  server.handle(createBotRpc, async (draft, context) => {
-    await requireBotAccess?.(context);
+  server.handle(createBotRpc, async (draft) => {
     return service.create(draft);
   });
-  server.handle(updateBotRpc, async (input, context) => {
-    await requireBotAccess?.(context);
+  server.handle(updateBotRpc, async (input) => {
     return botRecordSchema.parse(await service.update(input));
   });
-  server.handle(deleteBotRpc, async ({ id }, context) => {
-    await requireBotAccess?.(context);
+  server.handle(deleteBotRpc, async ({ id }) => {
     return service.delete(id);
   });
   server.handle(adoptBotAgentRpc, async (input, context) => {
-    await requireBotAccess?.(context);
     const result = await service.adopt(input, context.paseo);
     return { ...result, bot: botRecordSchema.parse(result.bot) };
   });
   server.handle(commitBotDraftRpc, async (input, context) => {
-    await requireBotAccess?.(context);
     const { paseo } = context;
     if (input.hostId !== await hostIdFor(paseo)) throw new Error("Bot 草稿与当前宿主不匹配");
     try {
@@ -1523,19 +1507,15 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     }
   });
   server.handle(findBotAgentRpc, async ({ id }, context) => {
-    await requireBotAccess?.(context);
     return service.ensure(id, context.paseo, true);
   });
   server.handle(ensureBotAgentRpc, async ({ id }, context) => {
-    await requireBotAccess?.(context);
     return service.ensure(id, context.paseo);
   });
   server.handle(createBotThreadRpc, async (input, context) => {
-    await requireBotAccess?.(context);
     return service.createThread(input, context.paseo);
   });
   server.handle(botChatRpc, async (input, context) => {
-    await requireBotAccess?.(context);
     if (input.hostId !== await hostIdFor(context.paseo)) throw new Error("话题与当前宿主不匹配");
     try {
       return await service.chat(input, context.paseo);
@@ -1548,92 +1528,68 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     }
   });
   server.handle(selectBotThreadRpc, async (input, context) => {
-    await requireBotAccess?.(context);
     return service.selectThread(input, context.paseo);
   });
   server.handle(closeBotThreadRpc, async (input, context) => {
-    await requireBotAccess?.(context);
     return service.closeThread(input, context.paseo);
   });
-  server.handle(pinBotThreadRpc, async (input, context) => {
-    await requireBotAccess?.(context);
+  server.handle(pinBotThreadRpc, async (input) => {
     return service.pinThread(input);
   });
-  server.handle(renameBotThreadRpc, async (input, context) => {
-    await requireBotAccess?.(context);
+  server.handle(renameBotThreadRpc, async (input) => {
     return service.renameThread(input);
   });
   server.handle(handoffBotThreadRpc, async (input, context) => {
-    await requireBotAccess?.(context);
     const result = await service.handoff(input, context.paseo);
     return { ...result, bot: botRecordSchema.parse(result.bot) };
   });
-  server.handle(readBotHandoffRpc, async ({ id, file }, context) => {
-    await requireBotAccess?.(context);
+  server.handle(readBotHandoffRpc, async ({ id, file }) => {
     return { content: await store.readHandoff(id, file) };
   });
   server.handle(upsertBotScheduleRpc, async ({ id, schedule }, context) => {
-    await requireBotAccess?.(context);
     scheduler.observe(context.paseo);
     return scheduler.upsert(id, schedule);
   });
-  server.handle(deleteBotScheduleRpc, async ({ id, scheduleId }, context) => {
-    await requireBotAccess?.(context);
+  server.handle(deleteBotScheduleRpc, async ({ id, scheduleId }) => {
     return scheduler.delete(id, scheduleId);
   });
   server.handle(toggleBotScheduleRpc, async ({ id, scheduleId, enabled }, context) => {
-    await requireBotAccess?.(context);
     scheduler.observe(context.paseo);
     return scheduler.toggle(id, scheduleId, enabled);
   });
   server.handle(runBotScheduleRpc, async ({ id, scheduleId }, context) => {
-    await requireBotAccess?.(context);
     return scheduler.runNow(id, scheduleId, context.paseo);
   });
   let disposed = false;
   server.handle(watchBotsSubscription, (_input, { paseo, push, signal }): void => {
     if (signal.aborted || disposed) return;
 
-    function subscribeToStore() {
-      scheduler.observe(paseo);
-      let changed = false;
-      let host: ReturnType<typeof hostIdFor> | undefined;
-      const getHost = () => host ??= hostIdFor(paseo).then((hostId) => {
-        if (!hostId) host = undefined;
-        return hostId;
-      });
-      const initialHost = getHost();
-      const unsubscribe = store.subscribe((bots) => {
-        changed = true;
-        void getHost().then((hostId) => {
-          if (subscriptions.has(stop)) return push({ bots, hostId, error: hostId ? null : "无法获取 Bot 所属主机" });
-        }).catch(stop);
-      });
-      const stop = () => {
-        unsubscribe();
-        signal.removeEventListener("abort", stop);
-        subscriptions.delete(stop);
-      };
-      subscriptions.add(stop);
-      signal.addEventListener("abort", stop, { once: true });
-      void Promise.all([service.list(), initialHost]).then(([snapshot, hostId]) => {
-        if (subscriptions.has(stop) && !changed) {
-          return push({ ...snapshot, hostId, error: snapshot.error ?? (hostId ? null : "无法获取 Bot 所属主机") });
-        }
+    scheduler.observe(paseo);
+    let changed = false;
+    let host: ReturnType<typeof hostIdFor> | undefined;
+    const getHost = () => host ??= hostIdFor(paseo).then((hostId) => {
+      if (!hostId) host = undefined;
+      return hostId;
+    });
+    const initialHost = getHost();
+    const unsubscribe = store.subscribe((bots) => {
+      changed = true;
+      void getHost().then((hostId) => {
+        if (subscriptions.has(stop)) return push({ bots, hostId, error: hostId ? null : "无法获取 Bot 所属主机" });
       }).catch(stop);
-    }
-
-    if (!layoutPreview) {
-      subscribeToStore();
-      return;
-    }
-    void hostIdFor(paseo).then((hostId) => {
-      if (signal.aborted || disposed) return;
-      if (hostId !== BOTS_PREVIEW_SERVER_ID) {
-        return push({ bots: [], hostId: null, error: "无法确认 Bots 预览主机" });
+    });
+    const stop = () => {
+      unsubscribe();
+      signal.removeEventListener("abort", stop);
+      subscriptions.delete(stop);
+    };
+    subscriptions.add(stop);
+    signal.addEventListener("abort", stop, { once: true });
+    void Promise.all([service.list(), initialHost]).then(([snapshot, hostId]) => {
+      if (subscriptions.has(stop) && !changed) {
+        return push({ ...snapshot, hostId, error: snapshot.error ?? (hostId ? null : "无法获取 Bot 所属主机") });
       }
-      return push({ bots: [], hostId: null, error: null, layoutPreview: true });
-    }).catch(() => {});
+    }).catch(stop);
   });
 
   const cleanup = async () => {
@@ -1651,7 +1607,6 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   };
   return Object.assign(cleanup, { bridge, isInspection, subscribe: store.subscribe.bind(store),
     closeTopic: async (id: string, agentId: string, paseo: Paseo) => {
-      await requireBotAccess?.({ paseo });
       return service.closeThread({ id, agentId, archive: true }, paseo);
     },
   });

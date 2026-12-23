@@ -6,18 +6,15 @@ import { botBindingIssue, boundBotId, isExcludedBotSession, botsSettings, type B
 import { Button, row } from "../ui/primitives";
 import { BotActivity } from "./activity";
 import { BotAvatar } from "./identity";
-import type { BotLauncher } from "./launch";
+import { BOTS_SCREEN_ID, type BotLauncher } from "./launch";
 import { useOpenTopic } from "./use-open-topic";
-import { useBotsPreviewHost } from "./layout-preview";
 import { botAgentIndicator, formatBotRpcError, isBotAgentUnread, isVisibleUnarchivedAgent, sidebarBotTopics, sidebarCompanions } from "./model";
-import { BOTS_SCREEN_ID } from "./sidebar-section";
 import { useBots } from "./store";
 
 type Props = PluginSidebarItemProps & { launcher: BotLauncher };
 
 export function BotsSidebarItem(props: Props) {
-  const preview = useBotsPreviewHost();
-  return preview ? null : <LiveBotsItem key={props.host.id} {...props} />;
+  return <LiveBotsItem key={props.host.id} {...props} />;
 }
 
 function LiveBotsItem({ theme, host, launcher, layout, currentScreen }: Props) {
@@ -28,7 +25,7 @@ function LiveBotsItem({ theme, host, launcher, layout, currentScreen }: Props) {
   const saving = useRef(false);
   const mounted = useRef(false);
   const screenKey = JSON.stringify(currentScreen);
-  const valid = store.hostId === host.id && !store.error && !store.layoutPreview;
+  const valid = store.hostId === host.id && !store.error;
   useLayoutEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
@@ -53,11 +50,13 @@ function LiveBotsItem({ theme, host, launcher, layout, currentScreen }: Props) {
     orderBy: ["lastActivityAt", "desc"],
     groupBy: agent => ["recent", botAgentIndicator(agent).tone, ...(isBotAgentUnread(agent) ? ["unread"] : [])],
   });
-  if (store.layoutPreview) return null;
   const list = (key: string) => groups.find(group => group.key === key)?.items ?? [];
   const onBots = currentScreen?.screenId === BOTS_SCREEN_ID;
   const selectedId = onBots ? currentScreen.params.botId : undefined;
-  const panel = (botId?: string) => launcher.openScreen({ screenId: BOTS_SCREEN_ID, params: botId ? { botId, hostId: host.id } : {} });
+  const panel = (botId?: string) => {
+    const origin = (globalThis as { document?: { activeElement?: unknown } }).document?.activeElement;
+    launcher.openScreen({ screenId: BOTS_SCREEN_ID, params: botId ? { botId, hostId: host.id } : {} }, origin);
+  };
   function editor(botId: string) {
     setMenu("");
     launcher.openScreen({ screenId: BOTS_SCREEN_ID, params: {

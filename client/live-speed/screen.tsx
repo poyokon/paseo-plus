@@ -1,7 +1,6 @@
 import { localTimeZone } from "../observatory/local-time";
 import { InsightsPanel } from "../insights/panel";
-import { previewThemes, sampleFingerprint, sampleQuota, sampleStats, sampleTokens } from "../observatory/preview";
-import { BOTS_PREVIEW_SERVER_ID } from "../../shared/bots";
+import { PREVIEW_SERVER_ID, previewThemes, sampleFingerprint, sampleQuota, sampleStats, sampleTokens } from "../observatory/preview";
 import { Button, Notice } from "../ui/primitives";
 import { useQuery } from "@tanstack/react-query";
 import { getStats, mergeStats } from "../../shared/observatory-stats";
@@ -102,7 +101,7 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
   const requestedTab = dashboardTab(params?.tab, search);
   const [activeTab, setActiveTab] = useState<DashboardTab>(requestedTab);
   const [example, setExample] = useState<keyof typeof previewThemes | null>(null);
-  const canPreview = host.id === BOTS_PREVIEW_SERVER_ID;
+  const canPreview = host.id === PREVIEW_SERVER_ID;
   const demo = canPreview && example;
   const fingerprintDemo = useMemo(() => demo ? sampleFingerprint(Date.now()) : undefined, [demo]);
   const theme = demo ? previewThemes[demo] : hostTheme;

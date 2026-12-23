@@ -464,36 +464,6 @@ export function sidebarBotTopics(bot: Pick<BotRecord, "threads" | "activeAgentId
   return openThreads;
 }
 
-export function toggleExpandedBotId(current: string | null, botId: string): string | null {
-  return current === botId ? null : botId;
-}
-
-export function resolveExpandedBotId(
-  current: string | null,
-  visibleBots: readonly Pick<BotRecord, "id">[],
-): string | null {
-  if (!current) return null;
-  return visibleBots.some((bot) => bot.id === current) ? current : null;
-}
-
-export function findActiveBotId(
-  bots: readonly (Pick<BotRecord, "id" | "activeAgentId"> & { readonly threads: readonly Pick<BotThreadRef, "agentId">[] })[],
-  activeAgentId: string | null | undefined,
-): string | null {
-  const target = activeAgentId?.trim();
-  if (!target) return null;
-  for (const bot of bots) {
-    if (bot.activeAgentId === target || bot.threads.some((thread) => thread.agentId === target)) {
-      return bot.id;
-    }
-  }
-  return null;
-}
-
-export function isBotTopicActive(threadAgentId: string, activeAgentId: string | null | undefined): boolean {
-  return threadAgentId === activeAgentId;
-}
-
 export interface BotWorkspaceLookup<BotT extends Pick<BotRecord, "id" | "name" | "avatar"> = BotRecord> {
   readonly byId: ReadonlyMap<string, BotT>;
   readonly byWorkspaceKey: ReadonlyMap<string, BotT>;

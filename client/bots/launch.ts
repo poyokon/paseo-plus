@@ -2,6 +2,8 @@ import { resolveEnterKey } from "./logic";
 import { BOT_ID_METADATA_KEY, normalizeProviderId } from "../../shared/bots";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 
+export const BOTS_SCREEN_ID = "bots";
+
 export type TopicRuntime = { provider: string; model: string; thinkingOptionId?: string };
 
 export type TopicDraft = {
@@ -143,7 +145,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
   const showDraft = (draft: TopicDraft) => {
     advance();
     focusOrigin = { draftId: draft.id, revision: navigation, element: browser.document?.activeElement };
-    openScreen({ screenId: "bots", params: { hostId: draft.hostId, botId: draft.botId, draftId: draft.id } });
+    openScreen({ screenId: BOTS_SCREEN_ID, params: { hostId: draft.hostId, botId: draft.botId, draftId: draft.id } });
   };
   const discard = (draft: TopicDraft) => {
     const key = draftKey(draft.hostId, draft.botId);
@@ -248,7 +250,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
     },
     open(agentId: string, hostId: string, botId: string) {
       advance();
-      openScreen({ screenId: "bots", params: { hostId, botId, chatId: agentId } });
+      openScreen({ screenId: BOTS_SCREEN_ID, params: { hostId, botId, chatId: agentId } });
     },
     hasReply(hostId: string, botId: string, agentId: string) {
       const reply = replies.get(JSON.stringify([hostId, botId, agentId]));

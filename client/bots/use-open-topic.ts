@@ -8,7 +8,7 @@ export function useOpenTopic(store: Bots, launcher: BotLauncher | undefined, scr
   navigate: ((id: string, botId: string) => void) | undefined, report: (error: string) => void) {
   const pending = useRef<ReturnType<typeof trackDraftRoute> | null>(null);
   const [opening, setOpening] = useState(false);
-  const valid = !!store.hostId && !store.error && !store.layoutPreview;
+  const valid = !!store.hostId && !store.error;
   useLayoutEffect(() => {
     setOpening(false);
     return () => {

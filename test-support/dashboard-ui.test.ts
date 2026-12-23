@@ -112,7 +112,7 @@ test("renders todos in " + (compact ? "compact" : "wide") + (night ? " dark" : "
     },
   });
   Object.assign(modules["@getpaseo/plugin/client/ui"]!, { copyText: async (value: string) => {
-    if (!active && host.id === bots.BOTS_PREVIEW_SERVER_ID) throw new Error("clipboard unavailable");
+    if (!active && host.id === examples.PREVIEW_SERVER_ID) throw new Error("clipboard unavailable");
     copies.push(value);
   } });
   Object.assign(modules["react-native"]!, { Switch: "Switch" });
@@ -165,7 +165,7 @@ test("renders todos in " + (compact ? "compact" : "wide") + (night ? " dark" : "
   press("复制续接提示词");
   assert.equal(drafts[0][3], copies[0]);
   assert.match(copies[0], /复查/);
-  host.id = bots.BOTS_PREVIEW_SERVER_ID;
+  host.id = examples.PREVIEW_SERVER_ID;
   tree = renderer.rerender();
   if (!night) press("深色示例");
   const foreground = ui.readableSurfaceTheme(theme).colors.foreground;

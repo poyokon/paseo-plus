@@ -116,7 +116,6 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   const body = {};
   const managementButton = {};
   const otherButton = {};
-  let includeSidebar = false;
   let companions = false;
   let settingsPage = false;
   const errors: string[] = [];
@@ -368,7 +367,6 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       ];
       return widget("Transcript")({ ...props, children });
     } }, "./model": model,
-    "./layout-preview": { useBotsPreviewHost: () => false },
     "../factory/model": { formatCompactTime: () => "" },
     "./identity": { BotAvatar: widget("Avatar"), botRuns: () => [], useBotAgent: () => { probes.individual++; return null; } },
     "./task-workspaces": { TaskWorkspaces: widget("TaskWorkspaces") },
@@ -393,8 +391,6 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     submitEditor = props.onSave as typeof submitEditor;
     return { type: actualEditor, key: null, props };
   };
-  load("./avatar-strip", "../client/bots/avatar-strip.tsx");
-  const { BotsSection } = load("./sidebar-section", "../client/bots/sidebar-section.tsx");
   load("./chat-display", "../client/bots/chat-display.ts");
   for (const name of ["Composer", "ChatPaneFrame", "FindBar", "Stream"]) load("./" + name, "../client/bots/" + name + ".tsx");
   load("./draft", "../client/bots/draft.tsx");
@@ -421,8 +417,6 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   const render = () => renderer.render({
     type: renderer.reactRuntime.Fragment, key: null, props: { children: [
       companions && { type: BotsSidebarItem, key: "companions", props: { ...screenProps, currentScreen: { screenId: "bots", params } } },
-      includeSidebar && { type: BotsSection, key: "sidebar",
-        props: { theme, store, openScreen: launcher.openScreen } },
       { key: null, type: settingsPage ? BotsSettingsScreen : mode === "screen" ? BotsScreen : mode === "new-workspace" ? BotShortcuts : BotComposer,
         props: { ...screenProps, params } },
     ] },
@@ -494,12 +488,9 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     focusTarget: () => webDocument.activeElement === inputElement ? "textarea" :
       webDocument.activeElement === managementButton ? "management" : webDocument.activeElement === otherButton ? "other" : "body",
     openSidebarManagement() {
-      includeSidebar = true;
-      press("Bots 管理选项");
-      const target = button("打开 Bot 管理台");
-      assert.ok(target);
+      companions = true;
       webDocument.activeElement = managementButton;
-      (target.props.onPress as Action)({ currentTarget: managementButton });
+      press("Bots");
       render();
     },
     backToDraft(draft: TopicDraft) {
@@ -1376,7 +1367,7 @@ test("chat unmounts on loss of access, ignores foreign routes and disables sendi
   Object.assign(h.store, { error: "offline" });
   assert.equal(h.button("发送"), undefined);
   assert.deepEqual([...h.watched], []);
-  Object.assign(h.store, { error: null, layoutPreview: true });
+  Object.assign(h.store, { error: null, hostId: "different-host" });
   h.render();
   assert.equal(reads, 1);
   assert.equal(h.provider.sent.length, 0);

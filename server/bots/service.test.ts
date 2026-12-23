@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rename, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
@@ -532,7 +533,30 @@ test("registration serves an initial snapshot and releases subscribers on abort 
   assert.equal(removed, true);
 });
 
-test("layout preview blocks Bot RPCs even if its host identity changes", async (t) => {
+test("Preview seeds valid Bots only on first startup and preserves subsequent edits", async t => {
+  const { root, file, store, service } = await fixture(t);
+  const script = await readFile(new URL("../../docker/preview-entrypoint.sh", import.meta.url), "utf8");
+  // Run the entrypoint's data initialization without starting the daemon.
+  const init = script.match(/node <<'EOF'\n([\s\S]*?)\nEOF\n/)?.[1];
+  assert.ok(init);
+  const run = (mode: string) => execFileSync(process.execPath, ["-"], {
+    input: init, env: { PASEO_DIR: root, SETTINGS_DIR: root, DATA_DIR: root, PREVIEW_MODE: mode },
+  });
+  run("false");
+  await assert.rejects(readFile(file), { code: "ENOENT" });
+  run("true");
+  const bots = await store.read();
+  assert.equal(bots.length, 4);
+  assert.equal(new Set(bots.map(bot => bot.pinned)).size, 2);
+  assert.equal(new Set(bots.map(bot => bot.avatar.kind)).size, 3);
+  await service.create(draft);
+  const edited = await readFile(file, "utf8");
+  run("true");
+  assert.equal(await readFile(file, "utf8"), edited);
+  await store.close();
+});
+
+test("Preview uses the real Bot store and enforces host checks", async (t) => {
   const { store, paseo } = await fixture(t);
   const originalMode = process.env.PREVIEW_MODE;
   t.after(() => {
@@ -551,7 +575,7 @@ test("layout preview blocks Bot RPCs even if its host identity changes", async (
       else rpcs.set(contract.name, callback as unknown as NonNullable<ReturnType<typeof rpcs.get>>);
     },
   } as unknown as Server;
-  let serverId = "srv_paseopreview";
+  let serverId = "preview-host";
   t.mock.method(paseo.hosts, "list", async () => {
     if (!serverId) throw new Error("Host lookup failed");
     return { self: { serverId } };
@@ -568,34 +592,17 @@ test("layout preview blocks Bot RPCs even if its host identity changes", async (
       controller.abort();
     }
   };
-  delete process.env.PREVIEW_MODE;
-  const disabled = registerBots(server, store);
-  assert.deepEqual(await snapshot(), { bots: [], hostId: "srv_paseopreview", error: null });
-  const context = { paseo, signal: new AbortController().signal };
-  await rpcs.get("bots.create")!(draft, context);
-  assert.equal((await store.read()).length, 1);
-  await assert.rejects(rpcs.get("bots.thread.chat")!({ hostId: "wrong" }, context), /宿主/);
-  await disabled();
-
   process.env.PREVIEW_MODE = "true";
-  const { store: previewStore } = await fixture(t);
-  t.after(registerBots(server, previewStore));
-  assert.deepEqual(await snapshot(), { bots: [], hostId: null, error: null, layoutPreview: true });
-  const calls = [...rpcs.entries()];
-  assert.equal(calls.length, 30);
-  assert.ok(rpcs.has("bots.thread.chat"));
-  for (const [name, call] of calls) {
-    await assert.rejects(async () => call(name === "bots.create" ? draft : { id: "sample" }, context), /隔离预览/, name);
-  }
-  assert.deepEqual(await previewStore.read(), []);
-  serverId = "test-host";
-  assert.deepEqual(await snapshot(), { bots: [], hostId: null, error: "无法确认 Bots 预览主机" });
-  await assert.rejects(rpcs.get("bots.list")!({}, context), /隔离预览/);
-  await assert.rejects(rpcs.get("bots.create")!(draft, context), /隔离预览/);
-  assert.deepEqual(await previewStore.read(), []);
+  t.after(registerBots(server, store));
+  const context = { paseo, signal: new AbortController().signal };
+  assert.deepEqual(await snapshot(), { bots: [], hostId: serverId, error: null });
+  const created = await rpcs.get("bots.create")!(draft, context);
+  const expected = { bots: [created], hostId: serverId, error: null };
+  assert.deepEqual(await snapshot(), expected);
+  assert.deepEqual(await rpcs.get("bots.list")!({}, context), expected);
+  await assert.rejects(rpcs.get("bots.thread.chat")!({ hostId: "wrong" }, context), /宿主/);
   serverId = "";
-  await assert.rejects(rpcs.get("bots.list")!({}, context), /隔离预览/);
-  assert.deepEqual(await snapshot(), { bots: [], hostId: null, error: "无法确认 Bots 预览主机" });
+  assert.deepEqual(await snapshot(), { bots: [created], hostId: null, error: "无法获取 Bot 所属主机" });
 
   const controller = new AbortController();
   const events: unknown[] = [];
