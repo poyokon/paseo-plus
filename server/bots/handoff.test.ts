@@ -33,7 +33,7 @@ async function fixture(t: TestContext, options: { projectMode?: "per_bot" | "sha
     runtime: { provider: "codex", model: "old" },
   });
   const old: {
-    id: string; workspaceId: string; provider: string; model: string; status: string; archivedAt?: string;
+    id: string; workspaceId: string; provider: string; model: string; currentModeId?: string; status: string; archivedAt?: string;
     metadata: Record<string, string>; lastUsage: { contextWindowUsedTokens: number; contextWindowMaxTokens: number };
   } = {
     id: "old", workspaceId: "old-workspace", provider: "codex", model: "old", status: "idle",
@@ -48,7 +48,7 @@ async function fixture(t: TestContext, options: { projectMode?: "per_bot" | "sha
   const projects: Array<{ projectId: string; projectRootPath: string }> = [];
   const archived: string[] = [];
   const archivedWorkspaces: string[] = [];
-  const created: Array<{ agentId: string; workspaceId: string; title?: string; metadata: Record<string, string>; config: { provider: string } }> = [];
+  const created: Array<{ agentId: string; workspaceId: string; title?: string; metadata: Record<string, string>; config: { provider: string; modeId?: string } }> = [];
   const createdWorkspaces: Array<{ workspaceId: string; metadata: Record<string, string>; source: { path: string; projectId?: string } }> = [];
   let onCreate = async () => {};
   let onWorkspaceArchive: ((workspaceId: string) => Promise<void>) | undefined;
@@ -107,7 +107,7 @@ async function fixture(t: TestContext, options: { projectMode?: "per_bot" | "sha
         agents: { create: async (input: Omit<typeof created[number], "workspaceId">) => {
           created.push({ ...input, workspaceId });
           agents.set(input.agentId, {
-            ...old, id: input.agentId, workspaceId, metadata: input.metadata, provider: input.config.provider.split("/")[0],
+            ...old, id: input.agentId, workspaceId, metadata: input.metadata, currentModeId: input.config.modeId, provider: input.config.provider.split("/")[0],
           });
           try {
             await onCreate();
@@ -131,6 +131,7 @@ async function fixture(t: TestContext, options: { projectMode?: "per_bot" | "sha
 
 test("handoff falls back to redacted Markdown, switches runtime, injects once, and leaves old thread open", async (t) => {
   const f = await fixture(t);
+  f.setProvidersSnapshot(async () => ({ entries: [{ provider: "claude", status: "ready", modes: [{ id: "ask" }] }] }));
   const result = await f.service.handoff({ id: f.bot.id, runtime: { provider: "claude", model: "new" },
     note: "api_key=example-private" }, f.paseo);
   const [old, next] = result.bot.threads;
@@ -138,6 +139,10 @@ test("handoff falls back to redacted Markdown, switches runtime, injects once, a
   assert.equal(old.agentId, "old");
   assert.equal(next.handoffFile, result.handoffFile);
   assert.equal(next.model, "new");
+  assert.equal(next.modeId, "ask");
+  assert.equal(next.provider, "claude");
+  assert.equal(result.bot.runtime.provider, "codex");
+  assert.equal((await f.service.chat({ hostId: "test-host", id: f.bot.id, agentId: result.agentId }, f.paseo)).status, "ready");
   assert.equal(f.created[0].config.provider, "claude/new");
   assert.equal((await f.store.read())[0].activeAgentId, next.agentId);
   assert.deepEqual(f.archived, []);
@@ -509,4 +514,22 @@ test("handoff revalidates the original visible workspace after registration befo
   assert.equal(changed, true);
   assert.equal((await f.store.read())[0].activeAgentId, result.agentId);
   assert.deepEqual(f.archived, []);
+});
+
+test("handoff rejects elevation, pending approval and a successor with unexpected permissions", async t => {
+  const f = await fixture(t);
+  const runtime = { provider: "antigravity", model: "gemini" };
+  const input = { id: f.bot.id, agentId: f.old.id, runtime };
+  await assert.rejects(f.service.handoff(input, f.paseo), /无法确认目标/);
+  f.setProvidersSnapshot(async () => ({ entries: [{ provider: runtime.provider, status: "ready" }] }));
+  await assert.rejects(f.service.handoff({ ...input, runtime: { ...runtime, modeId: "full-access" } }, f.paseo), /权限/);
+  Object.assign(f.old, { pendingPermissions: [{}] });
+  await assert.rejects(f.service.handoff(input, f.paseo), /审批/);
+  assert.equal(f.created.length, 0);
+  Object.assign(f.old, { pendingPermissions: [] });
+  f.setOnCreate(async () => { f.agents.get(f.created[0].agentId)!.currentModeId = "full-access"; });
+  await assert.rejects(f.service.handoff(input, f.paseo), /权限/);
+  assert.equal((await f.store.read())[0].activeAgentId, f.old.id);
+  assert.deepEqual(f.archived, [f.created[0].agentId]);
+  assert.deepEqual(await readdir(await f.store.handoffsDir(f.bot.id)), []);
 });

@@ -187,7 +187,7 @@ test("provider preflight leaves the draft free to use updated Bot settings", asy
   assert.equal((await store.read())[0].draftReceipts?.[input.draftId], undefined);
   setProvidersSnapshot(async () => ({ entries: [{ provider: "opencode", status: "ready" }] }));
   await service.update({ id: bot.id, patch: { runtime: { provider: "opencode", model: input.model } } });
-  await assert.rejects(service.commitDraft(input, paseo), /模型服务商已更改/);
+  await assert.rejects(service.commitDraft(input, paseo), /尚未配置/);
   assert.equal(calls.create, 0);
   assert.equal((await store.read())[0].draftReceipts?.[input.draftId], undefined);
   assert.equal((await service.commitDraft({ ...input, provider: "opencode/new-model", model: "new-model" }, paseo)).status, "ready");
@@ -2299,4 +2299,62 @@ test("a handoff losing the new agent's ownership cannot register or archive it",
   assert.equal(h.agents.size, 2);
   for (const agent of h.agents.values()) assert.equal(agent.archivedAt, undefined);
   assert.deepEqual(h.archivedWorkspaces, []);
+});
+
+test("cross-provider drafts verify configuration, strip provider options, and replay once", async t => {
+  const h = await fixture(t);
+  const bot = await h.service.create({ ...draft, runtime: { ...draft.runtime, modeId: "full-access", options: { legacy: true } } });
+  const input = { id: bot.id, hostId: "test-host", provider: "antigravity", draftId: "draft-cross-provider",
+    model: "gemini", submission: { kind: "text", text: "hello" } as const };
+  await assert.rejects(h.service.commitDraft(input, h.paseo), /尚未配置/);
+  h.setProvidersSnapshot(async () => ({ entries: [{ provider: input.provider, status: "ready", modes: [{ id: "full-access" }] }] }));
+  await assert.rejects(h.service.commitDraft(input, h.paseo), /安全模式/);
+  assert.equal(h.calls.create, 0);
+  h.setProvidersSnapshot(async () => ({ entries: [{ provider: input.provider, status: "ready", modes: [{ id: "ask" }] }] }));
+  const result = await h.service.commitDraft(input, h.paseo);
+  assert.equal(result.status, "sent");
+  assert.deepEqual(await h.service.commitDraft(input, h.paseo), result);
+  assert.deepEqual(JSON.parse(h.calls.config), { provider: "antigravity/gemini", modeId: "ask" });
+  assert.equal(h.sent.length, 1);
+  assert.equal((await h.store.read())[0].threads[0].modeId, "ask");
+});
+
+test("a committed cross-provider topic can chat until its actual provider or permissions drift", async t => {
+  const h = await fixture(t);
+  const { id } = await h.service.create(draft);
+  h.setProvidersSnapshot(async () => ({ entries: [{ provider: "antigravity", status: "ready", modes: [{ id: "ask" }] }] }));
+  const { agentId } = await h.service.commitDraft({ id, hostId: "test-host", draftId: "draft-topic-permissions",
+    provider: "antigravity", model: "gemini", submission: { kind: "attachment" } }, h.paseo);
+  const target = { hostId: "test-host", id, agentId };
+  assert.equal((await h.service.chat(target, h.paseo)).status, "ready");
+  const submission = { requestId: "request-topic-chat", text: "continue" };
+  assert.equal((await h.service.chat({ ...target, submission }, h.paseo)).status, "sent");
+  const original = h.agents.get(agentId)!;
+  for (const drift of [{ provider: "codex" }, { provider: undefined }, { currentModeId: "full-access" }, { currentModeId: "default" }]) {
+    h.agents.set(agentId, { ...original, ...drift });
+    assert.equal((await h.service.chat(target, h.paseo)).status, "readonly");
+    await assert.rejects(h.service.chat({ ...target, submission }, h.paseo), /服务商|权限/);
+  }
+  assert.equal(h.sent.length, 1);
+});
+
+test("legacy v1 draft receipts and topics without binding fields resume without migration", async t => {
+  const h = await fixture(t);
+  const { id } = await h.service.create(draft);
+  const input = { id, hostId: "test-host", provider: "codex", draftId: "draft-legacy-topic", model: draft.runtime.model,
+    submission: { kind: "attachment" } as const };
+  const result = await h.service.commitDraft(input, h.paseo);
+  await h.store.transaction(([bot]) => {
+    const receipt = bot.draftReceipts![input.draftId];
+    delete receipt.baseProvider;
+    delete receipt.baseModeId;
+    delete bot.threads[0].provider;
+    delete bot.threads[0].modeId;
+  });
+  const before = await readFile(h.file, "utf8");
+  const restarted = new BotService(new BotStore(h.file, h.root));
+  assert.deepEqual(await restarted.commitDraft({ ...input, checkOnly: true }, h.paseo), result);
+  assert.equal((await restarted.chat({ hostId: input.hostId, id, agentId: result.agentId }, h.paseo)).status, "ready");
+  assert.equal(await readFile(h.file, "utf8"), before);
+  assert.equal(h.calls.create, 1);
 });

@@ -125,6 +125,7 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingT
   }, [automatic, selected?.bot.id, currentId]);
   useLayoutEffect(() => { filter(""); setError(""); }, [route]);
   const bot = selected?.bot;
+  const binding = bot?.threads.find(thread => thread.agentId === currentId);
   const panelOpen = !profile && !!bot && panelBot === bot.id;
   const columns = botColumns(width, compactLayout, panelOpen, listWidth, panelWidth);
   useLayoutEffect(() => { if (!panelOpen) setPanelBot(""); }, [bot?.id, profile]);
@@ -258,8 +259,13 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingT
             <Text accessibilityLiveRegion="polite" style={muted}>正在等待宿主同步会话…</Text>
           </View> : bot && current && !current.live?.unavailable ? <Conversation
             key={JSON.stringify([hostId, bot.id, current.agentId, current.live?.issue, bot.scope, bot.runtime.provider, bot.runtime.modeId,
-              bot.threads.find(thread => thread.agentId === current.agentId)?.workspaceId ?? bot.activeWorkspaceId])}
+              binding?.provider, binding?.modeId, binding?.workspaceId ?? bot.activeWorkspaceId])}
             theme={theme} hostId={hostId} agentId={current.agentId} composers={composers} bot={bot} store={store} launcher={launcher}
+            enter={id => {
+              if (!activeView.current) return;
+              launcher.expectSync(hostId, bot.id, id);
+              launcher.open(id, hostId, bot.id);
+            }}
             readOnlyReason={current.live?.issue} endTopic={endTopic} newTopic={newTopic}
             display={display.mode} approval={current.live?.tone === "warning"} open={open} />
           : bot && <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 12, padding: 16 }}>

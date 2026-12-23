@@ -6,9 +6,9 @@ import { join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RpcInput } from "@getpaseo/plugin";
 import { BOT_HANDOFF_METADATA_KEY, BOT_ID_METADATA_KEY, botBindingIssue, botProviderModel, boundBotId,
-  isExcludedBotSession, type BotRecord, type handoffBotThreadRpc } from "../../shared/bots";
+  isExcludedBotSession, normalizeProviderId, type BotRecord, type handoffBotThreadRpc } from "../../shared/bots";
 import type { BotStore, StoredBot } from "./store";
-import { ensureProviderConfigured } from "./provider";
+import { crossProviderRuntime, ensureProviderConfigured } from "./provider";
 
 type Paseo = PluginHandlerContext["paseo"];
 type Agent = NonNullable<Awaited<ReturnType<ReturnType<Paseo["agents"]["ref"]>["refresh"]>>>["agent"];
@@ -105,6 +105,7 @@ export async function handoffBotThread(
           !expected || expected !== agent.workspaceId || boundBotId(agent) !== input.id || isExcludedBotSession(agent)) {
         throw new Error("无法确认旧线程的 Bot 归属");
       }
+      if (!agent.provider) throw new Error("无法确认旧线程的服务商");
       if (isBusyBotThread(agent)) throw new Error("旧线程正在处理消息或等待审批，请等待完成后再续命");
       const issue = botBindingIssue(latest, agent);
       if (issue) throw new Error(issue);
@@ -151,9 +152,23 @@ export async function handoffBotThread(
 
     const time = new Date().toISOString();
     const handoffFile = `${time.replace(/[.:]/g, "-")}-${randomUUID()}.md`;
-    const runtime = input.runtime ?? bot.runtime;
-    await ensureProviderConfigured(paseo, runtime.provider);
     const existingThread = bot.threads.find(({ agentId }) => agentId === previousId);
+    const provider = normalizeProviderId(existingThread?.provider ?? bot.runtime.provider);
+    const sourceMode = existingThread?.modeId === undefined ? bot.runtime.modeId : existingThread.modeId ?? undefined;
+    const selected = input.runtime ?? {
+      ...(provider === normalizeProviderId(bot.runtime.provider) ? bot.runtime : {}),
+      provider, model: agent.model ?? existingThread?.model ?? bot.runtime.model,
+      modeId: sourceMode, thinkingOptionId: agent.thinkingOptionId ?? undefined,
+    };
+    const cross = normalizeProviderId(selected.provider) !== provider;
+    if (selected.modeId === "full-access" && (cross || sourceMode !== "full-access")) {
+      throw new Error("交接不能提升会话权限");
+    }
+    if (cross && (!readable || !page || page.error)) {
+      throw new Error("无法读取当前对话生成摘要，请稍后重试");
+    }
+    const runtime = cross ? await crossProviderRuntime(paseo, selected) : selected;
+    if (!cross) await ensureProviderConfigured(paseo, runtime.provider);
     const threadTitle = existingThread?.title?.trim() || undefined;
     const nextAgentId = randomUUID();
     const workspaceId = await resolveWorkspace(await currentBot(), {
@@ -185,10 +200,11 @@ export async function handoffBotThread(
     await refreshIdle();
     const workspace = await readWorkspace(await currentBot(), workspaceId, paseo);
     const successor = await verifyHomeAgent(owner, created.id, workspaceId, paseo);
-    if (successor.metadata?.[BOT_HANDOFF_METADATA_KEY] !== handoffFile) throw new Error("无法确认续命会话");
+    if (!successor.provider || successor.metadata?.[BOT_HANDOFF_METADATA_KEY] !== handoffFile) throw new Error("无法确认续命会话");
     const issue = botBindingIssue({ ...owner, runtime }, successor);
     if (issue) throw new Error(issue);
-    let old = bot.threads.find(({ agentId }) => agentId === previousId);
+    await refreshIdle();
+    let old = existingThread;
     if (!old) {
       old = { agentId: previousId, workspaceId: agent.workspaceId!, createdAt: bot.createdAt };
       bot.threads.push(old);
@@ -201,7 +217,6 @@ export async function handoffBotThread(
       bot.activeAgentId = created.id;
       bot.activeWorkspaceId = workspaceId;
     }
-    bot.runtime = runtime;
     bot.updatedAt = time;
     bot.threads.push({
       agentId: created.id,
@@ -209,6 +224,7 @@ export async function handoffBotThread(
       createdAt: time,
       provider: runtime.provider,
       model: runtime.model,
+      modeId: runtime.modeId ?? null,
       ...(old.title ? { title: old.title } : {}),
       handoffFile,
     });

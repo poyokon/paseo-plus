@@ -1,4 +1,4 @@
-import { normalizeProviderId } from "../../shared/bots";
+import { normalizeProviderId, safeBotMode, type BotDraft } from "../../shared/bots";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -22,7 +22,8 @@ function fetchProviders(paseo: Paseo) {
   return request;
 }
 
-export async function ensureProviderConfigured(paseo: Paseo, rawProvider: string): Promise<void> {
+export async function ensureProviderConfigured(paseo: Paseo, rawProvider: string, strict = false) {
+  if (strict && typeof paseo.providers?.snapshot !== "function") throw new Error("无法确认目标模型服务商配置");
   if (typeof paseo.providers?.snapshot !== "function") return;
   const provider = normalizeProviderId(rawProvider);
   const isConfigured = (entries: ProviderEntries) => {
@@ -30,9 +31,23 @@ export async function ensureProviderConfigured(paseo: Paseo, rawProvider: string
     return entry && entry.enabled !== false && entry.status !== "unavailable";
   };
   const cached = snapshots.get(paseo);
-  if (cached && cached.expiresAt > Date.now() && isConfigured(cached.entries)) return;
+  if (!strict && cached && cached.expiresAt > Date.now() && isConfigured(cached.entries)) return;
   const entries = await fetchProviders(paseo);
+  if (strict && !entries) throw new Error("无法确认目标模型服务商配置");
   if (entries && !isConfigured(entries)) {
     throw new Error(`模型服务商「${rawProvider}」尚未配置，请先在设置中配置或在编辑 Bot 时更换模型。`);
   }
+  return entries?.find(item => item.provider === provider);
+}
+
+export async function crossProviderRuntime(paseo: Paseo, selection: BotDraft["runtime"]) {
+  const provider = normalizeProviderId(selection.provider);
+  const entry = await ensureProviderConfigured(paseo, provider, true);
+  const result = await paseo.providers.listModes?.(provider).catch(() => undefined);
+  const modes = result && !result.error ? result.modes ?? entry?.modes : entry?.modes;
+  const modeId = safeBotMode(modes ?? []);
+  if (!modeId && (entry?.defaultModeId === "full-access" || modes?.length)) {
+    throw new Error("目标服务商没有可确认的安全模式");
+  }
+  return { provider, model: selection.model, thinkingOptionId: selection.thinkingOptionId, modeId };
 }

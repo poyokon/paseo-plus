@@ -1,5 +1,5 @@
 import { pendingBotTitle } from "../../shared/auto-title";
-import { BOT_ID_METADATA_KEY, boundBotId, getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, normalizeProviderId, type BotDraft, type BotRecord, type BotThreadRef } from "../../shared/bots";
+import { safeBotMode, BOT_ID_METADATA_KEY, boundBotId, getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, normalizeProviderId, type BotDraft, type BotRecord, type BotThreadRef } from "../../shared/bots";
 
 export function newBotDraft(): BotDraft {
   return {
@@ -119,6 +119,7 @@ export type BotRuntimeTransition = {
   provider?: string;
   model?: string;
   thinkingOptionId?: string;
+  modes?: readonly { id: string; isUnattended?: boolean }[];
   allowedThinkingOptionIds?: readonly string[];
 };
 
@@ -140,7 +141,7 @@ export function transitionBotRuntime(current: BotRuntime, next: BotRuntimeTransi
   const provider = next.provider ?? current.provider;
   const model = next.model ?? current.model;
   if (normalizeProviderId(current.provider) !== normalizeProviderId(provider)) {
-    return buildBotRuntime(provider, model, { thinkingOptionId: next.thinkingOptionId });
+    return buildBotRuntime(provider, model, { thinkingOptionId: next.thinkingOptionId, modeId: safeBotMode(next.modes ?? []) });
   }
   if (current.model.trim() === model.trim()) {
     return buildBotRuntime(provider, model, {

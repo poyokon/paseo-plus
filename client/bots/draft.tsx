@@ -1,15 +1,14 @@
-import { Option, Options } from "./Options";
+import { TopicModelPicker } from "./topic-model";
 import { RoundButton } from "./Composer";
 import { ChatPane } from "./ChatPaneFrame";
 import { useComposers, usePaseo, type PluginClientContext, type PluginHostProps } from "@getpaseo/plugin/client";
-import { copyText, Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
+import { copyText, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentRef } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
+import { Platform, Text, View } from "react-native";
 import { BOT_ID_METADATA_KEY, BOT_MAX_OPEN_THREADS, getOpenBotThreads } from "../../shared/bots";
 import { Button, Notice, row } from "../ui/primitives";
-import { matchesCatalogModel, useBotRuntimeCatalog } from "./bot-editor-modal";
 import { focusTopicComposer, isDraftRoute, isDraftSendShortcut, readDraftRoute, resolveTopicComposer, subscribeDraftRoute, trackDraftRoute, waitForTopicComposer, type BotLauncher, type TopicDraft } from "./launch";
-import { formatBotRpcError, normalizeProviderId, transitionBotRuntime } from "./model";
+import { formatBotRpcError, normalizeProviderId } from "./model";
 import type { Bots } from "./store";
 
 type DraftWebInput = {
@@ -54,7 +53,6 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
   const paseo = usePaseo();
   const view = useRef(Symbol());
   useSyncExternalStore(launcher.subscribe, launcher.snapshot);
-  const [pickModel, setPickModel] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [copyStatus, setCopyStatus] = useState<{ message: string; failed: boolean }>();
   const editor = useRef<ComponentRef<typeof TextInput>>(null);
@@ -93,12 +91,6 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
   }
   const activeView = isDraftRoute(route, draft.id) && launcher.owns(draft, view.current);
   const bot = !store.error && store.hostId === draft.hostId ? store.bots.find(item => item.id === draft.botId) : undefined;
-  const catalog = useBotRuntimeCatalog(draft.hostId, bot?.runtime.provider ?? "", false);
-  const providerChanged = !!bot && draft.provider !== normalizeProviderId(bot.runtime.provider);
-  const picked = providerChanged ? undefined : catalog.models.find(model => matchesCatalogModel(model, draft.model));
-  const modelLabel = picked?.label ?? draft.model;
-  const models = catalog.models.map(model => ({ label: model.label, value: model.id }));
-  if (!providerChanged && !picked) models.unshift({ label: draft.model, value: draft.model });
   const capacity = bot && getOpenBotThreads(bot).length >= BOT_MAX_OPEN_THREADS;
   const editable = activeView && !draft.operation && !draft.completed;
   useLayoutEffect(() => {
@@ -153,7 +145,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
       webDocument.removeEventListener("keydown", keydown, true);
     };
   }, [editable, route, revision, draft, inputId, launcher]);
-  const canAct = activeView && !!bot && !draft.busy && !draft.completed && (!capacity || !!draft.operation) && (!providerChanged || !!draft.operation);
+  const canAct = activeView && !!bot && !draft.busy && !draft.completed && (!capacity || !!draft.operation);
   const hasText = Boolean(draft.text.trim());
   const canSend = canAct && hasText && draft.text.length <= 100_000 && draft.operation !== "attachment";
   useLayoutEffect(() => { shortcut.current = () => { if (editable) void submit("text"); }; });
@@ -300,57 +292,19 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
       {draft.error && <View nativeID={errorId}><Notice theme={theme} tone="danger" message={draft.error} /></View>}
       {copyStatus && <Notice theme={theme} tone={copyStatus.failed ? "danger" : "success"} message={copyStatus.message} />}
       {draft.text.length > 100_000 && <Notice theme={theme} tone="danger" message="首条文字最多 100,000 字符。" />}
-        {!draft.completed && <>
-        {providerChanged && editable && <Notice theme={theme} tone="warning"
-          message={`Bot 已改用 ${bot.runtime.provider}。请重新选择模型，或确认使用当前默认模型。`}>
-          <Button theme={theme} label="使用当前默认模型" onPress={() => {
-            if (!owns() || draft.operation) return;
-            draft.provider = normalizeProviderId(bot.runtime.provider);
-            draft.model = bot.runtime.model;
-            draft.thinkingOptionId = bot.runtime.thinkingOptionId ?? null;
+      </>,
+      actions: !draft.completed && (!draft.operation || firstSubmit) ? <>
+        <TopicModelPicker theme={theme} hostId={draft.hostId} label="本话题模型" disabled={!editable}
+          value={{ provider: draft.provider, model: draft.model, modeId: draft.modeId, thinkingOptionId: draft.thinkingOptionId ?? undefined }}
+          onSelect={runtime => {
+            if (!owns() || draft.operation || !bot) return;
+            draft.provider = normalizeProviderId(runtime.provider);
+            draft.model = runtime.model;
+            draft.modeId = draft.provider === normalizeProviderId(bot.runtime.provider) ? bot.runtime.modeId : runtime.modeId;
+            draft.thinkingOptionId = runtime.thinkingOptionId ?? null;
             draft.error = undefined;
             launcher.publish();
           }} />
-        </Notice>}
-        {bot && (catalog.providersQuery.isError || catalog.modelsQuery.isError)
-          ? <Notice theme={theme} tone="warning" message={formatBotRpcError(catalog.providersQuery.error ?? catalog.modelsQuery.error, "无法读取模型目录")}>
-              <Button theme={theme} label="重试模型目录" onPress={() => void (catalog.providersQuery.isError ? catalog.providersQuery.refetch() : catalog.modelsQuery.refetch())} />
-            </Notice>
-          : null}
-        </>}
-      </>,
-      actions: !draft.completed && (!draft.operation || firstSubmit) ? <>
-        <Pressable accessibilityRole="button" accessibilityLabel="本话题模型" accessibilityHint={modelLabel}
-          accessibilityState={{ expanded: pickModel }} disabled={!editable || !catalog.models.length}
-          onPress={() => setPickModel(true)}
-          style={{ ...row, flex: 1, maxWidth: 240, minWidth: 72, minHeight: 36, paddingHorizontal: 8,
-            flexWrap: "nowrap", gap: 4, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
-          <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: 12, color: theme.colors.foreground }}>
-            {providerChanged ? "选择模型" : modelLabel}
-          </Text>
-          {catalog.models.length ? <Icon name="ChevronDown" size={14} color={theme.colors.foregroundMuted} />
-            : <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              {catalog.providersQuery.isFetching || catalog.modelsQuery.isFetching ? "加载中" : providerChanged ? "无可选项" : "沿用"}
-            </Text>}
-        </Pressable>
-        {pickModel && <Options theme={theme} title="本话题模型" close={() => setPickModel(false)}>
-          {models.map(({ value: model, label }) => <Option key={model} theme={theme}
-            label={label} selected={!providerChanged && model === (picked?.id ?? draft.model)} onPress={() => {
-              setPickModel(false);
-              if (!owns() || draft.operation || !bot) return;
-              const selected = catalog.models.find(item => item.id === model);
-              if (!selected || selected === picked) return;
-              const runtime = transitionBotRuntime({ ...bot.runtime, provider: draft.provider, model: draft.model,
-                thinkingOptionId: draft.thinkingOptionId === undefined ? bot.runtime.thinkingOptionId : draft.thinkingOptionId ?? undefined,
-              }, { provider: bot.runtime.provider, model, thinkingOptionId: selected.defaultThinkingOptionId,
-                allowedThinkingOptionIds: selected.thinkingOptions?.map(option => option.id) ?? [] });
-              draft.provider = normalizeProviderId(runtime.provider);
-              draft.model = runtime.model;
-              draft.thinkingOptionId = runtime.thinkingOptionId ?? null;
-              draft.error = undefined;
-              launcher.publish();
-            }} />)}
-        </Options>}
         <Button theme={theme} variant="ghost" icon="Paperclip" showBusyIndicator accessibilityLabel="添加附件"
           label="附件" busy={firstSubmit && draft.operation === "attachment"} disabled={!canAct}
           onPress={() => void submit("attachment")} />
