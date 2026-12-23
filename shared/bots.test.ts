@@ -171,3 +171,13 @@ test("both Bot submissions accept pictures with or without text and enforce deco
     validate("", [{ ...images[0], data: Buffer.alloc(BOT_IMAGE_BYTES + extra).toString("base64") }], !extra);
   }
 });
+
+test("draft runtime accepts JSON options and rejects invalid modes and non-JSON values", () => {
+  const input = { id: "bot", draftId: "draft-runtime-options", hostId: "host", provider: "codex", model: "wide",
+    modeId: "full-access", options: { fast: true, nested: { choice: ["a", null, 1] } }, submission: { kind: "attachment" } };
+  assert.deepEqual(commitBotDraftRpc.input.parse(input), input);
+  for (const patch of [{ modeId: " " }, { options: [] }, { options: { bad: NaN } },
+    { options: { deep: [undefined] } }, { options: { fn: () => null } }]) {
+    assert.equal(commitBotDraftRpc.input.safeParse({ ...input, ...patch }).success, false);
+  }
+});

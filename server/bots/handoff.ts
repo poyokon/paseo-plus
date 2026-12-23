@@ -5,10 +5,10 @@ import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RpcInput } from "@getpaseo/plugin";
-import { BOT_HANDOFF_METADATA_KEY, BOT_ID_METADATA_KEY, botBindingIssue, botProviderModel, boundBotId,
-  isExcludedBotSession, normalizeProviderId, type BotRecord, type handoffBotThreadRpc } from "../../shared/bots";
+import { BOT_HANDOFF_METADATA_KEY, BOT_ID_METADATA_KEY, botBindingIssue, botRuntimeSchema, botProviderModel, boundBotId,
+  isExcludedBotSession, normalizeProviderId, safeBotMode, type BotRecord, type handoffBotThreadRpc } from "../../shared/bots";
 import type { BotStore, StoredBot } from "./store";
-import { crossProviderRuntime, ensureProviderConfigured } from "./provider";
+import { crossProviderRuntime, ensureProviderConfigured, isUnattendedBotMode, validateBotMode } from "./provider";
 
 type Paseo = PluginHandlerContext["paseo"];
 type Agent = NonNullable<Awaited<ReturnType<ReturnType<Paseo["agents"]["ref"]>["refresh"]>>>["agent"];
@@ -87,6 +87,13 @@ export async function handoffBotThread(
     const bot = structuredClone(original);
     previousId = targetAgentId;
     const previous = paseo.agents.ref(previousId);
+    const existingThread = bot.threads.find(({ agentId }) => agentId === targetAgentId);
+    const sourceMode = existingThread?.modeId === undefined ? bot.runtime.modeId : existingThread.modeId ?? undefined;
+    function inheritedMode(agent: Agent) {
+      return !input.runtime && !sourceMode && isUnattendedBotMode(agent)
+        ? safeBotMode(agent.availableModes ?? [])
+        : agent.currentModeId ?? undefined;
+    }
     function checkLatest(latest: StoredBot | undefined) {
       if (!latest || latest.chatWorkspace !== original.chatWorkspace ||
           !isDeepStrictEqual(latest.scope, original.scope) || !isDeepStrictEqual(latest.runtime, original.runtime) ||
@@ -107,7 +114,7 @@ export async function handoffBotThread(
       }
       if (!agent.provider) throw new Error("无法确认旧线程的服务商");
       if (isBusyBotThread(agent)) throw new Error("旧线程正在处理消息或等待审批，请等待完成后再续命");
-      const issue = botBindingIssue(latest, agent);
+      const issue = botBindingIssue(latest, { ...agent, currentModeId: inheritedMode(agent) });
       if (issue) throw new Error(issue);
       if (expectedAgentId && !shouldAutoHandoff(latest, agent)) throw new Error("自动续命条件已变更");
       const source = await readWorkspace(latest, expected, paseo);
@@ -152,17 +159,17 @@ export async function handoffBotThread(
 
     const time = new Date().toISOString();
     const handoffFile = `${time.replace(/[.:]/g, "-")}-${randomUUID()}.md`;
-    const existingThread = bot.threads.find(({ agentId }) => agentId === previousId);
     const provider = normalizeProviderId(existingThread?.provider ?? bot.runtime.provider);
-    const sourceMode = existingThread?.modeId === undefined ? bot.runtime.modeId : existingThread.modeId ?? undefined;
+    const model = agent.model ?? existingThread?.model ?? bot.runtime.model;
     const selected = input.runtime ?? {
-      ...(provider === normalizeProviderId(bot.runtime.provider) ? bot.runtime : {}),
-      provider, model: agent.model ?? existingThread?.model ?? bot.runtime.model,
-      modeId: sourceMode, thinkingOptionId: agent.thinkingOptionId ?? undefined,
+      ...(provider === normalizeProviderId(bot.runtime.provider) && model === bot.runtime.model ? bot.runtime : {}),
+      provider, model,
+      modeId: sourceMode ?? inheritedMode(agent), thinkingOptionId: agent.thinkingOptionId ?? undefined,
+      ...(agent.options ? { options: botRuntimeSchema.shape.options.parse(agent.options) } : {}),
     };
     const cross = normalizeProviderId(selected.provider) !== provider;
-    if (selected.modeId === "full-access" && (cross || sourceMode !== "full-access")) {
-      throw new Error("交接不能提升会话权限");
+    if (!cross && selected.modeId && selected.modeId !== (sourceMode ?? agent.currentModeId)) {
+      await validateBotMode(paseo, provider, selected.modeId, agent.availableModes);
     }
     if (cross && (!readable || !page || page.error)) {
       throw new Error("无法读取当前对话生成摘要，请稍后重试");
@@ -203,6 +210,7 @@ export async function handoffBotThread(
     if (!successor.provider || successor.metadata?.[BOT_HANDOFF_METADATA_KEY] !== handoffFile) throw new Error("无法确认续命会话");
     const issue = botBindingIssue({ ...owner, runtime }, successor);
     if (issue) throw new Error(issue);
+    if (!runtime.modeId && isUnattendedBotMode(successor)) throw new Error("后继会话启用了未选择的无人值守权限");
     await refreshIdle();
     let old = existingThread;
     if (!old) {

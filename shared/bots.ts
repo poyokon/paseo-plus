@@ -278,6 +278,8 @@ export const commitBotDraftRpc = defineRpc({
     draftId: z.string().regex(/^draft-[A-Za-z0-9-]{12,70}$/),
     model: z.string().trim().min(1).max(256),
     thinkingOptionId: z.string().trim().min(1).max(128).nullable().optional(),
+    modeId: botRuntimeSchema.shape.modeId.nullable(),
+    options: botRuntimeSchema.shape.options.nullable(),
     checkOnly: z.boolean().optional(),
     submission: botDraftSubmission,
   }),
@@ -285,6 +287,15 @@ export const commitBotDraftRpc = defineRpc({
     z.object({ agentId: entityId, status: z.enum(["ready", "sent", "uncertain", "pending"]) }),
     z.object({ status: z.literal("unstarted"), error: z.string() }),
   ]),
+});
+export const syncBotModeRpc = defineRpc({
+  name: "bots.thread.mode",
+  input: byId.extend({
+    hostId: entityId, agentId: entityId, workspaceId: entityId,
+    previousModeId: z.string().trim().min(1).nullable(),
+    modeId: z.string().trim().min(1),
+  }),
+  output: z.object({ modeId: z.string() }),
 });
 export const botChatRpc = defineRpc({
   name: "bots.thread.chat",

@@ -6,9 +6,9 @@ import { useState } from "react";
 import { Modal, Pressable, Text, View, useWindowDimensions } from "react-native";
 import { fieldStyle } from "../ui/tokens";
 import { Button, row } from "../ui/primitives";
-import { matchesCatalogModel, useBotRuntimeCatalog, useProviderModels } from "./bot-editor-modal";
+import { RuntimeFields, matchesCatalogModel, useBotRuntimeCatalog, useProviderModels } from "./bot-editor-modal";
 import { normalizeProviderId, transitionBotRuntime, type BotRuntime } from "./model";
-import { Option } from "./Options";
+import { Option, Options } from "./Options";
 
 type PickerProps = {
   theme: PluginTheme;
@@ -17,6 +17,7 @@ type PickerProps = {
   label: string;
   disabled: boolean;
   sameProviderDisabled?: boolean;
+  live?: import("./chat-stream").ChatState["agent"];
   onSelect(runtime: BotRuntime): void;
 };
 
@@ -63,14 +64,17 @@ export function TopicModelPicker(props: PickerProps) {
   const compact = width < 600;
   const catalog = useBotRuntimeCatalog(hostId, value.provider, false);
   const { providers, matchedProvider, models, modelsQuery, providersQuery } = catalog;
+  const [settings, showSettings] = useState(false);
   const [browse, setBrowse] = useState<string>();
   const [search, setSearch] = useState("");
   const active = browse && providers.includes(browse) ? browse : matchedProvider ?? providers[0];
   const close = () => { setBrowse(undefined); setSearch(""); };
-  const modelLabel = models.find(model => matchesCatalogModel(model, value.model))?.label ?? value.model;
+  const model = models.find(model => matchesCatalogModel(model, value.model));
+  const modelLabel = model?.label ?? value.model;
   const provider = normalizeProviderId(value.provider);
   const failed = providersQuery.isError ? providersQuery : modelsQuery.isError ? modelsQuery : null;
   return <>
+    <View style={{ ...row, flexShrink: 1, minWidth: 0, gap: 4 }}>
     <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityHint={modelLabel}
       accessibilityState={{ expanded: !!browse }} disabled={disabled || !providers.length}
       onPress={() => setBrowse(active)}
@@ -80,6 +84,18 @@ export function TopicModelPicker(props: PickerProps) {
       {!!providers.length && <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} />}
     </Pressable>
     {failed && !browse && <Button theme={theme} variant="ghost" label="重试模型目录" onPress={() => void failed.refetch()} />}
+    <Button theme={theme} variant="ghost" size="sm" icon="SlidersHorizontal" label="配置"
+      accessibilityLabel="思考与权限设置" disabled={disabled || props.sameProviderDisabled} onPress={() => showSettings(true)} />
+    </View>
+    {settings && !disabled && <Options theme={theme} title="思考与权限设置" close={() => showSettings(false)}>
+      <View style={{ padding: 12, gap: 12 }}>
+        <Text style={{ color: colors.foregroundMuted }}>{provider} · {modelLabel}</Text>
+        <RuntimeFields theme={theme} hostId={hostId} value={value} live={props.live}
+          thinkingOptions={model?.thinkingOptions ?? []} disabled={props.sameProviderDisabled}
+          onChange={next => { if (props.live) showSettings(false); props.onSelect(next); }} />
+        <Button theme={theme} label="完成" onPress={() => showSettings(false)} />
+      </View>
+    </Options>}
     {!!browse && !disabled && <Modal transparent visible onRequestClose={close}>
       <View style={{ flex: 1, alignItems: "center", justifyContent: compact ? "flex-end" : "center" }}>
         <Pressable accessibilityRole="button" accessibilityLabel="关闭模型选择" onPress={close}

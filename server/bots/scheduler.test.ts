@@ -32,6 +32,7 @@ async function fixture(t: TestContext) {
   await store.transaction((bots) => { bots.push(bot); });
   let now = start;
   let status = "idle";
+  const permissions: { currentModeId?: string; availableModes?: { id: string; isUnattended: boolean }[] } = {};
   let workspace: { id: string; projectId?: string; metadata?: Record<string, unknown> } | null = {
     id: "ws-bot", metadata: { [BOT_ID_METADATA_KEY]: bot.id },
   };
@@ -52,7 +53,7 @@ async function fixture(t: TestContext) {
     agents: { ref(id: string) {
       assert.equal(id, "agent");
       return {
-        refresh: async () => ({ agent: { id, workspaceId: "ws-bot", status, metadata: { [BOT_ID_METADATA_KEY]: bot.id } } }),
+        refresh: async () => ({ agent: { id, workspaceId: "ws-bot", status, ...permissions, metadata: { [BOT_ID_METADATA_KEY]: bot.id } } }),
         async send(message: string, { messageId }: { messageId: string }) {
           assert.equal(autonomy.getAutomatedTurn(id)?.messageId, messageId);
           assert.equal(autonomy.getAutomatedTurn(id)?.kind, "schedule");
@@ -72,7 +73,7 @@ async function fixture(t: TestContext) {
     return scheduler;
   }
   return {
-    bot, store, file, root, scheduler, paseo, autonomy, sent, notices, activeTimers, unref: () => unref,
+    bot, store, file, root, scheduler, paseo, autonomy, sent, notices, activeTimers, permissions, unref: () => unref,
     setBusy: () => { status = "running"; }, advance: (ms: number) => { now += ms; },
     setWorkspace: (next: typeof workspace) => { workspace = next; },
   };
@@ -179,6 +180,28 @@ test("reloaded schedules skip or make up once, with quiet hours and busy checks"
   await second.upsert(f.bot.id, { ...draft, id: once.id, skipIfBusy: false });
   assert.equal((await second.runNow(f.bot.id, once.id, f.paseo)).lastStatus, "queued");
   assert.equal(f.sent.length, 2);
+});
+
+test("scheduler skips topic-only full-access and provider unattended modes even with a matching thread binding", async t => {
+  for (const modeId of ["full-access", "auto-approve"]) {
+    const f = await fixture(t);
+    f.permissions.currentModeId = modeId;
+    f.permissions.availableModes = [{ id: modeId, isUnattended: modeId !== "full-access" }];
+    await f.store.transaction(([bot]) => {
+      bot.runtime.modeId = "ask";
+      bot.threads.push({ agentId: "agent", workspaceId: "ws-bot", modeId, createdAt: bot.createdAt });
+    });
+    const scheduler = f.scheduler(f.store);
+    const rule = await scheduler.upsert(f.bot.id, draft);
+    const result = await scheduler.runNow(f.bot.id, rule.id, f.paseo);
+    assert.equal(result.lastStatus, "skipped_unavailable");
+    assert.equal(result.pendingRun, undefined);
+    assert.equal(f.autonomy.getAutomatedTurn("agent"), undefined);
+    assert.deepEqual(f.sent, []);
+    await f.store.transaction(([bot]) => { bot.runtime.modeId = modeId; });
+    assert.equal((await scheduler.runNow(f.bot.id, rule.id, f.paseo)).lastStatus, "queued");
+    assert.equal(f.sent.length, 1);
+  }
 });
 
 test("scheduler skips restricted-scope threads whose workspace is out-of-scope or missing", async (t) => {

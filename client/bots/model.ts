@@ -154,13 +154,8 @@ export function transitionBotRuntime(current: BotRuntime, next: BotRuntimeTransi
     !next.allowedThinkingOptionIds || next.allowedThinkingOptionIds.includes(current.thinkingOptionId)
   );
   return buildBotRuntime(provider, model, {
-    thinkingOptionId: next.thinkingOptionId !== undefined
-      ? next.thinkingOptionId
-      : thinkingCompatible
-        ? current.thinkingOptionId
-        : undefined,
+    thinkingOptionId: thinkingCompatible ? current.thinkingOptionId : next.thinkingOptionId,
     modeId: current.modeId,
-    options: current.options,
   });
 }
 

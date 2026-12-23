@@ -165,7 +165,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
     try {
       const result = kind === "attachment" && draft.result?.status === "ready" ? draft.result : await store.commitDraft({
         id: draft.botId, hostId: draft.hostId, draftId: draft.id, provider: draft.provider, model: draft.model,
-        thinkingOptionId: draft.thinkingOptionId, checkOnly,
+        thinkingOptionId: draft.thinkingOptionId, modeId: draft.modeId ?? null, options: draft.options ?? null, checkOnly,
         submission: kind === "text" ? { kind, text: draft.text, images: draft.images } : { kind },
       });
       if (result.status === "unstarted") {
@@ -297,12 +297,13 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
       </>,
       actions: !draft.completed && (!draft.operation || firstSubmit) ? <>
         <TopicModelPicker theme={theme} hostId={draft.hostId} label="本话题模型" disabled={!editable}
-          value={{ provider: draft.provider, model: draft.model, modeId: draft.modeId, thinkingOptionId: draft.thinkingOptionId ?? undefined }}
+          value={{ provider: draft.provider, model: draft.model, modeId: draft.modeId, options: draft.options, thinkingOptionId: draft.thinkingOptionId ?? undefined }}
           onSelect={runtime => {
             if (!owns() || draft.operation || !bot) return;
             draft.provider = normalizeProviderId(runtime.provider);
             draft.model = runtime.model;
-            draft.modeId = draft.provider === normalizeProviderId(bot.runtime.provider) ? bot.runtime.modeId : runtime.modeId;
+            draft.modeId = runtime.modeId;
+            draft.options = runtime.options;
             draft.thinkingOptionId = runtime.thinkingOptionId ?? null;
             draft.error = undefined;
             launcher.publish();

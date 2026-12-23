@@ -6,7 +6,7 @@ import { botRuntimeSchema, type BotRecord } from "../../shared/bots";
 import { Button, Notice, SegmentedControl, row } from "../ui/primitives";
 import { space } from "../ui/tokens";
 import { BotField, BotRuntimePicker } from "./bot-editor-modal";
-import { formatBotRpcError, normalizeProviderId, transitionBotRuntime } from "./model";
+import { formatBotRpcError } from "./model";
 import type { Bots } from "./store";
 
 export function HandoffModal({
@@ -49,13 +49,10 @@ export function HandoffModal({
     setBusy(true);
     setError(null);
     try {
-      const changeRuntime = effectiveMode === "edit" || currentRuntime.provider !== bot.runtime.provider ||
-        currentRuntime.model !== bot.runtime.model || currentRuntime.thinkingOptionId !== bot.runtime.thinkingOptionId ||
-        currentRuntime.modeId !== bot.runtime.modeId;
       await handoff({
         id: bot.id,
         agentId,
-        runtime: changeRuntime ? parsed.data : undefined,
+        runtime: effectiveMode === "edit" ? parsed.data : undefined,
         note: note.trim().slice(0, 6000) || undefined,
         archivePrevious,
       });
@@ -93,12 +90,7 @@ export function HandoffModal({
             disabled={busy}
             showAdvancedOptions
             onChange={(next) => {
-              setEditedRuntime((current) => {
-                const base = current ?? currentRuntime;
-                return normalizeProviderId(base.provider) !== normalizeProviderId(next.provider)
-                  ? transitionBotRuntime(base, next)
-                  : next;
-              });
+              setEditedRuntime(next);
               setError(null);
             }}
           />

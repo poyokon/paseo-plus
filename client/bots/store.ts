@@ -2,7 +2,7 @@ import { usePaseo, useRpc, type PluginClientContext } from "@getpaseo/plugin/cli
 import { createContext, createElement, useContext, useMemo, useSyncExternalStore, type ReactNode } from "react";
 import { createBotListFeed } from "./list-feed";
 import {
-  adoptBotAgentRpc, botChatRpc, closeBotThreadRpc, commitBotDraftRpc, createBotRpc, deleteBotRpc, findBotAgentRpc,
+  adoptBotAgentRpc, botChatRpc, syncBotModeRpc, closeBotThreadRpc, commitBotDraftRpc, createBotRpc, deleteBotRpc, findBotAgentRpc,
   handoffBotThreadRpc, readBotHandoffRpc, pinBotThreadRpc, renameBotThreadRpc, selectBotThreadRpc, updateBotRpc,
   type BotRecord,
 } from "../../shared/bots";
@@ -43,6 +43,7 @@ export function useBots() {
     readHandoff: useRpc(readBotHandoffRpc),
     findAgent: useRpc(findBotAgentRpc),
     chat: useRpc(botChatRpc),
+    syncMode: useRpc(syncBotModeRpc),
     commitDraft: useRpc(commitBotDraftRpc),
     selectThread: useRpc(selectBotThreadRpc),
     closeThread: useRpc(closeBotThreadRpc),

@@ -9,7 +9,7 @@ import type { RpcInput } from "@getpaseo/plugin";
 import {
   DEFAULT_BOTS_SETTINGS, type BotsSettingsValues, BOT_ID_METADATA_KEY, BOT_MAX_OPEN_THREADS,
   BOT_BACKGROUND_METADATA_KEY, BOT_TOPIC_WORKSPACE_METADATA_KEY,
-  adoptBotAgentRpc, allowsBotProject, botBindingIssue, botChatRpc, botProviderModel, botRecordSchema, boundBotId,
+  adoptBotAgentRpc, allowsBotProject, botBindingIssue, botChatRpc, syncBotModeRpc, botProviderModel, botRecordSchema, boundBotId,
   closeBotThreadRpc, commitBotDraftRpc, createBotRpc, createBotThreadRpc, deleteBotRpc, ensureBotAgentRpc,
   findBotAgentRpc, getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, listBotsRpc, normalizeProviderId,
   pinBotThreadRpc, renameBotThreadRpc, selectBotThreadRpc,
@@ -23,7 +23,7 @@ import {
   type HandoffInput, type HandoffOptions, type HandoffWorkspaceContext, type WorkspaceScopeSnapshot,
 } from "./handoff";
 import { registerBotPrompt } from "./prompt";
-import { crossProviderRuntime, ensureProviderConfigured } from "./provider";
+import { crossProviderRuntime, ensureProviderConfigured, validateBotMode } from "./provider";
 import { BotStore, type DraftReceipt, type StoredBot } from "./store";
 import { BotMemory, registerBotMemory } from "./memory";
 import { BOT_SCHEDULE_MARKER, BotScheduler } from "./scheduler";
@@ -842,13 +842,18 @@ export class BotService {
     }
   }
 
-  commitDraft({ id, hostId, draftId, provider, model, thinkingOptionId, checkOnly, submission: input }: RpcInput<typeof commitBotDraftRpc>, paseo: Paseo) {
+  commitDraft({ id, hostId, draftId, provider, model, thinkingOptionId, modeId, options, checkOnly, submission: input }: RpcInput<typeof commitBotDraftRpc>, paseo: Paseo) {
     return this.withBotLock(id, async () => {
       const submission = botDraftSubmission.parse(input);
       const identity = submission.kind === "attachment" ? submission.kind : messageDigest(submission, draftId);
       const before = findBot(await this.store.read(), id).draftReceipts?.[draftId];
+      const requested = { thinking: thinkingOptionId !== undefined, mode: modeId, options: options !== undefined };
       if (before && (before.hostId !== hostId || before.submission !== identity || before.runtime.model !== model ||
           normalizeProviderId(before.runtime.provider) !== normalizeProviderId(provider) ||
+          (before.requested ? before.requested.thinking !== requested.thinking ||
+            before.requested.mode !== modeId || before.requested.options !== requested.options :
+            modeId !== undefined && (before.runtime.modeId ?? null) !== modeId) ||
+          (options !== undefined && !isDeepStrictEqual(before.runtime.options ?? null, options)) ||
           (thinkingOptionId !== undefined && (before.runtime.thinkingOptionId ?? null) !== thinkingOptionId))) {
         throw new Error("此草稿已提交，请使用原文字、模型和操作重试");
       }
@@ -858,7 +863,7 @@ export class BotService {
       if (checkOnly && (!previous || previous.state === "creating")) {
         return { agentId: previous?.agentId ?? stableId("bot-draft", hostId, id, draftId), status: "pending" as const };
       }
-      const receipt = previous ?? await this.reserveDraft(bot, hostId, draftId, provider, model, thinkingOptionId, identity, paseo);
+      const receipt = previous ?? await this.reserveDraft(bot, { hostId, draftId, provider, model, thinkingOptionId, modeId, options }, requested, identity, paseo);
       const { agentId } = receipt;
       if (receipt.state === "creating") {
         if (previous && !receipt.workspaceId) await ensureProviderConfigured(paseo, receipt.runtime.provider, normalizeProviderId(receipt.runtime.provider) !== normalizeProviderId(bot.runtime.provider));
@@ -916,17 +921,23 @@ export class BotService {
     });
   }
 
-  private async reserveDraft(bot: StoredBot, hostId: string, draftId: string, provider: string, model: string, thinkingOptionId: string | null | undefined, submission: string, paseo: Paseo) {
+  private async reserveDraft(bot: StoredBot,
+    { hostId, draftId, provider, model, thinkingOptionId, modeId, options }: Omit<RpcInput<typeof commitBotDraftRpc>, "id" | "submission">,
+    requested: DraftReceipt["requested"], submission: string, paseo: Paseo) {
     const agentId = stableId("bot-draft", hostId, bot.id, draftId);
     const cross = normalizeProviderId(bot.runtime.provider) !== normalizeProviderId(provider);
     let runtime: BotDraft["runtime"];
     try {
       assertOpenThreadCapacity(bot, agentId);
       if (cross) {
-        runtime = await crossProviderRuntime(paseo, { provider, model, thinkingOptionId: thinkingOptionId ?? undefined });
+        runtime = await crossProviderRuntime(paseo, { provider, model, thinkingOptionId: thinkingOptionId ?? undefined,
+          modeId: modeId ?? undefined, options: options ?? undefined });
       } else {
         await ensureProviderConfigured(paseo, provider);
+        if (modeId && modeId !== bot.runtime.modeId) await validateBotMode(paseo, provider, modeId);
         runtime = { ...bot.runtime, model };
+        if (modeId !== undefined) runtime.modeId = modeId ?? undefined;
+        if (options !== undefined) runtime.options = options ?? undefined;
         if (thinkingOptionId !== undefined) runtime.thinkingOptionId = thinkingOptionId ?? undefined;
       }
     } catch (error) {
@@ -944,7 +955,7 @@ export class BotService {
         if (error instanceof Error) throw new DraftPreflightError(error.message);
         throw error;
       }
-      const receipt: DraftReceipt = { hostId, agentId, runtime, submission, state: "creating",
+      const receipt: DraftReceipt = { hostId, agentId, runtime, requested, submission, state: "creating",
         baseProvider: current.runtime.provider, baseModeId: current.runtime.modeId };
       (current.draftReceipts ??= {})[draftId] = receipt;
       return receipt;
@@ -987,6 +998,44 @@ export class BotService {
       return botBindingIssue(bot, agent);
     });
     return { agent, handle, workspaceId, issue };
+  }
+
+  syncMode({ id, agentId, workspaceId, previousModeId, modeId }: RpcInput<typeof syncBotModeRpc>, paseo: Paseo) {
+    return this.withBotLock(id, async () => {
+      const { agent } = await this.verifyChat(id, agentId, paseo);
+      if (!agent.provider || agent.workspaceId !== workspaceId || agent.currentModeId !== modeId ||
+          agent.status !== "idle" || isBusyBotThread(agent)) throw new Error("会话忙碌或权限尚未生效");
+      await validateBotMode(paseo, agent.provider, modeId, agent.availableModes);
+      const workspace = await readWorkspace(findBot(await this.store.read(), id), workspaceId, paseo);
+      if (!workspace || workspace.archivingAt) throw new Error("话题工作区不可用");
+      const latest = (await paseo.agents.ref(agentId).refresh())?.agent;
+      return this.store.transaction(bots => {
+        const bot = findBot(bots, id);
+        assertWorkspacePermitted(bot, workspace);
+        if (!latest || latest.id !== agentId || latest.workspaceId !== workspaceId || latest.internal ||
+            latest.archivedAt || latest.status !== "idle" || isBusyBotThread(latest) ||
+            latest.provider !== agent.provider || !latest.provider || latest.currentModeId !== modeId ||
+            (latest.availableModes?.length && !latest.availableModes.some(item => item.id === modeId)) ||
+            boundBotId(latest) !== id || isExcludedBotSession(latest) || boundWorkspaceId(bot, agentId) !== workspaceId) {
+          throw new Error("会话已变更，无法同步权限");
+        }
+        let thread = bot.threads.find(item => item.agentId === agentId);
+        const expected = thread?.modeId === undefined ? bot.runtime.modeId ?? null : thread.modeId;
+        if ((expected !== previousModeId && expected !== modeId) ||
+            normalizeProviderId(thread?.provider ?? bot.runtime.provider) !== normalizeProviderId(latest.provider)) {
+          throw new Error("会话绑定已变更，请重新核对权限");
+        }
+        if (!thread) {
+          thread = { agentId, workspaceId, createdAt: now() };
+          bot.threads.push(thread);
+        }
+        if (thread.modeId !== modeId) {
+          thread.modeId = modeId;
+          bot.updatedAt = now();
+        }
+        return { modeId };
+      });
+    });
   }
 
   chat({ id, agentId, submission: input }: RpcInput<typeof botChatRpc>, paseo: Paseo) {
@@ -1530,6 +1579,10 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   });
   server.handle(createBotThreadRpc, async (input, context) => {
     return service.createThread(input, context.paseo);
+  });
+  server.handle(syncBotModeRpc, async (input, context) => {
+    if (input.hostId !== await hostIdFor(context.paseo)) throw new Error("话题与当前宿主不匹配");
+    return service.syncMode(input, context.paseo);
   });
   server.handle(botChatRpc, async (input, context) => {
     if (input.hostId !== await hostIdFor(context.paseo)) throw new Error("话题与当前宿主不匹配");

@@ -35,6 +35,10 @@ const dark: PluginHostProps["theme"] = { colors: {
   foreground: "#F3F4F6", foregroundMuted: "#9BA1AE", accent: "#5E6AD2", accentForeground: "#FFFFFF",
   statusWarning: "#F59E0B", statusSuccess: "#10B981", statusDanger: "#EF4444",
 } };
+const runtimeControls = [
+  { type: "toggle", key: "fast", label: "加速" },
+  { type: "select", key: "size", label: "规模", choices: [{ value: "large", label: "大" }, { value: "small", label: "小" }] },
+];
 const models = [
   { id: "wide", label: "A deliberately long model display name for the isolated UI", aliases: ["wide-alias"],
     defaultThinkingOptionId: "high", thinkingOptions: [{ id: "high" }, { id: "medium" }] },
@@ -201,6 +205,10 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       if (patch.pinned !== undefined) bot.pinned = patch.pinned;
       return bot;
     },
+    syncMode: (input: Parameters<typeof service.syncMode>[0]) => track(service.syncMode(input, provider.paseo).then(async result => {
+      Object.assign(bot, (await service.list()).bots[0]);
+      return result;
+    })),
     chat: (input: Parameters<typeof service.chat>[0]) => track(chat(input, { paseo: provider.paseo })),
     handoff: (input: Parameters<typeof service.handoff>[0]) => track(service.handoff(input, provider.paseo).then(result => {
       Object.assign(bot, result.bot);
@@ -243,6 +251,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   }
   const pointers = new Map<string, (event: { clientX: number }) => void>();
   const storage = new Map<string, string>();
+  const timerDelays: number[] = [];
   const scope = { globalThis: { localStorage: {
     getItem: (key: string) => storage.get(key) ?? null,
     setItem: (key: string, value: string) => storage.set(key, value),
@@ -262,7 +271,10 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     },
     requestAnimationFrame: (fn: () => void) => setTimeout(fn, 0),
     cancelAnimationFrame: clearTimeout,
-    setTimeout: (fn: () => void, delay: number) => setTimeout(fn, Math.min(delay, 5)),
+    setTimeout: (fn: () => void, delay: number) => {
+      timerDelays.push(delay);
+      return setTimeout(fn, Math.min(delay, 5));
+    },
   };
   const widget = (type: string) => (props: VNode["props"]): VNode => ({ type, props, key: null });
   const widgets = (names: string[]) => Object.fromEntries(names.map(name => [name, widget(name)]));
@@ -338,9 +350,13 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       usePaseo: () => ({
         providers: {
           listAvailable: async () => ({ providers: [{ provider: "codex", available: true }, { provider: "antigravity", available: true }] }),
+          listControls: async (input: { provider: string }) => {
+            assert.match(input.provider, /^(codex|antigravity)\//);
+            return { controls: runtimeControls, options: { fast: false } };
+          },
           listModes: async () => ({ modes: [{ id: "full-access" }, { id: "ask" }] }),
           listModels: async (id: string) => {
-            if (id === "antigravity") return { models: [{ id: "gemini", label: "Gemini", defaultThinkingOptionId: "medium" }] };
+            if (id === "antigravity") return { models: [{ id: "gemini", label: "Gemini", defaultThinkingOptionId: "medium", thinkingOptions: [{ id: "high" }, { id: "medium" }] }] };
             assert.equal(id, "codex");
             catalogReads++;
             if (failCatalog) throw new Error("fixture catalog unavailable");
@@ -456,7 +472,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     await unregister();
   };
   return {
-    launcher, provider, host, bot, service, requests, opened, watched, verified, probes, allBots, liveAgents, store,
+    launcher, provider, host, bot, service, requests, opened, watched, verified, probes, allBots, liveAgents, store, timerDelays,
     commands(callback: typeof loadCommands) { loadCommands = callback; },
     pointers, watchedStarts: () => watchedStarts, withMessages() { richMessages = true; }, withFailure() { failedTool = true; },
     prefs, displayPrefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
@@ -899,12 +915,18 @@ test("rendered draft retries the catalog and sends the selected model once via k
   await until(() => h.select()?.props.accessibilityHint === models[0].label ? true : undefined);
   assert.equal(h.reads(), 2);
   assert.equal(h.select().props.accessibilityHint, models[0].label);
+  h.press("思考与权限设置");
+  await until(() => h.button("加速"));
+  h.press("加速");
+  h.press("完成");
+  assert.deepEqual(h.draft().options, { fast: true });
   h.press("本话题模型");
   const options = findAll(h.render(), n => n.type === "Pressable" && models.some(m => m.label === n.props.accessibilityLabel));
   assert.deepEqual(options.map(n => n.props.accessibilityLabel), models.map(m => m.label));
   assert.equal((options[0].props.accessibilityState as { selected: boolean }).selected, true);
   h.press(models[1].label);
   assert.equal(h.draft().thinkingOptionId, "low");
+  assert.equal(h.draft().options, undefined);
   assert.equal(h.bot.runtime.thinkingOptionId, "high");
   assert.equal(h.bot.runtime.model, "wide-alias");
   assert.equal(style(h.input()).fontSize, 16);
@@ -933,6 +955,7 @@ test("rendered draft retries the catalog and sends the selected model once via k
   assert.equal(h.provider.sent[0].text, "  模型首发原文  ");
   assert.equal(JSON.parse(h.provider.calls.config).provider, "codex/fast");
   assert.equal(JSON.parse(h.provider.calls.config).thinkingOptionId, "low");
+  assert.equal(JSON.parse(h.provider.calls.config).options, undefined);
   assert.equal(h.getParams().chatId, h.provider.sent[0].agentId);
 });
 
@@ -1701,7 +1724,11 @@ test("loaded messages support scoped bookmarks, search, quotes, rich replies and
 test("settings skills insert into the validated thread, and model changes target only the current composer", async t => {
   const h = await inlineFixture(t);
   const models: string[] = [];
-  const native = Object.assign(makeNative(h.a.agentId, h.bot.id), { async setModel(model: string) { models.push(model); } });
+  const thinking: string[] = [];
+  const native = Object.assign(makeNative(h.a.agentId, h.bot.id), {
+    async setModel(model: string) { models.push(model); },
+    async setThinking(id: string) { thinking.push(id); },
+  });
   Object.assign(native.agent, { provider: "codex" });
   h.catalogReady();
   h.attach(native);
@@ -1719,6 +1746,7 @@ test("settings skills insert into the validated thread, and model changes target
   await until(() => models.length ? true : undefined);
   await h.ready();
   assert.deepEqual(models, ["fast"]);
+  assert.deepEqual(thinking, ["low"]);
   assert.equal(h.bot.runtime.model, "wide-alias");
   h.press("当前话题模型");
   const stale = h.button("Fast").props.onPress as Action;
@@ -2143,4 +2171,140 @@ test("inline paste can send just a screenshot and clears it only after acknowled
   assert.equal(reply.images, undefined);
   assert.deepEqual(h.provider.sent.map(item => item.text), [""]);
   assert.equal(h.button("发送").props.disabled, true);
+});
+
+test("runtime settings omit the thinking heading when no thinking options are available", async t => {
+  const h = await setup(t, light, 375);
+  h.openDraft();
+  await until(() => h.button("重试模型目录"));
+  h.press("思考与权限设置");
+  await until(() => h.button("full-access"));
+  assert.doesNotMatch(collectText(h.render()), /思考档位/);
+});
+
+test("narrow dark draft applies mode, thinking, toggle and select together before attachment takeover", async t => {
+  const h = await setup(t, dark, 375);
+  h.provider.setProvidersSnapshot(async () => ({ entries: [{ provider: "codex", status: "ready", modes: [{ id: "full-access" }] }] }));
+  h.catalogReady();
+  h.openDraft();
+  h.press("思考与权限设置");
+  await until(() => h.button("medium"));
+  assert.match(collectText(h.render()), /思考档位/);
+  h.press("medium");
+  h.press("full-access");
+  await until(() => h.button("加速"));
+  h.press("加速");
+  await until(() => h.button("大"));
+  h.press("大");
+  h.press("完成");
+  h.press("添加附件");
+  await until(() => h.provider.calls.config || undefined);
+  assert.deepEqual(JSON.parse(h.provider.calls.config), { provider: "codex/wide-alias", thinkingOptionId: "medium",
+    modeId: "full-access", options: { fast: true, size: "large" } });
+  assert.equal(h.provider.sent.length, 0);
+});
+
+test("chat uses live options, keeps rejected mode clean and syncs accepted mode before the next send", async t => {
+  const h = await inlineFixture(t);
+  const agent = h.provider.agents.get(h.a.agentId)!;
+  Object.assign(agent, { currentModeId: "ask", availableModes: [{ id: "full-access", label: "完全访问" }, { id: "ask" }],
+    controls: runtimeControls, options: { fast: true, size: "small" } });
+  const patches: unknown[] = [];
+  let reject = true;
+  const native = Object.assign(makeNative(agent.id, h.bot.id), {
+    async setModel() {},
+    async setThinking(value: string) { patches.push(value); },
+    async setOptions(value: unknown) { patches.push(value); },
+    async setMode(value: string) {
+      if (reject) throw new Error("原生拒绝");
+      agent.currentModeId = value;
+    },
+  });
+  Object.assign(native.agent, { provider: "codex" });
+  h.attach(native);
+  h.catalogReady();
+  h.navigate(h.params);
+  await h.ready();
+  for (const label of ["medium", "加速", "大", "完全访问"]) {
+    h.press("思考与权限设置");
+    await until(() => h.button(label));
+    h.press(label);
+    await h.ready();
+  }
+  assert.deepEqual(patches, ["medium", { fast: false }, { size: "large" }]);
+  assert.match(collectText(h.render()), /原生拒绝/);
+  assert.equal((await h.service.list()).bots[0].threads[0].modeId, undefined);
+  reject = false;
+  h.press("思考与权限设置");
+  h.press("完全访问");
+  await until(() => h.bot.threads[0].modeId);
+  await h.ready();
+  h.type("still writable");
+  h.press("发送");
+  await until(() => h.provider.sent[0]);
+  assert.equal(h.provider.sent[0].agentId, agent.id);
+});
+
+test("chat retries mode sync with backoff and rolls native permissions back on persistent failure", async t => {
+  for (const rejectRollback of [false, true]) {
+    const h = await inlineFixture(t);
+    const agent = h.provider.agents.get(h.a.agentId)!;
+    Object.assign(agent, { currentModeId: "ask", availableModes: [{ id: "ask" }, { id: "full-access" }] });
+    const attempts: number[] = [];
+    const modes: string[] = [];
+    h.store.syncMode = async () => {
+      attempts.push(h.timerDelays.length);
+      throw new Error("同步不可用");
+    };
+    const native = Object.assign(makeNative(agent.id, h.bot.id), {
+      async setModel() {},
+      async setMode(value: string) {
+        modes.push(value);
+        if (rejectRollback && value === "ask") throw new Error("拒绝恢复");
+        agent.currentModeId = value;
+      },
+    });
+    Object.assign(native.agent, { provider: "codex" });
+    h.attach(native);
+    h.catalogReady();
+    h.navigate(h.params);
+    await h.ready();
+    h.press("思考与权限设置");
+    h.press("full-access");
+    await until(() => attempts.length === 2 ? true : undefined);
+    assert.ok(h.timerDelays.slice(attempts[0], attempts[1]).some(delay => delay >= 150 && delay <= 300));
+    await until(() => collectText(h.render()).includes(rejectRollback ? "前往原生会话核对" : "同步不可用") || undefined);
+    assert.deepEqual(modes, ["full-access", "ask"]);
+    assert.equal(agent.currentModeId, rejectRollback ? "full-access" : "ask");
+    assert.equal((await h.service.list()).bots[0].threads[0].modeId, undefined);
+    if (!rejectRollback) {
+      await h.ready();
+      h.type("after rollback");
+      h.press("发送");
+      await until(() => h.provider.sent[0]);
+    }
+  }
+});
+
+test("cross-provider confirmation edits the new runtime without carrying the old options", async t => {
+  const h = await inlineFixture(t);
+  h.provider.setProvidersSnapshot(async () => ({ entries: [{ provider: "antigravity", status: "ready",
+    modes: [{ id: "ask" }, { id: "full-access" }] }] }));
+  Object.assign(h.provider.agents.get(h.a.agentId)!, { options: { obsolete: true } });
+  h.catalogReady();
+  h.navigate(h.params);
+  await h.ready();
+  h.press("当前话题模型");
+  h.press("antigravity");
+  await until(() => h.button("Gemini")?.props.disabled === false ? true : undefined);
+  h.press("Gemini");
+  h.press("high");
+  h.press("full-access");
+  await until(() => h.button("大"));
+  h.press("大");
+  assert.match(collectText(h.render()), /审核模式\s+full-access.*size large/s);
+  h.press("确认交接");
+  await until(() => h.getParams().chatId !== h.a.agentId ? true : undefined);
+  assert.deepEqual(JSON.parse(h.provider.calls.config), { provider: "antigravity/gemini",
+    thinkingOptionId: "high", modeId: "full-access", options: { size: "large" } });
 });
