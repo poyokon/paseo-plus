@@ -49,7 +49,7 @@ function AvatarKeySettings({ theme }: Pick<PluginSurfaceProps, "theme">) {
 
   const label = source === "saved" ? "已在本机保存" : source === "environment" ? "使用环境变量" :
     source === "none" ? "未配置" : "读取中…";
-  return <SettingsSection title="AI 生成头像 · 白色伙伴">
+  return <SettingsSection title="AI 头像密钥">
     {statusQuery.isError && <Notice theme={theme} tone="warning" message="无法读取密钥状态。">
       <Button theme={theme} label="重试" onPress={() => void statusQuery.refetch()} />
     </Notice>}
@@ -63,8 +63,8 @@ function AvatarKeySettings({ theme }: Pick<PluginSurfaceProps, "theme">) {
           setFilled(!!key.current);
           setConfirm(false);
         }} />
-      <View style={{ ...row, padding: space.md }}>
-        <Button theme={theme} label="保存密钥" variant="primary" disabled={busy || !filled || !source}
+      <View style={{ ...row, paddingHorizontal: space.lg, paddingVertical: space.md }}>
+        <Button theme={theme} label="保存头像密钥" variant="primary" disabled={busy || !filled || !source}
           onPress={() => void persist(false)} />
         {source === "saved" && <Button theme={theme} label={confirm ? "确认清除" : "清除密钥"}
           variant="danger" disabled={busy} onPress={() => confirm ? void persist(true) : setConfirm(true)} />}
@@ -190,21 +190,21 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
   const errorMessage = error ?? (settings.saveError ? formatBotRpcError(settings.saveError, "保存 Bot 设置失败，请稍后重试。") : null);
 
   return <View style={{ width: "100%", gap: space.lg, paddingTop: space.sm, paddingBottom: 24 }}>
+    <AvatarKeySettings theme={theme} />
     {hasExternalUpdate && <Notice theme={theme} tone="warning" message="设置已在其他位置更新，当前已保留你的未保存修改。">
       <Button theme={theme} label="放弃并重新加载" disabled={settings.saving} onPress={reload} />
     </Notice>}
     {errorMessage && <Notice theme={theme} tone="danger" message={errorMessage}>
       <Button theme={theme} label="重新加载" disabled={settings.saving} onPress={reload} />
     </Notice>}
-    <AvatarKeySettings theme={theme} />
     <SettingsSection title="Bot 设置">
       <SettingsCard>
-        <View style={{ paddingHorizontal: space.md, paddingTop: space.md, paddingBottom: space.xs }}>
+        <View style={{ paddingHorizontal: space.lg, paddingTop: space.md, paddingBottom: space.xs }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small, lineHeight: 18 }}>
-            从侧边栏「Bots」打开面板，选择 Bot 查看话题。点击话题可打开原生会话。
+            在 Bots 面板内选择话题即可聊天，也可以按需切换到原生会话。
           </Text>
         </View>
-        <View style={{ paddingHorizontal: space.md, paddingVertical: space.sm, gap: space.xs }}>
+        <View style={{ paddingHorizontal: space.lg, paddingVertical: space.sm, gap: space.xs }}>
           <Text style={{ color: theme.colors.foreground, fontSize: font.body, fontWeight: "500" }}>项目组织方式</Text>
           <View style={{ alignItems: "flex-start" }}>
             <SegmentedControl
@@ -229,20 +229,20 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
           disabled={settings.saving}
           onChangeText={(nextRoot) => { if (!ignoringInputRef.current) updateDraft({ workspaceRoot: nextRoot }); }}
         />
+        <View style={{ ...row, paddingHorizontal: space.lg, paddingVertical: space.md }}>
+          <Button
+            theme={theme}
+            label={settings.saving ? "保存中…" : "保存 Bot 设置"}
+            variant="primary"
+            busy={settings.saving}
+            disabled={!isDirty || settings.saving}
+            onPress={() => void save()}
+          />
+          {isDirty && (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>有未保存的更改</Text>
+          )}
+        </View>
       </SettingsCard>
     </SettingsSection>
-    <View style={{ ...row, alignItems: "center" }}>
-      <Button
-        theme={theme}
-        label={settings.saving ? "保存中…" : "保存设置"}
-        variant="primary"
-        busy={settings.saving}
-        disabled={!isDirty || settings.saving}
-        onPress={() => void save()}
-      />
-      {isDirty && (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>有未保存的更改</Text>
-      )}
-    </View>
   </View>;
 }

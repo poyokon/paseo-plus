@@ -55,12 +55,12 @@ export function TaskCleanup({ theme, botId, lookup }: {
   }
   return <View style={{ gap: 8 }}>
     <View style={row}>
-      <Button theme={theme} label="清理已完成" disabled={busy || !groups.length || !!plan.length} onPress={() => {
+      <Button theme={theme} size="sm" label="清理已完成" disabled={busy || !groups.length || !!plan.length} onPress={() => {
         setPlan(groups.map(group => JSON.parse(group.key) as Candidate));
         setError("");
         setRecords(undefined);
       }} />
-      <Button theme={theme} label="清理记录" disabled={busy || !!plan.length} onPress={() => void showHistory()} />
+      <Button theme={theme} size="sm" label="清理历史" disabled={busy || !!plan.length} onPress={() => void showHistory()} />
     </View>
     {plan.length > 0 && <>
       {plan.map(({ target, label }) => <View key={target.id} style={row}>
@@ -72,8 +72,8 @@ export function TaskCleanup({ theme, botId, lookup }: {
     </>}
     {!!error && <Notice theme={theme} tone="danger" message={error} />}
     {records && <View style={{ gap: 6 }}>
-      <Button theme={theme} label="收起记录" onPress={() => setRecords(undefined)} />
-      {!records.length && <Text style={{ color: theme.colors.foregroundMuted }}>暂无清理记录</Text>}
+      <Button theme={theme} label="收起历史" onPress={() => setRecords(undefined)} />
+      {!records.length && <Text style={{ color: theme.colors.foregroundMuted }}>暂无清理历史</Text>}
       {records.map((item, index) => <View key={index}>
         <Text style={{ color: theme.colors.foreground }}>{item.name} · {item.message}</Text>
         <Text style={{ color: theme.colors.foregroundMuted }}>{item.automatic ? "自动" : "手动"} · {new Date(item.time).toLocaleString()}</Text>

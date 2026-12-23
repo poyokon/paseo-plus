@@ -1,3 +1,4 @@
+export const PANEL_HEADER_HEIGHT = 58;
 export const LIST_WIDTH = { default: 320, min: 200, max: 600 };
 export const PANEL_WIDTH = { default: 320, min: 240 };
 export const CENTER_MIN_WIDTH = 400;

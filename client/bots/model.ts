@@ -8,6 +8,7 @@ export function newBotDraft(): BotDraft {
     avatar: { kind: "icon", value: "Bot", accent: "#6366F1" },
     persona: { systemPrompt: "", tone: "" },
     runtime: { provider: "", model: "" },
+    autonomy: { mode: "confirm_each_action" },
     scope: { mode: "all_projects", projectIds: [] },
   };
 }

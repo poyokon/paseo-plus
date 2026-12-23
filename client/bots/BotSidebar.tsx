@@ -1,8 +1,9 @@
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
-import { Button, SearchField, row } from "../ui/primitives";
+import { Option, Options } from "./Options";
+import { SearchField, row } from "../ui/primitives";
 import { BotAvatar } from "./identity";
 import { BotActivity } from "./activity";
 import { nativeTokens } from "./native";
@@ -43,16 +44,21 @@ export function BotGroup({ theme, bot, compact, active, isOpen, aggregate, disab
   const { colors } = theme;
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
-  const [menu, setMenu] = useState(false);
+  const anchor = useRef<View>(null);
+  const [menu, setMenu] = useState<{ right: number; top: number; bottom: number }>();
+  const showMenu = () => {
+    if (!anchor.current) return setMenu({ right: 176, top: 0, bottom: 8 });
+    anchor.current.measureInWindow((x, y, w, h) => setMenu({ right: x + w, top: y, bottom: y + h }));
+  };
   const touch = isTouchLayout({ compact, platform: Platform.OS }, !!(globalThis.navigator as { maxTouchPoints?: number } | undefined)?.maxTouchPoints);
   const actionsVisible = hovered || touch || focused || menu;
   const focus = { onFocus: () => setFocused(true), onBlur: () => setFocused(false) };
-  const act = (callback: () => void) => () => { setMenu(false); callback(); };
+  const act = (callback: () => void) => () => { setMenu(undefined); callback(); };
   return <View>
     <View onPointerEnter={() => setHovered(true)} onPointerLeave={() => setHovered(false)}
       style={{ position: "relative", minHeight: 36, paddingVertical: 3, paddingHorizontal: 4, borderRadius: 8,
         marginBottom: 4, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 4,
-        backgroundColor: hovered ? colors.surface1 : "transparent" }}>
+        backgroundColor: active ? nativeTokens(colors).surfaceSidebarSelected : hovered ? colors.surface1 : "transparent" }}>
       <Pressable accessibilityRole="button" accessibilityState={{ expanded: isOpen }} {...focus}
         accessibilityLabel={(isOpen ? "收起 " : "展开 ") + bot.name + " 的话题"} onPress={onToggle}
         style={{ width: 22, minHeight: touch ? 44 : 32, justifyContent: "center", alignItems: "center" }}>
@@ -73,21 +79,21 @@ export function BotGroup({ theme, bot, compact, active, isOpen, aggregate, disab
         {bot.pinned && <Icon name="Pin" size={11} color={colors.foregroundMuted} />}
       </Pressable>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0, opacity: actionsVisible ? 1 : 0 }}>
-        {(["Plus", "Ellipsis"] as const).map(icon => <Pressable key={icon} accessibilityRole="button" {...focus}
+        {(["Plus", "Ellipsis"] as const).map(icon => <Pressable ref={icon === "Ellipsis" ? anchor : undefined} key={icon} accessibilityRole="button" {...focus}
           accessibilityLabel={(icon === "Plus" ? "新话题 " : "操作菜单 ") + bot.name}
-          accessibilityState={icon === "Ellipsis" ? { expanded: menu } : {}}
-          disabled={icon === "Plus" && !canCreate} onPress={icon === "Plus" ? act(onCreate) : () => setMenu(v => !v)}
+          accessibilityState={icon === "Ellipsis" ? { expanded: !!menu } : {}}
+          disabled={icon === "Plus" && !canCreate} onPress={icon === "Plus" ? act(onCreate) : showMenu}
           style={({ pressed }) => ({ width: touch ? 32 : 24, height: touch ? 44 : 28, borderRadius: 6, alignItems: "center",
             justifyContent: "center", backgroundColor: pressed ? colors.surface2 : "transparent" })}>
           <Icon name={icon} size={16} color={colors.foregroundMuted} />
         </Pressable>)}
       </View>
     </View>
-    {menu && <View style={{ ...row, flexWrap: "wrap", borderRadius: 8, padding: 6, backgroundColor: colors.surface1 }}>
-      <Button theme={theme} label="档案" size="sm" accessibilityLabel={"查看档案 " + bot.name} onPress={act(onProfile)} />
-      <Button theme={theme} label="编辑" size="sm" disabled={disabled} onPress={act(onEdit)} />
-      <Button theme={theme} label={bot.pinned ? "取消置顶" : "置顶"} size="sm" disabled={disabled} onPress={act(onPin)} />
-    </View>}
+    {menu && <Options theme={theme} title="操作菜单" anchor={menu} close={() => setMenu(undefined)}>
+      <Option theme={theme} icon="Bot" label="档案" accessibilityLabel={"查看档案 " + bot.name} onPress={act(onProfile)} />
+      <Option theme={theme} icon="Pencil" label="编辑" disabled={disabled} onPress={act(onEdit)} />
+      <Option theme={theme} icon={bot.pinned ? "PinOff" : "Pin"} label={bot.pinned ? "取消置顶" : "置顶"} disabled={disabled} onPress={act(onPin)} />
+    </Options>}
     {children}
   </View>;
 }

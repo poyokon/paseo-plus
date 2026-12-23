@@ -2,7 +2,7 @@ import { useWindowDimensions } from "react-native";
 import { BotPanel } from "./BotPanel";
 import { BotsSurface } from "./BotsSurface";
 import { BotSidebar, BotGroup, ChatRow } from "./BotSidebar";
-import { botColumns } from "./columns";
+import { botColumns, PANEL_HEADER_HEIGHT } from "./columns";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useAgents, type PluginClientContext } from "@getpaseo/plugin/client";
@@ -187,12 +187,13 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingT
         setQuery={value => { search(value); setSearchCollapsed([]); filter(""); }} footer={<>
           <Button theme={theme} icon="Plus" label="新建 Bot" size="sm" variant="ghost" disabled={disabled}
             onPress={() => edit({ kind: "create" })} />
+          <View style={{ flex: 1 }} />
           <Button theme={theme} label="" accessibilityLabel="收编会话" icon="UserPlus" variant="ghost" size="sm"
             disabled={disabled} onPress={() => edit({ kind: "adopt" })} />
           <Button theme={theme} label="" accessibilityLabel="Bot 设置" icon="Settings" variant="ghost" size="sm" onPress={settings} />
         </>}>
           {store.loading && <Text style={muted}>正在加载 Bots…</Text>}
-          {!store.loading && !visible.length && <Text style={muted}>{query ? "没有匹配的 Bot" : "新建 Bot 或收编已有会话"}</Text>}
+          {!store.loading && !visible.length && <Text style={{ ...muted, paddingLeft: 8 }}>{query ? "没有匹配的 Bot" : "新建 Bot 或收编已有会话"}</Text>}
           {visible.map(({ bot: item, status, chats, latest }) => {
             const active = item.id === bot?.id;
             const hidden = needle ? searchCollapsed : collapsed;
@@ -229,7 +230,7 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingT
           {children}
       </BotSidebar>}>
       {hostId && !profile && (bot || draft) ? <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
-        <View style={{ ...row, paddingHorizontal: 12, minHeight: 58, borderBottomWidth: 1, borderColor: t.border, flexWrap: "nowrap" }}>
+        <View style={{ ...row, paddingHorizontal: 12, height: PANEL_HEADER_HEIGHT, borderBottomWidth: 1, borderColor: t.border, flexWrap: "nowrap" }}>
           {compact && back}
           {bot && <BotAvatar bot={bot} size={30} surface={t.surface0} />}
           <View style={{ flex: 1, minWidth: 0 }}>
@@ -239,7 +240,7 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingT
             <Text numberOfLines={1} style={muted}>{draft ? "新话题" : current?.title ?? (awaitingTopic ? "正在同步话题…" : "暂无可用话题")}</Text>
           </View>
           {display.control}
-          {bot && <Button theme={theme} size="sm" label="" icon="Settings" variant="ghost" accessibilityLabel="Bot 档案与配置" selected={panelOpen}
+          {bot && <Button theme={theme} size="sm" label="" icon="PanelRight" variant="ghost" accessibilityLabel="Bot 档案与配置" selected={panelOpen}
             onPress={() => setPanelBot(panelOpen ? "" : bot.id)} />}
         </View>
         {draft ? <BotTopicDraft key={draft.id} draft={draft} store={store} launcher={launcher} theme={theme} composers={composers}
@@ -328,7 +329,7 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingT
           </View>;
         })}
       </ScrollView> : !compact && <View style={{ flex: 1, justifyContent: "center", alignItems: "center" }}>
-        <Text style={muted}>{query ? "试试其他名字或角色" : "选择一个 Bot 查看话题"}</Text>
+        <Text style={{ ...muted, paddingLeft: 8 }}>{query ? "试试其他名字或角色" : "选择一个 Bot 查看话题"}</Text>
       </View>}
     </BotsSurface>
     {hostId && editor?.kind === "adopt" && <AdoptModal theme={theme} store={store} hostId={hostId}

@@ -280,7 +280,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   }
   const mods: Record<string, unknown> = {
     react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
-    "react-native": { ...widgets(["Image", "ScrollView", "Text", "View", "Pressable", "ActivityIndicator", "KeyboardAvoidingView", "Switch"]),
+    "react-native": { ...widgets(["Modal", "Image", "ScrollView", "Text", "View", "Pressable", "ActivityIndicator", "KeyboardAvoidingView", "Switch"]),
       TextInput: widget("TextInput"),
       Platform: { OS: "web", select: (options: { web: string }) => options.web },
       Animated: { View: widget("AnimatedView"), Value: class { interpolate() { return "0deg"; } setValue() {} },
@@ -353,7 +353,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       return widget("Transcript")({ ...props, children });
     } }, "./model": model,
     "../factory/model": { formatCompactTime: () => "" },
-    "./identity": { BotAvatar: widget("Avatar"), botRuns: () => [], useBotAgent: () => { probes.individual++; return null; } },
+    "./identity": { BotIdentity: widget("Identity"), BotAvatar: widget("Avatar"), botRuns: () => [], useBotAgent: () => { probes.individual++; return null; } },
     "./task-workspaces": { TaskWorkspaces: widget("TaskWorkspaces") },
     "./adopt-modal": { AdoptModal: widget("AdoptModal") },
   };
@@ -377,7 +377,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     return { type: actualEditor, key: null, props };
   };
   load("./chat-display", "../client/bots/chat-display.ts");
-  for (const name of ["Composer", "ChatPaneFrame", "FindBar", "Stream"]) load("./" + name, "../client/bots/" + name + ".tsx");
+  for (const name of ["Options", "Composer", "ChatPaneFrame", "FindBar", "Stream"]) load("./" + name, "../client/bots/" + name + ".tsx");
   load("./draft", "../client/bots/draft.tsx");
   load("./use-open-topic", "../client/bots/use-open-topic.ts");
   load("./inspector-pane", "../client/bots/inspector-pane.tsx");
@@ -421,7 +421,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     inputValue = text;
     onChangeText(text);
   };
-  const select = () => findAll(render(), node => node.type === "SettingsSelect" && node.props.label === "本话题模型")[0];
+  const select = () => button("本话题模型");
   const draft = (): TopicDraft => {
     const value = launcher.getDraft(host.id, bot.id, params.draftId);
     assert.ok(value);
@@ -579,6 +579,25 @@ test("host sidebar has one Bots row and opens the panel even with pinned Bots an
   assert.deepEqual(h.getParams(), {});
 });
 
+test("compact Bot editor uses a tall sheet, clear placeholders and explicit confirmation by default", async t => {
+  const h = await setup(t, light, 390);
+  h.press("新建 Bot");
+  const form = h.render();
+  assert.ok(findAll(form, n => n.type === "View" && style(n)?.height === "92%").length);
+  for (const placeholder of ["例如：阿明、小禾", "例如：研发助理、代码审查员"]) {
+    assert.ok(findAll(form, n => n.type === "TextInput" && n.props.placeholder === placeholder).length);
+  }
+  h.press("展开高级设置");
+  assert.equal((h.button("逐项确认").props.accessibilityState as { selected: boolean }).selected, true);
+  assert.match(collectText(h.render()), /自动交接/);
+  const memory = () => h.button("注入长期记忆");
+  assert.equal(memory().props.accessibilityRole, "switch");
+  h.press("注入长期记忆");
+  assert.equal((memory().props.accessibilityState as { checked: boolean }).checked, false);
+  assert.doesNotMatch(collectText(h.render()), /记忆注入字符上限/);
+  h.press("取消");
+});
+
 test("Bots settings omit sidebar controls and preserve legacy values when saving", async t => {
   const h = await setup(t);
   h.settings();
@@ -589,7 +608,7 @@ test("Bots settings omit sidebar controls and preserve legacy values when saving
   assert.doesNotMatch(collectText(tree), /显示的置顶 Bot 数量|置顶的 Bot 会显示/);
   const before = { ...h.prefs.values };
   h.press("每个 Bot 独立项目");
-  h.press("保存设置");
+  h.press("保存 Bot 设置");
   await tick(0);
   assert.deepEqual(h.prefs.values, { ...before, projectMode: "per_bot" });
 });
@@ -845,11 +864,14 @@ test("rendered draft retries the catalog and sends the selected model once via k
   assert.equal(h.provider.calls.create + h.provider.calls.workspaces, 0);
   h.catalogReady();
   h.press("重试模型目录");
-  await until(() => h.select()?.props.value === "wide" ? true : undefined);
+  await until(() => h.select()?.props.accessibilityHint === models[0].label ? true : undefined);
   assert.equal(h.reads(), 2);
-  assert.equal(h.select().props.hint, models[0].label);
-  assert.deepEqual((h.select().props.options as { value: string }[]).map(x => x.value), ["wide", "fast"]);
-  (h.select().props.onValueChange as Action)("fast");
+  assert.equal(h.select().props.accessibilityHint, models[0].label);
+  h.press("本话题模型");
+  const options = findAll(h.render(), n => n.type === "Pressable" && models.some(m => m.label === n.props.accessibilityLabel));
+  assert.deepEqual(options.map(n => n.props.accessibilityLabel), models.map(m => m.label));
+  assert.equal((options[0].props.accessibilityState as { selected: boolean }).selected, true);
+  h.press(models[1].label);
   assert.equal(h.draft().thinkingOptionId, "low");
   assert.equal(h.bot.runtime.thinkingOptionId, "high");
   assert.equal(h.bot.runtime.model, "wide-alias");
@@ -897,7 +919,7 @@ test("New workspace starts a separate topic and sends only to the newly created 
   assert.equal(h.opened.length + h.requests.length + h.provider.sent.length, 0);
   assert.equal(h.provider.calls.create, 1);
   h.change("新话题首条消息");
-  await until(() => h.select()?.props.value === "wide" ? true : undefined);
+  await until(() => h.select()?.props.accessibilityHint === models[0].label ? true : undefined);
   h.press("发送");
   const target = { agentId: await until(() => h.getParams().chatId) };
   assert.deepEqual(h.opened, []);
@@ -1265,7 +1287,7 @@ test("draft cancellation stays with B, deleted drafts are hidden and newly sent 
   const b = await h.service.create(shared.botDraftSchema.parse({ ...h.bot, name: "Second" }));
   h.allBots.push(b);
   h.press("新话题 Second");
-  h.press("取消草稿");
+  h.press("放弃草稿");
   assert.equal(h.getParams().botId, b.id);
   h.press("新话题 Second");
   h.change("removed draft");
@@ -1411,7 +1433,7 @@ test("cancelling a new draft restores the manually selected older topic", async 
   h.navigate(h.params);
   await h.ready();
   h.press("新话题 " + h.bot.name);
-  h.press("取消草稿");
+  h.press("放弃草稿");
   assert.deepEqual(h.getParams(), h.params);
   await h.ready();
   assert.deepEqual([...h.watched], [h.a.agentId]);
@@ -1533,6 +1555,26 @@ test("archived and missing agents offer a new draft, binding and mode failures n
   h.provider.agents.set(agent.id, { ...agent, currentModeId: "full-access" });
   assert.equal((await h.store.chat(input)).status, "readonly");
   assert.equal(h.provider.sent.length, 0);
+});
+
+test("drawer separates identity, permissions and ended topic metadata without loading history", async t => {
+  const h = await inlineFixture(t);
+  h.navigate(h.params);
+  await h.ready();
+  h.bot.threads.push({ agentId: "ended", workspaceId: "past", title: "只读往期话题",
+    createdAt: new Date().toISOString(), endedAt: new Date().toISOString() });
+  h.press("Bot 档案与配置");
+  h.press("身份与指令");
+  assert.match(collectText(h.render()), /系统指令/);
+  assert.doesNotMatch(collectText(h.render()), /授权档位|项目作用域/);
+  h.press("返回设置");
+  h.press("模型与权限");
+  assert.match(collectText(h.render()), /服务商.*授权档位.*自动交接/s);
+  h.press("返回设置");
+  h.press("话题与历史");
+  assert.match(collectText(h.render()), /只读往期话题/);
+  assert.equal(h.button("查看预览"), undefined);
+  assert.deepEqual([...h.watched], [h.a.agentId]);
 });
 
 test("resizing through three columns, drawer and stacked settings retains chat, subscription and input", async t => {

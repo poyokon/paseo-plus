@@ -21,6 +21,11 @@ const bot = botRecordSchema.parse({
   createdAt: date, updatedAt: date, pinned: true,
 });
 
+test("new Bot forms request confirmation without changing legacy record defaults", () => {
+  assert.equal(newBotDraft().autonomy?.mode, "confirm_each_action");
+  assert.equal(botRecordSchema.parse({ ...bot, autonomy: undefined }).autonomy.mode, "internal_autonomous");
+});
+
 test("pinned Bots sort first and thread ownership includes prior threads", () => {
   assert.deepEqual(sortBots([{ ...bot, id: "other", name: "A", pinned: false }, bot]).map(({ id }) => id), ["bot", "other"]);
   assert.deepEqual([...botOwnerIds([bot])], ["old", "active"]);

@@ -164,7 +164,7 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
       </View>}
     </View>,
     actions: <>
-      {open && <Button theme={theme} variant="ghost" size="sm" icon="Paperclip" label="原生附件" disabled={!connected}
+      {open && <Button theme={theme} variant="ghost" size="sm" icon="Paperclip" label="附件" disabled={!connected}
         onPress={() => open(agentId)} />}
       {running && open && <Button theme={theme} variant="ghost" size="sm" icon="Square" label="前往原生停止" onPress={() => open(agentId)} />}
       {running ? <Button theme={theme} variant="primary" icon="ArrowUp" label="排队发送"

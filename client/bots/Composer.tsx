@@ -4,7 +4,7 @@ import { useId, useLayoutEffect, useState, type ComponentProps, type ComponentRe
 import { ActivityIndicator, Platform, Pressable, Text, View, useWindowDimensions } from "react-native";
 import { Button, row } from "../ui/primitives";
 import { CONTENT_MAX_WIDTH, nativeTokens, errorText } from "./native";
-import { fieldStateStyle, multilineStyle } from "./theme";
+import { multilineStyle } from "./theme";
 import { applyCommand, clampHeight, commandQuery, commandsAt, filterCommands, MIN_INPUT_HEIGHT_WEB, ringRotations,
   resolveMaxInputHeight, type SlashCommand } from "./logic";
 import type { BotHandle } from "./store";
@@ -66,10 +66,9 @@ export function Composer({ theme, inputId, inputRef, field, handle, notices, con
               }} />)}
           </ScrollView>}
           <View testID="bots-composer" style={{
-            flexShrink: 1, gap: 12, backgroundColor: colors.surface1, borderWidth: 1,
-            borderColor: tokens.borderAccent, borderRadius: 16, paddingVertical: compact ? 8 : 16,
+            flexShrink: 1, gap: 6, backgroundColor: colors.surface1, borderWidth: 1,
+            borderColor: focused ? colors.accent : tokens.borderAccent, borderRadius: 16, paddingVertical: 10,
             paddingHorizontal: compact ? 12 : 16,
-            ...fieldStateStyle(colors, { hovered: false, focused }),
           }}>
             <View nativeID={inputId} style={{ flexShrink: 1 }}>
               <View aria-hidden accessibilityElementsHidden importantForAccessibility="no-hide-descendants" pointerEvents="none"

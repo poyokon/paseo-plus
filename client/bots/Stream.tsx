@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useSettings } from "@getpaseo/plugin/client";
 import * as HostUI from "@getpaseo/plugin/client/ui";
-import { Markdown, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Markdown, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useRef, useState, type ComponentType } from "react";
 import { Text, View } from "react-native";
 import { parseFactoryCard } from "../../shared/factory-card";
@@ -14,6 +14,7 @@ import { Button, row } from "../ui/primitives";
 import { ChatTranscript, type ChatTranscriptMessage, type ChatTranscriptProps } from "./chat-transcript";
 import { botChatDisplaySettings } from "../../shared/bots";
 import { displayMessages, type ChatDisplay } from "./chat-display";
+import { Option, Options } from "./Options";
 import { FindBar } from "./FindBar";
 import { quoteMessage } from "./logic";
 
@@ -34,7 +35,7 @@ function Choices({ spec, theme, insert, enabled }: { enabled: boolean; spec: Nor
     {!!spec.title && <Text style={{ color: theme.colors.foreground }}>{spec.title}</Text>}
     {spec.questions.map(question => <View key={question.id} style={{ gap: 4 }}>
       {!!question.title && <Text style={{ color: theme.colors.foreground }}>{question.title}</Text>}
-      {question.options.map(option => <Button key={option.key} theme={theme}
+      {question.options.map(option => <Option key={option.key} theme={theme}
         label={option.key + " · " + option.label}
         hint={[option.recommended ? "推荐" : "", option.description].filter(Boolean).join(" · ")} selected={state.answers[question.id]?.selectedKeys.includes(option.key)}
         onPress={() => update(value => toggleChoiceOption(spec, value, question.id, option.key))} />)}
@@ -75,14 +76,12 @@ export function useChatDisplay(theme: PluginTheme) {
   const control = settings.status === "invalid" || settings.status === "error"
     ? <Button theme={theme} label={settings.status === "invalid" ? "重置显示设置" : "重试显示设置"} size="sm" onPress={() => void recover()} />
     : <>
-      <Button theme={theme} icon="ListFilter" label="" accessibilityLabel="聊天显示" size="sm" variant="ghost"
+      <Button theme={theme} icon="Rows3" label="" accessibilityLabel="聊天显示" size="sm" variant="ghost"
         expanded={open} disabled={settings.status !== "ready" || settings.saving} onPress={() => setOpen(true)} />
-      {open && <Modal open title="聊天显示" onOpenChange={setOpen}>
-        <Modal.Content><View style={{ gap: 8 }}>
-          {modes.map(item => <Button key={item.value} theme={theme} label={item.label} accessibilityLabel={item.label}
+      {open && <Options theme={theme} title="聊天显示" close={() => setOpen(false)}>
+          {modes.map(item => <Option key={item.value} theme={theme} label={item.label} accessibilityLabel={item.label}
             hint={item.description} selected={mode === item.value} onPress={() => { setOpen(false); void changeMode(item); }} />)}
-        </View></Modal.Content>
-      </Modal>}
+        </Options>}
     </>;
   return { control, mode };
 }
