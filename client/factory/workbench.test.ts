@@ -3650,57 +3650,74 @@ test("FactoryStartModal hides Bot workspace projects while keeping normal repos 
   assert.doesNotMatch(text, /bot-workspaces/);
 });
 
-test("任务清单首屏展示目标、待复核、当前、剩余和排除项", () => {
+test("任务清单首屏展示目标、已开发、摘要、当前、剩余和排除项", () => {
   const plan = sharedFactory.FactoryPlanSchema.parse({
     goal: "完成借阅", summary: "登记借阅", steps: ["借阅"], acceptance: ["检索", "登记", "查询"],
     items: [
-      { id: "M1", criterion: "检索", state: "ready" }, { id: "M2", criterion: "登记", state: "pending" },
+      { id: "M1", criterion: "检索", state: "ready", detail: "已补齐检索接口" },
+      { id: "M2", criterion: "登记", state: "pending" },
       { id: "M3", criterion: "查询", state: "pending" },
     ], nonGoals: ["预约"],
   });
-  const run = makeRun("library", { phase: "build", status: "running", plan });
+  const run = makeRun("library", { phase: "build", status: "running", activeSlot: "builder", plan });
   const h = createWorkbenchHarness({ runs: [run] });
   const tree = h.renderer.render({
     type: h.artifactBenchMod.FactoryArtifactBench, key: run.id,
     props: { theme: baseTheme, run, readOnly: true, workbench: true, onOpenAgent() {} },
   });
   const text = collectText(tree);
-  for (const label of ["完成借阅", "待复核", "M2", "当前", "剩余", "排除项", "预约"]) assert.ok(text.includes(label), label);
+  for (const label of ["完成借阅", "已开发 1/3 · 剩余 2 项", "已开发", "已补齐检索接口", "M2", "当前", "剩余", "排除项", "预约"]) assert.ok(text.includes(label), label);
+  assert.doesNotMatch(text, /待复核/);
 });
 
-test("清单按逐项验收计数，只有执行中的开发项高亮，折叠保留剩余项和规划", () => {
+test("清单按开发期与复核期语义计数，只有执行中的开发项高亮，折叠保留剩余项和规划", () => {
   const plan = sharedFactory.FactoryPlanSchema.parse({
     goal: "完成借阅", summary: "登记借阅", steps: ["借阅"], acceptance: ["检索", "登记", "查询", "归还"],
     items: [
       { id: "M1", criterion: "检索", state: "verified" },
-      { id: "M2", criterion: "登记", state: "ready" },
+      { id: "M2", criterion: "登记", state: "ready", detail: "登记表单已接入" },
       { id: "M3", criterion: "查询", state: "pending" },
       { id: "M4", criterion: "归还", state: "pending" },
     ], nonGoals: ["预约"],
   });
-  for (const [phase, status] of [
-    ["build", "running"], ["build", "interrupted"], ["build", "failed"], ["review", "running"],
-    ["prepare", "needs_input"], ["canceled", "canceled"], ["done", "done"], ["canceled", "running"], ["build", "canceled"],
+  for (const [phase, status, activeSlot] of [
+    ["build", "running", "builder"], ["build", "running", null],
+    ["build", "interrupted", "builder"], ["build", "failed", null],
+    ["build", "running", "reviewer"], ["build", "interrupted", "reviewer"],
+    ["review", "running", null], ["review", "ready", null],
+    ["prepare", "needs_input", null], ["canceled", "canceled", null],
+    ["done", "done", null], ["canceled", "running", null], ["build", "canceled", "builder"],
+    ["build", "done", null],
   ] as const) {
-    const run = makeRun("library", { phase, status, plan });
+    const run = makeRun("library", { phase, status, activeSlot, plan });
     const h = createWorkbenchHarness({ runs: [run] });
     const tree = h.renderer.render({
       type: h.artifactBenchMod.FactoryArtifactBench, key: run.id,
       props: { theme: baseTheme, run, readOnly: true, workbench: true, onOpenAgent() {} },
     });
     const copy = collectText(tree);
-    const active = phase === "build" && status === "running";
-    assert.match(copy, /已验收 1\/4 · 剩余 3 项/);
-    assert.match(copy, /M1 · 已验收.*M2 · 待复核.*M4 · 未开始/);
+    const inBuild = phase === "build" && activeSlot !== "reviewer" && status !== "canceled" && status !== "done";
+    const active = inBuild && status === "running";
+    assert.match(copy, inBuild ? /已开发 2\/4 · 已验收 1 · 剩余 2 项/ : /已验收 1\/4 · 剩余 3 项/);
+    assert.match(copy, inBuild ? /M1 · 已验收.*M2 · 已开发.*登记表单已接入.*M4 · 未开始/ : /M1 · 已验收.*M2 · 待复核.*M4 · 未开始/);
+    if (!inBuild) assert.doesNotMatch(copy, /登记表单已接入/);
     assert.match(copy, active ? /M3 · 当前/ : /M3 · 未开始/);
     assert.equal(copy.match(/M\d+ · 当前/g)?.length ?? 0, active ? 1 : 0);
     const icons = findAll(tree, node => node.type === "Icon").map(node => node.props.name);
     assert.ok(icons.includes("Lock"));
     assert.equal(icons.includes("CircleDot"), active);
+    assert.equal(icons.includes("Check"), inBuild);
+    assert.equal(icons.includes("Clock"), !inBuild);
+    const barTokens = uiTokens.createUiTokens(baseTheme);
+    assert.equal(findAll(tree, node => {
+      const style = node.props.style as { width?: string; backgroundColor?: string } | undefined;
+      return node.type === "View" && style?.width === (inBuild ? "50%" : "25%") &&
+        style?.backgroundColor === (inBuild ? barTokens.statusInfo : barTokens.statusSuccess);
+    }).length, 1);
     (findPressableByText(tree, "收起已验收").props.onPress as () => void)();
     const collapsed = h.renderer.rerender();
     assert.doesNotMatch(collectText(collapsed), /M1 · 已验收/);
-    assert.match(collectText(collapsed), /展开已验收.*M2 · 待复核.*排除项.*查看规划/);
+    assert.match(collectText(collapsed), inBuild ? /展开已验收.*M2 · 已开发.*排除项.*查看规划/ : /展开已验收.*M2 · 待复核.*排除项.*查看规划/);
     (findPressableByText(collapsed, "展开已验收").props.onPress as () => void)();
     assert.match(collectText(h.renderer.rerender()), /M1 · 已验收/);
   }
