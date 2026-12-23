@@ -31,8 +31,10 @@ function ModelGroup({ theme, hostId, provider, active, query, value, sameProvide
     queryKey: ["paseo-plus", "bot-provider-modes", hostId, provider],
     enabled: !same && (active || !!query),
     queryFn: async () => {
-      const result = await paseo.providers.listModes?.(provider);
-      return result?.error ? [] : result?.modes ?? [];
+      if (typeof paseo.providers.listModes !== "function") return [];
+      const result = await paseo.providers.listModes(provider);
+      if (result?.error) throw new Error(result.error);
+      return result?.modes ?? [];
     },
     retry: false, staleTime: 60_000,
   });

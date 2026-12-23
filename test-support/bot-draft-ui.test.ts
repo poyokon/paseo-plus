@@ -2256,16 +2256,20 @@ test("chat retries mode sync with backoff and rolls native permissions back on p
       attempts.push(h.timerDelays.length);
       throw new Error("同步不可用");
     };
-    const native = Object.assign(makeNative(agent.id, h.bot.id), {
-      async setModel() {},
-      async setMode(value: string) {
-        modes.push(value);
-        if (rejectRollback && value === "ask") throw new Error("拒绝恢复");
-        agent.currentModeId = value;
-      },
-    });
-    Object.assign(native.agent, { provider: "codex" });
-    h.attach(native);
+    const makeSnapshot = (mode: string) => {
+      const snapshot = Object.assign(makeNative(agent.id, h.bot.id), {
+        async setModel() {},
+        async setMode(value: string) {
+          modes.push(value);
+          if (rejectRollback && value === "ask") throw new Error("拒绝恢复");
+          agent.currentModeId = value;
+          h.attach(makeSnapshot(value));
+        },
+      });
+      Object.assign(snapshot.agent, { provider: "codex", mode });
+      return snapshot;
+    };
+    h.attach(makeSnapshot("ask"));
     h.catalogReady();
     h.navigate(h.params);
     await h.ready();

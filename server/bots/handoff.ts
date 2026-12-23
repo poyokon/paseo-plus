@@ -161,11 +161,12 @@ export async function handoffBotThread(
     const handoffFile = `${time.replace(/[.:]/g, "-")}-${randomUUID()}.md`;
     const provider = normalizeProviderId(existingThread?.provider ?? bot.runtime.provider);
     const model = agent.model ?? existingThread?.model ?? bot.runtime.model;
+    const inheritedOptions = agent.options ? botRuntimeSchema.shape.options.safeParse(agent.options).data : undefined;
     const selected = input.runtime ?? {
       ...(provider === normalizeProviderId(bot.runtime.provider) && model === bot.runtime.model ? bot.runtime : {}),
       provider, model,
       modeId: sourceMode ?? inheritedMode(agent), thinkingOptionId: agent.thinkingOptionId ?? undefined,
-      ...(agent.options ? { options: botRuntimeSchema.shape.options.parse(agent.options) } : {}),
+      ...(inheritedOptions ? { options: inheritedOptions } : {}),
     };
     const cross = normalizeProviderId(selected.provider) !== provider;
     if (!cross && selected.modeId && selected.modeId !== (sourceMode ?? agent.currentModeId)) {

@@ -570,6 +570,14 @@ test("implicit handoff rejects a provider that defaults the successor to unatten
   assert.equal((await f.store.read())[0].activeAgentId, f.old.id);
 });
 
+test("implicit handoff ignores malformed native options instead of failing", async t => {
+  const f = await fixture(t);
+  Object.assign(f.old, { options: { invalid: () => {} } });
+  const next = await f.service.handoff({ id: f.bot.id }, f.paseo);
+  assert.equal(f.created[0].agentId, next.agentId);
+  assert.equal("options" in f.created[0].config, false);
+});
+
 test("cross-provider handoff keeps explicit unattended modes and target controls, defaulting only omitted modes", async t => {
   for (const modeId of ["full-access", undefined]) {
     const f = await fixture(t);

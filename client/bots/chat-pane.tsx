@@ -166,10 +166,15 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
             if (!currentRuntime.modeId) throw new Error("权限同步失败，原模式未知，请前往原生会话核对。");
             try {
               const snapshot = (await handle?.refresh())?.agent;
+              const updated = resolveTopicComposer(composers, agentId, bot.id);
               if (!snapshot || snapshot.id !== agentId || snapshot.workspaceId !== result.workspaceId ||
+                  snapshot.archivedAt || snapshot.internal || isExcludedBotSession(snapshot) ||
+                  snapshot.status !== "idle" || snapshot.activeTurn ||
+                  snapshot.pendingPermissions?.length || snapshot.attentionReason === "permission" ||
                   boundBotId(snapshot) !== bot.id || snapshot.currentModeId !== runtime.modeId ||
-                  resolveTopicComposer(composers, agentId, bot.id) !== target) throw new Error("会话已变更");
-              await target.setMode(currentRuntime.modeId);
+                  !updated || normalizeProviderId(updated.agent.provider ?? "") !== provider ||
+                  (updated !== target && updated.agent.mode !== runtime.modeId)) throw new Error("会话已变更");
+              await updated.setMode(currentRuntime.modeId);
             } catch {
               throw new Error("权限同步失败，无法恢复原模式，请前往原生会话核对。");
             }

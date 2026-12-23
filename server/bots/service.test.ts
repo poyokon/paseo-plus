@@ -2460,3 +2460,20 @@ test("mode sync requires idle owned thread, expected binding and valid native mo
   assert.equal((await fresh.chat(input, h.paseo)).status, "ready");
   assert.equal((await fresh.list()).bots[0].runtime.modeId, "default");
 });
+
+test("draft commit blocks sessions that default to an unattended mode when no mode was explicitly selected", async t => {
+  const h = await fixture(t);
+  const bot = await h.service.create(draft);
+  h.onAgentCreate(async ({ agentId }) => {
+    Object.assign(h.agents.get(agentId)!, {
+      currentModeId: "auto-approve",
+      availableModes: [{ id: "auto-approve", isUnattended: true }],
+    });
+  });
+  await assert.rejects(h.service.commitDraft({
+    id: bot.id, hostId: "test-host", draftId: "draft-unattended-default",
+    provider: "codex", model: "gpt-5", modeId: null,
+    submission: { kind: "text", text: "should not send" },
+  }, h.paseo), /无人值守/);
+  assert.deepEqual(h.sent, []);
+});

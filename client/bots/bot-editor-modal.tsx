@@ -510,7 +510,7 @@ export function RuntimeFields({ theme, hostId, value, onChange, disabled, live, 
     thinkingOptionId: value.thinkingOptionId, providerOptions: value.options };
   const catalog = useQuery({
     queryKey: ["paseo-plus", "bot-provider-controls", hostId, input],
-    enabled: !live && !!provider && !!value.model.trim(),
+    enabled: !live && !manual && !!provider && !!value.model.trim() && typeof paseo.providers.listControls === "function",
     queryFn: async () => {
       const result = await paseo.providers.listControls(input);
       if (result.error) throw new Error(result.error);
@@ -556,7 +556,7 @@ export function RuntimeFields({ theme, hostId, value, onChange, disabled, live, 
                 disabled={disabled} onPress={() => set(choice.value)} />)}</View>
           </View>;
     })}
-    {!live && catalog.isError && <Button theme={theme} size="sm" label="重试服务商选项" onPress={() => void catalog.refetch()} />}
+    {!live && !manual && catalog.isError && <Button theme={theme} size="sm" label="重试服务商选项" onPress={() => void catalog.refetch()} />}
   </View>;
 }
 

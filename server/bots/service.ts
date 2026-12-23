@@ -23,7 +23,7 @@ import {
   type HandoffInput, type HandoffOptions, type HandoffWorkspaceContext, type WorkspaceScopeSnapshot,
 } from "./handoff";
 import { registerBotPrompt } from "./prompt";
-import { crossProviderRuntime, ensureProviderConfigured, validateBotMode } from "./provider";
+import { crossProviderRuntime, ensureProviderConfigured, isUnattendedBotMode, validateBotMode } from "./provider";
 import { BotStore, type DraftReceipt, type StoredBot } from "./store";
 import { BotMemory, registerBotMemory } from "./memory";
 import { BOT_SCHEDULE_MARKER, BotScheduler } from "./scheduler";
@@ -893,6 +893,9 @@ export class BotService {
         if (before === "ready") {
           const issue = botBindingIssue(current, agent);
           if (issue) throw new Error(issue);
+          if (!entry.runtime.modeId && isUnattendedBotMode(agent)) {
+            throw new Error("会话默认启用了无人值守权限，请明确选择模式");
+          }
           const baseMode = entry.baseProvider ? entry.baseModeId : entry.runtime.modeId;
           if (!agent.provider || normalizeProviderId(entry.runtime.provider) !== normalizeProviderId(agent.provider) ||
               entry.runtime.modeId !== (thread.modeId === undefined ? current.runtime.modeId : thread.modeId ?? undefined) ||
