@@ -2,7 +2,7 @@ import { useAgent, useRpc, useSubscription, useWorkspaces, type PluginScreenProp
 import { copyText, Icon, Modal, ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
 import { useLayoutEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { BOTS_PREVIEW_SERVER_ID, type BotRecord } from "../../shared/bots";
+import type { BotRecord } from "../../shared/bots";
 import { deleteTodo, TODOS_SCREEN_ID, updateTodo, watchTodos, type Todo, type TodoSnapshot } from "../../shared/todos";
 import type { BotLauncher } from "../bots/launch";
 import { useBotList } from "../bots/store";
@@ -10,7 +10,7 @@ import { todoExcerpt } from "../../shared/todo-text";
 import { Card } from "../observatory/charts";
 import { hue, Segmented } from "../observatory/kit";
 import { localTime } from "../observatory/local-time";
-import { previewThemes } from "../observatory/preview";
+import { PREVIEW_SERVER_ID, previewThemes } from "../observatory/preview";
 import { TodoOverview } from "./overview";
 import { Button, ConfirmBar, Notice, SearchField, row } from "../ui/primitives";
 import { createUiTokens, font, radius, readableSurfaceTheme, space } from "../ui/tokens";
@@ -127,7 +127,7 @@ function TodoRow({ theme, todo, edit, bots, active, navigation, host, resume, co
 export function TodosScreen({ theme: hostTheme, host, layout, navigation, params, launcher, initialCapture, clearCapture }: PageProps) {
   const { todos, loading, error } = useTodos();
   const [demo, setDemo] = useState<keyof typeof previewThemes>("light");
-  const preview = host.id === BOTS_PREVIEW_SERVER_ID;
+  const preview = host.id === PREVIEW_SERVER_ID;
   const theme = readableSurfaceTheme(preview ? previewThemes[demo] : hostTheme);
   const dialogTheme = preview ? readableSurfaceTheme(hostTheme) : theme;
   const [state, setState] = useState<StateFilter>("open");

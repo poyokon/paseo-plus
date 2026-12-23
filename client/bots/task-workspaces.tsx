@@ -5,7 +5,7 @@ import { usePaseo, useWorkspace, useWorkspaces, type WorkspaceRef } from "@getpa
 import { useState } from "react";
 import { Text, View } from "react-native";
 import { taskOwnerLookup } from "../../shared/bot-workspaces";
-import { Button, Notice, row } from "../ui/primitives";
+import { Button, Card, Notice, row } from "../ui/primitives";
 import { useBotList } from "./store";
 
 type Props = { theme: PluginTheme; botId?: string; open?(id: string, host: string): void };
@@ -19,9 +19,12 @@ export function TaskWorkspaces(props: Props) {
   } });
   if (error) return <Notice theme={props.theme} tone="danger" message={error} />;
   return <View style={{ gap: 10 }}>
-    <Text style={{ color: props.theme.colors.foreground }}>任务工作区 · {snapshot ? refs.length : "加载中"}</Text>
-    {snapshot && <TaskCleanup key={JSON.stringify([snapshot.hostId, props.botId])} theme={props.theme} botId={props.botId} lookup={lookup} />}
+    <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>任务工作区 · {snapshot ? refs.length : "加载中"}</Text>
     {refs.map(ref => <TaskRow key={ref.key} {...props} reference={ref} lookup={lookup} />)}
+    {snapshot && <Card theme={props.theme} compact>
+      {!refs.length && <Text style={{ color: props.theme.colors.foregroundMuted }}>暂无任务工作区</Text>}
+      <TaskCleanup key={JSON.stringify([snapshot.hostId, props.botId])} theme={props.theme} botId={props.botId} lookup={lookup} />
+    </Card>}
   </View>;
 }
 
@@ -35,7 +38,7 @@ function TaskRow({ theme, reference, lookup, open }: Props & {
   const owner = ws && lookup(ws);
   if (!ws || !owner) return null;
   const pinned = !!ws.pinnedAt;
-  return <View style={{ gap: 6, padding: 10, backgroundColor: theme.colors.surface1, borderRadius: 8 }}>
+  return <Card theme={theme} compact>
     <Text style={{ color: theme.colors.foregroundMuted }}>{owner.bot.name} · {owner.topic.title || ws.projectDisplayName}</Text>
     <Text style={{ color: theme.colors.foreground }}>{ws.title || ws.name} · {ws.indicatorLabel || ws.indicator}</Text>
     <View style={row}>
@@ -49,5 +52,5 @@ function TaskRow({ theme, reference, lookup, open }: Props & {
       }} />
     </View>
     {error && <Notice theme={theme} tone="danger" message="置顶状态更新失败，请重试。" />}
-  </View>;
+  </Card>;
 }

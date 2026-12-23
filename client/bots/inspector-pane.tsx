@@ -35,40 +35,32 @@ function SelectedProjects({ hostId, projectIds, theme }: { hostId: string; proje
   </View>;
 }
 
-function Fact({ label, value, theme }: { label: string; value: string | number; theme: PluginTheme }) {
+export function Fact({ label, value, theme }: { label: string; value: string | number; theme: PluginTheme }) {
   return <View style={{ gap: 3 }}>
     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{label}</Text>
     <Text selectable style={{ color: theme.colors.foreground }}>{value}</Text>
   </View>;
 }
 
-export function BotProfile({ bot, theme, hostId, onEdit }: { bot: BotRecord; theme: PluginTheme; hostId?: string; onEdit?: () => void }) {
-  const autonomyLabel = BOT_AUTONOMY_LABELS[bot.autonomy.mode];
-  const autonomyValue = bot.autonomy.mode === "custom"
-    ? `${autonomyLabel}\n${bot.autonomy.allowedActions.length
-      ? bot.autonomy.allowedActions.map((action) => BOT_ACTION_LABELS[action]).join("、")
-      : "未允许任何自动操作"}`
-    : autonomyLabel;
-  return <Card theme={theme} compact color={bot.avatar.accent}>
-    <BotIdentity bot={bot} theme={theme} />
-    <Fact theme={theme} label="人设" value={bot.persona.systemPrompt || "未设置"} />
-    <Fact theme={theme} label="语气" value={bot.persona.tone || "未设置"} />
-    <View style={{ gap: 4 }}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>项目作用域</Text>
-      <Text style={{ color: theme.colors.foreground }}>{scopes[bot.scope.mode]}</Text>
-      {bot.scope.mode === "selected_projects" && (hostId
-        ? <SelectedProjects hostId={hostId} projectIds={bot.scope.projectIds} theme={theme} />
-        : <Text style={{ color: theme.colors.foregroundMuted }}>
-          {bot.scope.projectIds.length ? `已选 ${bot.scope.projectIds.length} 个项目` : "未选择指定项目"}
-        </Text>)}
-    </View>
-    <Fact theme={theme} label="授权档位" value={autonomyValue} />
-    <Fact theme={theme} label="续命提醒" value={bot.autonomy.autoHandoffMode === "off" ? "已关闭"
-      : `上下文达到 ${Math.round(bot.autonomy.autoHandoffOnContextRatio * 100)}% 时提醒`} />
-    {onEdit && <View style={{ alignItems: "flex-start" }}>
-      <Button theme={theme} label="编辑 Bot" size="sm" icon="Pencil" onPress={onEdit} />
-    </View>}
-  </Card>;
+export function GroupTitle({ theme, title }: { theme: PluginTheme; title: string }) {
+  return <Text accessibilityRole="header" style={{ color: theme.colors.foregroundMuted, fontSize: font.small, fontWeight: "600" }}>{title}</Text>;
+}
+
+export function ProjectScope({ bot, theme, hostId }: { bot: BotRecord; theme: PluginTheme; hostId: string }) {
+  return <>
+    <Fact theme={theme} label="项目作用域" value={scopes[bot.scope.mode]} />
+    {bot.scope.mode === "selected_projects" && <SelectedProjects hostId={hostId} projectIds={bot.scope.projectIds} theme={theme} />}
+  </>;
+}
+
+export function BotPermissions({ bot, theme }: { bot: BotRecord; theme: PluginTheme }) {
+  const { mode, allowedActions, autoHandoffMode, autoHandoffOnContextRatio } = bot.autonomy;
+  return <>
+    <Fact theme={theme} label="授权档位" value={BOT_AUTONOMY_LABELS[mode]} />
+    {mode === "custom" && <Fact theme={theme} label="允许自动执行" value={allowedActions.map(action => BOT_ACTION_LABELS[action]).join("、") || "无"} />}
+    <Fact theme={theme} label="自动交接" value={autoHandoffMode === "off" ? "已关闭"
+      : `上下文达到 ${Math.round(autoHandoffOnContextRatio * 100)}% 时${autoHandoffMode === "prompt" ? "提醒" : "在空闲时交接"}`} />
+  </>;
 }
 
 export function ThreadPreview({ thread, hostId, theme, active, openAgent, readHandoff }: {
@@ -258,14 +250,33 @@ export function InspectorPane({
       </ScrollView>
     </View>}
     <ScrollView style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ padding: 12, gap: 10 }}>
-      {tab === "profile" && <BotProfile bot={bot} hostId={hostId} theme={theme} onEdit={onEdit} />}
+      {tab === "profile" && <>
+        <GroupTitle theme={theme} title="身份" />
+        <Card theme={theme} compact>
+          <BotIdentity bot={bot} theme={theme} />
+          <Fact theme={theme} label="语气" value={bot.persona.tone || "未设置"} />
+          <Fact theme={theme} label="开场白" value={bot.persona.greeting || "未设置"} />
+        </Card>
+        <GroupTitle theme={theme} title="指令" />
+        <Card theme={theme} compact>
+          <Fact theme={theme} label="系统指令" value={bot.persona.systemPrompt || "未设置"} />
+          {!section && <>
+            <ProjectScope bot={bot} hostId={hostId} theme={theme} />
+            <BotPermissions bot={bot} theme={theme} />
+          </>}
+        </Card>
+        <Button theme={theme} label="编辑 Bot" size="sm" icon="Pencil" onPress={onEdit} />
+      </>}
+      {tab === "tasks" && <GroupTitle theme={theme} title="关联任务" />}
+      {tab === "memory" && <GroupTitle theme={theme} title="长期记忆" />}
+      {tab === "schedules" && <GroupTitle theme={theme} title="巡检计划" />}
       {tab === "tasks" && (runs.length ? runs.map((run) => <Card key={run.id} theme={theme} compact>
         <Fact theme={theme} label={FACTORY_STATUS_LABELS[run.status]} value={run.title} />
         {run.activeSlot && <Fact theme={theme} label="当前子任务" value={FACTORY_SLOT_LABELS[run.activeSlot]} />}
         <View style={{ alignItems: "flex-start" }}>
           <Button theme={theme} label="查看工厂任务" size="sm" onPress={() => openRun(run.id)} />
         </View>
-      </Card>) : <Notice theme={theme} message="此 Bot 暂无关联工厂任务。" />)}
+      </Card>) : <Card theme={theme} compact><Text style={{ color: theme.colors.foregroundMuted }}>暂无关联工厂任务</Text></Card>)}
       {tab === "memory" && <BotMemoryTab key={bot.id} bot={bot} theme={theme} />}
       {tab === "schedules" && <BotSchedulesTab key={bot.id} bot={bot} theme={theme} />}
       {tab === "threads" && <>
@@ -281,16 +292,20 @@ export function InspectorPane({
             hostId={hostId} theme={theme} current={thread.agentId === currentThreadId}
             openAgent={openAgent} onSelectThread={onSelectThread} onCloseThread={onCloseThread}
             onRenameThread={onRenameThread} />
-        )) : <Notice theme={theme} message="暂无进行中的话题。" />}
-        {historyThreads.length > 0 && <>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small, fontWeight: "600", marginTop: 4 }}>
-            历史记录（{historyThreads.length}）
-          </Text>
-          {historyThreads.map((thread) => (
-            <ThreadPreview key={thread.agentId} theme={theme} thread={thread} hostId={hostId}
-              openAgent={openAgent} readHandoff={(file) => readHandoff({ id: bot.id, file })} />
-          ))}
-        </>}
+        )) : <Card theme={theme} compact><Text style={{ color: theme.colors.foregroundMuted }}>暂无进行中的话题</Text></Card>}
+        <GroupTitle theme={theme} title={`历史话题（${historyThreads.length}）`} />
+        {!historyThreads.length && <Card theme={theme} compact>
+          <Text style={{ color: theme.colors.foregroundMuted }}>暂无历史话题</Text>
+        </Card>}
+        {historyThreads.map(thread => section ? (
+          <Card key={thread.agentId} theme={theme} compact>
+            <Fact theme={theme} label="已结束" value={thread.title?.trim() || "未命名话题"} />
+            <Fact theme={theme} label="结束时间" value={new Date(thread.endedAt!).toLocaleString("zh-CN")} />
+          </Card>
+        ) : (
+          <ThreadPreview key={thread.agentId} theme={theme} thread={thread} hostId={hostId}
+            openAgent={openAgent} readHandoff={(file) => readHandoff({ id: bot.id, file })} />
+        ))}
       </>}
     </ScrollView>
   </View>;

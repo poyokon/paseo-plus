@@ -8,6 +8,7 @@ type Entry = Page["entries"][number];
 type Agent = NonNullable<ReturnType<BotHandle["current"]>>;
 export type ChatState = {
   messages: Message[];
+  readOnlyReason?: string;
   agent?: Agent;
   loading: boolean;
   loadingOlder?: boolean;
@@ -43,6 +44,8 @@ export function observeChat(handle: BotHandle, chat: Bots["chat"], hostId: strin
   let timer: ReturnType<typeof setTimeout> | undefined;
   let agent: Agent | undefined;
   let workspaceId: string | undefined;
+  let serverReason: string | undefined;
+  const readOnlyReason = () => serverReason ?? (agent && botBindingIssue(bot, agent)) ?? undefined;
   let entries: Entry[] = [];
   let start: Page["startCursor"] = null;
   let end: Page["endCursor"] = null;
@@ -68,10 +71,13 @@ export function observeChat(handle: BotHandle, chat: Bots["chat"], hostId: strin
     publish({ messages: [], loading: false, error: formatBotRpcError(error, "无法读取会话") });
   };
   const check = (value: Agent | null | undefined) => {
-    if (!value || value.id !== agentId || value.workspaceId !== workspaceId || value.archivedAt ||
-        value.status === "closed" || value.internal || boundBotId(value) !== bot.id ||
-        isExcludedBotSession(value) || botBindingIssue(bot, value)) {
-      fail("会话不可用或归属已改变");
+    if (!value || value.archivedAt) {
+      fail(value ? "会话已归档" : "会话不存在");
+      return false;
+    }
+    if (value.id !== agentId || value.workspaceId !== workspaceId || value.internal ||
+        boundBotId(value) !== bot.id || isExcludedBotSession(value)) {
+      fail("会话归属或工作区不匹配");
       return false;
     }
     return true;
@@ -82,7 +88,7 @@ export function observeChat(handle: BotHandle, chat: Bots["chat"], hostId: strin
   let loadingOlder = false;
   const emit = () => {
     if (!closed && ready) publish({ messages: project(entries, end?.epoch ?? "", agent?.status === "running"),
-      agent, queue, loading: false, loadingOlder, onLoadOlder: older && start ? loadOlder : undefined });
+      agent, readOnlyReason: readOnlyReason(), queue, loading: false, loadingOlder, onLoadOlder: older && start ? loadOlder : undefined });
   };
   function loadOlder() {
     if (!closed && !busy && older && start) void sync("before");
@@ -146,10 +152,13 @@ export function observeChat(handle: BotHandle, chat: Bots["chat"], hostId: strin
   async function authorize() {
     const access = await chat({ id: bot.id, hostId, agentId });
     if (closed) return;
-    if (access.agentId !== agentId || access.status !== "ready" || (workspaceId && workspaceId !== access.workspaceId)) {
+    if (access.status === "ended") throw new Error("话题已结束、已归档或不存在");
+    if (access.agentId !== agentId || (access.status !== "ready" && access.status !== "readonly") ||
+        (workspaceId && workspaceId !== access.workspaceId)) {
       throw new Error("会话验证失败");
     }
     workspaceId = access.workspaceId;
+    serverReason = access.status === "readonly" ? access.reason : undefined;
   }
   async function refreshAgent() {
     const beforeUpdates = updates;
@@ -234,7 +243,7 @@ export function observeChat(handle: BotHandle, chat: Bots["chat"], hostId: strin
   void startListening().catch(fail);
   return {
     dispose, refresh: schedule,
-    canSend: (checkOnly = false) => !closed && ready && !!agent &&
+    canSend: (checkOnly = false) => !closed && ready && !!agent && !readOnlyReason() &&
       (checkOnly || (!agent.pendingPermissions?.length && agent.attentionReason !== "permission")),
   };
 }

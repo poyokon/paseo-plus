@@ -12,7 +12,7 @@ import { HandoffModal } from "./handoff-modal";
 import { botRuns, useBotAgent } from "./identity";
 import { InspectorPane } from "./inspector-pane";
 import { formatBotRpcError, transitionBotRuntime } from "./model";
-import { BOTS_SCREEN_ID } from "./sidebar-section";
+import { BOTS_SCREEN_ID } from "./launch";
 import { useBotHandle, useBots, type BotHandle } from "./store";
 
 function useAgentDetail(handle: BotHandle | null) {

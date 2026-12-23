@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { defineAgentTool, type AgentToolContext, type PluginHandlerContext, type PluginServerContext } from "@getpaseo/plugin/server";
+import { defineAgentTool, type AgentToolContext, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
   BOT_ID_METADATA_KEY, BOT_MEMORY_LIMIT, botIdSchema, botMemoryEditSchema, isActiveBotAgent, isExcludedBotSession,
@@ -131,9 +131,7 @@ export function createBotMemoryTools(memory: BotMemory, isDisposed = () => false
   ];
 }
 
-export function registerBotMemory(server: PluginServerContext, store: BotStore, memory: BotMemory, isInspection: (id: string) => boolean,
-  requireBotAccess?: (context: PluginHandlerContext) => Promise<void>,
-) {
+export function registerBotMemory(server: PluginServerContext, store: BotStore, memory: BotMemory, isInspection: (id: string) => boolean) {
   let disposed = false;
   const subscriptions = new Set<() => void>();
   const tools = createBotMemoryTools(memory, () => disposed, isInspection);
@@ -150,41 +148,32 @@ export function registerBotMemory(server: PluginServerContext, store: BotStore, 
     const additions = tools.filter(({ name }) => !blocked.has(name));
     if (additions.length) return { ...request, tools: [...request.tools, ...additions] };
   });
-  server.handle(listBotMemoryRpc, async ({ id }, context) => {
-    await requireBotAccess?.(context);
+  server.handle(listBotMemoryRpc, async ({ id }) => {
     return memory.list(id);
   });
-  server.handle(upsertBotMemoryRpc, async ({ id, item }, context) => {
-    await requireBotAccess?.(context);
+  server.handle(upsertBotMemoryRpc, async ({ id, item }) => {
     return memory.upsert(id, item, "user");
   });
-  server.handle(deleteBotMemoryRpc, async ({ id, itemId }, context) => {
-    await requireBotAccess?.(context);
+  server.handle(deleteBotMemoryRpc, async ({ id, itemId }) => {
     return memory.delete(id, itemId);
   });
-  server.handle(watchBotMemorySubscription, ({ id }, context) => {
-    if (requireBotAccess) return requireBotAccess(context).then(subscribe);
-    subscribe();
-
-    function subscribe() {
-      const { push, signal } = context;
-      if (disposed || signal.aborted) return;
-      let changed = false;
-      const unsubscribe = memory.subscribe(id, (items) => {
-        changed = true;
-        void Promise.resolve().then(() => push({ items })).catch(stop);
-      });
-      function stop() {
-        unsubscribe();
-        subscriptions.delete(stop);
-        signal.removeEventListener("abort", stop);
-      }
-      subscriptions.add(stop);
-      signal.addEventListener("abort", stop, { once: true });
-      void memory.list(id).then((snapshot) => {
-        if (!changed && subscriptions.has(stop)) return push(snapshot);
-      }).catch(stop);
+  server.handle(watchBotMemorySubscription, ({ id }, { push, signal }) => {
+    if (disposed || signal.aborted) return;
+    let changed = false;
+    const unsubscribe = memory.subscribe(id, (items) => {
+      changed = true;
+      void Promise.resolve().then(() => push({ items })).catch(stop);
+    });
+    function stop() {
+      unsubscribe();
+      subscriptions.delete(stop);
+      signal.removeEventListener("abort", stop);
     }
+    subscriptions.add(stop);
+    signal.addEventListener("abort", stop, { once: true });
+    void memory.list(id).then((snapshot) => {
+      if (!changed && subscriptions.has(stop)) return push(snapshot);
+    }).catch(stop);
   });
   return () => {
     disposed = true;

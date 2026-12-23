@@ -4,6 +4,8 @@ import { addStatsMetrics, emptyStatsMetrics, type StatsSnapshot } from "../../sh
 import { quotaTone, type QuotaSnapshot, type QuotaWindow } from "../../shared/quota";
 import { addTokenCounts, emptyTokenCounts, tokenTotal, type TokenStatsSnapshot } from "../../shared/token-stats";
 
+export const PREVIEW_SERVER_ID = "srv_paseopreview";
+
 export const previewThemes: Record<"light" | "dark", PluginTheme> = {
   light: { colors: {
     surface0: "#ffffff", surface1: "#f6f7f9", surface2: "#e9edf4", border: "#cbd3df",

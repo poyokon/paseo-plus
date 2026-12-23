@@ -126,14 +126,11 @@ export function BotMemoryTab({ bot, theme }: Theme & { bot: BotRecord }) {
       {bot.memory.agentMemorySpace && (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>记忆空间 · {bot.memory.agentMemorySpace}</Text>
       )}
-      <View style={{ alignItems: "flex-start" }}>
-        <Button theme={theme} label="新增记忆" size="sm" disabled={busy} onPress={() => setEdit("new")} />
-      </View>
     </Card>
     {error && <Notice theme={theme} tone="danger" message={error} />}
     {hasSubError && <Notice theme={theme} tone="danger" message="无法订阅 Bot 记忆。" />}
     {snapshot === null && !hasSubError && <Notice theme={theme} message="正在读取记忆…" />}
-    {snapshot && !items.length && <Notice theme={theme} message="此 Bot 暂无记忆。" />}
+    {snapshot && !items.length && <Card theme={theme} compact><Text style={{ color: theme.colors.foregroundMuted }}>此 Bot 暂无记忆。</Text></Card>}
     {items.map(({ id, content, category, pinned, source, updatedAt }) => <Card key={id} theme={theme} compact>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>
         {pinned ? "置顶 · " : ""}{category} · {source === "user" ? "用户" : "Bot"} · {timeLabel(updatedAt)}
@@ -152,6 +149,7 @@ export function BotMemoryTab({ bot, theme }: Theme & { bot: BotRecord }) {
         {confirm === id && <Button theme={theme} label="取消" size="sm" disabled={busy} onPress={() => setConfirm(null)} />}
       </View>
     </Card>)}
+    <Button theme={theme} label="新增记忆" size="sm" icon="Plus" disabled={busy} onPress={() => setEdit("new")} />
     {edit && (
       <MemoryEditor
         key={edit === "new" ? "new" : edit.id}
@@ -280,11 +278,8 @@ export function BotSchedulesTab({ bot, theme }: Theme & { bot: BotRecord }) {
   const offsetMinutes = new Date().getTimezoneOffset();
 
   return <>
-    <View style={{ alignItems: "flex-start" }}>
-      <Button theme={theme} label="新建巡检" size="sm" disabled={busy} onPress={() => setEdit("new")} />
-    </View>
     {error && <Notice theme={theme} tone="danger" message={error} />}
-    {!bot.schedules.length && <Notice theme={theme} message="此 Bot 暂无巡检计划。" />}
+    {!bot.schedules.length && <Card theme={theme} compact><Text style={{ color: theme.colors.foregroundMuted }}>此 Bot 暂无巡检计划。</Text></Card>}
     {bot.schedules.map((schedule) => {
       const {
         id: scheduleId, name, prompt, enabled, kind, intervalMs, cron,
@@ -336,6 +331,7 @@ export function BotSchedulesTab({ bot, theme }: Theme & { bot: BotRecord }) {
         </View>
       </Card>;
     })}
+    <Button theme={theme} label="新建巡检" size="sm" icon="Plus" disabled={busy} onPress={() => setEdit("new")} />
     {edit && (
       <ScheduleEditor
         key={edit === "new" ? "new" : edit.id}

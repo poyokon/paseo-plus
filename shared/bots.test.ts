@@ -8,7 +8,7 @@ const {
   BOT_DEFAULT_ACTIONS, BOT_MAX_OPEN_THREADS, allowsBotProject, botAvatarSchema, botDraftSchema, botIdSchema,
   botProviderModel, botThreadRefSchema, botsSettings, botRecordSchema, closeBotThreadRpc, createBotThreadRpc,
   getOpenBotThreads, handoffBotThreadRpc, isActiveBotAgent, isOpenBotThread, renameBotThreadRpc,
-  selectBotThreadRpc, updateBotRpc, adoptBotAgentRpc,
+  botChatRpc, selectBotThreadRpc, updateBotRpc, adoptBotAgentRpc,
 } = await import("./bots");
 
 const draft = {
@@ -18,6 +18,13 @@ const draft = {
   runtime: { provider: "codex", model: "gpt-5" },
   scope: { mode: "all_projects", projectIds: [] },
 } as const;
+
+test("read-only chat authorization requires a workspace and a specific reason", () => {
+  const result = { agentId: "topic", workspaceId: "ws", status: "readonly", reason: "会话权限与 Bot 配置不一致" };
+  assert.deepEqual(botChatRpc.output.parse(result), result);
+  assert.equal(botChatRpc.output.safeParse({ ...result, workspaceId: undefined }).success, false);
+  assert.equal(botChatRpc.output.safeParse({ ...result, reason: "" }).success, false);
+});
 
 test("older Bot records gain Phase 1 defaults and reserved fields", () => {
   const date = new Date().toISOString();

@@ -53,6 +53,25 @@ if (!fs.existsSync(serverIdPath)) {
   fs.writeFileSync(serverIdPath, "srv_paseopreview\n", { encoding: "utf8", mode: 0o600 });
 }
 
+const botsPath = path.join(dataDir, "bots.json");
+if (process.env.PREVIEW_MODE === "true" && !fs.existsSync(botsPath)) {
+  const now = new Date().toISOString();
+  const sample = (id, name, roleTitle, pinned, kind, value, accent) => ({
+    id, name, roleTitle, pinned, avatar: { kind, value, accent },
+    persona: { systemPrompt: "你是一名" + roleTitle + "。", tone: "简洁清晰" },
+    runtime: { provider: "codex", model: "gpt-5" },
+    scope: { mode: "home_only", projectIds: [] },
+    createdAt: now, updatedAt: now,
+  });
+  const bots = [
+    sample("preview-review", "小禾", "代码评审助手", true, "icon", "Sparkles", "#2563EB"),
+    sample("preview-docs", "墨墨", "文档编辑", true, "emoji", "✍️", "#0F766E"),
+    sample("preview-qa", "QA", "测试工程师", false, "monogram", "QA", "#9333EA"),
+    sample("preview-plan", "星野", "项目规划助手", false, "icon", "Star", "#B45309"),
+  ];
+  fs.writeFileSync(botsPath, JSON.stringify({ version: 1, bots }), { flag: "wx", mode: 0o600 });
+}
+
 const todosPath = path.join(dataDir, "todos.json");
 if (process.env.PREVIEW_MODE === "true" && !fs.existsSync(todosPath)) {
   const stamp = minutes => new Date(Date.now() - minutes * 60000).toISOString();

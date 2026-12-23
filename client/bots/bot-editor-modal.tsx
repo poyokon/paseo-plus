@@ -3,7 +3,7 @@ import { useRpc, usePaseo, useProject, useProjects, useWorkspace, useWorkspaces,
 import { Modal, ScrollView, SettingsCard, SettingsSelect, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Image, Pressable, Switch, Text, View } from "react-native";
+import { Image, KeyboardAvoidingView, Modal as NativeModal, Platform, Pressable, Text, View, useWindowDimensions } from "react-native";
 import {
   generateAvatarRpc, previewAvatarRpc, applyAvatarRpc, BOT_AVATAR_ICONS, BOT_DEFAULT_ACTIONS, allowsBotProject, botDraftSchema,
   type BotDraft, type BotRecord,
@@ -14,6 +14,20 @@ import { BotAvatar } from "./identity";
 import { BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, formatBotRpcError, isBotWorkspaceProjectPath, normalizeProviderId, transitionBotRuntime } from "./model";
 
 type Theme = { theme: PluginTheme };
+function FormSwitch({ theme: { colors }, label, value, disabled, onValueChange }: Theme & {
+  label: string; value: boolean; disabled: boolean; onValueChange(value: boolean): void;
+}) {
+  return <Pressable accessibilityRole="switch" aria-checked={value} accessibilityLabel={label} accessibilityState={{ checked: value, disabled }}
+    disabled={disabled} onPress={() => onValueChange(!value)}
+    style={{ ...row, minHeight: 44, flexWrap: "nowrap", opacity: disabled ? 0.5 : 1 }}>
+    <View style={{ width: 38, height: 22, padding: 3, borderRadius: 11, alignItems: value ? "flex-end" : "flex-start",
+      backgroundColor: value ? colors.accent : colors.foregroundMuted }}>
+      <View style={{ width: 16, height: 16, borderRadius: 8, backgroundColor: colors.accentForeground }} />
+    </View>
+    <Text style={{ color: colors.foreground, flexShrink: 1 }}>{label}</Text>
+  </Pressable>;
+}
+
 type PaseoClient = ReturnType<typeof usePaseo>;
 
 type CatalogModel = {
@@ -36,7 +50,7 @@ const DEFAULT_AVATAR_ACCENT = "#6366F1";
 const FIELD_ERROR_SUMMARY = "请修正上方标红的必填项。";
 
 const DEFAULT_AUTONOMY: BotRecord["autonomy"] = {
-  mode: "internal_autonomous",
+  mode: "confirm_each_action",
   allowedActions: [...BOT_DEFAULT_ACTIONS],
   autoHandoffOnContextRatio: 0.85,
   autoHandoffMode: "prompt",
@@ -360,7 +374,7 @@ function BotRuntimePickerView({
       )}
       {providersReady && !providersError && !hasProviders && (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>
-          当前宿主未检测到已配置的模型服务商，可直接手动填写。
+          暂无服务商目录，请手动填写服务商和模型名称。
         </Text>
       )}
       {!usingCustomProvider && providerError && (
@@ -427,6 +441,8 @@ function BotRuntimePickerView({
       </SettingsCard>
     )}
 
+    {!usingCustomProvider && usingCustomModel && !hasModels && !modelsError &&
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>暂无模型目录，请手动填写模型名称。</Text>}
     {(usingCustomProvider || usingCustomModel) && (
       <BotField
         theme={theme}
@@ -777,7 +793,7 @@ export function BotForm({
       value={draft.name}
       editable={!busy}
       maxLength={80}
-      placeholder="例如：研发助理、代码审查员"
+      placeholder="例如：阿明、小禾"
       error={fieldErrors.name}
       onChangeText={(value) => { set("name", value); clearErrors("name"); }}
     />
@@ -787,7 +803,7 @@ export function BotForm({
       value={draft.roleTitle}
       editable={!busy}
       maxLength={120}
-      placeholder="例如：负责日常巡检与文档整理"
+      placeholder="例如：研发助理、代码审查员"
       error={fieldErrors.roleTitle}
       onChangeText={(value) => { set("roleTitle", value); clearErrors("roleTitle"); }}
     />
@@ -863,17 +879,23 @@ export function BotForm({
           />;
         })}
       </View>
-      <BotField
-        theme={theme}
-        label="自定义色值（可选）"
-        value={draft.avatar.accent}
-        editable={!busy}
-        autoCapitalize="none"
-        maxLength={7}
-        placeholder="#6366F1"
-        error={fieldErrors.avatarAccent}
-        onChangeText={(accent) => { set("avatar", { ...draft.avatar, accent }); clearErrors("avatarAccent"); }}
-      />
+      <View style={{ ...row, flexWrap: "nowrap" }}>
+        <View style={{ flex: 1 }}>
+          <BotField
+            theme={theme}
+            label="自定义色值（可选）"
+            value={draft.avatar.accent}
+            editable={!busy}
+            autoCapitalize="none"
+            maxLength={7}
+            placeholder="#6366F1"
+            error={fieldErrors.avatarAccent}
+            onChangeText={(accent) => { set("avatar", { ...draft.avatar, accent }); clearErrors("avatarAccent"); }}
+          />
+        </View>
+        <View accessibilityLabel={"当前配色 " + safeAccent} style={{ width: 24, height: 24, marginTop: 22,
+          backgroundColor: safeAccent, borderRadius: 12, borderColor: theme.colors.border, borderWidth: 1 }} />
+      </View>
     </View>
 
     <BotRuntimePickerView
@@ -1051,20 +1073,16 @@ export function BotForm({
           </Text>
           {autonomy.mode === "custom" && <View style={{ gap: space.xs, paddingTop: space.xs }}>
             {BOT_DEFAULT_ACTIONS.map((action) => (
-              <View key={action} style={row}>
-                <Switch
-                  accessibilityLabel={BOT_ACTION_LABELS[action]}
-                  disabled={busy}
-                  value={autonomy.allowedActions.includes(action)}
-                  onValueChange={(enabled) => set("autonomy", {
-                    ...autonomy,
-                    allowedActions: enabled
-                      ? [...autonomy.allowedActions, action]
-                      : autonomy.allowedActions.filter((item) => item !== action),
-                  })}
-                />
-                <Text style={{ color: theme.colors.foreground }}>{BOT_ACTION_LABELS[action]}</Text>
-              </View>
+              <FormSwitch key={action} theme={theme} label={BOT_ACTION_LABELS[action]}
+                disabled={busy}
+                value={autonomy.allowedActions.includes(action)}
+                onValueChange={(enabled) => set("autonomy", {
+                  ...autonomy,
+                  allowedActions: enabled
+                    ? [...autonomy.allowedActions, action]
+                    : autonomy.allowedActions.filter((item) => item !== action),
+                })}
+              />
             ))}
           </View>}
         </View>
@@ -1077,30 +1095,27 @@ export function BotForm({
             numeric
             editable={!busy}
             placeholder="85"
-            hint="对话上下文达到该比例时提醒或自动换线程，范围 0–100。"
+            hint="对话上下文达到该比例时提醒或自动交接，范围 0–100。"
             error={fieldErrors.ratio}
             onChangeText={(value) => { setRatio(value); clearErrors("ratio"); }}
           />
+          <Text style={{ color: theme.colors.foreground, fontWeight: "500" }}>自动交接</Text>
           <View style={{ alignItems: "flex-start" }}>
             <SegmentedControl
               theme={theme}
               value={autonomy.autoHandoffMode}
-              options={[["prompt", "达阈值提醒"], ["auto_when_idle", "空闲自动续命"], ["off", "关闭"]]}
+              options={[["prompt", "达阈值提醒"], ["auto_when_idle", "空闲时交接"], ["off", "关闭"]]}
               onChange={(autoHandoffMode) => set("autonomy", { ...autonomy, autoHandoffMode })}
             />
           </View>
         </View>
 
         <View style={{ gap: space.sm }}>
-          <View style={row}>
-            <Switch
-              accessibilityLabel="注入长期记忆"
-              disabled={busy}
-              value={memory.enabled}
-              onValueChange={(enabled) => { set("memory", { ...memory, enabled }); clearErrors("memoryBudget"); }}
-            />
-            <Text style={{ color: theme.colors.foreground }}>注入长期记忆</Text>
-          </View>
+          <FormSwitch theme={theme} label="注入长期记忆"
+            disabled={busy}
+            value={memory.enabled}
+            onValueChange={(enabled) => { set("memory", { ...memory, enabled }); clearErrors("memoryBudget"); }}
+          />
           {memory.enabled && <>
             <BotField
               theme={theme}
@@ -1124,15 +1139,11 @@ export function BotForm({
           </>}
         </View>
 
-        <View style={row}>
-          <Switch
-            accessibilityLabel="置顶"
-            disabled={busy}
-            value={draft.pinned ?? false}
-            onValueChange={(value) => set("pinned", value)}
-          />
-          <Text style={{ color: theme.colors.foreground }}>在列表中置顶显示</Text>
-        </View>
+        <FormSwitch theme={theme} label="在列表中置顶显示"
+          disabled={busy}
+          value={draft.pinned ?? false}
+          onValueChange={(value) => set("pinned", value)}
+        />
       </View>}
     </View>
 
@@ -1151,12 +1162,16 @@ export function BotForm({
         onConfirm={() => void run(onDelete, deleteSuccessMessage, "info")}
       />
     )}
-    <View style={row}>
-      <Button theme={theme} label={submitLabel} variant="primary" busy={busy} disabled={busy} onPress={submit} />
-      <Button theme={theme} label="取消" disabled={busy} onPress={onClose} />
-      {onDelete && !confirmDelete && (
-        <Button theme={theme} label="删除 Bot" variant="danger" disabled={busy} onPress={() => setConfirmDelete(true)} />
-      )}
+    <View style={{ ...row, justifyContent: "space-between" }}>
+      <View>
+        {onDelete && !confirmDelete && (
+          <Button theme={theme} label="删除 Bot" variant="danger" disabled={busy} onPress={() => setConfirmDelete(true)} />
+        )}
+      </View>
+      <View style={row}>
+        <Button theme={theme} label="取消" disabled={busy} onPress={onClose} />
+        <Button theme={theme} label={submitLabel} variant="primary" busy={busy} disabled={busy} onPress={submit} />
+      </View>
     </View>
   </View>;
 
@@ -1165,12 +1180,12 @@ export function BotForm({
       <ScrollView
         style={{ flex: 1, minHeight: 0 }}
         keyboardShouldPersistTaps="handled"
-        contentContainerStyle={{ padding: space.lg }}
+        contentContainerStyle={{ padding: space.lg, paddingBottom: space.xxl }}
       >
         {fields}
       </ScrollView>
       <View style={{
-        borderTopWidth: 1, borderTopColor: theme.colors.border,
+        borderTopWidth: 1, borderTopColor: theme.colors.foregroundMuted,
         backgroundColor: theme.colors.surface0,
         paddingHorizontal: space.lg, paddingVertical: space.md,
       }}>
@@ -1194,25 +1209,41 @@ export function BotEditorModal({ theme, bot, hostId, initial, onSave, onDelete, 
   onClose: () => void;
 }) {
   const busyRef = useRef(false);
-  return <Modal
-    open
-    title={bot ? "编辑 Bot" : "新建 Bot"}
-    onOpenChange={(open) => { if (!open && !busyRef.current) onClose(); }}
-  >
-    <Modal.Content scrollable={false} style={{ flex: 1, minHeight: 320, padding: 0 }}>
-      <BotForm
-        theme={theme}
-        hostId={hostId}
-        initial={initial}
-        onSave={onSave}
-        onDelete={onDelete}
-        onClose={onClose}
-        onBusyChange={(next) => { busyRef.current = next; }}
-        stickyFooter
-        submitLabel={bot ? "保存" : "创建"}
-        successMessage={bot ? "已保存 Bot 设置" : "已创建 Bot"}
-        deleteSuccessMessage="已删除 Bot"
-      />
+  const { width } = useWindowDimensions();
+  const [openedOnNarrowScreen] = useState(() => width < 600);
+  const title = bot ? "编辑 Bot" : "新建 Bot";
+  const dismiss = () => { if (!busyRef.current) onClose(); };
+  const form = <BotForm
+    theme={theme}
+    hostId={hostId}
+    initial={initial}
+    onSave={onSave}
+    onDelete={onDelete}
+    onClose={onClose}
+    onBusyChange={(next) => { busyRef.current = next; }}
+    stickyFooter
+    submitLabel={bot ? "保存" : "创建"}
+    successMessage={bot ? "已保存 Bot 设置" : "已创建 Bot"}
+    deleteSuccessMessage="已删除 Bot"
+  />;
+  if (openedOnNarrowScreen) return <NativeModal visible transparent onRequestClose={dismiss}>
+    <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined}
+      style={{ flex: 1, justifyContent: "flex-end", alignItems: "center", backgroundColor: "rgba(0,0,0,0.36)" }}>
+      <Pressable accessibilityLabel="关闭编辑器" onPress={dismiss} style={{ position: "absolute", inset: 0 }} />
+      <View accessibilityViewIsModal style={{ height: "92%", width: "100%", maxWidth: 560, overflow: "hidden",
+        backgroundColor: theme.colors.surface0, borderTopLeftRadius: 16, borderTopRightRadius: 16, paddingBottom: 12 }}>
+        <View style={{ ...row, paddingHorizontal: space.lg, minHeight: 52, justifyContent: "space-between",
+          borderBottomWidth: 1, borderColor: theme.colors.border }}>
+          <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontWeight: "600", fontSize: font.title }}>{title}</Text>
+          <Button theme={theme} label="" icon="X" accessibilityLabel={"关闭" + title} variant="ghost" onPress={dismiss} />
+        </View>
+        {form}
+      </View>
+    </KeyboardAvoidingView>
+  </NativeModal>;
+  return <Modal open title={title} onOpenChange={open => { if (!open) dismiss(); }}>
+    <Modal.Content scrollable={false} style={{ flex: 1, minHeight: 320 }} contentContainerStyle={{ padding: 0, gap: 0 }}>
+      {form}
     </Modal.Content>
   </Modal>;
 }

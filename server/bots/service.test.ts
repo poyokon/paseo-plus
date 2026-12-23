@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rename, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
@@ -532,7 +533,30 @@ test("registration serves an initial snapshot and releases subscribers on abort 
   assert.equal(removed, true);
 });
 
-test("layout preview blocks Bot RPCs even if its host identity changes", async (t) => {
+test("Preview seeds valid Bots only on first startup and preserves subsequent edits", async t => {
+  const { root, file, store, service } = await fixture(t);
+  const script = await readFile(new URL("../../docker/preview-entrypoint.sh", import.meta.url), "utf8");
+  // Run the entrypoint's data initialization without starting the daemon.
+  const init = script.match(/node <<'EOF'\n([\s\S]*?)\nEOF\n/)?.[1];
+  assert.ok(init);
+  const run = (mode: string) => execFileSync(process.execPath, ["-"], {
+    input: init, env: { PASEO_DIR: root, SETTINGS_DIR: root, DATA_DIR: root, PREVIEW_MODE: mode },
+  });
+  run("false");
+  await assert.rejects(readFile(file), { code: "ENOENT" });
+  run("true");
+  const bots = await store.read();
+  assert.equal(bots.length, 4);
+  assert.equal(new Set(bots.map(bot => bot.pinned)).size, 2);
+  assert.equal(new Set(bots.map(bot => bot.avatar.kind)).size, 3);
+  await service.create(draft);
+  const edited = await readFile(file, "utf8");
+  run("true");
+  assert.equal(await readFile(file, "utf8"), edited);
+  await store.close();
+});
+
+test("Preview uses the real Bot store and enforces host checks", async (t) => {
   const { store, paseo } = await fixture(t);
   const originalMode = process.env.PREVIEW_MODE;
   t.after(() => {
@@ -551,7 +575,7 @@ test("layout preview blocks Bot RPCs even if its host identity changes", async (
       else rpcs.set(contract.name, callback as unknown as NonNullable<ReturnType<typeof rpcs.get>>);
     },
   } as unknown as Server;
-  let serverId = "srv_paseopreview";
+  let serverId = "preview-host";
   t.mock.method(paseo.hosts, "list", async () => {
     if (!serverId) throw new Error("Host lookup failed");
     return { self: { serverId } };
@@ -568,34 +592,17 @@ test("layout preview blocks Bot RPCs even if its host identity changes", async (
       controller.abort();
     }
   };
-  delete process.env.PREVIEW_MODE;
-  const disabled = registerBots(server, store);
-  assert.deepEqual(await snapshot(), { bots: [], hostId: "srv_paseopreview", error: null });
-  const context = { paseo, signal: new AbortController().signal };
-  await rpcs.get("bots.create")!(draft, context);
-  assert.equal((await store.read()).length, 1);
-  await assert.rejects(rpcs.get("bots.thread.chat")!({ hostId: "wrong" }, context), /宿主/);
-  await disabled();
-
   process.env.PREVIEW_MODE = "true";
-  const { store: previewStore } = await fixture(t);
-  t.after(registerBots(server, previewStore));
-  assert.deepEqual(await snapshot(), { bots: [], hostId: null, error: null, layoutPreview: true });
-  const calls = [...rpcs.entries()];
-  assert.equal(calls.length, 30);
-  assert.ok(rpcs.has("bots.thread.chat"));
-  for (const [name, call] of calls) {
-    await assert.rejects(async () => call(name === "bots.create" ? draft : { id: "sample" }, context), /隔离预览/, name);
-  }
-  assert.deepEqual(await previewStore.read(), []);
-  serverId = "test-host";
-  assert.deepEqual(await snapshot(), { bots: [], hostId: null, error: "无法确认 Bots 预览主机" });
-  await assert.rejects(rpcs.get("bots.list")!({}, context), /隔离预览/);
-  await assert.rejects(rpcs.get("bots.create")!(draft, context), /隔离预览/);
-  assert.deepEqual(await previewStore.read(), []);
+  t.after(registerBots(server, store));
+  const context = { paseo, signal: new AbortController().signal };
+  assert.deepEqual(await snapshot(), { bots: [], hostId: serverId, error: null });
+  const created = await rpcs.get("bots.create")!(draft, context);
+  const expected = { bots: [created], hostId: serverId, error: null };
+  assert.deepEqual(await snapshot(), expected);
+  assert.deepEqual(await rpcs.get("bots.list")!({}, context), expected);
+  await assert.rejects(rpcs.get("bots.thread.chat")!({ hostId: "wrong" }, context), /宿主/);
   serverId = "";
-  await assert.rejects(rpcs.get("bots.list")!({}, context), /隔离预览/);
-  assert.deepEqual(await snapshot(), { bots: [], hostId: null, error: "无法确认 Bots 预览主机" });
+  assert.deepEqual(await snapshot(), { bots: [created], hostId: null, error: "无法获取 Bot 所属主机" });
 
   const controller = new AbortController();
   const events: unknown[] = [];
@@ -961,7 +968,18 @@ test("createThread creates multiple open threads and enforces BOT_MAX_OPEN_THREA
   );
 });
 
-test("selectThread switches active thread and rejects archived, closed, ended, or out-of-scope threads", async (t) => {
+test("ensure promotes sleeping fallback threads but adoption still requires a live agent", async t => {
+  const h = await fixture(t);
+  const { id } = await h.service.create(draft);
+  const first = await h.service.createThread({ id }, h.paseo);
+  const latest = await h.service.createThread({ id }, h.paseo);
+  h.agents.get(first.agentId)!.status = "closed";
+  h.agents.get(latest.agentId)!.archivedAt = new Date().toISOString();
+  assert.equal((await h.service.ensure(id, h.paseo, true))?.agentId, first.agentId);
+  await assert.rejects(h.service.adopt({ id, agentId: first.agentId, reloadNow: false }, h.paseo), /不可收编/);
+});
+
+test("selectThread resumes sleeping threads and rejects archived, ended, or out-of-scope threads", async (t) => {
   const { service, paseo, agents, workspaces, store } = await fixture(t);
   const bot = await service.create(draft);
   const a = await service.createThread({ id: bot.id, title: "A" }, paseo);
@@ -982,7 +1000,7 @@ test("selectThread switches active thread and rejects archived, closed, ended, o
   agents.get(b.agentId)!.archivedAt = new Date().toISOString();
   await assert.rejects(
     service.selectThread({ id: bot.id, agentId: b.agentId }, paseo),
-    { message: "该话题已归档或关闭" },
+    { message: "该话题已归档或不存在" },
   );
   const afterArchive = (await store.read())[0].threads.find((item) => item.agentId === b.agentId);
   assert.ok(afterArchive?.endedAt);
@@ -993,10 +1011,8 @@ test("selectThread switches active thread and rejects archived, closed, ended, o
   );
 
   agents.get(a.agentId)!.status = "closed";
-  await assert.rejects(
-    service.selectThread({ id: bot.id, agentId: a.agentId }, paseo),
-    { message: "该话题已归档或关闭" },
-  );
+  assert.deepEqual(await service.selectThread({ id: bot.id, agentId: a.agentId }, paseo), selected);
+  assert.ok((await store.read())[0].threads.some(t => t.agentId === a.agentId && !t.endedAt));
 
   const c = await service.createThread({ id: bot.id, title: "C" }, paseo);
   workspaces.get("project-workspace")!.projectId = "outside";
@@ -1845,6 +1861,14 @@ test("chat never follows a promoted thread, and rejects changed binding, permiss
     { metadata: { [BOT_ID_METADATA_KEY]: "different" } }, { workspaceId: "original" }, { pendingPermissions: [{}] },
   ]) {
     agents.set(agent.id, { ...original, ...change });
+    const read = service.chat({ ...input, submission: undefined }, paseo);
+    if (change.currentModeId || change.provider) {
+      const result = await read;
+      assert.equal(result.status, "readonly");
+      assert.match(result.reason, change.currentModeId ? /权限/ : /服务商/);
+      await assert.rejects(service.chat({ ...input, submission: { ...input.submission, checkOnly: true } }, paseo));
+    } else if (change.pendingPermissions) assert.equal((await read).status, "ready");
+    else await assert.rejects(read);
     await assert.rejects(service.chat(input, paseo));
   }
   agents.set(agent.id, { ...original, archivedAt: new Date().toISOString() });
@@ -2205,7 +2229,7 @@ test("ensure skips a corrupt candidate, never retargets a pinned request and can
   assert.equal(h.sent.length, 0);
 });
 
-test("ready drafts reject live permission drift, closed and internal agents and replay a delivered receipt only once", async t => {
+test("sleeping drafts reject live permission drift, archived and internal agents and replay a delivered receipt only once", async t => {
   for (const kind of ["text", "attachment"] as const) {
     const h = await fixture(t);
     const { id } = await h.service.create({ ...backgroundDraft, runtime: draft.runtime });
@@ -2217,7 +2241,8 @@ test("ready drafts reject live permission drift, closed and internal agents and 
     const check = { ...input, checkOnly: true };
     const { agentId } = await h.service.commitDraft(check, h.paseo);
     const original = h.agents.get(agentId)!;
-    for (const drift of [{ status: "closed" }, { internal: true }, { currentModeId: "full-access" },
+    original.status = "closed";
+    for (const drift of [{ archivedAt: new Date().toISOString() }, { internal: true }, { currentModeId: "full-access" },
       { provider: "other" }, { provider: undefined }, { metadata: {} }, { workspaceId: "original" }]) {
       h.agents.set(agentId, { ...original, ...drift });
       await assert.rejects(h.service.commitDraft(check, h.paseo));

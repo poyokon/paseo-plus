@@ -196,10 +196,8 @@ export const botRecordSchema = botDraftSchema.extend({
 export type BotRecord = z.infer<typeof botRecordSchema>;
 
 const byId = z.object({ id: botIdSchema });
-export const BOTS_PREVIEW_SERVER_ID = "srv_paseopreview";
 export const botListSchema = z.object({
   bots: z.array(botRecordSchema), hostId: entityId.nullable(), error: z.string().nullable(),
-  layoutPreview: z.literal(true).optional(),
 });
 export const listBotsRpc = defineRpc({ name: "bots.list", input: z.object({}), output: botListSchema });
 export const watchBotsSubscription = defineSubscription({ name: "bots.watch", input: z.object({}), event: botListSchema });
@@ -273,6 +271,7 @@ export const botChatRpc = defineRpc({
   }),
   output: z.union([
     z.object({ agentId: entityId, workspaceId: entityId, status: z.enum(["ready", "sent", "uncertain"]) }),
+    z.object({ agentId: entityId, workspaceId: entityId, status: z.literal("readonly"), reason: z.string().min(1) }),
     z.object({ agentId: entityId, status: z.literal("unstarted"), error: z.string() }),
     z.object({ agentId: entityId, status: z.literal("ended") }),
   ]),

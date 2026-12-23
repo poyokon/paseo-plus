@@ -1,3 +1,4 @@
+import { PANEL_HEADER_HEIGHT } from "./columns";
 import { TaskWorkspaces } from "./task-workspaces";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
@@ -6,12 +7,12 @@ import { Pressable, Text, View } from "react-native";
 import { FACTORY_SCREEN_ID } from "../../shared/factory";
 import type { BotRecord } from "../../shared/bots";
 import { useFactoryFeed } from "../factory/store";
-import { Button, SearchField } from "../ui/primitives";
+import { Button, Card, SearchField } from "../ui/primitives";
 import { useCommands } from "./Composer";
 import { appendDraftText } from "./logic";
-import { BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, formatBotRpcError } from "./model";
+import { formatBotRpcError } from "./model";
 import { botRuns } from "./identity";
-import { InspectorPane } from "./inspector-pane";
+import { BotPermissions, Fact, GroupTitle, InspectorPane, ProjectScope } from "./inspector-pane";
 import { nativeTokens, useHover } from "./native";
 import { useBotHandle, type Bots } from "./store";
 import type { BotLauncher } from "./launch";
@@ -30,7 +31,7 @@ const GROUPS = [
   ] },
   { id: "聊天", sections: [
     { id: "commands", icon: "Terminal", label: "技能与命令", keywords: "斜杠 快捷 选择 skills" },
-    { id: "threads", icon: "MessagesSquare", label: "话题与历史", keywords: "会话 改名 结束 续命" },
+    { id: "threads", icon: "MessagesSquare", label: "话题与历史", keywords: "会话 改名 结束 交接" },
   ] },
 ] as const;
 type SectionEntry = typeof GROUPS[number]["sections"][number];
@@ -58,21 +59,34 @@ export function BotPanel({ theme, bot, compact, hostId, store, launcher, activeT
       activeThreadId ? <CommandList key={JSON.stringify([hostId, bot.id, activeThreadId, bot.scope, bot.runtime, bot.chatWorkspace,
         bot.threads.find(thread => thread.agentId === activeThreadId)?.workspaceId ?? bot.activeWorkspaceId])}
         theme={theme} hostId={hostId} botId={bot.id} agentId={activeThreadId} store={store} launcher={launcher} close={onClose} />
-        : <Text style={{ padding: 16, color: colors.foregroundMuted }}>进入已有话题后，可读取服务商提供的命令和技能。</Text>
+        : <View style={{ padding: 12, gap: 10 }}>
+          <GroupTitle theme={theme} title="可用技能与命令" />
+          <Card theme={theme} compact>
+            <Text style={{ color: colors.foregroundMuted }}>进入已有话题后，可读取服务商提供的命令和技能。</Text>
+          </Card>
+        </View>
     ) : tab === "model" || tab === "workspace" ?
-      <ScrollView contentContainerStyle={{ padding: 16, gap: 12 }}>
-        <Text selectable style={{ color: colors.foreground }}>{tab === "model"
-          ? [bot.runtime.provider, bot.runtime.model, bot.runtime.modeId, bot.runtime.thinkingOptionId].filter(Boolean).join(" · ")
-          : [bot.chatWorkspace === "background" ? "后台工作区" : "可见工作区",
-            bot.scope.defaultWorkspaceId ?? "专属目录", ...bot.scope.projectIds].join(" · ")}</Text>
-        {tab === "workspace" && <TaskWorkspaces theme={theme} botId={bot.id} open={openWorkspace} />}
-        {tab === "model" && <View style={{ gap: 6 }}>
-          <Text style={{ color: colors.foreground }}>工厂工具 · {BOT_AUTONOMY_LABELS[bot.autonomy.mode]}</Text>
-          {bot.autonomy.allowedActions.map(action => <Text key={action} style={{ color: colors.foregroundMuted }}>
-            {BOT_ACTION_LABELS[action]}
-          </Text>)}
-        </View>}
-        <Button theme={theme} icon="Pencil" label="编辑配置" onPress={onEdit} />
+      <ScrollView contentContainerStyle={{ padding: 12, gap: 10 }}>
+        {tab === "model" ? <>
+          <GroupTitle theme={theme} title="默认模型" />
+          <Card theme={theme} compact>
+            <Fact theme={theme} label="服务商" value={bot.runtime.provider} />
+            <Fact theme={theme} label="模型" value={bot.runtime.model} />
+            <Fact theme={theme} label="思考深度" value={bot.runtime.thinkingOptionId || "默认"} />
+            <Fact theme={theme} label="会话权限模式" value={bot.runtime.modeId || "默认"} />
+          </Card>
+          <GroupTitle theme={theme} title="工厂工具与交接" />
+          <Card theme={theme} compact><BotPermissions theme={theme} bot={bot} /></Card>
+        </> : <>
+          <GroupTitle theme={theme} title="项目范围" />
+          <Card theme={theme} compact>
+            <ProjectScope bot={bot} hostId={hostId} theme={theme} />
+            <Fact theme={theme} label="默认工作区" value={bot.scope.defaultWorkspaceId ?? "Bot 专属工作区"} />
+            <Fact theme={theme} label="新话题工作区" value={bot.chatWorkspace === "background" ? "后台工作区" : "可见工作区"} />
+          </Card>
+          <TaskWorkspaces theme={theme} botId={bot.id} open={openWorkspace} />
+        </>}
+        <Button theme={theme} size="sm" icon="Pencil" label="编辑配置" onPress={onEdit} />
       </ScrollView>
       : <InspectorPane key={tab} section={tab} theme={theme} bot={bot} hostId={hostId} activeThreadId={activeThreadId ?? null}
         onEdit={onEdit} runs={botRuns(bot, feed.runs)} readHandoff={store.readHandoff} openAgent={open}
@@ -118,8 +132,8 @@ function CommandList({ theme, hostId, botId, agentId, store, launcher, close }: 
     !matches.length ? "没有匹配的命令或技能" : "选择后填入输入框，确认后发送。"));
   return <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 10, padding: 12 }}>
     <SearchField theme={theme} value={query} onChangeText={search} placeholder="搜索技能与命令" accessibilityLabel="搜索技能与命令" />
-    <Text style={{ color: theme.colors.foregroundMuted }}>{hint}</Text>
-    {matches.slice(0, 100).map(item => <View key={item.name}>
+    <Card theme={theme} compact><Text style={{ color: theme.colors.foregroundMuted }}>{hint}</Text></Card>
+    {matches.slice(0, 100).map(item => <Card theme={theme} compact key={item.name}>
       <Button theme={theme} size="sm" variant="ghost" label={"/" + item.name} onPress={() => {
         if (!active.current || revision !== launcher.revision()) return;
         const reply = launcher.reply(hostId, botId, agentId);
@@ -130,7 +144,7 @@ function CommandList({ theme, hostId, botId, agentId, store, launcher, close }: 
         close();
       }} />
       <Text numberOfLines={3} style={{ color: theme.colors.foregroundMuted }}>{item.description}</Text>
-    </View>)}
+    </Card>)}
   </ScrollView>;
 }
 
@@ -173,7 +187,7 @@ function PanelHeader({ colors, compact, title, onBack, onClose }: { colors: Colo
   return (
     <View
       style={{
-        height: compact ? 56 : 36,
+        height: PANEL_HEADER_HEIGHT,
         flexDirection: "row",
         alignItems: "center",
         gap: 8,
@@ -188,7 +202,7 @@ function PanelHeader({ colors, compact, title, onBack, onClose }: { colors: Colo
       <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 14, fontWeight: compact ? "400" : "300", color: colors.foreground }}>
         {title}
       </Text>
-      <HeaderButton colors={colors} compact={compact} icon="X" label={"关闭设置"} iconSize={18} onPress={onClose} />
+      <HeaderButton colors={colors} compact={compact} icon="PanelRightClose" label={"关闭设置"} iconSize={18} onPress={onClose} />
     </View>
   );
 }

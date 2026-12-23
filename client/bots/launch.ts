@@ -2,6 +2,8 @@ import { resolveEnterKey } from "./logic";
 import { BOT_ID_METADATA_KEY, normalizeProviderId } from "../../shared/bots";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 
+export const BOTS_SCREEN_ID = "bots";
+
 export type TopicRuntime = { provider: string; model: string; thinkingOptionId?: string };
 
 export type TopicDraft = {
@@ -23,12 +25,27 @@ export type TopicDraft = {
 };
 
 const browser = globalThis as typeof globalThis & {
+  localStorage?: { getItem(key: string): string | null; setItem(key: string, value: string): void };
   document?: { activeElement?: unknown };
   location?: { href: string };
   navigation?: EventTarget;
   addEventListener?: EventTarget["addEventListener"];
   removeEventListener?: EventTarget["removeEventListener"];
 };
+
+const collapsedKey = (hostId: string) => "paseo-plus:bots:collapsed:" + hostId;
+
+export function readCollapsedBots(hostId: string): string[] {
+  try {
+    const ids: unknown = JSON.parse(browser.localStorage?.getItem(collapsedKey(hostId)) ?? "[]");
+    return Array.isArray(ids) && ids.every(id => typeof id === "string") ? ids : [];
+  } catch { return []; }
+}
+
+export function saveCollapsedBots(hostId: string, ids: string[]) {
+  try { browser.localStorage?.setItem(collapsedKey(hostId), JSON.stringify(ids)); }
+  catch { return; }
+}
 
 export const readDraftRoute = () => browser.document ? browser.location?.href : undefined;
 
@@ -101,7 +118,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
   const bookmarks = new Set<string>();
   const receipts = new Map<string, QuickReceipt>();
   let syncing: SyncTarget | undefined;
-  const sidebarViews = new Map<string, { query: string; expanded: string[]; listWidth: number; panelWidth: number }>();
+  const sidebarViews = new Map<string, { query: string; collapsed: string[]; listWidth: number; panelWidth: number }>();
   const replies = new Map<string, ReturnType<typeof createReply>>();
   let version = 0;
   let navigation = 0;
@@ -128,7 +145,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
   const showDraft = (draft: TopicDraft) => {
     advance();
     focusOrigin = { draftId: draft.id, revision: navigation, element: browser.document?.activeElement };
-    openScreen({ screenId: "bots", params: { hostId: draft.hostId, botId: draft.botId, draftId: draft.id } });
+    openScreen({ screenId: BOTS_SCREEN_ID, params: { hostId: draft.hostId, botId: draft.botId, draftId: draft.id } });
   };
   const discard = (draft: TopicDraft) => {
     const key = draftKey(draft.hostId, draft.botId);
@@ -233,7 +250,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
     },
     open(agentId: string, hostId: string, botId: string) {
       advance();
-      openScreen({ screenId: "bots", params: { hostId, botId, chatId: agentId } });
+      openScreen({ screenId: BOTS_SCREEN_ID, params: { hostId, botId, chatId: agentId } });
     },
     hasReply(hostId: string, botId: string, agentId: string) {
       const reply = replies.get(JSON.stringify([hostId, botId, agentId]));

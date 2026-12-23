@@ -8,16 +8,9 @@ export function newBotDraft(): BotDraft {
     avatar: { kind: "icon", value: "Bot", accent: "#6366F1" },
     persona: { systemPrompt: "", tone: "" },
     runtime: { provider: "", model: "" },
+    autonomy: { mode: "confirm_each_action" },
     scope: { mode: "all_projects", projectIds: [] },
   };
-}
-
-export function sidebarCompanions(bots: readonly BotRecord[], limit = bots.length, order: readonly string[] = []) {
-  const pinned = bots.filter(bot => bot.pinned);
-  const rank = new Map(order.map((id, index) => [id, index]));
-  return sortBots(pinned)
-    .sort((a, b) => (rank.get(a.id) ?? order.length) - (rank.get(b.id) ?? order.length))
-    .slice(0, limit);
 }
 
 export function sortBots<T extends Pick<BotRecord, "id" | "name" | "pinned">>(bots: readonly T[]) {
@@ -462,36 +455,6 @@ export function sidebarBotTopics(bot: Pick<BotRecord, "threads" | "activeAgentId
     return [{ agentId: active }, ...openThreads];
   }
   return openThreads;
-}
-
-export function toggleExpandedBotId(current: string | null, botId: string): string | null {
-  return current === botId ? null : botId;
-}
-
-export function resolveExpandedBotId(
-  current: string | null,
-  visibleBots: readonly Pick<BotRecord, "id">[],
-): string | null {
-  if (!current) return null;
-  return visibleBots.some((bot) => bot.id === current) ? current : null;
-}
-
-export function findActiveBotId(
-  bots: readonly (Pick<BotRecord, "id" | "activeAgentId"> & { readonly threads: readonly Pick<BotThreadRef, "agentId">[] })[],
-  activeAgentId: string | null | undefined,
-): string | null {
-  const target = activeAgentId?.trim();
-  if (!target) return null;
-  for (const bot of bots) {
-    if (bot.activeAgentId === target || bot.threads.some((thread) => thread.agentId === target)) {
-      return bot.id;
-    }
-  }
-  return null;
-}
-
-export function isBotTopicActive(threadAgentId: string, activeAgentId: string | null | undefined): boolean {
-  return threadAgentId === activeAgentId;
 }
 
 export interface BotWorkspaceLookup<BotT extends Pick<BotRecord, "id" | "name" | "avatar"> = BotRecord> {

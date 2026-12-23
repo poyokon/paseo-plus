@@ -44,7 +44,9 @@ To follow a task in the same chat, confirm your plan and tell the supervisor, �
 
 ## Bots panel
 
-Open Bots below Token & Speed. Only pinned Bots appear in the host sidebar. Select a row to resume the latest available conversation in Bots, or start an unsent draft when there is no history. Select the status to jump to a pending approval, a failed task, an active run or an unread reply, in that order. The sidebar shows all pins by default. Settings → Plugins → Bots lets you limit the list to one through six.
+In Docker Preview, open **Bots** in the sidebar to try the same panel with four sample Bots. The container seeds them only when `PREVIEW_MODE=true` and `bots.json` is missing.
+
+Select **Bots** in the host sidebar to open the panel. Pinned Bots appear first in the panel. All groups start expanded. The panel remembers which groups you collapse for each host. Searching temporarily expands matching groups.
 
 Search the list by name, role or topic. Select a name to resume the latest available conversation, the arrow to expand its topics, **+** for a draft, or **…** for the profile, pin and edit actions. Hover or focus the row to reveal actions. Touch layouts keep them visible. In the profile you can search topics and generate an avatar.
 

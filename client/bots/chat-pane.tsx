@@ -33,9 +33,10 @@ function LiveModel({ hostId, provider, model, disabled, select, fallback }: {
     }} />;
 }
 
-export function Conversation({ display, theme, hostId, bot, agentId, store, launcher, composers, open, approval }: {
+export function Conversation({ display, theme, hostId, bot, agentId, store, launcher, composers, open, approval, readOnlyReason, endTopic, newTopic }: {
   theme: PluginTheme; hostId: string; bot: BotRecord; agentId: string; store: Bots; launcher: BotLauncher;
   composers: PluginClientContext["composers"];
+  readOnlyReason?: string; endTopic?: React.ReactNode; newTopic?: React.ReactNode;
   open?: (agentId: string) => void; approval: boolean; display: ChatDisplay;
 }) {
   const t = createUiTokens(theme);
@@ -61,8 +62,10 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
   const waiting = approval || !!state.agent?.pendingPermissions?.length || state.agent?.attentionReason === "permission";
   const status = botAgentIndicator(waiting ? { attentionReason: "permission" } : state.agent);
   const connected = !!handle && !state.loading && !state.error && !!state.agent;
-  const canCheck = connected && !!reply.uncertain && !reply.busy;
-  const canSend = connected && !waiting && !reply.uncertain && !reply.busy && !!reply.text.trim() && reply.text.length <= 100_000;
+  const reason = state.readOnlyReason ?? readOnlyReason;
+  const writable = connected && !reason;
+  const canCheck = writable && !!reply.uncertain && !reply.busy;
+  const canSend = writable && !waiting && !reply.uncertain && !reply.busy && !!reply.text.trim() && reply.text.length <= 100_000;
   const revision = launcher.revision();
   async function send(checkOnly = false) {
     const active = reader.current;
@@ -93,7 +96,7 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
   }
   const usage = contextUsage(state.agent?.lastUsage);
   const running = state.agent?.status === "running" || !!state.agent?.activeTurn;
-  const editable = connected && !reply.busy && !reply.uncertain;
+  const editable = writable && !reply.busy && !reply.uncertain;
   const liveComposers = useComposers({ agentId });
   const target = resolveTopicComposer(composers, agentId, bot.id);
   const currentModel = state.agent?.model ?? bot.threads.find(item => item.agentId === agentId)?.model ?? bot.runtime.model;
@@ -124,12 +127,12 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
     }
   }
   function change(text: string) {
-    if (!reader.current || revision !== launcher.revision() || reply.busy || reply.uncertain) return;
+    if (!editable || !reader.current || revision !== launcher.revision() || reply.busy || reply.uncertain) return;
     reply.error = undefined;
     reply.text = text;
     reply.publish();
   }
-  return <ChatPane theme={theme} bot={bot} composer={{
+  return <ChatPane theme={theme} bot={bot} composer={reason || (handle && state.error) ? undefined : {
     handle: connected ? handle : null,
     field: { accessibilityLabel: "会话消息", value: reply.text, editable,
       placeholder: waiting ? "请先在原生会话处理审批" : "发送消息给 " + bot.name, onChangeText: change },
@@ -161,7 +164,7 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
       </View>}
     </View>,
     actions: <>
-      {open && <Button theme={theme} variant="ghost" size="sm" icon="Paperclip" label="原生附件" disabled={!connected}
+      {open && <Button theme={theme} variant="ghost" size="sm" icon="Paperclip" label="附件" disabled={!connected}
         onPress={() => open(agentId)} />}
       {running && open && <Button theme={theme} variant="ghost" size="sm" icon="Square" label="前往原生停止" onPress={() => open(agentId)} />}
       {running ? <Button theme={theme} variant="primary" icon="ArrowUp" label="排队发送"
@@ -169,7 +172,10 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
         : <RoundButton theme={theme} busy={reply.busy} disabled={!canSend} onPress={() => void send()} />}
     </>,
   }}>
-    <View style={{ ...row, paddingHorizontal: 14, paddingVertical: 6 }}>
+    {state.error ? <View style={{ ...row, padding: 12 }}>{newTopic}</View> : reason ? <Notice theme={theme} tone="warning" message={reason + "。仅可查看历史，请前往原生会话处理。"}>
+      {open && <Button theme={theme} size="sm" label="前往原生会话" disabled={!connected} onPress={() => open(agentId)} />}
+      {endTopic}
+    </Notice> : <View style={{ ...row, paddingHorizontal: 14, paddingVertical: 6 }}>
       <StatusDot theme={theme} tone={status.tone} />
       <Text style={{ flex: 1, color: t.statusTones[status.tone], fontSize: t.font.small }}>
         {state.loading ? "正在连接…" : state.error ? "连接中断" : status.label}
@@ -177,8 +183,8 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
       {open && <Button theme={theme} variant="ghost" size="sm" icon="ExternalLink"
         label={waiting ? "前往原生会话审批" : "打开原生会话"} disabled={!state.agent}
         onPress={() => open(agentId)} />}
-    </View>
-    <ChatStream mode={display} hostId={hostId} connected={connected} active={running || waiting} key={JSON.stringify([hostId, agentId])} scope={JSON.stringify([hostId, bot.id, agentId])}
+    </View>}
+    <ChatStream mode={display} hostId={hostId} connected={writable} active={running || waiting} key={JSON.stringify([hostId, agentId])} scope={JSON.stringify([hostId, bot.id, agentId])}
       empty={<EmptyChat theme={theme} bot={bot} />} canInsert={editable}
       bookmarks={launcher.bookmarks} agentId={agentId} workspaceId={state.agent?.workspaceId ?? ""}
       theme={theme} botName={bot.name} messages={state.messages} loading={state.loading} error={state.error}

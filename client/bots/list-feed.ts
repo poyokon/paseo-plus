@@ -45,7 +45,7 @@ export function createBotListFeed(client: Pick<PluginClientContext, "subscribe">
         if (token !== generation) return;
         clearTimeout(timeout);
         if (snapshot.error) return fail(snapshot.error);
-        if (!snapshot.hostId && !snapshot.layoutPreview) return fail("无法确认 Bot 列表所属宿主");
+        if (!snapshot.hostId) return fail("无法确认 Bot 列表所属宿主");
         notify({ snapshot, error: null });
       }, { onClosed: ({ error }) => fail(error ? "无法订阅 Bot 列表" : "Bot 列表连接已关闭") });
       void sub.ready.catch(() => fail("无法订阅 Bot 列表"));

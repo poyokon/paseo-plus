@@ -33,7 +33,6 @@ export function useBots() {
   return {
     bots: snapshot?.bots ?? noBots,
     hostId: snapshot?.hostId ?? null,
-    layoutPreview: snapshot?.layoutPreview === true,
     loading: !snapshot && !error,
     error, retry,
     create: useRpc(createBotRpc),

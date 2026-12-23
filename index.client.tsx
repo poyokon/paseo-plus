@@ -1,4 +1,4 @@
-import { createBotLauncher } from "./client/bots/launch";
+import { BOTS_SCREEN_ID, createBotLauncher } from "./client/bots/launch";
 import { BotProjectPickerFilter } from "./client/bots/project-picker-filter";
 import { BotComposer, BotShortcuts } from "./client/bots/quick-start";
 import { BotAgentPanel } from "./client/bots/agent-panel";
@@ -6,8 +6,6 @@ import { BotsSettingsScreen } from "./client/bots/settings-screen";
 import { BotsSidebarItem } from "./client/bots/panel-header";
 import { createBotListScope } from "./client/bots/store";
 import { BotsScreen } from "./client/bots/screen";
-import { BotsPreviewSidebarItem } from "./client/bots/layout-preview";
-import { BOTS_SCREEN_ID } from "./client/bots/sidebar-section";
 import type {
   PluginButtonRegistration,
   PluginClientContext,
@@ -420,7 +418,7 @@ export default function contribute(client: PluginClientContext) {
     id: "bots", title: "Bots", icon: "Bot", Component: BotsSettingsScreen,
   });
   const removeBotsScreen = client.addScreen({ id: BOTS_SCREEN_ID, title: "Bots",
-    Component: withFactoryStore(client, (props: Omit<Parameters<typeof BotsScreen>[0], "openScreen" | "openSettings" | "workspaceLayout" | "composers">) =>
+    Component: withFactoryStore(client, (props: Omit<Parameters<typeof BotsScreen>[0], "launcher" | "openScreen" | "openSettings" | "workspaceLayout" | "composers">) =>
       <BotList><BotsScreen {...props} composers={selector => client.composers(selector)} launcher={launcher} openScreen={openBotsScreen} openSettings={(id) => client.openSettings(id)}
         workspaceLayout={botWorkspaceLayout} /></BotList>) });
   const removeBotProfile = client.addAgentPanel({
@@ -446,9 +444,6 @@ export default function contribute(client: PluginClientContext) {
     title: "分组折叠项目视图",
     description: "按名称前缀或目录路径多级递归分组折叠，提供未读、待处理、运行中、工厂任务、工厂执行中、最近与置顶分区，支持快捷归档与实时搜索。",
     Component: props => <BotList><FactoryGroupedSidebarView {...props} /></BotList>,
-  });
-  const removeBotsPreview = client.addSidebarHeaderItem({
-    id: "bots-layout-preview", title: "Bots 预览示例", Component: props => <BotList><BotsPreviewSidebarItem {...props} /></BotList>,
   });
   const removeLiveSpeedCommand = client.addCommandCenterItem({
     id: "open-live-speed",
@@ -622,7 +617,6 @@ export default function contribute(client: PluginClientContext) {
     removeBotsSidebar();
     removeBotsScreen();
     removeBotsSettings();
-    removeBotsPreview();
     disposeBotList();
     removeGroupedSidebarView();
     removeWorktreesCommand();

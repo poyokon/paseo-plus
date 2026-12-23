@@ -45,7 +45,7 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
   const target = selected?.activeAgentId ?? (selected && getOpenBotThreads(selected).at(-1)?.agentId);
   const pending = selected && launcher.quickReceipt(host.id, selected.id);
   const live = useRef<{ prompt: string; hostId: string; recipient?: string; target?: string; source: symbol } | null>(null);
-  const available = !store.error && !store.layoutPreview && store.hostId === host.id;
+  const available = !store.error && store.hostId === host.id;
   useLayoutEffect(() => {
     live.current = available ? { prompt, hostId: host.id, recipient: selected?.id, target, source: Symbol() } : null;
     return () => { live.current = null; };

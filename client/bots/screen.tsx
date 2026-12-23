@@ -3,11 +3,10 @@ import type { BotLauncher } from "./launch";
 import type { PluginClientContext, PluginScreenProps } from "@getpaseo/plugin/client";
 import { View, useWindowDimensions } from "react-native";
 import { BotsPanel } from "./panel";
-import { useBotsPreviewHost } from "./layout-preview";
 import { Button, Notice, row } from "../ui/primitives";
 import { useBots } from "./store";
 
-type BotsScreenProps = PluginScreenProps & { launcher?: BotLauncher } &
+type BotsScreenProps = PluginScreenProps & { launcher: BotLauncher } &
   Pick<PluginClientContext, "openScreen" | "openSettings" | "composers"> &
   Partial<Pick<PluginClientContext, "workspaceLayout">>;
 
@@ -32,16 +31,14 @@ function BotsSkeleton({ theme, layout }: Pick<BotsScreenProps, "theme" | "layout
 }
 
 export function BotsScreen(props: BotsScreenProps) {
-  const preview = useBotsPreviewHost();
-  if (preview || !props.launcher) return <Notice theme={props.theme} message="隔离预览使用示例数据，请从侧栏 Bots 操作。" />;
-  return <HostScreen key={props.host.id} {...props} launcher={props.launcher} />;
+  return <HostScreen key={props.host.id} {...props} />;
 }
 
-function HostScreen({ host, params, layout, theme, navigation, launcher, openSettings, composers }: BotsScreenProps & { launcher: BotLauncher }) {
+function HostScreen({ host, params, layout, theme, navigation, launcher, openSettings, composers }: BotsScreenProps) {
   const store = useBots();
   useSyncExternalStore(launcher.subscribe, launcher.snapshot);
   const owner = store.bots.find(bot => bot.id === params.botId);
-  const sync = !store.error && !store.layoutPreview && store.hostId === host.id && host.id === params.hostId
+  const sync = !store.error && store.hostId === host.id && host.id === params.hostId
     ? launcher.pendingSync(host.id, params.botId, params.chatId) : undefined;
   const observed = !!owner && (!params.chatId || owner.activeAgentId === params.chatId ||
     owner.threads.some(thread => thread.agentId === params.chatId));
@@ -52,7 +49,6 @@ function HostScreen({ host, params, layout, theme, navigation, launcher, openSet
     const timer = setTimeout(() => launcher.finishSync(sync), Math.max(0, sync.expires - Date.now()));
     return () => clearTimeout(timer);
   }, [sync, waiting, launcher]);
-  if (store.layoutPreview) return <Notice theme={theme} message="隔离预览使用示例数据，请从侧栏 Bots 操作。" />;
   if (params.hostId && params.hostId !== host.id) {
     return <Notice theme={theme} message="此话题属于其他宿主">
       <Button theme={theme} label="返回 Bots" onPress={() => launcher.openScreen({ screenId: "bots" })} />
