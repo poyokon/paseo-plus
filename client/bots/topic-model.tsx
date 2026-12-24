@@ -69,8 +69,8 @@ function ModelGroup({ theme, hostId, provider, providerLabel, active, query, val
   return <>
     <Text numberOfLines={1} style={{ ...muted, fontWeight: "600" }}>{providerLabel}</Text>
     {models.isPending && <Text style={muted}>加载中…</Text>}
-    {!models.isPending && !models.isError && !matches.length && !query && <Text style={muted}>暂无可用模型</Text>}
-    {models.isError && <Button theme={theme} label="重试模型目录" onPress={() => void models.refetch()} />}
+    {!models.isPending && !models.isError && !matches.length && <Text style={muted}>{query ? "没有匹配的模型" : "暂无可用模型"}</Text>}
+    {models.isError && <Button theme={theme} label="重试模型目录" disabled={models.isFetching} onPress={() => void models.refetch()} />}
     {matches.map(model => {
       const selected = same && matchesCatalogModel(model, value.model);
       return <CatalogRow key={model.id} theme={theme} hostId={hostId} provider={provider} modelId={model.id}
@@ -166,8 +166,9 @@ export function TopicModelPicker(props: PickerProps) {
   const thinking = model?.thinkingOptions ?? [];
   const level = value.thinkingOptionId ?? model?.defaultThinkingOptionId;
   const modes = choices.map(mode => ({ ...mode, icon: modeIcon(mode.id, mode.icon) }));
-  const modeId = value.modeId ?? defaultModeId(provider) ?? "default";
+  const modeId = value.modeId || defaultModeId(provider) || "default";
   const currentMode = modes.find(mode => mode.id === modeId);
+  const modeLabel = currentMode?.label || (modeId === "default" ? "Default" : modeId);
   return <>
     <ToolbarButton theme={theme} trigger={trigger} title={label} label={modelLabel} disabled={disabled || (!providers.length && !providersQuery.isError)}
       expanded={open} onPress={() => setBrowse(active ?? "")}
@@ -176,7 +177,7 @@ export function TopicModelPicker(props: PickerProps) {
       label={thinking.find(item => item.id === level)?.label ?? level ?? "默认"} items={thinking} selected={level}
       onSelect={thinkingOptionId => props.onSelect({ ...value, thinkingOptionId })} />}
     {!!modes.length && <ToolbarMenu theme={theme} title="审核模式" disabled={locked}
-      label={currentMode?.label || value.modeId || "Default"} icon={currentMode?.icon ?? modeIcon(modeId)}
+      label={modeLabel} icon={currentMode?.icon ?? modeIcon(modeId)}
       items={modes} selected={currentMode?.id}
       onSelect={modeId => props.onSelect({ ...value, modeId })} />}
     {controls?.map(control => {

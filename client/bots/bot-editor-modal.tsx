@@ -162,14 +162,18 @@ export function useProviderInfo(hostId: string, enabled: boolean) {
     enabled: enabled && typeof paseo.providers.snapshot === "function",
     queryFn: async () => {
       const snapshot = await paseo.providers.snapshot();
-      return new Map(snapshot.entries.map(entry => [entry.provider, { label: entry.label?.trim(), defaultModeId: entry.defaultModeId }]));
+      return new Map(snapshot.entries.map(entry => [normalizeProviderId(entry.provider),
+        { label: entry.label?.trim(), defaultModeId: entry.defaultModeId }]));
     },
     staleTime: 60_000,
     retry: false,
   });
   return {
-    providerLabel: (id: string) => info.data?.get(id)?.label || id.charAt(0).toUpperCase() + id.slice(1),
-    defaultModeId: (id: string) => info.data?.get(id)?.defaultModeId,
+    providerLabel: (id: string) => {
+      const key = normalizeProviderId(id);
+      return info.data?.get(key)?.label || key.charAt(0).toUpperCase() + key.slice(1);
+    },
+    defaultModeId: (id: string) => info.data?.get(normalizeProviderId(id))?.defaultModeId,
   };
 }
 

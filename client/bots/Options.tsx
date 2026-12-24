@@ -39,7 +39,7 @@ export function ToolbarPopover({ theme: { colors }, title, trigger, close, child
         style={{ position: "absolute", inset: 0, backgroundColor: sheet ? "rgba(0,0,0,0.28)" : "transparent" }} />
       <View accessibilityViewIsModal testID="bots-popover" style={{ ...position, position: "absolute", width: panelWidth,
         maxHeight: limit, height: models ? Math.min(limit, sheet ? 480 : preferred) : undefined,
-        opacity: sheet || anchor ? 1 : 0, paddingBottom: sheet ? 20 : 0,
+        opacity: sheet || anchor ? 1 : 0, overflow: "hidden", paddingBottom: sheet ? 20 : 0,
         backgroundColor: colors.surface0, borderColor: colors.border, borderWidth: 1, borderRadius: 12,
         elevation: 6, shadowColor: "#000", shadowOpacity: 0.16, shadowOffset: { width: 0, height: 4 }, shadowRadius: 14 }}>
         {children}

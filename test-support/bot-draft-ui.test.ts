@@ -2284,15 +2284,45 @@ test("failed provider lookup retries inside the open picker and recovers in plac
 });
 
 test("snapshot default mode is displayed without writing it to the draft", async t => {
-  const h = await setup(t);
-  h.failures.defaultModeId = "ask";
+  for (const mode of ["ask", "full-access"] as const) {
+    const h = await setup(t);
+    h.failures.defaultModeId = mode;
+    h.openDraft();
+    await until(() => h.button("审核模式")?.props.accessibilityHint === mode ? true : undefined);
+    assert.equal(collectText(h.button("审核模式")).trim(), mode);
+    h.press("审核模式");
+    const option = findAll(h.render(), node => node.props.accessibilityLabel === mode)[0];
+    assert.ok(findAll(option, node => node.props.name === "Check").length);
+    assert.equal(h.button("默认模式"), undefined);
+    assert.equal(h.draft().modeId, undefined);
+  }
+});
+
+test("model popover clips corners, shows search empty state, and closes cleanly when disabled", async t => {
+  const h = await setup(t, light, 1280);
+  h.catalogReady();
   h.openDraft();
-  await until(() => h.button("审核模式")?.props.accessibilityHint === "ask" ? true : undefined);
-  h.press("审核模式");
-  const option = findAll(h.render(), node => node.props.accessibilityLabel === "ask")[0];
-  assert.ok(findAll(option, node => node.props.name === "Check").length);
-  assert.equal(h.button("默认模式"), undefined);
-  assert.equal(h.draft().modeId, undefined);
+  await until(() => h.select()?.props.disabled === false ? true : undefined);
+  const popover = () => findAll(h.render(), node => node.props.testID === "bots-popover")[0];
+  h.press("本话题模型");
+  await until(() => h.button("OpenAI Codex"));
+  assert.equal(style(popover()).overflow, "hidden");
+  const search = () => findAll(h.render(), node => node.props.accessibilityLabel === "搜索服务商或模型")[0];
+  (search().props.onChangeText as Action)("no-such-model");
+  assert.match(collectText(popover()), /没有匹配的模型/);
+  h.draft().operation = "text";
+  h.draft().busy = "submit";
+  h.launcher.publish();
+  h.render();
+  assert.equal(popover(), undefined);
+  h.draft().operation = undefined;
+  h.draft().busy = undefined;
+  h.launcher.publish();
+  h.render();
+  assert.equal(popover(), undefined);
+  h.press("本话题模型");
+  await until(() => popover());
+  assert.equal(search().props.value, "");
 });
 
 test("runtime settings omit the thinking heading when no thinking options are available", async t => {
