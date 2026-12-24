@@ -167,7 +167,14 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     location.href = "http://fixture.invalid/" + (mode === "screen" ? "bots" : "new") + "?" + new URLSearchParams(params);
     route.dispatchEvent(new Event("currententrychange"));
   }
+  const anchor = { x: 90, y: 710 };
+  const failures = { modes: false, providers: false, empty: false, controls: false, defaultModeId: undefined as string | undefined };
   const renderer = createRenderer(tree => {
+    for (const node of findAll(tree, item => item.type === "Pressable" && !!item.props.ref)) {
+      (node.props.ref as { current: unknown }).current = {
+        measureInWindow: (callback: Action) => callback(anchor.x, anchor.y, 120, 34),
+      };
+    }
     elements.clear();
     for (const node of findAll(tree, item => typeof item.props.nativeID === "string")) {
       const input = findAll(node, item => item.type === "TextInput")[0];
@@ -319,7 +326,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       useWindowDimensions: () => ({ width, height: 812 }) },
     "@getpaseo/plugin/client/ui": {
       ...(nativeChat ? widgets(["AgentChat"]) : {}),
-      ...widgets(["Combobox", "Icon", "TextInput", "ScrollView", "SettingsCard", "SettingsSelect", "SettingsSection", "SettingsInput"]),
+      ...widgets(["Combobox", "Icon", "ProviderIcon", "TextInput", "ScrollView", "SettingsCard", "SettingsSelect", "SettingsSection", "SettingsInput"]),
       SidebarRow: ({ id, icon, label, onPress, active, trailing }: VNode["props"]) => ({
         type: "SidebarRow", key: null, props: { id, icon, label, active, children: [
           { type: "Pressable", key: null, props: { onPress, accessibilityLabel: label, children: label } }, trailing,
@@ -349,12 +356,16 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       useComposer: () => composer, useComposers: () => composerSnapshot, useNewWorkspace: () => ({ host }),
       usePaseo: () => ({
         providers: {
-          listAvailable: async () => ({ providers: [{ provider: "codex", available: true }, { provider: "antigravity", available: true }] }),
+          snapshot: async () => ({ entries: [{ provider: "codex", label: "OpenAI Codex", defaultModeId: failures.defaultModeId }, { provider: "antigravity" }] }),
+          listAvailable: async () => failures.providers ? { providers: [], error: "offline" } :
+            ({ providers: failures.empty ? [] : [{ provider: "codex", available: true }, { provider: "antigravity", available: true }] }),
           listControls: async (input: { provider: string }) => {
             assert.match(input.provider, /^(codex|antigravity)\//);
+            if (failures.controls) return { error: "offline" };
             return { controls: runtimeControls, options: { fast: false } };
           },
-          listModes: async () => ({ modes: [{ id: "full-access" }, { id: "ask" }] }),
+          listModes: async () => failures.modes ? { error: "offline" } :
+            { modes: [{ id: "full-access", description: "所有操作无需确认", icon: "shield-alert" }, { id: "ask", label: "ask" }] },
           listModels: async (id: string) => {
             if (id === "antigravity") return { models: [{ id: "gemini", label: "Gemini", defaultThinkingOptionId: "medium", thinkingOptions: [{ id: "high" }, { id: "medium" }] }] };
             assert.equal(id, "codex");
@@ -480,7 +491,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     submitEditor: (value: typeof bot) => submitEditor(value),
     delayTopics() { delayTopics = true; },
     setMissingHandle(value: boolean) { missingHandle = value; },
-    gate, attach, navigate, render, button, press, input, change, select, draft,
+    anchor, failures, gate, attach, navigate, render, button, press, input, change, select, draft,
     openDraft() {
       webDocument.activeElement = otherButton;
       const active = launcher.getActive(host.id, bot.id);
@@ -555,10 +566,11 @@ function makeNative(agentId: string, botId: string, initial = "", onFocus?: () =
 }
 
 function geometry(button: VNode) {
+  const iconSize = button.props.accessibilityLabel === "添加附件" ? 14 : 16;
   const { minHeight, minWidth, paddingHorizontal, paddingVertical, gap, maxWidth } =
     (button.props.style as (state: { pressed: boolean }) => Record<string, unknown>)({ pressed: false });
   const slot = findAll(button, node => node.type === "View" && typeof node.props.style === "object" &&
-    (node.props.style as { width?: number }).width === 16)[0];
+    (node.props.style as { width?: number }).width === iconSize)[0];
   assert.ok(slot, "icon and spinner share a fixed slot");
   return { minHeight, minWidth, paddingHorizontal, paddingVertical, gap, maxWidth, slot: slot.props.style };
 }
@@ -567,7 +579,7 @@ function observeBusy(h: Awaited<ReturnType<typeof setup>>, label: string, expect
   const button = h.button(label);
   assert.ok(button, label);
   assert.deepEqual(geometry(button), expected);
-  assert.equal(expected.minHeight, 44);
+  assert.equal(expected.minHeight, label === "添加附件" ? 36 : 44);
   assert.equal(button.props.disabled, true);
   assert.equal((button.props.accessibilityState as { busy: boolean }).busy, true);
   assert.equal(button.props["aria-busy"], "true");
@@ -908,17 +920,19 @@ test("rendered draft retries the catalog and sends the selected model once via k
   const h = await setup(t, dark, 1440);
   h.openDraft();
   h.change("  模型首发原文  ");
+  await until(() => { h.render(); return h.reads() || undefined; });
+  assert.equal(h.button("重试模型目录"), undefined);
+  h.press("本话题模型");
   await until(() => h.button("重试模型目录"));
   assert.equal(h.provider.calls.create + h.provider.calls.workspaces, 0);
   h.catalogReady();
   h.press("重试模型目录");
   await until(() => h.select()?.props.accessibilityHint === models[0].label ? true : undefined);
   assert.equal(h.reads(), 2);
+  h.press("关闭模型选择");
   assert.equal(h.select().props.accessibilityHint, models[0].label);
-  h.press("思考与权限设置");
   await until(() => h.button("加速"));
   h.press("加速");
-  h.press("完成");
   assert.deepEqual(h.draft().options, { fast: true });
   h.press("本话题模型");
   const options = findAll(h.render(), n => n.type === "Pressable" && models.some(m => m.label === n.props.accessibilityLabel));
@@ -2063,7 +2077,7 @@ test("conversation confirms cross-provider handoff once and opens a writable suc
   h.type("continue here");
   for (const cancel of [true, false]) {
     h.press("当前话题模型");
-    h.press("antigravity");
+    h.press("Antigravity");
     await until(() => h.button("Gemini")?.props.disabled === false ? true : undefined);
     h.press("Gemini");
     assert.match(collectText(h.render()), /antigravity.*gemini.*对话摘要/s);
@@ -2096,7 +2110,7 @@ test("cross-provider handoff carries pasted images to the successor topic", asyn
   assert.equal(h.paste([screenshot]), true);
   await reply.reading;
   h.press("当前话题模型");
-  h.press("antigravity");
+  h.press("Antigravity");
   await until(() => h.button("Gemini")?.props.disabled === false ? true : undefined);
   h.press("Gemini");
   h.press("确认交接");
@@ -2173,12 +2187,151 @@ test("inline paste can send just a screenshot and clears it only after acknowled
   assert.equal(h.button("发送").props.disabled, true);
 });
 
+for (const width of [1280, 600, 599, 375]) {
+  test(`direct draft toolbar and anchored provider catalog at ${width}px`, async t => {
+    const theme = width >= 600 ? light : dark;
+    const h = await setup(t, theme, width);
+    h.catalogReady();
+    h.openDraft();
+    h.change("keep");
+    await until(() => h.button("思考档位"));
+    const toolbar = findAll(h.render(), node => node.props.testID === "bots-toolbar")[0];
+    assert.deepEqual(findAll(toolbar, node => node.type === "Pressable").map(node => node.props.accessibilityLabel),
+      ["添加附件", "本话题模型", "思考档位", "审核模式", "加速", "规模", "复制草稿", "放弃草稿", "发送"]);
+    assert.ok(findAll(h.button("添加附件"), node => node.props.name === "Plus").length);
+    assert.equal(collectText(h.select()).trim(), models[0].label);
+    assert.equal(h.button("思考与权限设置"), undefined);
+    const icon = findAll(h.select(), node => node.type === "ProviderIcon")[0];
+    assert.deepEqual([icon.props.provider, icon.props.hostId, icon.props.size], ["codex", h.host.id, 15]);
+    assert.equal(icon.props.color, theme.colors.foreground);
+    assert.ok(findAll(toolbar, node => node.props.name === "Brain").length);
+    const popover = () => findAll(h.render(), node => node.props.testID === "bots-popover")[0];
+    h.press("本话题模型");
+    await until(() => h.button("OpenAI Codex"));
+    assert.ok(h.button("Antigravity"));
+    const panel = popover();
+    assert.equal(style(panel).bottom, width >= 600 ? 106 : 0);
+    assert.equal(style(panel).left, width >= 600 ? Math.min(90, width - 584) : 0);
+    assert.equal(style(panel).width, width >= 600 ? 576 : width);
+    assert.equal(findAll(panel, node => node.props.accessibilityRole === "header").length, 0);
+    assert.ok(findAll(panel, node => node.props.name === "Search").length);
+    assert.ok(findAll(panel, node => node.props.placeholder === "搜索服务商或模型…").length);
+    for (const [label, color] of [
+      ["OpenAI Codex", theme.colors.foreground], ["Antigravity", theme.colors.foregroundMuted],
+      [models[0].label, theme.colors.foreground], ["Fast", theme.colors.foregroundMuted],
+    ]) {
+      const row = findAll(panel, node => node.props.accessibilityLabel === label)[0];
+      const providerIcon = findAll(row, node => node.type === "ProviderIcon")[0];
+      assert.equal(providerIcon.props.size, 16, label);
+      assert.equal(providerIcon.props.color, color, label);
+    }
+    assert.match(collectText(panel), /OpenAI Codex.*OpenAI Codex/s);
+    const selected = findAll(panel, node => node.props.accessibilityLabel === models[0].label)[0];
+    assert.ok(findAll(selected, node => node.props.name === "Check").length);
+    assert.ok(findAll(h.button("Fast"), node => node.type === "Text" && collectText(node).trim() === "fast" &&
+      style(node).color === theme.colors.foregroundMuted).length);
+    h.press("关闭模型选择");
+    assert.equal(collectText(h.button("审核模式")).trim(), "Default");
+    h.anchor.y = 40;
+    h.press("审核模式");
+    h.render();
+    const menu = popover();
+    assert.equal(width >= 600 ? style(menu).top : style(menu).bottom, width >= 600 ? 78 : 0);
+    assert.ok(findAll(menu, node => node.props.name === "ShieldAlert").length);
+    assert.deepEqual(findAll(menu, node => node.type === "Pressable").map(node => node.props.accessibilityLabel),
+      ["full-access", "ask"]);
+    h.press("ask");
+    assert.equal(popover(), undefined);
+    assert.equal(h.draft().modeId, "ask");
+  });
+}
+
+test("empty catalogs hide unavailable controls and leave the model button disabled", async t => {
+  const h = await setup(t);
+  h.failures.empty = h.failures.modes = h.failures.controls = true;
+  h.openDraft();
+  h.draft().modeId = "previous";
+  await tick(0);
+  const toolbar = findAll(h.render(), node => node.props.testID === "bots-toolbar")[0];
+  assert.deepEqual(findAll(toolbar, node => node.type === "Pressable").map(node => node.props.accessibilityLabel),
+    ["添加附件", "本话题模型", "放弃草稿", "发送"]);
+  assert.equal(h.select().props.disabled, true);
+  assert.equal(h.reads(), 0);
+  assert.equal(h.draft().modeId, "previous");
+  assert.doesNotMatch(collectText(toolbar), /重试|应用模式|运行模式/);
+  assert.equal(findAll(toolbar, node => node.type === "TextInput").length, 0);
+});
+
+test("failed provider lookup retries inside the open picker and recovers in place", async t => {
+  const h = await setup(t);
+  h.failures.providers = h.failures.modes = h.failures.controls = true;
+  h.openDraft();
+  await until(() => h.select()?.props.disabled === false ? true : undefined);
+  assert.equal(h.button("重试模型目录"), undefined);
+  assert.equal(h.button("审核模式"), undefined);
+  assert.equal(h.button("重试服务商选项"), undefined);
+  h.press("本话题模型");
+  const panel = findAll(h.render(), node => node.props.testID === "bots-popover")[0];
+  assert.ok(findAll(panel, node => node.type === "Pressable" && collectText(node).trim() === "重试模型目录").length);
+  h.failures.providers = false;
+  h.catalogReady();
+  h.press("重试模型目录");
+  await until(() => h.button("Fast"));
+  assert.equal(h.button("重试模型目录"), undefined);
+  h.press("Fast");
+  assert.equal(h.draft().model, "fast");
+  assert.equal(h.button("关闭模型选择"), undefined);
+});
+
+test("snapshot default mode is displayed without writing it to the draft", async t => {
+  for (const mode of ["ask", "full-access"] as const) {
+    const h = await setup(t);
+    h.failures.defaultModeId = mode;
+    h.openDraft();
+    await until(() => h.button("审核模式")?.props.accessibilityHint === mode ? true : undefined);
+    assert.equal(collectText(h.button("审核模式")).trim(), mode);
+    h.press("审核模式");
+    const option = findAll(h.render(), node => node.props.accessibilityLabel === mode)[0];
+    assert.ok(findAll(option, node => node.props.name === "Check").length);
+    assert.equal(h.button("默认模式"), undefined);
+    assert.equal(h.draft().modeId, undefined);
+  }
+});
+
+test("model popover clips corners, shows search empty state, and closes cleanly when disabled", async t => {
+  const h = await setup(t, light, 1280);
+  h.catalogReady();
+  h.openDraft();
+  await until(() => h.select()?.props.disabled === false ? true : undefined);
+  const popover = () => findAll(h.render(), node => node.props.testID === "bots-popover")[0];
+  h.press("本话题模型");
+  await until(() => h.button("OpenAI Codex"));
+  assert.equal(style(popover()).overflow, "hidden");
+  const search = () => findAll(h.render(), node => node.props.accessibilityLabel === "搜索服务商或模型")[0];
+  (search().props.onChangeText as Action)("no-such-model");
+  assert.match(collectText(popover()), /没有匹配的模型/);
+  h.draft().operation = "text";
+  h.draft().busy = "submit";
+  h.launcher.publish();
+  h.render();
+  assert.equal(popover(), undefined);
+  h.draft().operation = undefined;
+  h.draft().busy = undefined;
+  h.launcher.publish();
+  h.render();
+  assert.equal(popover(), undefined);
+  h.press("本话题模型");
+  await until(() => popover());
+  assert.equal(search().props.value, "");
+});
+
 test("runtime settings omit the thinking heading when no thinking options are available", async t => {
   const h = await setup(t, light, 375);
   h.openDraft();
-  await until(() => h.button("重试模型目录"));
-  h.press("思考与权限设置");
-  await until(() => h.button("full-access"));
+  await until(() => h.button("审核模式"));
+  h.press("审核模式");
+  assert.ok(h.button("full-access"));
+  assert.equal(h.button("思考档位"), undefined);
   assert.doesNotMatch(collectText(h.render()), /思考档位/);
 });
 
@@ -2187,16 +2340,19 @@ test("narrow dark draft applies mode, thinking, toggle and select together befor
   h.provider.setProvidersSnapshot(async () => ({ entries: [{ provider: "codex", status: "ready", modes: [{ id: "full-access" }] }] }));
   h.catalogReady();
   h.openDraft();
-  h.press("思考与权限设置");
-  await until(() => h.button("medium"));
-  assert.match(collectText(h.render()), /思考档位/);
+  await until(() => h.button("思考档位"));
+  h.press("思考档位");
   h.press("medium");
+  assert.equal(h.button("关闭思考档位"), undefined);
+  h.press("审核模式");
+  assert.match(collectText(h.render()), /所有操作无需确认/);
   h.press("full-access");
   await until(() => h.button("加速"));
   h.press("加速");
-  await until(() => h.button("大"));
+  await until(() => h.button("规模"));
+  h.press("规模");
   h.press("大");
-  h.press("完成");
+  assert.equal(h.button("关闭规模"), undefined);
   h.press("添加附件");
   await until(() => h.provider.calls.config || undefined);
   assert.deepEqual(JSON.parse(h.provider.calls.config), { provider: "codex/wide-alias", thinkingOptionId: "medium",
@@ -2225,8 +2381,12 @@ test("chat uses live options, keeps rejected mode clean and syncs accepted mode 
   h.catalogReady();
   h.navigate(h.params);
   await h.ready();
-  for (const label of ["medium", "加速", "大", "完全访问"]) {
-    h.press("思考与权限设置");
+  assert.ok(findAll(h.button("附件"), node => node.props.name === "Plus").length);
+  for (const [menu, label] of [["思考档位", "medium"], ["", "加速"], ["规模", "大"], ["审核模式", "完全访问"]] as const) {
+    if (menu) {
+      await until(() => h.button(menu));
+      h.press(menu);
+    }
     await until(() => h.button(label));
     h.press(label);
     await h.ready();
@@ -2235,7 +2395,7 @@ test("chat uses live options, keeps rejected mode clean and syncs accepted mode 
   assert.match(collectText(h.render()), /原生拒绝/);
   assert.equal((await h.service.list()).bots[0].threads[0].modeId, undefined);
   reject = false;
-  h.press("思考与权限设置");
+  h.press("审核模式");
   h.press("完全访问");
   await until(() => h.bot.threads[0].modeId);
   await h.ready();
@@ -2273,7 +2433,7 @@ test("chat retries mode sync with backoff and rolls native permissions back on p
     h.catalogReady();
     h.navigate(h.params);
     await h.ready();
-    h.press("思考与权限设置");
+    h.press("审核模式");
     h.press("full-access");
     await until(() => attempts.length === 2 ? true : undefined);
     assert.ok(h.timerDelays.slice(attempts[0], attempts[1]).some(delay => delay >= 150 && delay <= 300));
@@ -2299,7 +2459,7 @@ test("cross-provider confirmation edits the new runtime without carrying the old
   h.navigate(h.params);
   await h.ready();
   h.press("当前话题模型");
-  h.press("antigravity");
+  h.press("Antigravity");
   await until(() => h.button("Gemini")?.props.disabled === false ? true : undefined);
   h.press("Gemini");
   h.press("high");

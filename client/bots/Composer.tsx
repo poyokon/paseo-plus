@@ -183,8 +183,10 @@ export function Composer({ theme, inputId, inputRef, imageEditor, field, handle,
                   color: colors.foreground, fontSize: 16, lineHeight: 22, fontWeight: "normal", paddingHorizontal: 0,
                   paddingVertical: 0, borderWidth: 0, backgroundColor: colors.surface1, opacity: field.editable ? 1 : 0.75 }} />
             </View>
-            {controls}
-            <View style={{ ...row, flexWrap: "wrap", justifyContent: "space-between", gap: 8 }}>{actions}</View>
+            <View testID="bots-toolbar" style={{ ...row, gap: controls ? 2 : 8 }}>
+              {controls}
+              {controls ? <View style={{ ...row, marginLeft: "auto", maxWidth: "100%", gap: 0 }}>{actions}</View> : actions}
+            </View>
           </View>
         </View>
       </View>
@@ -233,15 +235,15 @@ const browser = globalThis as unknown as {
     closest(selector: string): { setAttribute(key: string, value: string): void } | null } | null };
 };
 
-export function RoundButton({ theme: { colors }, disabled, busy, onPress }: {
-  theme: PluginTheme; disabled: boolean; busy?: boolean; onPress(): void;
+export function RoundButton({ theme: { colors }, disabled, busy, label = "发送", onPress }: {
+  theme: PluginTheme; disabled: boolean; busy?: boolean; label?: string; onPress(): void;
 }) {
   const slot = useId();
   useLayoutEffect(() => {
     if (Platform.OS === "web") browser.document?.getElementById(slot)?.closest('[role="button"]')?.setAttribute("aria-busy", String(!!busy));
   }, [busy, slot]);
   return (
-    <Pressable accessibilityRole="button" accessibilityLabel="发送" accessibilityState={{ busy, disabled }}
+    <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ busy, disabled }}
       disabled={disabled} onPress={onPress}
       style={({ pressed }) => ({ minWidth: 44, minHeight: 44, justifyContent: "center", alignItems: "center",
         opacity: disabled && !busy ? 0.5 : pressed ? 0.75 : 1 })}>
