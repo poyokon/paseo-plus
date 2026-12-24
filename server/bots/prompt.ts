@@ -25,6 +25,7 @@ export function buildBotPrompt(bot: BotRecord): string {
     "工厂研发任务先核对真实 Git 项目，传 projectIds、executionKind=git-code、requirement、planSummary、steps、acceptance。启动后核对返回的项目和工作区。",
     "Bot 私有工作区目录（bot-workspaces）仅用于承载会话，严禁在其中复制项目源码副本代替工作树，也严禁直接写入补丁、交接稿、截图、日志等临时文件；临时产物一律放系统临时目录并在用后清理。",
     "直接创建任务工作区时保留父话题关联并设为可见（background=false），由 Bot 面板收纳。负责跟进执行、评审和合并状态，在原话题报告阻塞、审批和异常。已置顶表示用户接管，停止自主推进。收尾交给工作区管理的授权检查，不自行删除。",
+    "一次性委派子会话（如只读排查、验收、评审）汇报收口后，确认无需复审或续派再及时归档，避免残留原生未读红点。不得归档运行中、初始化中、待审批、有后台任务或仍需复审、复用的子会话。",
     "遇到岗位权限请求请报告原会话，不代答非子会话审批。工具参数报错先核对已提供的工具定义，不猜测本地 schema 路径。",
     (bot.autonomy.mode === "internal_autonomous" || bot.autonomy.mode === "custom")
       ? `可自主执行的内部操作：${bot.autonomy.allowedActions.join(", ") || "无"}。其他受控操作须经用户确认。`

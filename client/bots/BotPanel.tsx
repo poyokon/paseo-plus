@@ -1,5 +1,5 @@
 import { PANEL_HEADER_HEIGHT } from "./columns";
-import { TaskWorkspaces } from "./task-workspaces";
+import { TaskWorkspaces, TaskUnreadBadge } from "./task-workspaces";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -84,7 +84,7 @@ export function BotPanel({ theme, bot, compact, hostId, store, launcher, activeT
             <Fact theme={theme} label="默认工作区" value={bot.scope.defaultWorkspaceId ?? "Bot 专属工作区"} />
             <Fact theme={theme} label="新话题工作区" value={bot.chatWorkspace === "background" ? "后台工作区" : "可见工作区"} />
           </Card>
-          <TaskWorkspaces theme={theme} botId={bot.id} open={openWorkspace} />
+          <TaskWorkspaces theme={theme} botId={bot.id} open={openWorkspace} openAgent={open} />
         </>}
         <Button theme={theme} size="sm" icon="Pencil" label="编辑配置" onPress={onEdit} />
       </ScrollView>
@@ -100,6 +100,7 @@ export function BotPanel({ theme, bot, compact, hostId, store, launcher, activeT
           return entries.length ? <View key={group.id} style={{ gap: 4 }}>
             <Text style={{ paddingLeft: 8, fontSize: 12, color: colors.foregroundMuted }}>{group.id}</Text>
             {entries.map(entry => <SectionRow key={entry.id} entry={entry} colors={colors} compact={compact}
+              badge={entry.id === "workspace" ? <TaskUnreadBadge theme={theme} botId={bot.id} /> : null}
               label={entry.label} onPress={() => onSection(entry)} />)}
           </View> : null;
         })}
@@ -148,7 +149,7 @@ function CommandList({ theme, hostId, botId, agentId, store, launcher, close }: 
   </ScrollView>;
 }
 
-function SectionRow({ colors, compact, entry, label, hint, onPress }: { colors: Colors; compact: boolean; entry: SectionEntry; label: string; hint?: string; onPress(): void }) {
+function SectionRow({ colors, compact, entry, label, hint, badge, onPress }: { badge?: React.ReactNode; colors: Colors; compact: boolean; entry: SectionEntry; label: string; hint?: string; onPress(): void }) {
   const { hovered, hoverProps } = useHover();
   return (
     <Pressable
@@ -178,6 +179,7 @@ function SectionRow({ colors, compact, entry, label, hint, onPress }: { colors: 
           </Text>
         ) : null}
       </View>
+      {badge}
       <Icon name="ChevronRight" size={14} color={colors.foregroundMuted} />
     </Pressable>
   );

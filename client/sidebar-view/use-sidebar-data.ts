@@ -6,6 +6,7 @@ import {
   useProjects,
   useSettings,
   useWorkspaces,
+  type AgentRef,
   type Group,
   type GroupKey,
   type PluginHostSummary,
@@ -32,6 +33,7 @@ import {
   DEFAULT_RECENT_WORKSPACE_LIMIT,
   botWorkspaceSearchMeta,
   botWorkspaceThreadGroup,
+  isHiddenUnreadAgent, matchesSearchTerms,
   buildFactoryTaskWorkspaceKeys,
   buildSidebarProjection,
   classifySidebarEmptyState,
@@ -102,6 +104,7 @@ export interface SidebarDataResult {
   readonly showHostBadges: boolean;
   readonly isSearching: boolean;
   readonly hiddenUnreadCount: number;
+  readonly hiddenUnread: readonly AgentRef[];
   readonly unreadWorkspaces: readonly WorkspaceRef[];
   readonly pendingWorkspaces: readonly WorkspaceRef[];
   readonly standardRunningWorkspaces: readonly WorkspaceRef[];
@@ -369,6 +372,35 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
       otherHostUnreadWorkspaceKeys: otherHostKeys,
     };
   }, [unreadWorkspaceGroups]);
+
+  const unreadScopes = useWorkspaces({
+    hosts: hostFilter,
+    where: ws => !ws.archivingAt && !pendingArchives.has(ws.ref.key),
+    groupBy: ws => {
+      const keys = [managedTask(ws) || ws.background ? "hidden" : "visible"];
+      if (isSearching) {
+        const meta = withBotWorkspaceSearchMeta(ws);
+        const owner = taskOwner(ws);
+        searchTerms.forEach((term, i) => {
+          if (matchesWorkspaceQuery(meta, [term], runningAgentWorkspaceKeys.has(ws.ref.key)) ||
+              matchesSearchTerms([owner?.bot.name, owner?.topic.title], [term])) keys.push(String(i));
+        });
+      }
+      return keys;
+    },
+  });
+  const scopes = useMemo(() => new Map(unreadScopes.map(group =>
+    [group.key, new Set(group.items.map(ref => ref.key))] as const)), [unreadScopes]);
+  const hiddenUnread = useAgents({
+    hosts: hostFilter,
+    where: agent => {
+      const key = agent.workspace.key;
+      const hidden = !!scopes.get("hidden")?.has(key);
+      return (hidden || !!scopes.get("visible")?.has(key)) && isHiddenUnreadAgent(agent, hidden) &&
+        searchTerms.every((term, i) => scopes.get(String(i))?.has(key) ||
+          matchesSearchTerms([agent.title, agent.id, agent.status], [term]));
+    },
+  });
 
   const runningWorkspaces = useWorkspaces({
     hosts: hostFilter,
@@ -843,7 +875,7 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
 
   const emptyStateKind = classifySidebarEmptyState({
     hosts,
-    unreadCount: unreadWorkspaces.length,
+    unreadCount: unreadWorkspaces.length + hiddenUnread.length,
     pendingCount: pendingWorkspaces.length,
     runningCount: standardRunningWorkspaces.length + factoryRunningWorkspaces.length,
     factoryTaskCount: factoryTaskWorkspaces.length,
@@ -877,6 +909,7 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
     showHostBadges,
     isSearching,
     hiddenUnreadCount,
+    hiddenUnread,
     unreadWorkspaces,
     pendingWorkspaces,
     standardRunningWorkspaces,

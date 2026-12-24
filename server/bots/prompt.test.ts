@@ -35,6 +35,8 @@ test("appends persona, scope and authorization boundaries once", async () => {
     "project-one",
     "bot-workspaces",
     "复制项目源码副本",
+    "确认无需复审或续派再及时归档",
+    "不得归档运行中、初始化中、待审批、有后台任务或仍需复审、复用",
     "临时文件",
     "系统临时目录",
     "push",
