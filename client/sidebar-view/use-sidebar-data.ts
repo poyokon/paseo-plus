@@ -13,7 +13,7 @@ import {
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { useMemo } from "react";
-import { BOT_ID_METADATA_KEY, botsSettings } from "../../shared/bots";
+import { botsSettings } from "../../shared/bots";
 import { showSupervisorInRecent, supervisorSettings } from "../../shared/supervisor-workspaces";
 import type { SidebarDecision, SidebarPendingSignal } from "../../shared/sidebar-pending";
 import type { SidebarGroupingMode } from "../../shared/sidebar-view";
@@ -30,6 +30,8 @@ import { useBotList } from "../bots/store";
 import { useFactoryFeed } from "../factory/store";
 import {
   DEFAULT_RECENT_WORKSPACE_LIMIT,
+  botWorkspaceSearchMeta,
+  botWorkspaceThreadGroup,
   buildFactoryTaskWorkspaceKeys,
   buildSidebarProjection,
   classifySidebarEmptyState,
@@ -41,7 +43,6 @@ import {
   compareUnreadWorkspaces,
   compareWorkspacesByActivity,
   countHiddenUnreadWorkspaces,
-  countsForBotWorkspaceVisibility,
   buildFactoryPendingWorkspaceSignals,
   factoryStoreRunningWorkspaceKeys,
   isAgentUnread,
@@ -62,6 +63,7 @@ import {
   partitionRunningWorkspaces,
   resolveEffectivePinnedAt,
   resolveEffectiveWorkspaceIndicator,
+  shouldHideBotWorkspace,
   tokenizeSearchQuery,
   type SidebarEmptyStateKind,
   type SidebarViewProjection,
@@ -183,18 +185,14 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
     () => buildBotWorkspaceLookup(bots.bots, bots.hostId),
     [bots.bots, bots.hostId],
   );
-  const ownedByBot = (agent: { id: string; hostId: string }) =>
-    hideBotThreads && agent.hostId === bots.hostId && botAgentIds.has(agent.id);
-  const withBotWorkspaceSearchMeta = <
-    T extends Pick<PluginWorkspaceSnapshot, "ref" | "hostId" | "metadata" | "projectDisplayName">,
-  >(ws: T): T => {
-    const bot = resolveWorkspaceBot(ws, botLookup, bots.hostId);
-    if (!bot) return ws;
-    return {
-      ...ws,
-      projectDisplayName: `${bot.name} ${ws.projectDisplayName}`,
-    };
-  };
+  const botWorkspaceRoot = botSettings.status === "ready" ? botSettings.values.workspaceRoot : null;
+  const botSharedProjectId = botSettings.status === "ready" ? botSettings.values.projectId : null;
+  const botProjectIndex = useMemo(
+    () => buildBotProjectDisplayNameIndex(bots.bots, botWorkspaceRoot, botSharedProjectId),
+    [bots.bots, botWorkspaceRoot, botSharedProjectId],
+  );
+  const withBotWorkspaceSearchMeta = (ws: PluginWorkspaceSnapshot) =>
+    botWorkspaceSearchMeta(ws, botLookup, botProjectIndex, bots.hostId);
 
   const sidebarAgentGroups = useAgents({
     groupBy: (agent) => {
@@ -212,8 +210,9 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
         keys.push(matchesHost ? `factory:${wsKey}` : `other-factory:${wsKey}`);
       }
       if (matchesHost) {
-        if (hideBotThreads && countsForBotWorkspaceVisibility(agent)) {
-          keys.push(ownedByBot(agent) ? `bot-thread:${wsKey}` : `non-bot-thread:${wsKey}`);
+        if (hideBotThreads) {
+          const group = botWorkspaceThreadGroup(agent, botAgentIds, bots.hostId);
+          if (group) keys.push(`${group}:${wsKey}`);
         }
         if (isOrdinaryAgentRunningForSidebar(agent)) {
           keys.push(`ordinary-running:${wsKey}`);
@@ -298,18 +297,8 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
     () => botOnlyWorkspaceKeys(botThreadKeys, Array.from(nonBotWorkspaceKeys)),
     [botThreadKeys, nonBotWorkspaceKeys],
   );
-  const isHiddenBotWorkspace = (ws: {
-    ref: { key: string };
-    hostId: string;
-    metadata?: Readonly<Record<string, unknown>> | null;
-  }) => {
-    if (!hideBotThreads || ws.hostId !== bots.hostId) return false;
-    if (hiddenBotWorkspaces.has(ws.ref.key)) return true;
-    const owner = ws.metadata && Object.hasOwn(ws.metadata, BOT_ID_METADATA_KEY)
-      ? ws.metadata[BOT_ID_METADATA_KEY]
-      : null;
-    return typeof owner === "string" && owner.trim().length > 0 && !nonBotWorkspaceKeys.has(ws.ref.key);
-  };
+  const isHiddenBotWorkspace = (ws: PluginWorkspaceSnapshot) =>
+    hideBotThreads && shouldHideBotWorkspace(ws, bots.hostId, hiddenBotWorkspaces, nonBotWorkspaceKeys);
 
   const factoryStoreRunningKeys = useMemo(
     () => factoryStoreRunningWorkspaceKeys(factorySnapshot, factoryConnectionState === "connected" && !factoryError),
@@ -666,7 +655,7 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
         key: `all:${ws.project.key}`,
         title: effectiveIndicator !== "done" ? effectiveIndicator : undefined,
       };
-      if (isSearching && matchesWorkspaceQuery(ws, searchTerms, hasRunning)) {
+      if (isSearching && matchesWorkspaceQuery(withBotWorkspaceSearchMeta(ws), searchTerms, hasRunning)) {
         return [allKey, `match:${ws.project.key}`];
       }
       return allKey;
@@ -710,12 +699,6 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
     return set;
   }, [allUnpinnedByProject, pinnedCountByProject]);
 
-  const botWorkspaceRoot = botSettings.status === "ready" ? botSettings.values.workspaceRoot : null;
-  const botSharedProjectId = botSettings.status === "ready" ? botSettings.values.projectId : null;
-  const botProjectIndex = useMemo(
-    () => buildBotProjectDisplayNameIndex(bots.bots, botWorkspaceRoot, botSharedProjectId),
-    [bots.bots, botWorkspaceRoot, botSharedProjectId],
-  );
   const withBotProjectDisplayName = (
     project: Pick<PluginProjectSnapshot, "ref" | "hostId" | "displayName" | "rootPath">,
   ) => {

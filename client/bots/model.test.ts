@@ -351,6 +351,20 @@ test("botProjectDisplayName maps dedicated Bot projects under bots/, disambiguat
   );
 });
 
+test("shared Bot roots get a grouped label without renaming custom paths or selected business projects", () => {
+  const hostId = "local";
+  const root = { hostId, displayName: "bots", rootPath: "/srv/custom/" };
+  const index = buildBotProjectDisplayNameIndex([], "/srv/custom", "business");
+  assert.equal(resolveBotProjectDisplayName(root, index, hostId), "bots/共享");
+  assert.equal(botProjectDisplayName({ ...root, rootPath: "C:\\data\\bot-workspaces\\" }, [], hostId), "bots/共享");
+  assert.equal(resolveBotProjectDisplayName({ ...root, displayName: "团队/助手" }, index, hostId), "团队/助手");
+  assert.equal(resolveBotProjectDisplayName(root, index, "remote"), "bots");
+  assert.equal(resolveBotProjectDisplayName(root, index, null), "bots");
+  const business = { id: "business", hostId, displayName: "CRM", rootPath: "/srv/crm" };
+  assert.equal(isDedicatedBotProject(business, index, hostId), true);
+  assert.equal(resolveBotProjectDisplayName(business, index, hostId), "CRM");
+});
+
 test("isDedicatedBotProject matches Bot workspaces even when displayName contains slashes and rejects unrelated paths or hosts", () => {
   const bots = [
     { id: "bot-aming-poyokon", name: "阿明" },
@@ -536,7 +550,7 @@ test("isDedicatedBotProject matches Bot workspaces even when displayName contain
       defaultIndex,
       hostId,
     ),
-    "bots",
+    "bots/共享",
   );
   assert.equal(
     isBotWorkspaceProjectPath("/srv/data/bot-workspaces"),

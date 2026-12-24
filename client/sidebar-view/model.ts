@@ -4,6 +4,7 @@ import type {
   PluginWorkspaceSnapshot,
   WorkspaceIndicator,
 } from "@getpaseo/plugin";
+import { BOT_ID_METADATA_KEY } from "../../shared/bots";
 import {
   FACTORY_RUN_LABEL,
   isFactoryPermissionWaiting,
@@ -15,6 +16,12 @@ import {
 } from "../../shared/factory";
 import type { SidebarPendingSignal } from "../../shared/sidebar-pending";
 import type { SidebarGroupingMode, SidebarViewSettings } from "../../shared/sidebar-view";
+import {
+  resolveBotProjectDisplayName,
+  resolveWorkspaceBot,
+  type BotProjectDisplayNameIndex,
+  type BotWorkspaceLookup,
+} from "../bots/model";
 import { deliveryPresentation, isArchivedRun, isTerminalRun, newestCreatedRunsFirst, reviewReadyPresentation } from "../factory/model";
 import type { FactoryConnectionState } from "../factory/store";
 
@@ -390,6 +397,27 @@ export function matchesProjectQuery(
     [project.displayName, project.rootPath, info.groupTitle, info.projectLabel],
     terms,
   );
+}
+
+export function botWorkspaceSearchMeta<T extends WorkspaceSearchInput & {
+  ref: { key: string };
+  hostId: string;
+  metadata?: Readonly<Record<string, unknown>> | null;
+}>(
+  ws: T,
+  lookup: BotWorkspaceLookup,
+  index: BotProjectDisplayNameIndex,
+  botHostId: string | null,
+): T {
+  const bot = resolveWorkspaceBot(ws, lookup, botHostId);
+  const displayName = resolveBotProjectDisplayName(
+    { hostId: ws.hostId, displayName: ws.projectDisplayName, rootPath: ws.projectRootPath },
+    index,
+    botHostId,
+  );
+  if (!bot && displayName === ws.projectDisplayName) return ws;
+  const names = [bot?.name, displayName !== ws.projectDisplayName ? displayName : null, ws.projectDisplayName];
+  return { ...ws, projectDisplayName: names.filter(Boolean).join(" ") };
 }
 
 export function matchesWorkspaceQuery(
@@ -1520,6 +1548,46 @@ export function buildSidebarProjection<
 
 export function countsForBotWorkspaceVisibility(agent: { background?: boolean; archivedAt?: string | null }) {
   return !agent.archivedAt && !agent.background;
+}
+
+export function isBotSubagent(
+  agent: Pick<PluginAgentSnapshot, "hostId" | "parentAgentId" | "labels">,
+  botAgentIds: ReadonlySet<string>,
+  botHostId: string | null,
+): boolean {
+  const parentHostId = agent.labels["paseo.parent-server-id"] ?? agent.hostId;
+  if (!botHostId || parentHostId !== botHostId) return false;
+  const labeledParent = agent.labels["paseo.parent-agent-id"];
+  return Boolean(
+    (agent.parentAgentId && botAgentIds.has(agent.parentAgentId)) ||
+    (labeledParent && botAgentIds.has(labeledParent)),
+  );
+}
+
+export function botWorkspaceThreadGroup(
+  agent: Pick<PluginAgentSnapshot, "id" | "hostId" | "parentAgentId" | "labels" | "background"> & {
+    archivedAt?: string | null;
+  },
+  botAgentIds: ReadonlySet<string>,
+  botHostId: string | null,
+): "bot-thread" | "non-bot-thread" | null {
+  if (!countsForBotWorkspaceVisibility(agent)) return null;
+  if (agent.hostId === botHostId && botAgentIds.has(agent.id)) return "bot-thread";
+  return isBotSubagent(agent, botAgentIds, botHostId) ? null : "non-bot-thread";
+}
+
+export function shouldHideBotWorkspace(
+  ws: { ref: { key: string }; hostId: string; metadata?: Readonly<Record<string, unknown>> | null },
+  botHostId: string | null,
+  botOnlyKeys: ReadonlySet<string>,
+  nonBotKeys: ReadonlySet<string>,
+): boolean {
+  if (!botHostId || ws.hostId !== botHostId || nonBotKeys.has(ws.ref.key)) return false;
+  if (botOnlyKeys.has(ws.ref.key)) return true;
+  const owner = ws.metadata && Object.hasOwn(ws.metadata, BOT_ID_METADATA_KEY)
+    ? ws.metadata[BOT_ID_METADATA_KEY]
+    : null;
+  return typeof owner === "string" && owner.trim().length > 0;
 }
 
 export interface SurfacedBotInput {

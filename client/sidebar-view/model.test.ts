@@ -17,10 +17,11 @@ const loader = registerHooks({
   },
 });
 
-const [model, shared, factoryShared] = await Promise.all([
+const [model, shared, factoryShared, botModel] = await Promise.all([
   import("./model"),
   import("../../shared/sidebar-view"),
   import("../../shared/factory"),
+  import("../bots/model"),
 ]).finally(() => loader.deregister());
 
 const {
@@ -122,6 +123,29 @@ test("parseProjectGroup splits multi-level / prefixes and sends unprefixed proje
   assert.equal(singleSegment.isUngrouped, true);
   assert.equal(singleSegment.groupKey, UNGROUPED_KEY);
   assert.equal(singleSegment.projectLabel, "code");
+});
+
+test("shared and per-Bot roots share one prefix group and resolve the same search labels", () => {
+  const hostId = "local";
+  const index = botModel.buildBotProjectDisplayNameIndex([{ id: "old", name: "助手" }]);
+  const root = { hostId, displayName: "bot-workspaces", rootPath: "/srv/bot-workspaces" };
+  const legacy = { hostId, displayName: "old", rootPath: "/srv/bot-workspaces/old" };
+  const projects = [root, legacy].map(project => ({
+    ...project, displayName: botModel.resolveBotProjectDisplayName(project, index, hostId),
+  }));
+  const groups = projects.map(project => parseProjectGroup(project, "prefix"));
+  assert.deepEqual([...new Set(groups.map(group => group.groupKey))], ["prefix:bots"]);
+  assert.deepEqual(groups.map(group => group.projectLabel), ["共享", "助手"]);
+  assert.ok(groups.every(group => group.groupTitle === "bots" && !group.isUngrouped));
+  assert.equal(parseProjectGroup(projects[0], "path").groupKey, "path:/srv");
+  assert.ok(matchesProjectQuery(projects[0], "prefix", ["bots", "共享"]));
+  const ws = {
+    hostId, ref: { key: "ws" }, title: "评审", name: "topic", branch: null, labels: [], indicatorLabel: null,
+    projectDisplayName: root.displayName, projectRootPath: root.rootPath,
+  };
+  const meta = model.botWorkspaceSearchMeta(ws, botModel.buildBotWorkspaceLookup([], hostId), index, hostId);
+  assert.ok(matchesWorkspaceQuery(meta, ["bots/共享", "评审"]));
+  assert.ok(matchesWorkspaceQuery(meta, ["bot-workspaces"]));
 });
 
 test("parseProjectGroup in path mode groups by parent directory and disambiguates collisions", () => {
@@ -1614,6 +1638,44 @@ test("formatWorkspaceDiffStat normalizes native diffStat values and hides zero o
     deletionsLabel: "-9",
     accessibilityLabel: "Git 变更：删除 9 行",
   });
+});
+
+test("Bot parent identity uses either parent ID and scopes it to the explicit parent host or child host", () => {
+  const ids = new Set(["topic"]);
+  const child = { hostId: "local", parentAgentId: "topic", labels: {} };
+  const owned = (agent: Parameters<typeof model.isBotSubagent>[0]) => model.isBotSubagent(agent, ids, "local");
+  assert.ok(owned(child));
+  assert.ok(owned({ ...child, parentAgentId: "other", labels: { "paseo.parent-agent-id": "topic" } }));
+  assert.ok(!owned({ ...child, hostId: "remote" }));
+  assert.ok(!owned({ ...child, labels: { "paseo.parent-server-id": "remote" } }));
+  assert.ok(owned({ ...child, hostId: "remote", labels: { "paseo.parent-server-id": "local" } }));
+  assert.ok(!owned({ ...child, parentAgentId: "other" }));
+  assert.equal(model.isBotSubagent(child, ids, null), false);
+});
+
+test("closed Bot children cannot expose Bot topics or hide an ordinary workspace", () => {
+  const hostId = "local";
+  const topic = { hostId, id: "topic", status: "closed", background: false, archivedAt: null, parentAgentId: null, labels: {} };
+  const child = { ...topic, id: "review", parentAgentId: "topic" };
+  const labeled = { ...topic, id: "test", labels: { "paseo.parent-agent-id": "topic" } };
+  const ordinary = { ...topic, id: "ordinary" };
+  const ids = new Set([topic.id]);
+  const hidden = (agents: Parameters<typeof model.botWorkspaceThreadGroup>[0][], owner?: string) => {
+    const ws = { hostId, ref: { key: "ws" }, metadata: { "paseo-plus.bot-id": owner } };
+    const groups = agents.map(agent => model.botWorkspaceThreadGroup(agent, ids, hostId));
+    const threads = groups.includes("bot-thread") ? ["ws"] : [];
+    const others = groups.includes("non-bot-thread") ? ["ws"] : [];
+    return model.shouldHideBotWorkspace(ws, hostId, botModel.botOnlyWorkspaceKeys(threads, others), new Set(others));
+  };
+  assert.ok(hidden([topic, child, labeled]));
+  assert.ok(hidden([child, labeled], "bot"));
+  assert.ok(!hidden([child, labeled]));
+  assert.ok(!hidden([child], "  "));
+  assert.ok(!hidden([topic, child, ordinary], "bot"));
+  assert.ok(!hidden([topic, { ...child, labels: { "paseo.parent-server-id": "remote" } }]));
+  assert.ok(hidden([topic, { ...ordinary, archivedAt: "archived" }, { ...ordinary, background: true }]));
+  assert.equal(model.shouldHideBotWorkspace({ hostId: "remote", ref: { key: "ws" } }, hostId,
+    new Set(["ws"]), new Set()), false);
 });
 
 test("Bot workspace visibility counts closed foreground threads on either side", () => {
