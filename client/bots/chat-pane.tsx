@@ -222,32 +222,28 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
       </Notice>}
       {reply.text.length > 100_000 && <Notice theme={theme} tone="warning" message="最多 100,000 字符" />}
     </>,
-    controls: <View style={{ ...row, flexWrap: "wrap" }}>
-      <View style={{ flex: 1, minWidth: 0 }}>
-        <TopicModelPicker hostId={hostId} theme={theme} label="当前话题模型" live={state.agent}
-          value={currentRuntime}
-          disabled={switchDisabled} sameProviderDisabled={!hasModelControl}
-          onSelect={next => {
-            if (normalizeProviderId(next.provider) === provider) void changeModel(next);
-            else confirm(next);
-          }} />
-      </View>
-      {usage && <View style={{ ...row, gap: 4 }}>
+    controls: <>
+      {open && <Button theme={theme} variant="ghost" size="sm" icon="Plus" label="" accessibilityLabel="附件"
+        disabled={!connected} onPress={() => open(agentId)} />}
+      <TopicModelPicker hostId={hostId} theme={theme} label="当前话题模型" live={state.agent}
+        value={currentRuntime}
+        disabled={switchDisabled} sameProviderDisabled={!hasModelControl}
+        onSelect={next => {
+          if (normalizeProviderId(next.provider) === provider) void changeModel(next);
+          else confirm(next);
+        }} />
+    </>,
+    actions: <>
+      {usage && <View accessible accessibilityLabel={`上下文用量 ${formatTokenCount(usage.used)}/${formatTokenCount(usage.max)} · ${Math.round(usage.percent)}%`}
+        style={{ paddingHorizontal: 6 }}>
         <Ring size={16} stroke={2} percent={usage.percent} track={t.border}
           progress={meterTone(usage.percent) === "normal" ? t.foregroundMuted :
             t.statusTones[meterTone(usage.percent) === "warning" ? "warning" : "danger"]} />
-        <Text accessibilityLabel="上下文用量" style={{ fontSize: 12, color: t.foregroundMuted }}>
-          {formatTokenCount(usage.used)}/{formatTokenCount(usage.max)} · {Math.round(usage.percent)}%
-        </Text>
       </View>}
-    </View>,
-    actions: <>
-      {open && <Button theme={theme} variant="ghost" size="sm" icon="Paperclip" label="附件" disabled={!connected}
-        onPress={() => open(agentId)} />}
-      {running && open && <Button theme={theme} variant="ghost" size="sm" icon="Square" label="前往原生停止" onPress={() => open(agentId)} />}
-      {running ? <Button theme={theme} variant="primary" icon="ArrowUp" label="排队发送"
-        busy={reply.busy} disabled={!canSend} onPress={() => void send()} />
-        : <RoundButton theme={theme} busy={reply.busy} disabled={!canSend} onPress={() => void send()} />}
+      {running && open && <Button theme={theme} variant="ghost" size="sm" icon="Square" label=""
+        accessibilityLabel="前往原生停止" onPress={() => open(agentId)} />}
+      <RoundButton theme={theme} label={running ? "排队发送" : "发送"} busy={reply.busy}
+        disabled={!canSend} onPress={() => void send()} />
     </>,
   }}>
     {state.error ? <View style={{ ...row, padding: 12 }}>{newTopic}</View> : reason ? <Notice theme={theme} tone="warning" message={[reply.error, reason + "。仅可查看历史，请前往原生会话处理。"].filter(Boolean).join(" ")}>

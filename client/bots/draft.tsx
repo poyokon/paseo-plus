@@ -245,6 +245,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
 
   const resultStatus = draft.result?.status;
   const firstSubmit = draft.busy === "submit";
+  const showToolbar = !draft.completed && (!draft.operation || firstSubmit);
   const resuming = draft.busy === "resume";
   const needsCheck = !!draft.operation && (draft.busy === "check" ||
     (!draft.busy && (draft.checkRequired || !resultStatus || resultStatus === "uncertain")));
@@ -295,7 +296,10 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
       {copyStatus && <Notice theme={theme} tone={copyStatus.failed ? "danger" : "success"} message={copyStatus.message} />}
       {draft.text.length > 100_000 && <Notice theme={theme} tone="danger" message="首条文字最多 100,000 字符。" />}
       </>,
-      actions: !draft.completed && (!draft.operation || firstSubmit) ? <>
+      controls: showToolbar && <>
+        <Button theme={theme} variant="ghost" size="sm" icon="Plus" showBusyIndicator accessibilityLabel="添加附件"
+          label="" busy={firstSubmit && draft.operation === "attachment"} disabled={!canAct || hasImages(draft)}
+          onPress={() => void submit("attachment")} />
         <TopicModelPicker theme={theme} hostId={draft.hostId} label="本话题模型" disabled={!editable}
           value={{ provider: draft.provider, model: draft.model, modeId: draft.modeId, options: draft.options, thinkingOptionId: draft.thinkingOptionId ?? undefined }}
           onSelect={runtime => {
@@ -308,15 +312,12 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
             draft.error = undefined;
             launcher.publish();
           }} />
-        <Button theme={theme} variant="ghost" icon="Paperclip" showBusyIndicator accessibilityLabel="添加附件"
-          label="附件" busy={firstSubmit && draft.operation === "attachment"} disabled={!canAct || hasImages(draft)}
-          onPress={() => void submit("attachment")} />
-        <View style={{ ...row, marginLeft: "auto", gap: 0 }}>
-          {hasText && <Button theme={theme} size="sm" variant="ghost" icon="Copy" label="" accessibilityLabel="复制草稿" onPress={() => void copy()} />}
-          <Button theme={theme} size="sm" variant="ghost" label="放弃草稿" disabled={!!draft.busy}
-            onPress={() => draft.text || hasImages(draft) ? setConfirmCancel(true) : abandon()} />
-          <RoundButton theme={theme} busy={firstSubmit && draft.operation === "text"} disabled={!canSend} onPress={() => void submit("text")} />
-        </View>
+      </>,
+      actions: showToolbar ? <>
+        {hasText && <Button theme={theme} size="sm" variant="ghost" icon="Copy" label="" accessibilityLabel="复制草稿" onPress={() => void copy()} />}
+        <Button theme={theme} size="sm" variant="ghost" icon="Trash2" label="" accessibilityLabel="放弃草稿" disabled={!!draft.busy}
+          onPress={() => draft.text || hasImages(draft) ? setConfirmCancel(true) : abandon()} />
+        <RoundButton theme={theme} busy={firstSubmit && draft.operation === "text"} disabled={!canSend} onPress={() => void submit("text")} />
         {firstSubmit && <Button theme={theme} variant="ghost" label="返回 Bot 管理台" onPress={() => leave()} />}
       </> : <>
         {!draft.completed && <>
@@ -325,7 +326,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
           : <>
             {draft.operation === "text" && <Button theme={theme} variant="primary" icon="Send" showBusyIndicator
               label="继续首发" busy={resuming} disabled={!canSend} onPress={() => void submit("text")} />}
-            {draft.operation === "attachment" && <Button theme={theme} icon="Paperclip" showBusyIndicator
+            {draft.operation === "attachment" && <Button theme={theme} icon="Plus" showBusyIndicator
               label="继续原生接管" busy={resuming} disabled={!canAct} onPress={() => void submit("attachment")} />}
           </>}
         </>}

@@ -119,7 +119,8 @@ function providerModelsQueryKey(hostId: string | undefined, provider: string) {
 }
 
 async function fetchProviderModels(paseo: PaseoClient, provider: string): Promise<readonly CatalogModel[]> {
-  const { models } = await paseo.providers.listModels(provider);
+  const { models, error } = await paseo.providers.listModels(provider);
+  if (error) throw new Error(error);
   return (models ?? [])
     .filter((model) => model.isSelectable !== false && model.id.trim().length > 0)
     .map((model) => ({
@@ -144,6 +145,7 @@ function useAvailableProviders(hostId?: string) {
     queryKey: availableProvidersQueryKey(hostId),
     queryFn: async (): Promise<readonly string[]> => {
       const available = await paseo.providers.listAvailable();
+      if (available.error) throw new Error(available.error);
       return available.providers
         .filter((entry) => entry.available && entry.provider.trim().length > 0)
         .map((entry) => entry.provider.trim());
@@ -151,6 +153,24 @@ function useAvailableProviders(hostId?: string) {
     staleTime: 60_000,
     retry: false,
   });
+}
+
+export function useProviderInfo(hostId: string, enabled: boolean) {
+  const paseo = usePaseo();
+  const info = useQuery({
+    queryKey: ["paseo-plus", "bot-provider-info", hostId],
+    enabled: enabled && typeof paseo.providers.snapshot === "function",
+    queryFn: async () => {
+      const snapshot = await paseo.providers.snapshot();
+      return new Map(snapshot.entries.map(entry => [entry.provider, { label: entry.label?.trim(), defaultModeId: entry.defaultModeId }]));
+    },
+    staleTime: 60_000,
+    retry: false,
+  });
+  return {
+    providerLabel: (id: string) => info.data?.get(id)?.label || id.charAt(0).toUpperCase() + id.slice(1),
+    defaultModeId: (id: string) => info.data?.get(id)?.defaultModeId,
+  };
 }
 
 export function useProviderModels(hostId: string | undefined, provider: string | null) {
@@ -164,7 +184,8 @@ export function useProviderModels(hostId: string | undefined, provider: string |
   });
 }
 
-export function useBotRuntimeCatalog(hostId: string | undefined, provider: string, customProvider: boolean) {
+export function useBotRuntimeCatalog(hostId: string | undefined, provider: string, customProvider: boolean,
+  { preload = true } = {}) {
   const providersQuery = useAvailableProviders(hostId);
   const providers = providersQuery.data ?? [];
   const selectedBaseProvider = normalizeProviderId(provider);
@@ -172,7 +193,7 @@ export function useBotRuntimeCatalog(hostId: string | undefined, provider: strin
     ? providers.find((entry) => normalizeProviderId(entry) === selectedBaseProvider)
     : undefined;
   const selectedProviderId = !customProvider
-    ? (matchedProvider ?? (providersQuery.isPending && selectedBaseProvider ? selectedBaseProvider : null))
+    ? (matchedProvider ?? (preload && providersQuery.isPending && selectedBaseProvider ? selectedBaseProvider : null))
     : null;
   const modelsQuery = useProviderModels(hostId, selectedProviderId);
   const models = selectedProviderId ? (modelsQuery.data ?? []) : [];
@@ -484,15 +505,8 @@ export function BotRuntimePicker(props: BotRuntimePickerProps) {
 
 type LiveAgent = NonNullable<import("./chat-stream").ChatState["agent"]>;
 
-export function RuntimeFields({ theme, hostId, value, onChange, disabled, live, thinkingOptions, manual, cwd = "." }: Theme & {
-  hostId?: string;
-  value: BotDraft["runtime"];
-  onChange(next: BotDraft["runtime"]): void;
-  disabled?: boolean;
-  live?: LiveAgent;
-  thinkingOptions?: CatalogModel["thinkingOptions"];
-  manual?: boolean;
-  cwd?: string;
+export function useRuntimeOptions({ hostId, value, live, manual, cwd = "." }: {
+  hostId?: string; value: BotDraft["runtime"]; live?: LiveAgent; manual?: boolean; cwd?: string;
 }) {
   const paseo = usePaseo();
   const provider = normalizeProviderId(value.provider);
@@ -520,6 +534,21 @@ export function RuntimeFields({ theme, hostId, value, onChange, disabled, live, 
   });
   const choices = live?.availableModes?.length ? live.availableModes : modes.data ?? [];
   const controls = live ? live.controls : catalog.data?.controls;
+  return { modes, choices, catalog, controls, options: live ? live.options : catalog.data?.options };
+}
+
+export function RuntimeFields({ theme, hostId, value, onChange, disabled, live, thinkingOptions, manual, allowManualMode, cwd = "." }: Theme & {
+  hostId?: string;
+  value: BotDraft["runtime"];
+  onChange(next: BotDraft["runtime"]): void;
+  disabled?: boolean;
+  live?: LiveAgent;
+  thinkingOptions?: CatalogModel["thinkingOptions"];
+  manual?: boolean;
+  allowManualMode?: boolean;
+  cwd?: string;
+}) {
+  const { modes, choices, catalog, controls, options } = useRuntimeOptions({ hostId, value, live, manual, cwd });
   const label = { color: theme.colors.foreground, fontSize: font.body, fontWeight: "500" as const };
   return <View style={{ gap: space.sm, minWidth: 0 }}>
     {!!thinkingOptions?.length && <>
@@ -529,7 +558,7 @@ export function RuntimeFields({ theme, hostId, value, onChange, disabled, live, 
           selected={item.id === value.thinkingOptionId} onPress={() => onChange({ ...value, thinkingOptionId: item.id })} />)}
       </View>
     </>}
-    {manual || (!choices.length && !live && !modes.isPending) ?
+    {allowManualMode && (manual || (!choices.length && !live && !modes.isPending)) ?
       <BotField theme={theme} label="运行模式（可选）" value={value.modeId ?? ""} editable={!disabled}
         autoCapitalize="none" placeholder="留空则使用默认模式"
         onChangeText={next => onChange({ ...value, modeId: next.trim() || undefined })} /> :
@@ -544,7 +573,7 @@ export function RuntimeFields({ theme, hostId, value, onChange, disabled, live, 
       </>}
     {controls?.map(control => {
       const key = control.key;
-      const current = value.options?.[key] ?? (live ? live.options : catalog.data?.options)?.[key] ?? control.defaultValue;
+      const current = value.options?.[key] ?? options?.[key] ?? control.defaultValue;
       const set = (next: boolean | string) => onChange({ ...value, options: { ...value.options, [key]: next } });
       return control.type === "toggle"
         ? <FormSwitch key={key} theme={theme} label={control.label} value={current === true}
@@ -593,7 +622,7 @@ function BotRuntimeAdvancedFields({
         onChangeText={(next) => onChange({ ...value, thinkingOptionId: next.trim() || undefined })}
       />
     )}
-    <RuntimeFields theme={theme} hostId={hostId} value={value} onChange={onChange}
+    <RuntimeFields allowManualMode theme={theme} hostId={hostId} value={value} onChange={onChange}
       disabled={disabled} manual={manual} />
   </View>;
 }
