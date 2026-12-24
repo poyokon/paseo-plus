@@ -409,7 +409,7 @@ export function resolveBotProjectDisplayName(
   }
   const rawRoot = project.rootPath?.trim() ?? "";
   if (rawRoot.length > 0 && isSharedBotProjectRootPath(rawRoot, index.workspaceRoot)) {
-    return "bots";
+    return "bots/共享";
   }
   if (index.labelsById.size === 0) {
     return project.displayName;
