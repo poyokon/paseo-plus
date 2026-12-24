@@ -87,6 +87,7 @@ test("Bot task row opens on its host, pins for takeover and unpins for handback"
     "./store": { useBotList: () => ({ snapshot: { hostId: "host", bots: [] } }) },
     "./use-task-owner": { useTaskOwner: () => () => ({ bot: { id: "one", name: "小星" }, topic: { title: "话题一" } }) },
     "@getpaseo/plugin/client": {
+      useAgents: () => [],
       useWorkspace: () => ws,
       useWorkspaces: ({ where }: { where(w: unknown): boolean }) => where(ws) ? [reference] : [],
       usePaseo: () => ({ workspaces: { ref: (ref: unknown) => {

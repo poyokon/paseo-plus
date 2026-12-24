@@ -1989,3 +1989,26 @@ test("newer running or completed work supersedes stale acceptance in the same co
   assert.deepEqual(pendingWorkspaces(signals, "预览失败"), ["origin"]);
   assert.deepEqual(pendingWorkspaces(signals, "待验收"), ["other"]);
 });
+
+test("native hidden unread and archive eligibility are independent", () => {
+  const top = {
+    parentAgentId: null, labels: {}, metadata: {}, background: false, requiresAttention: true,
+    status: "idle" as const, attentionReason: null, backgroundWork: { count: 0 },
+  };
+  const child = { ...top, parentAgentId: "parent" };
+  const slot = { ...top, labels: { [FACTORY_RUN_LABEL]: "run" } };
+  assert.equal(model.isHiddenUnreadAgent(top, false), false);
+  assert.equal(model.isHiddenUnreadAgent(top, true), true);
+  for (const agent of [child, slot]) {
+    assert.ok(model.isHiddenUnreadAgent(agent, false));
+    assert.ok(model.canArchiveFinishedSubagent(agent));
+    assert.ok(model.canArchiveFinishedSubagent({ ...agent, status: "error" }));
+    for (const patch of [{ background: true }, { status: "closed" }, { requiresAttention: false }] as const)
+      assert.equal(model.isHiddenUnreadAgent({ ...agent, ...patch }, true), false);
+  }
+  for (const agent of [top, { ...child, status: "running" }, { ...child, status: "initializing" },
+    { ...child, status: "closed" }, { ...child, attentionReason: "permission" },
+    { ...slot, backgroundWork: { count: 1 } }, { ...child, background: true },
+    { ...child, metadata: { "paseo-plus.bot-id": "bot" } }] as const)
+    assert.equal(model.canArchiveFinishedSubagent(agent), false);
+});

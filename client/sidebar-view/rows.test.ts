@@ -9,6 +9,7 @@ import type { WorkspaceItemRow } from "./rows";
 
 const loader = registerLocalTs();
 const model = await import("./model");
+const { compileTsx, createRenderer, collectText, findAll } = await import("../../test-support/tsx-renderer");
 const tokens = await import("../ui/tokens");
 loader.deregister();
 
@@ -304,4 +305,74 @@ test("status rows align status dots on the left rail and render a 30px frameless
   })();
   assert.equal(typeof ordinary.dot.type, "function");
   assert.equal(ordinary.botAvatar, undefined);
+});
+
+for (const task of [false, true]) test(`${task ? "task workspace" : "sidebar"} opens and safely archives unread children`, async () => {
+  const renderer = createRenderer();
+  const workspace = { key: "host/ws", id: "ws" };
+  const ref = { key: "host/a", id: "a", hostId: "host" };
+  const agent = { ref, workspace, ...ref, title: "排查", parentAgentId: "parent", requiresAttention: true,
+    background: false, status: "idle", backgroundWork: { count: 0 } };
+  const ws = { ref: workspace, title: "任务一" };
+  const opened: unknown[] = [];
+  let attempts = 0;
+  const client = {
+    useAgent: () => agent, useWorkspace: () => ws,
+    useWorkspaces: ({ where }: { where(w: unknown): boolean }) => where(ws) ? [workspace] : [],
+    useAgents: ({ where }: { where(a: unknown): boolean }) => where(agent) ? [{ key: workspace.key, items: [ref] }] : [],
+    usePaseo: () => ({ agents: { ref: (target: unknown) => {
+      assert.equal(target, ref);
+      return { archive: async () => { if (++attempts === 1) throw Error("offline"); } };
+    } } }),
+  };
+  const primitives = { Button: "Button", Card: "Card", Notice: "Notice" };
+  const modules: Record<string, unknown> = {
+    react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
+    "react-native": { View: "View", Pressable: "Pressable", Text: "Text" },
+    "@getpaseo/plugin/client": client, "@getpaseo/plugin/client/ui": { Icon: "Icon" },
+    "./sidebar-view/model": model, "../sidebar-view/model": model,
+    "./ui/primitives": primitives, "../ui/primitives": primitives,
+    "./rows": { indicatorColor: () => "" }, "./styles": { sidebarStyles: {} },
+    "./error-boundary": { SectionErrorBoundary: "Boundary" },
+    "./store": { useBotList: () => ({ snapshot: { bots: [] } }) },
+    "./use-task-owner": { useTaskOwner: () => () => ({ bot: { id: "b", name: "Bot" }, topic: {} }) },
+    "./task-cleanup": { TaskCleanup: "Cleanup" },
+  };
+  function load(file: string) {
+    const exports: Record<string, unknown> = {};
+    compileTsx(new URL(file, import.meta.url))(exports, id => modules[id]);
+    return exports;
+  }
+  modules["../unread-agent-row"] = load("../unread-agent-row.tsx");
+  const theme = { colors };
+  const tasks = load("../bots/task-workspaces.tsx");
+  const root = task ? renderer.reactRuntime.jsx(tasks.TaskWorkspaces, {
+    theme, botId: "b", openAgent: (...args: unknown[]) => opened.push(args),
+  }) : renderer.reactRuntime.jsx(load("./sections.tsx").SidebarWorkspaceSections, {
+    shared: { theme, navigation: { openAgent: (target: unknown) => opened.push(target) } },
+    hiddenUnread: [ref], dividers: {}, unreadWorkspaces: [], pendingWorkspaces: [],
+    standardRunningWorkspaces: [], factoryTaskWorkspaces: [], factoryRunningWorkspaces: [], recentWorkspaces: [],
+  });
+  const tree = renderer.render(root);
+  assert.match(collectText(tree), task ? /未读子会话 ·\s*1/ : /隐藏子会话未读 ·\s*1/);
+  if (!task) (findAll(tree, n => n.type === "Pressable")[0]!.props.onPress as () => void)();
+  assert.match(collectText(renderer.rerender()), /排查/);
+  const button = (label: string) => findAll(renderer.rerender(), n => n.props.label === label)[0]!.props;
+  (button(task ? "打开会话" : "打开").onPress as () => void)();
+  assert.deepEqual(opened, [task ? ["a", "host"] : ref]);
+  const archive = () => button(task ? "归档子会话" : "归档");
+  agent.status = "running";
+  assert.equal(archive().disabled, true);
+  await (archive().onPress as () => Promise<void>)();
+  assert.equal(attempts, 0);
+  agent.status = "idle";
+  const press = archive().onPress as () => Promise<void>;
+  const request = press();
+  assert.equal(archive().disabled, true);
+  await Promise.all([request, press()]);
+  assert.equal(attempts, 1);
+  assert.match(collectText(renderer.rerender()), /归档子会话失败/);
+  await (archive().onPress as () => Promise<void>)();
+  assert.equal(attempts, 2);
+  assert.doesNotMatch(collectText(renderer.rerender()), /归档子会话失败/);
 });
