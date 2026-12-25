@@ -550,14 +550,34 @@ test("implicit handoff never adopts an unbound native unattended mode", async t 
   }
 });
 
-test("implicit handoff still rejects a native override of a bound mode or provider", async t => {
-  for (const change of ["mode", "provider"]) {
+test("implicit handoff uses native runtime and downgrades unattended overrides despite stale thread settings", async t => {
+  for (const currentModeId of ["full-access", "auto-approve", "plan"]) {
     const f = await fixture(t);
-    f.old.currentModeId = "full-access";
-    if (change === "mode") await f.store.transaction(([bot]) => { bot.runtime.modeId = "ask"; });
-    else f.old.provider = "other";
-    await assert.rejects(f.service.handoff({ id: f.bot.id }, f.paseo), /不一致/);
-    assert.equal(f.created.length, 0);
+    await f.store.transaction(([bot]) => {
+      bot.runtime.modeId = "default";
+      bot.threads.push({ agentId: f.old.id, workspaceId: f.old.workspaceId, createdAt: bot.createdAt,
+        provider: "codex", model: "old", modeId: "full-access" });
+    });
+    Object.assign(f.old, { provider: "other", model: "live", currentModeId, thinkingOptionId: "medium",
+      options: { fast: true }, availableModes: [{ id: "ask" }, { id: currentModeId, isUnattended: currentModeId === "auto-approve" }] });
+    const next = await f.service.handoff({ id: f.bot.id }, f.paseo);
+    assert.deepEqual(f.created[0].config, { provider: "other/live", modeId: currentModeId === "plan" ? "plan" : "ask",
+      thinkingOptionId: "medium", options: { fast: true } });
+    assert.equal(next.bot.threads[0].provider, "other");
+    assert.equal(next.bot.runtime.modeId, "default");
+  }
+});
+
+test("handoff discards a successor if source settings change or requested safe mode was ignored", async t => {
+  for (const source of [true, false]) {
+    const f = await fixture(t);
+    f.old.currentModeId = "ask";
+    f.setOnCreate(async () => {
+      (source ? f.old : f.agents.get(f.created[0].agentId)!).currentModeId = "full-access";
+    });
+    await assert.rejects(f.service.handoff({ id: f.bot.id }, f.paseo), /已变更|权限/);
+    assert.deepEqual(f.archived, [f.created[0].agentId]);
+    assert.equal((await f.store.read())[0].activeAgentId, f.old.id);
   }
 });
 

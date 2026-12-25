@@ -6,7 +6,7 @@ const loader = registerLocalTs();
 after(() => loader.deregister());
 const {
   BOT_DEFAULT_ACTIONS, BOT_MAX_OPEN_THREADS, allowsBotProject, botAvatarSchema, botDraftSchema, botIdSchema,
-  botBindingIssue, botProviderModel, botThreadRefSchema, botsSettings, botRecordSchema, closeBotThreadRpc, createBotThreadRpc,
+  botBindingIssue, botTopicRuntime, botProviderModel, botThreadRefSchema, botsSettings, botRecordSchema, closeBotThreadRpc, createBotThreadRpc,
   getOpenBotThreads, handoffBotThreadRpc, isActiveBotAgent, isOpenBotThread, renameBotThreadRpc,
   BOT_IMAGE_BYTES, BOT_MAX_IMAGES, botChatRpc, commitBotDraftRpc, selectBotThreadRpc, updateBotRpc, adoptBotAgentRpc,
 } = await import("./bots");
@@ -20,7 +20,7 @@ const draft = {
 } as const;
 
 test("read-only chat authorization requires a workspace and a specific reason", () => {
-  const result = { agentId: "topic", workspaceId: "ws", status: "readonly", reason: "会话权限与 Bot 配置不一致" };
+  const result = { agentId: "topic", workspaceId: "ws", status: "readonly", reason: "会话已归档" };
   assert.deepEqual(botChatRpc.output.parse(result), result);
   assert.equal(botChatRpc.output.safeParse({ ...result, workspaceId: undefined }).success, false);
   assert.equal(botChatRpc.output.safeParse({ ...result, reason: "" }).success, false);
@@ -130,25 +130,25 @@ test("multi-thread helpers, thread schema extensions, and RPC contracts", () => 
   assert.equal(renameBotThreadRpc.output.parse(open).agentId, "a-1");
 });
 
-test("binding honors topic permissions, legacy defaults, and explicit provider defaults", () => {
+test("binding follows workspace and lifetime while topic settings follow the native agent", () => {
   const date = new Date().toISOString();
   const bot = botRecordSchema.parse({ ...draft, id: "bot", createdAt: date, updatedAt: date,
-    runtime: { ...draft.runtime, modeId: "default" },
-    threads: [{ agentId: "agent", workspaceId: "ws", createdAt: date }] });
-  const agent = { id: "agent", workspaceId: "ws", provider: "codex", currentModeId: "default" };
+    runtime: { ...draft.runtime, modeId: "default", thinkingOptionId: "low", options: { fast: false } },
+    threads: [{ agentId: "agent", workspaceId: "ws", createdAt: date, provider: "antigravity", modeId: "ask", model: "old" }] });
+  const thread = bot.threads[0];
+  const live = { provider: "codex", model: "new", currentModeId: "full-access", thinkingOptionId: "high", options: { fast: true } };
+  const agent = { id: "agent", workspaceId: "ws", ...live };
   assert.equal(botBindingIssue(bot, agent), null);
-  assert.match(botBindingIssue(bot, { ...agent, currentModeId: "full-access" })!, /权限/);
-  Object.assign(bot.threads[0], { provider: "antigravity", modeId: "ask" });
-  assert.match(botBindingIssue(bot, agent)!, /服务商/);
-  const live = { ...agent, provider: "antigravity/gemini", currentModeId: "ask" };
-  assert.equal(botBindingIssue(bot, live), null);
-  for (const currentModeId of [undefined, "default", "full-access"]) {
-    assert.match(botBindingIssue(bot, { ...live, currentModeId })!, /权限/);
-  }
-  bot.runtime.modeId = "full-access";
-  bot.threads[0].modeId = null;
-  assert.equal(botBindingIssue(bot, live), null);
-  assert.match(botBindingIssue(bot, { ...live, currentModeId: "full-access" })!, /权限/);
+  assert.equal(botBindingIssue(bot, { id: agent.id, workspaceId: "ws" }), null);
+  assert.deepEqual(botTopicRuntime(bot, thread, agent), {
+    provider: "codex", model: "new", modeId: "full-access", thinkingOptionId: "high", options: { fast: true },
+  });
+  assert.equal(botTopicRuntime(bot, thread).modeId, "ask");
+  assert.deepEqual(botTopicRuntime(bot, undefined), bot.runtime);
+  assert.match(botBindingIssue(bot, { ...agent, workspaceId: "other" })!, /工作区/);
+  assert.match(botBindingIssue(bot, { ...agent, archivedAt: date })!, /归档/);
+  thread.endedAt = date;
+  assert.match(botBindingIssue(bot, agent)!, /结束/);
 });
 
 test("both Bot submissions accept pictures with or without text and enforce decoded byte, MIME and count limits", () => {

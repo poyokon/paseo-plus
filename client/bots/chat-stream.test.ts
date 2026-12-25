@@ -66,18 +66,18 @@ function fixture(restore?: Promise<void>) {
     event: (type: string) => timeline({ event: { type, error: "offline" } }), remove: () => update({ kind: "remove", agentId: "a" }) };
 }
 
-test("live mode drift keeps history but blocks submissions, ownership loss clears and disposes", async t => {
+test("native provider and mode changes preserve history and submissions, ownership loss clears and disposes", async t => {
   const h = fixture();
   t.after(h.reader.dispose);
   h.pages.push(page(1, "history"));
   h.ready.resolve();
   await flush();
   assert.equal(h.reader.canSend(), true);
-  h.change({ currentModeId: "full-access" });
-  assert.match(h.state().readOnlyReason!, /权限/);
+  h.change({ provider: "other", currentModeId: "full-access" });
+  assert.equal(h.state().readOnlyReason, undefined);
   assert.equal(h.state().messages[0].text, "history");
-  assert.equal(h.reader.canSend(), false);
-  assert.equal(h.reader.canSend(true), false);
+  assert.equal(h.reader.canSend(), true);
+  assert.equal(h.reader.canSend(true), true);
   h.change({ metadata: {} });
   assert.deepEqual(h.state().messages, []);
   assert.deepEqual(h.stops.sort(), ["agent", "timeline"]);

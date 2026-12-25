@@ -258,8 +258,8 @@ export function BotsPanel({ theme, store, launcher, initialId, chatId, awaitingT
           : awaitingTopic ? <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
             <Text accessibilityLiveRegion="polite" style={muted}>正在等待宿主同步会话…</Text>
           </View> : bot && current && !current.live?.unavailable ? <Conversation
-            key={JSON.stringify([hostId, bot.id, current.agentId, current.live?.issue, bot.scope, bot.runtime.provider, bot.runtime.modeId,
-              binding?.provider, binding?.modeId, binding?.workspaceId ?? bot.activeWorkspaceId])}
+            key={JSON.stringify([hostId, bot.id, current.agentId, current.live?.issue, bot.scope,
+              binding?.workspaceId ?? bot.activeWorkspaceId])}
             theme={theme} hostId={hostId} agentId={current.agentId} composers={composers} bot={bot} store={store} launcher={launcher}
             enter={id => {
               if (!activeView.current) return;

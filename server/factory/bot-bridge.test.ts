@@ -138,11 +138,11 @@ test("launch passes Bot origin into the run and automation blocks all external e
   assert.deepEqual(launchCalls, []);
   assert.equal((await invoke("factory_launch_autopilot", { ...launch, stopAt: "preview" })).isError, undefined);
   assert.deepEqual(launchCalls, [bot.id]);
-  Object.assign(context.agent, { currentModeId: "full-access" });
-  const mismatch = await invoke("factory_launch_autopilot", { ...launch, stopAt: "preview" });
-  assert.equal(mismatch.isError, true);
-  assert.match(mismatch.text ?? "", /权限与 Bot 配置不一致/);
-  assert.deepEqual(launchCalls, [bot.id]);
+  Object.assign(context.agent, { provider: "other", currentModeId: "full-access" });
+  assert.equal((await invoke("factory_launch_autopilot", { ...launch, stopAt: "preview" })).isError, undefined);
+  Object.assign(context.agent, { workspaceId: "foreign" });
+  assert.equal((await invoke("factory_launch_autopilot", { ...launch, stopAt: "preview" })).isError, true);
+  assert.deepEqual(launchCalls, [bot.id, bot.id]);
 });
 
 test("scheduled inspection turns block factory write tools even in autonomous and custom modes", async () => {
@@ -928,7 +928,9 @@ test("status, Docker and project MVP reads require a live Bot binding before que
   await expectReads({ id: "human", workspaceId: "manual" }, true);
   handlers.bots = registration.bridge;
   await expectReads({ ...caller, workspaceId: "forged" }, false);
-  for (const change of [{ currentModeId: "full-access" }, { provider: "other" }, { internal: true },
+  h.agents.set(agentId, { ...live, provider: "other", currentModeId: "full-access" });
+  await expectReads(caller, true);
+  for (const change of [{ internal: true }, { parentAgentId: "parent" }, { labels: { "paseo-plus.factory-slot": "slot" } },
     { status: "closed" }, { metadata: {} }, { metadata: { [BOT_ID_METADATA_KEY]: "other" } }]) {
     h.agents.set(agentId, Object.assign({ ...live }, change));
     await expectReads(caller, false);

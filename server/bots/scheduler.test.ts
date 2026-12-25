@@ -204,6 +204,33 @@ test("scheduler skips topic-only full-access and provider unattended modes even 
   }
 });
 
+test("scheduler fails closed on missing permission evidence without blocking a known safe change", async t => {
+  const f = await fixture(t);
+  const scheduler = f.scheduler(f.store);
+  const rule = await scheduler.upsert(f.bot.id, draft);
+  for (const permissions of [
+    { currentModeId: "full-access", availableModes: undefined },
+    { currentModeId: "full-access", availableModes: [] },
+    { currentModeId: undefined, availableModes: [{ id: "auto", isUnattended: true }] },
+    { currentModeId: undefined, availableModes: [{ id: "full-access", isUnattended: false }] },
+    { currentModeId: "unknown", availableModes: [] },
+    { currentModeId: undefined, availableModes: [] },
+  ]) {
+    if (!permissions.currentModeId && !permissions.availableModes?.length) {
+      await f.store.transaction(([bot]) => { bot.runtime.modeId = "ask"; });
+    }
+    Object.assign(f.permissions, permissions);
+    const result = await scheduler.runNow(f.bot.id, rule.id, f.paseo);
+    assert.equal(result.lastStatus, "skipped_unavailable");
+    assert.equal(result.pendingRun, undefined);
+    assert.equal(f.autonomy.getAutomatedTurn("agent"), undefined);
+    assert.deepEqual(f.sent, []);
+  }
+  f.permissions.currentModeId = "plan";
+  assert.equal((await scheduler.runNow(f.bot.id, rule.id, f.paseo)).lastStatus, "queued");
+  assert.match(f.sent[0].message, /仅做只读检查/);
+});
+
 test("scheduler skips restricted-scope threads whose workspace is out-of-scope or missing", async (t) => {
   const f = await fixture(t);
   await f.store.transaction(([bot]) => {
