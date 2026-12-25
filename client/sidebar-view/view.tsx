@@ -509,7 +509,6 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
       >
         <SidebarWorkspaceSections
           isSearching={data.isSearching}
-          hiddenUnread={data.hiddenUnread}
           unreadWorkspaces={data.unreadWorkspaces}
           pendingWorkspaces={data.pendingWorkspaces}
           standardRunningWorkspaces={data.standardRunningWorkspaces}

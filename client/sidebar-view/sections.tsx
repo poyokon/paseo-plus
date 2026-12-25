@@ -1,6 +1,4 @@
-import { useState } from "react";
-import { UnreadAgentRow } from "../unread-agent-row";
-import type { AgentRef, PluginSidebarViewProps, ProjectRef, WorkspaceRef } from "@getpaseo/plugin/client";
+import type { PluginSidebarViewProps, ProjectRef, WorkspaceRef } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import type { SidebarDecision, SidebarPendingSignal } from "../../shared/sidebar-pending";
@@ -164,7 +162,6 @@ export function CollapsibleWorkspaceSection({
 
 export interface SidebarWorkspaceSectionsProps {
   readonly isSearching: boolean;
-  readonly hiddenUnread: readonly AgentRef[];
   readonly unreadWorkspaces: readonly WorkspaceRef[];
   readonly pendingWorkspaces: readonly WorkspaceRef[];
   readonly standardRunningWorkspaces: readonly WorkspaceRef[];
@@ -189,7 +186,6 @@ export interface SidebarWorkspaceSectionsProps {
 
 export function SidebarWorkspaceSections({
   isSearching,
-  hiddenUnread,
   unreadWorkspaces,
   pendingWorkspaces,
   standardRunningWorkspaces,
@@ -212,20 +208,10 @@ export function SidebarWorkspaceSections({
   shared,
 }: SidebarWorkspaceSectionsProps) {
   const { colors } = shared.theme;
-  const [expanded, setExpanded] = useState(false);
   const runningColor = indicatorColor("running", colors);
 
   return (
     <>
-      {hiddenUnread.length > 0 && <SectionErrorBoundary label="隐藏子会话未读" theme={shared.theme}>
-        <Pressable accessibilityRole="button" accessibilityState={{ expanded }}
-          style={sidebarStyles.collapsibleSectionHeader} onPress={() => setExpanded(!expanded)}>
-          <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={13} color={colors.foregroundMuted} />
-          <Text style={{ color: colors.statusWarning, fontSize: 13 }}>隐藏子会话未读 · {hiddenUnread.length}</Text>
-        </Pressable>
-        {expanded && hiddenUnread.map(ref => <UnreadAgentRow key={ref.key} reference={ref} theme={shared.theme}
-          openAgent={() => shared.navigation.openAgent(ref)} />)}
-      </SectionErrorBoundary>}
       <CollapsibleWorkspaceSection
         keyPrefix="unread"
         boundaryLabel="未读区"

@@ -307,7 +307,7 @@ test("status rows align status dots on the left rail and render a 30px frameless
   assert.equal(ordinary.botAvatar, undefined);
 });
 
-for (const task of [false, true]) test(`${task ? "task workspace" : "sidebar"} opens and safely archives unread children`, async () => {
+test("task workspace opens and safely archives unread children while sidebar omits hidden unread section", async () => {
   const renderer = createRenderer();
   const workspace = { key: "host/ws", id: "ws" };
   const ref = { key: "host/a", id: "a", hostId: "host" };
@@ -345,22 +345,24 @@ for (const task of [false, true]) test(`${task ? "task workspace" : "sidebar"} o
   }
   modules["../unread-agent-row"] = load("../unread-agent-row.tsx");
   const theme = { colors };
-  const tasks = load("../bots/task-workspaces.tsx");
-  const root = task ? renderer.reactRuntime.jsx(tasks.TaskWorkspaces, {
-    theme, botId: "b", openAgent: (...args: unknown[]) => opened.push(args),
-  }) : renderer.reactRuntime.jsx(load("./sections.tsx").SidebarWorkspaceSections, {
+
+  const sidebarTree = renderer.render(renderer.reactRuntime.jsx(load("./sections.tsx").SidebarWorkspaceSections, {
     shared: { theme, navigation: { openAgent: (target: unknown) => opened.push(target) } },
-    hiddenUnread: [ref], dividers: {}, unreadWorkspaces: [], pendingWorkspaces: [],
+    dividers: {}, unreadWorkspaces: [], pendingWorkspaces: [],
     standardRunningWorkspaces: [], factoryTaskWorkspaces: [], factoryRunningWorkspaces: [], recentWorkspaces: [],
-  });
-  const tree = renderer.render(root);
-  assert.match(collectText(tree), task ? /未读子会话 ·\s*1/ : /隐藏子会话未读 ·\s*1/);
-  if (!task) (findAll(tree, n => n.type === "Pressable")[0]!.props.onPress as () => void)();
+  }));
+  assert.doesNotMatch(collectText(sidebarTree), /隐藏子会话未读/);
+
+  const tasks = load("../bots/task-workspaces.tsx");
+  const tree = renderer.render(renderer.reactRuntime.jsx(tasks.TaskWorkspaces, {
+    theme, botId: "b", openAgent: (...args: unknown[]) => opened.push(args),
+  }));
+  assert.match(collectText(tree), /未读子会话 ·\s*1/);
   assert.match(collectText(renderer.rerender()), /排查/);
   const button = (label: string) => findAll(renderer.rerender(), n => n.props.label === label)[0]!.props;
-  (button(task ? "打开会话" : "打开").onPress as () => void)();
-  assert.deepEqual(opened, [task ? ["a", "host"] : ref]);
-  const archive = () => button(task ? "归档子会话" : "归档");
+  (button("打开会话").onPress as () => void)();
+  assert.deepEqual(opened, [["a", "host"]]);
+  const archive = () => button("归档子会话");
   agent.status = "running";
   assert.equal(archive().disabled, true);
   await (archive().onPress as () => Promise<void>)();
@@ -375,4 +377,69 @@ for (const task of [false, true]) test(`${task ? "task workspace" : "sidebar"} o
   await (archive().onPress as () => Promise<void>)();
   assert.equal(attempts, 2);
   assert.doesNotMatch(collectText(renderer.rerender()), /归档子会话失败/);
+});
+
+test("Button with showBusyIndicator omits empty icon slot when idle without icon and resets aria-busy", () => {
+  const attrs = new Map<string, string>();
+  const elements = new Set<string>();
+  const renderer = createRenderer(tree => {
+    elements.clear();
+    for (const node of findAll(tree, item => typeof item.props.nativeID === "string")) {
+      elements.add(node.props.nativeID as string);
+    }
+  });
+  const modules: Record<string, unknown> = {
+    react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
+    "react-native": { ActivityIndicator: "ActivityIndicator", Platform: { OS: "web" }, Pressable: "Pressable", Text: "Text", View: "View" },
+    "@getpaseo/plugin/client/ui": { Icon: "Icon", TextInput: "TextInput" },
+    "./tokens": tokens,
+  };
+  const exports: Record<string, unknown> = {};
+  compileTsx(new URL("../ui/primitives.tsx", import.meta.url))(exports, id => modules[id]);
+  const Button = exports.Button as (props: Record<string, unknown>) => unknown;
+  const fullTheme = {
+    colors: {
+      surface0: "#101010", surface1: "#202020", surface2: "#303030", border: "#404040",
+      foreground: "#f3f4f6", foregroundMuted: "#8e8e93", accent: "#5e6ad2", accentForeground: "#ffffff",
+      statusSuccess: "#10b981", statusWarning: "#f59e0b", statusDanger: "#ef4444",
+    },
+  };
+  const globalDoc = globalThis as typeof globalThis & { document?: unknown };
+  const prevDocument = globalDoc.document;
+  globalDoc.document = {
+    getElementById: (id: string) => elements.has(id)
+      ? { closest: () => ({ setAttribute: (name: string, value: string) => attrs.set(name, value) }) }
+      : null,
+  };
+  try {
+    let busy = false;
+    const Host = ({ icon }: { icon?: string }) => renderer.reactRuntime.jsx(Button, {
+      theme: fullTheme, size: "sm", label: "归档子会话", icon, busy, showBusyIndicator: true, onPress: () => {},
+    });
+    const idleTree = renderer.render(renderer.reactRuntime.jsx(Host, {}));
+    const hasSlot = (tree: ReturnType<typeof renderer.render>) =>
+      findAll(tree, n => n.type === "View" && typeof n.props.style === "object" && (n.props.style as { width?: number }).width === 14).length;
+
+    assert.equal(hasSlot(idleTree), 0);
+    assert.equal(findAll(idleTree, n => n.type === "ActivityIndicator").length, 0);
+
+    busy = true;
+    const busyTree = renderer.rerender();
+    assert.equal(hasSlot(busyTree), 1);
+    assert.equal(findAll(busyTree, n => n.type === "ActivityIndicator").length, 1);
+    assert.equal(attrs.get("aria-busy"), "true");
+
+    busy = false;
+    const settledTree = renderer.rerender();
+    assert.equal(hasSlot(settledTree), 0);
+    assert.equal(findAll(settledTree, n => n.type === "ActivityIndicator").length, 0);
+    assert.equal(attrs.get("aria-busy"), "false");
+
+    const iconIdleTree = renderer.render(renderer.reactRuntime.jsx(Host, { icon: "Archive" }));
+    assert.equal(hasSlot(iconIdleTree), 1);
+    assert.equal(findAll(iconIdleTree, n => n.type === "Icon").length, 1);
+  } finally {
+    if (prevDocument === undefined) delete globalDoc.document;
+    else globalDoc.document = prevDocument;
+  }
 });
