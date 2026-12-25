@@ -1917,6 +1917,16 @@ test("chat serializes a double send, queues during a run and checks ambiguous re
   sent.push({ agentId, text: input.submission.text, messageId });
   assert.equal((await service.chat({ ...input, submission: { ...input.submission, checkOnly: true } }, paseo)).status, "sent");
   assert.equal(send.mock.callCount(), 2);
+  input.submission.requestId = "request-client-only";
+  assert.equal((await service.chat(input, paseo)).status, "uncertain");
+  const clientMessageId = send.mock.calls[2].arguments[1]?.messageId;
+  assert.ok(clientMessageId);
+  const lookup = t.mock.method(handle.timeline, "refetch", async () => ({
+    entries: [{ item: { type: "user_message", messageId: "provider-id", clientMessageId } }],
+  }));
+  assert.equal((await service.chat({ ...input, submission: { ...input.submission, checkOnly: true } }, paseo)).status, "sent");
+  assert.equal(lookup.mock.calls[0].arguments[0]?.projection, "canonical");
+  assert.equal(send.mock.callCount(), 3);
 });
 
 const backgroundDraft = { ...draft, chatWorkspace: "background" as const,
@@ -2473,4 +2483,44 @@ test("draft commit blocks sessions that default to an unattended mode when no mo
     submission: { kind: "text", text: "should not send" },
   }, h.paseo), /无人值守/);
   assert.deepEqual(h.sent, []);
+});
+
+test("a fork saves its verified source across reload and rejects a foreign or changed source", async t => {
+  const { service, file, root, paseo, sent } = await fixture(t);
+  const bot = await service.create(draft);
+  const foreign = await service.create({ ...draft, name: "Other" });
+  const source = await service.createThread({ id: bot.id }, paseo);
+  const wrong = await service.createThread({ id: foreign.id }, paseo);
+  const input = {
+    id: bot.id, hostId: "test-host", draftId: "draft-verified-fork", provider: bot.runtime.provider,
+    model: bot.runtime.model, forkedFromAgentId: source.agentId, submission: { kind: "text", text: "fork" } as const,
+  };
+  await assert.rejects(service.commitDraft({ ...input, forkedFromAgentId: wrong.agentId }, paseo), /话题不存在或已结束/);
+  assert.equal(sent.length, 0);
+  const result = await service.commitDraft(input, paseo);
+  const restarted = new BotService(new BotStore(file, root));
+  const saved = (await restarted.list()).bots.find(item => item.id === bot.id)!;
+  assert.equal(saved.threads.find(item => item.agentId === result.agentId)?.forkedFromAgentId, source.agentId);
+  assert.equal(saved.threads.find(item => item.agentId === source.agentId)?.endedAt ?? null, null);
+  await assert.rejects(restarted.commitDraft({ ...input, forkedFromAgentId: undefined }, paseo), /已提交/);
+  assert.equal((await restarted.commitDraft(input, paseo)).agentId, result.agentId);
+  await restarted.closeThread({ id: bot.id, agentId: source.agentId }, paseo);
+  await assert.rejects(restarted.commitDraft({ ...input, draftId: "draft-after-close" }, paseo), /话题已结束/);
+  assert.equal(sent.length, 1);
+});
+
+test("a same-provider fork never defaults to the Bot's unattended mode or options if the caller omits them", async t => {
+  const h = await fixture(t);
+  h.setProvidersSnapshot(async () => ({ entries: [{ provider: "codex", status: "ready",
+    modes: [{ id: "full-access", isUnattended: true }, { id: "ask" }] }] }));
+  const bot = await h.service.create({ ...draft, runtime: { ...draft.runtime, modeId: "full-access", options: { fast: true } } });
+  const source = await h.service.createThread({ id: bot.id }, h.paseo);
+  assert.equal(JSON.parse(h.calls.config).modeId, "full-access");
+  const result = await h.service.commitDraft({
+    id: bot.id, hostId: "test-host", draftId: "draft-fork-default", provider: "codex", model: "gpt-5",
+    forkedFromAgentId: source.agentId, submission: { kind: "text", text: "ask first" },
+  }, h.paseo);
+  assert.equal(result.status, "sent");
+  assert.deepEqual(JSON.parse(h.calls.config), { provider: "codex/gpt-5", modeId: "ask" });
+  assert.equal((await h.service.list()).bots[0].runtime.modeId, "full-access");
 });

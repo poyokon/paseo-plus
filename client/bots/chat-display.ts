@@ -10,6 +10,8 @@ export type ChatMessage = {
   imageCount?: number;
   pending?: boolean;
   messageId?: string;
+  clientMessageId?: string;
+  delivery?: "发送中…" | "等待同步" | "待核对";
   tool?: { name: string; label: string; status: "running" | "completed" | "failed" | "canceled" };
   group?: { expanded: boolean; toggle(): void };
 };

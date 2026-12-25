@@ -1,3 +1,5 @@
+import { userPrompt } from "../../shared/bot-messages";
+
 export interface ComposerKeyEvent {
   key: string;
   shiftKey?: boolean;
@@ -135,4 +137,34 @@ export function quoteMessage(text: string, role: "user" | "assistant"): string {
   if (!text.trim()) return "";
   if (text.length > 64_000) throw new Error("消息过长，请手动复制所需片段。");
   return `> ${role === "user" ? "你写道" : "Bot 回复"}:\n${text.replace(/\r\n?/g, "\n").split("\n").map((line) => `> ${line}`).join("\n")}\n\n`;
+}
+
+export function sentHistory(messages: readonly { role: string; text: string; pending?: boolean }[]) {
+  const history: string[] = [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role !== "user" || message.pending) continue;
+    const text = userPrompt(message.text);
+    if (text.trim() && history.at(-1) !== text) history.push(text);
+  }
+  return history;
+}
+
+export type RecallPosition = { index: number; items: string[] };
+
+export function recallPrompt(key: ComposerKeyEvent & { altKey?: boolean; target?: unknown },
+  text: string, position: RecallPosition | undefined, history: () => string[]) {
+  if ((key.key !== "ArrowUp" && key.key !== "ArrowDown") || key.altKey || key.ctrlKey || key.shiftKey ||
+      key.metaKey || isImeComposing(key)) return;
+  const input = key.target as { selectionStart?: number; selectionEnd?: number } | undefined;
+  if (input?.selectionStart !== input?.selectionEnd) return;
+  const current = position && text === position.items[position.index] ? position : undefined;
+  if (!current && (text || key.key === "ArrowDown")) return;
+  const cursor = input?.selectionStart;
+  if (text.includes("\n") && (cursor == null || (key.key === "ArrowUp"
+    ? text.slice(0, cursor) : text.slice(cursor)).includes("\n"))) return;
+  const items = current?.items ?? history();
+  const index = (current?.index ?? -1) + (key.key === "ArrowUp" ? 1 : -1);
+  if (index < 0) return { text: "", position: undefined };
+  if (index < items.length) return { text: items[index], position: { items, index } };
 }

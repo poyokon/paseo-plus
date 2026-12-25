@@ -1,10 +1,11 @@
+import { forkMessage } from "../../shared/bot-messages";
 import { TopicModelPicker } from "./topic-model";
 import { RoundButton } from "./Composer";
 import { ChatPane } from "./ChatPaneFrame";
 import { useComposers, usePaseo, type PluginClientContext, type PluginHostProps } from "@getpaseo/plugin/client";
 import { copyText, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentRef } from "react";
-import { Platform, Text, View } from "react-native";
+import { Platform, ScrollView, Text, View } from "react-native";
 import { BOT_ID_METADATA_KEY, BOT_MAX_OPEN_THREADS, getOpenBotThreads } from "../../shared/bots";
 import { Button, Notice, row } from "../ui/primitives";
 import { focusTopicComposer, hasImages, isDraftRoute, isDraftSendShortcut, readDraftRoute, resolveTopicComposer, subscribeDraftRoute, trackDraftRoute, waitForTopicComposer, type BotLauncher, type TopicDraft } from "./launch";
@@ -147,13 +148,15 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
   }, [editable, route, revision, draft, inputId, launcher]);
   const canAct = activeView && !!bot && !draft.busy && !draft.completed && (!capacity || !!draft.operation);
   const hasText = Boolean(draft.text.trim());
-  const canSend = canAct && !draft.reading && (hasText || !!draft.images?.length) && draft.text.length <= 100_000 && draft.operation !== "attachment";
+  const firstText = () => draft.fork ? forkMessage(draft.fork.quote, draft.text) : draft.text;
+  const tooLong = firstText().length > 100_000;
+  const canSend = canAct && !draft.reading && (hasText || !!draft.images?.length) && !tooLong && draft.operation !== "attachment";
   useLayoutEffect(() => { shortcut.current = () => { if (editable) void submit("text"); }; });
   const target = draft.result?.status !== "pending" ? draft.result?.agentId : undefined;
 
   async function submit(kind: "text" | "attachment", checkOnly = false) {
     if (!owns() || !canAct || draft.busy || draft.completed || revision !== launcher.revision() || (draft.operation && draft.operation !== kind)) return;
-    if (draft.reading || (kind === "text" ? !canSend || !(draft.text.trim() || draft.images?.length) : hasImages(draft))) return;
+    if (firstText().length > 100_000 || draft.reading || (kind === "text" ? !canSend || !(draft.text.trim() || draft.images?.length) : hasImages(draft))) return;
     const submittedAt = launcher.revision();
     const routeGuard = trackDraftRoute();
     const current = () => routeGuard.current() && owns() && submittedAt === launcher.revision();
@@ -164,9 +167,10 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
     launcher.publish();
     try {
       const result = kind === "attachment" && draft.result?.status === "ready" ? draft.result : await store.commitDraft({
+        ...(draft.fork ? { forkedFromAgentId: draft.returnChatId } : {}),
         id: draft.botId, hostId: draft.hostId, draftId: draft.id, provider: draft.provider, model: draft.model,
         thinkingOptionId: draft.thinkingOptionId, modeId: draft.modeId ?? null, options: draft.options ?? null, checkOnly,
-        submission: kind === "text" ? { kind, text: draft.text, images: draft.images } : { kind },
+        submission: kind === "text" ? { kind, text: firstText(), images: draft.images } : { kind },
       });
       if (result.status === "unstarted") {
         draft.operation = undefined;
@@ -215,7 +219,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
       const resolveAfterNativeNavigation = () => launcher.revision() === submittedAt
         ? resolveTopicComposer(composers, agentId, botId)
         : undefined;
-      await focusTopicComposer(draft.text, composer, resolveAfterNativeNavigation, undefined, waitForUpdate);
+      await focusTopicComposer(firstText(), composer, resolveAfterNativeNavigation, undefined, waitForUpdate);
       launcher.complete(draft, false);
     } catch (error) {
       draft.error = formatBotRpcError(error, "无法完成新话题操作");
@@ -230,7 +234,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
   async function copy() {
     if (!owns()) return;
     try {
-      await copyText(draft.text);
+      await copyText(firstText());
       setCopyStatus({ message: "已复制草稿", failed: false });
     } catch (error) {
       setCopyStatus({ message: formatBotRpcError(error, "无法复制草稿"), failed: true });
@@ -294,11 +298,11 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
       {status && <Notice theme={theme} message={status} />}
       {draft.error && <View nativeID={errorId}><Notice theme={theme} tone="danger" message={draft.error} /></View>}
       {copyStatus && <Notice theme={theme} tone={copyStatus.failed ? "danger" : "success"} message={copyStatus.message} />}
-      {draft.text.length > 100_000 && <Notice theme={theme} tone="danger" message="首条文字最多 100,000 字符。" />}
+      {tooLong && <Notice theme={theme} tone="danger" message="首条文字含引用最多 100,000 字符。" />}
       </>,
       controls: showToolbar && <>
         <Button theme={theme} variant="ghost" size="sm" icon="Plus" showBusyIndicator accessibilityLabel="添加附件"
-          label="" busy={firstSubmit && draft.operation === "attachment"} disabled={!canAct || hasImages(draft)}
+          label="" busy={firstSubmit && draft.operation === "attachment"} disabled={!canAct || hasImages(draft) || tooLong}
           onPress={() => void submit("attachment")} />
         <TopicModelPicker theme={theme} hostId={draft.hostId} label="本话题模型" disabled={!editable}
           value={{ provider: draft.provider, model: draft.model, modeId: draft.modeId, options: draft.options, thinkingOptionId: draft.thinkingOptionId ?? undefined }}
@@ -316,7 +320,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
       actions: showToolbar ? <>
         {hasText && <Button theme={theme} size="sm" variant="ghost" icon="Copy" label="" accessibilityLabel="复制草稿" onPress={() => void copy()} />}
         <Button theme={theme} size="sm" variant="ghost" icon="Trash2" label="" accessibilityLabel="放弃草稿" disabled={!!draft.busy}
-          onPress={() => draft.text || hasImages(draft) ? setConfirmCancel(true) : abandon()} />
+          onPress={() => draft.fork || draft.text || hasImages(draft) ? setConfirmCancel(true) : abandon()} />
         <RoundButton theme={theme} busy={firstSubmit && draft.operation === "text"} disabled={!canSend} onPress={() => void submit("text")} />
         {firstSubmit && <Button theme={theme} variant="ghost" label="返回 Bot 管理台" onPress={() => leave()} />}
       </> : <>
@@ -336,9 +340,34 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
         {draft.operation && !draft.completed && <Button theme={theme} variant="ghost" label="返回 Bot 管理台" onPress={() => leave()} />}
         <Button theme={theme} variant="ghost" disabled={!!draft.busy}
           label={draft.completed ? "关闭回执" : draft.operation ? "放弃草稿" : "取消草稿"}
-          onPress={() => draft.text || hasImages(draft) ? setConfirmCancel(true) : abandon()} />
+          onPress={() => draft.fork || draft.text || hasImages(draft) ? setConfirmCancel(true) : abandon()} />
       </>,
-    }} />
+    }}>
+      {draft.operation === "text" && !draft.completed ? <View style={{ flex: 1, justifyContent: "flex-end", padding: 14 }}>
+        <View style={{ alignSelf: "flex-end", maxWidth: "90%", backgroundColor: colors.surface1, padding: 12, borderRadius: 14 }}>
+          {!!draft.images?.length && <Text style={muted}>{draft.images.length} 张图片</Text>}
+          {!!draft.text && <Text numberOfLines={6} style={{ color: colors.foreground }}>{draft.text}</Text>}
+          <Text style={muted}>{draft.busy ? "发送中…" : "等待确认"}</Text>
+        </View>
+      </View> : draft.fork && !draft.completed ? <View style={{ flex: 1, padding: 16, gap: 10 }}>
+        <Text style={{ color: colors.foreground, fontWeight: "600" }}>话题分叉 · 引用 {draft.fork.count} 条对话</Text>
+        <Text style={muted}>默认沿用原话题模型和推理档，不继承权限、审批或任务。引用已自动遮盖常见密钥，发送前请核对内容和服务商。</Text>
+        {draft.fork.shortened && <Notice theme={theme} tone="warning" message="历史较长，仅引用下方显示的内容。" />}
+        <ScrollView style={{ flex: 1, backgroundColor: colors.surface1, borderRadius: 12 }}
+          keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 12 }}>
+          <Text selectable style={{ color: colors.foreground, lineHeight: 21 }}>{draft.fork.quote}</Text>
+        </ScrollView>
+        <View style={actions}>
+          <Button theme={theme} label="移除引用" size="sm" disabled={!editable} onPress={() => {
+            if (!owns() || draft.operation || draft.completed || launcher.revision() !== revision) return;
+            draft.fork = undefined;
+            launcher.publish();
+          }} />
+          {draft.returnChatId && <Button theme={theme} label="返回原话题" size="sm" disabled={!editable}
+            onPress={() => { if (owns() && draft.returnChatId) leave(true); }} />}
+        </View>
+      </View> : undefined}
+    </ChatPane>
       {confirmCancel && <Modal open title="放弃这份草稿？" onOpenChange={setConfirmCancel}>
         <Modal.Content>
           <Text style={muted}>确认后将清除本地草稿。已提交的请求仍由原话题处理。</Text>

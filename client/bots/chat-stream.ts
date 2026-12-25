@@ -1,3 +1,5 @@
+import type { Outgoing } from "./launch";
+import { messageIds, redactHandoff } from "../../shared/bot-messages";
 import { botBindingIssue, boundBotId, isExcludedBotSession, type BotRecord } from "../../shared/bots";
 import { formatBotRpcError } from "./model";
 import { toolMessage, type ChatMessage as Message } from "./chat-display";
@@ -12,16 +14,61 @@ export type ChatState = {
   agent?: Agent;
   loading: boolean;
   loadingOlder?: boolean;
+  queuedIds?: readonly string[];
+  queuedTexts?: readonly string[];
   queue?: { held: boolean; count: number; first: string };
   error?: string;
   onLoadOlder?: () => void;
 };
+
+export function reconcileOutgoing(state: ChatState, outgoing: Outgoing[]) {
+  const pending: Outgoing[] = [];
+  const visible: Outgoing[] = [];
+  const consumed = new Set<string>();
+  if (!outgoing.length) return { pending, visible, consumed };
+  const known = new Set(state.queuedIds);
+  const receipts = new Set(outgoing.map(item => item.messageId).filter(Boolean));
+  const candidates = new Set<number>();
+  const positions = new Map<string, number>();
+  state.messages.forEach((row, index) => {
+    positions.set(row.id, index);
+    if (row.role !== "user") return;
+    const ids = messageIds(row);
+    for (const id of ids) known.add(id);
+    if (ids.some(id => receipts.has(id))) consumed.add(row.id);
+    else candidates.add(index);
+  });
+  for (const item of outgoing) {
+    if (item.messageId && known.has(item.messageId)) continue;
+    const after = item.afterRow ? positions.get(item.afterRow) : -1;
+    const match = after === undefined ? undefined : [...candidates].find(index => {
+      const row = state.messages[index];
+      return index > after && !item.previousIds?.has(row.id) && (!item.messageId || !row.clientMessageId) &&
+        !messageIds(row).some(id => item.previousIds?.has(id)) &&
+        row.text === item.text && (row.imageCount ?? 0) === (item.imageCount ?? 0);
+    });
+    if (match !== undefined) {
+      candidates.delete(match);
+      if (item.delivery === "等待同步") {
+        consumed.add(state.messages[match].id);
+        continue;
+      }
+    }
+    pending.push(item);
+    const earlyQueue = !item.messageId && state.queuedIds?.some((id, index) =>
+      !item.previousIds?.has(id) && !receipts.has(id) && state.queuedTexts?.[index] === item.text);
+    if (match === undefined && !earlyQueue) visible.push(item);
+  }
+  return { pending, visible, consumed };
+}
 
 function project(entries: Entry[], epoch: string, running: boolean) {
   return entries.flatMap<Message>(({ item, seqStart }, index) => {
     const id = epoch + ":" + seqStart;
     switch (item.type) {
       case "user_message": return [{ id, role: "user", text: item.text,
+        ...(item.messageId ? { messageId: item.messageId } : {}),
+        ...("clientMessageId" in item && typeof item.clientMessageId === "string" ? { clientMessageId: item.clientMessageId } : {}),
         ...(item.images?.length ? { imageCount: item.images.length } : {}) }];
       case "assistant_message": return [{ id, role: "assistant", text: item.text, messageId: item.messageId, pending: running && index === entries.length - 1 }];
       case "tool_call": {
@@ -35,12 +82,44 @@ function project(entries: Entry[], epoch: string, running: boolean) {
   });
 }
 
+export type ForkContext = { quote: string; count: number; shortened: boolean };
+
+export function canFork(message: Message) {
+  return !message.pending && (message.role === "assistant" || message.role === "user") &&
+    (!!message.text.trim() || !!message.imageCount) &&
+    !(message.role === "user" && /^\[paseo-plus:(?!bot-fork\])/.test(message.text));
+}
+
+function quoteHistory(rows: Message[], incomplete: boolean): ForkContext {
+  const lines: string[] = [];
+  let remaining = 90_000;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (!canFork(row)) continue;
+    const prefix = row.role === "user" ? "用户 > " : "助手 > ";
+    const text = redactHandoff(row.text).replace(/\r\n?|\n|\u2028|\u2029/g, "\n> ") +
+      (row.imageCount ? " [省略图片 " + row.imageCount + " 张]" : "");
+    const line = prefix + text;
+    if (line.length + 1 > remaining) {
+      incomplete = true;
+      if (!lines.length) lines.push(prefix + text.slice(0, 7000) + "…[已截断]");
+      break;
+    }
+    lines.push(line);
+    remaining -= line.length + 1;
+  }
+  if (!lines.length) throw new Error("没有可引用的对话");
+  return { count: lines.length, quote: lines.reverse().join("\n"), shortened: incomplete };
+}
+
 export function observeChat(handle: BotHandle, chat: Bots["chat"], hostId: string, bot: BotRecord, agentId: string,
   publish: (state: ChatState) => void) {
   let closed = false;
   let stopAgent: (() => void) | undefined;
   let stopQueue: (() => void) | undefined;
   let queue: ChatState["queue"];
+  let queuedIds: string[] = [];
+  let queuedTexts: string[] = [];
   let stopTimeline: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let agent: Agent | undefined;
@@ -89,7 +168,7 @@ export function observeChat(handle: BotHandle, chat: Bots["chat"], hostId: strin
   let loadingOlder = false;
   const emit = () => {
     if (!closed && ready) publish({ messages: project(entries, end?.epoch ?? "", agent?.status === "running"),
-      agent, readOnlyReason: readOnlyReason(), queue, loading: false, loadingOlder, onLoadOlder: older && start ? loadOlder : undefined });
+      agent, readOnlyReason: readOnlyReason(), queue, queuedIds: queue ? queuedIds : [], queuedTexts: queue ? queuedTexts : [], loading: false, loadingOlder, onLoadOlder: older && start ? loadOlder : undefined });
   };
   function loadOlder() {
     if (!closed && !busy && older && start) void sync("before");
@@ -178,6 +257,8 @@ export function observeChat(handle: BotHandle, chat: Bots["chat"], hostId: strin
     try {
       stopQueue = handle.queue.subscribe(({ items, held }) => {
         if (closed || run !== generation) return;
+        queuedIds = items.map(item => item.id);
+        queuedTexts = items.map(item => item.text);
         queue = items.length ? { held, count: items.length, first: items[0].text } : undefined;
         emit();
       }, { onError: clear });
@@ -241,9 +322,51 @@ export function observeChat(handle: BotHandle, chat: Bots["chat"], hostId: strin
     await subscription.ready;
     if (!closed && !generation) { listening = true; watchQueue(); void sync("tail"); }
   }
+  async function fork(boundary: Message): Promise<ForkContext> {
+    const run = generation;
+    const epoch = end?.epoch ?? "";
+    const changed = () => new Error("原话题内容已变化，请重新选择分叉点");
+    const resynced = () => new Error("历史记录已重新同步，请加载原消息后重新选择分叉点");
+    const ensureCurrent = () => {
+      if (closed || readOnlyReason()) throw changed();
+      if (!ready || run !== generation || (end?.epoch ?? "") !== epoch) throw resynced();
+    };
+    const selected = () => {
+      ensureCurrent();
+      const rows = project(entries, epoch, agent?.status === "running");
+      const index = rows.findIndex(row => row.id === boundary.id);
+      const row = rows[index];
+      if (!row) throw resynced();
+      if (!canFork(row) || row.clientMessageId !== boundary.clientMessageId || row.text !== boundary.text || row.role !== boundary.role ||
+          row.imageCount !== boundary.imageCount || row.messageId !== boundary.messageId) throw changed();
+      return rows.slice(0, index + 1);
+    };
+    let rows = selected();
+    let cursor = start;
+    let more = older;
+    const access = await chat({ id: bot.id, hostId, agentId });
+    ensureCurrent();
+    if (access.status !== "ready" || access.agentId !== agentId ||
+        access.workspaceId !== workspaceId) throw changed();
+    for (let pages = 0; more && pages < 32; pages++) {
+      if (!cursor || rows.reduce((n, row) => n + (canFork(row) ? row.text.length : 0), 0) >= 90_000) break;
+      const page = await handle.timeline.refetch({ direction: "before", cursor, limit: 60, projection: "projected" });
+      ensureCurrent();
+      if (page.agentId !== agentId || page.error || (page.agent && !check(page.agent))) throw changed();
+      if (page.reset || page.gap || page.staleCursor || page.retirements?.length || page.epoch !== epoch) throw resynced();
+      if (page.hasOlder && (!page.startCursor || page.startCursor.seq >= cursor.seq)) throw changed();
+      const before = cursor.seq;
+      const previous = page.entries.filter(item => item.seqStart < before);
+      rows = [...project(previous, epoch, false), ...rows];
+      cursor = page.startCursor;
+      more = page.hasOlder;
+    }
+    selected();
+    return quoteHistory(rows, more);
+  }
   void startListening().catch(fail);
   return {
-    dispose, refresh: schedule,
+    dispose, fork, refresh: schedule,
     canSend: (checkOnly = false) => !closed && ready && !!agent && !readOnlyReason() &&
       (checkOnly || (!agent.pendingPermissions?.length && agent.attentionReason !== "permission")),
   };

@@ -1,12 +1,12 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
-import { useId, useLayoutEffect, useState, type ComponentProps, type ComponentRef, type ReactNode, type Ref } from "react";
+import { useId, useLayoutEffect, useRef, useState, type ComponentProps, type ComponentRef, type ReactNode, type Ref } from "react";
 import { ActivityIndicator, Image, Platform, Pressable, Text, View, useWindowDimensions } from "react-native";
 import { Button, row } from "../ui/primitives";
 import { CONTENT_MAX_WIDTH, nativeTokens, errorText } from "./native";
 import { multilineStyle } from "./theme";
 import { applyCommand, clampHeight, commandQuery, commandsAt, filterCommands, MIN_INPUT_HEIGHT_WEB, ringRotations,
-  resolveMaxInputHeight, type SlashCommand } from "./logic";
+  recallPrompt, type RecallPosition, resolveMaxInputHeight, type SlashCommand } from "./logic";
 import type { BotHandle } from "./store";
 import { isDraftSendShortcut, type ImageQueue } from "./launch";
 import { BOT_IMAGE_BYTES, BOT_MAX_IMAGES, botImageMime, botImageSchema, type BotImage } from "../../shared/bots";
@@ -90,8 +90,9 @@ export function useCommands(handle?: BotHandle | null, authorize?: () => Promise
   return state;
 }
 
-export function Composer({ theme, inputId, inputRef, imageEditor, field, handle, notices, controls, actions, onSubmit }: {
+export function Composer({ theme, inputId, inputRef, imageEditor, field, handle, notices, controls, actions, history, onSubmit }: {
   imageEditor: ImageEditor;
+  history?(): string[];
   theme: PluginTheme; inputId?: string; inputRef?: Ref<ComponentRef<typeof TextInput>>;
   field: ComponentProps<typeof TextInput> & { "aria-describedby"?: string; value: string; onChangeText(text: string): void };
   handle?: BotHandle | null; notices?: ReactNode; controls?: ReactNode; actions: ReactNode; onSubmit(): void;
@@ -103,6 +104,10 @@ export function Composer({ theme, inputId, inputRef, imageEditor, field, handle,
   const slot = useId();
   const wrapperId = inputId ?? slot;
   const { queue } = imageEditor;
+  const recalled = useRef<RecallPosition | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (!field.editable || !field.value || queue.images?.length || queue.reading) recalled.current = undefined;
+  }, [field.value, field.editable, queue.images, queue.reading]);
   useLayoutEffect(() => {
     if (Platform.OS !== "web" || !field.editable) return;
     const wrapper = browser.document?.getElementById(wrapperId);
@@ -113,7 +118,8 @@ export function Composer({ theme, inputId, inputRef, imageEditor, field, handle,
   const [focused, setFocused] = useState(false);
   const [inputHeight, setInputHeight] = useState(MIN_INPUT_HEIGHT_WEB);
   const [cursor, setCursor] = useState<number>();
-  const query = commandQuery(field.value, cursor ?? field.value.length);
+  const recalling = recalled.current && recalled.current.items[recalled.current.index] === field.value;
+  const query = recalling ? undefined : commandQuery(field.value, cursor ?? field.value.length);
   const commandsVisible = !!(query && field.editable && handle?.commands);
   const commandState = useCommands(commandsVisible ? handle : null);
   const commandList = query ? filterCommands(commandsAt(query.position, [], commandState?.commands ?? []), query.query) : [];
@@ -170,9 +176,19 @@ export function Composer({ theme, inputId, inputRef, imageEditor, field, handle,
                 onFocus={event => { setFocused(true); field.onFocus?.(event); }}
                 onBlur={event => { setFocused(false); field.onBlur?.(event); }}
                 onSelectionChange={event => { setCursor(event.nativeEvent.selection.end); field.onSelectionChange?.(event); }}
-                onChangeText={text => { setCursor(undefined); field.onChangeText(text); }}
+                onChangeText={text => { recalled.current = undefined; setCursor(undefined); field.onChangeText(text); }}
                 onKeyPress={event => {
                   if (inputId && Platform.OS === "web") return;
+                  if (history && field.editable && !queue.images?.length && !queue.reading && !commandsVisible) {
+                    const recalledValue = recallPrompt(event.nativeEvent, field.value, recalled.current, history);
+                    if (recalledValue) {
+                      event.preventDefault();
+                      recalled.current = recalledValue.position;
+                      setCursor(undefined);
+                      field.onChangeText(recalledValue.text);
+                      return;
+                    }
+                  }
                   if (isDraftSendShortcut(event.nativeEvent, Platform.OS === "web")) {
                     event.preventDefault();
                     if (field.editable) onSubmit();

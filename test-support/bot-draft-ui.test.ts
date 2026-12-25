@@ -16,6 +16,7 @@ const { mockBotHost } = await import("./bot-host");
 const { BotService, registerBots } = await import("../server/bots/service");
 const { BotStore } = await import("../server/bots/store");
 const shared = await import("../shared/bots");
+const botMessages = await import("../shared/bot-messages");
 const factory = await import("../shared/factory");
 const cards = await import("../shared/factory-card");
 const choices = await import("../shared/quick-choices");
@@ -200,7 +201,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   }
   const host = { id: "test-host" };
   const allBots = [bot];
-  const liveAgents: { id: string; hostId: string; title: string; status: string; workspaceId: string; archivedAt?: string; attentionReason?: string; requiresAttention?: boolean; currentModeId?: string; lastActivityAt?: string; background?: boolean }[] = [];
+  const liveAgents: { waitingOn?: number; parentAgentId?: string; labels?: Record<string,string>; model?: string; id: string; hostId: string; title: string; status: string; workspaceId: string; archivedAt?: string; attentionReason?: string; requiresAttention?: boolean; currentModeId?: string; lastActivityAt?: string; background?: boolean }[] = [];
   const probes = { lists: 0, individual: 0 };
   let delayTopics = false;
   const store = {
@@ -286,6 +287,10 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   let failedTool = false;
   let missingHandle = false;
   const handles = new Map<string, unknown>();
+  type QueueItem = { id: string; text: string };
+  const queueListeners = new Map<string, (value: { held: boolean; items: QueueItem[] }) => void>();
+  const refreshTimeline = new Map<string, () => void>();
+  const projected = { distinctIds: false, limit: Infinity, calls: [] as string[] };
   function useBotHandle(id: string, hostId: string) {
     assert.equal(hostId, host.id);
     if (missingHandle) return null;
@@ -295,15 +300,30 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
         ...handle, id,
         commands: async () => ({ agentId: id, commands: await loadCommands() }),
         subscribe: () => () => {},
+        queue: { subscribe(listener: (value: { held: boolean; items: QueueItem[] }) => void) {
+          queueListeners.set(id, listener);
+          return () => queueListeners.delete(id);
+        } },
         timeline: {
-          subscribe() {
+          subscribe(listener: (value: { event: { type: string } }) => void) {
             watchedStarts++;
             watched.add(id);
-            return Object.assign(() => watched.delete(id), { ready: Promise.resolve() });
+            refreshTimeline.set(id, () => listener({ event: { type: "append" } }));
+            return Object.assign(() => { watched.delete(id); refreshTimeline.delete(id); }, { ready: Promise.resolve() });
           },
-          async refetch() {
+          async refetch({ direction, cursor, projection }: { direction: string; cursor?: { seq: number }; projection: string }) {
+            assert.equal(projection, "projected");
+            projected.calls.push(direction);
             const page = await handle.timeline.refetch();
-            return { ...page, agentId: id, epoch: "fixture", entries: [...page.entries, ...(failedTool ? [{ item: { type: "tool_call", name: "shell", status: "failed" } }] : [])].map((e, i) => ({ ...e, seqStart: i, seqEnd: i })) };
+            const rows = page.entries.map(({ item }, i) => ({ seqStart: i, seqEnd: i,
+              item: projected.distinctIds && item.type === "user_message" ? { ...item, clientMessageId: item.messageId, messageId: "provider-" + i } : item }));
+            const end = direction === "before" ? cursor!.seq : rows.length;
+            const start = direction === "after" ? cursor!.seq + 1 : Math.max(0, end - projected.limit);
+            const entries: unknown[] = rows.slice(start, end);
+            if (failedTool) entries.push({ seqStart: end, seqEnd: end, item: { type: "tool_call", name: "shell", status: "failed" } });
+            return { ...page, agentId: id, epoch: "fixture", entries, hasOlder: start > 0,
+              startCursor: rows.length ? { epoch: "fixture", seq: start } : null,
+              endCursor: rows.length ? { epoch: "fixture", seq: end - 1 } : null };
           },
         },
       });
@@ -382,7 +402,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     "../factory/conversation-card": { ConversationCard: widget("FactoryCard") },
     "../factory/store": { useFactoryFeed: () => ({ runs: [] }) },
     "./management-tabs": { BotMemoryTab: widget("Memory"), BotSchedulesTab: widget("Schedules") },
-    "../../shared/bots": shared, "./tokens": tokens, "../ui/tokens": tokens,
+    "../../shared/bot-messages": botMessages, "../../shared/bots": shared, "./tokens": tokens, "../ui/tokens": tokens,
     "../ui/settings-page": { SettingsFeedback: widget("SettingsFeedback") },
     "./store": { useBots: () => store, useBotHandle }, "./chat-transcript": { ChatTranscript: (props: VNode["props"]) => {
       if (!richMessages) return widget("Transcript")(props);
@@ -419,6 +439,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     return { type: actualEditor, key: null, props };
   };
   load("./chat-display", "../client/bots/chat-display.ts");
+  load("./chat-stream", "../client/bots/chat-stream.ts");
   for (const name of ["Options", "Composer", "ChatPaneFrame", "FindBar", "Stream"]) load("./" + name, "../client/bots/" + name + ".tsx");
   load("./topic-model", "../client/bots/topic-model.tsx");
   load("./draft", "../client/bots/draft.tsx");
@@ -426,7 +447,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   load("./inspector-pane", "../client/bots/inspector-pane.tsx");
   load("./activity", "../client/bots/activity.tsx");
   const { BotsSidebarItem } = load("./panel-header", "../client/bots/panel-header.tsx");
-  load("./chat-stream", "../client/bots/chat-stream.ts");
+  load("./DispatchProgress", "../client/bots/DispatchProgress.tsx");
   load("./chat-pane", "../client/bots/chat-pane.tsx");
   for (const name of ["BotPanel", "BotSidebar", "BotsSurface"]) load("./" + name, "../client/bots/" + name + ".tsx");
   load("./panel", "../client/bots/panel.tsx");
@@ -479,6 +500,12 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   return {
     launcher, provider, host, bot, service, requests, opened, watched, verified, probes, allBots, liveAgents, store,
     commands(callback: typeof loadCommands) { loadCommands = callback; },
+    projected, refreshTimeline,
+    emitQueue(id: string, items: QueueItem[]) {
+      const emit = queueListeners.get(id);
+      assert.ok(emit);
+      emit({ held: false, items });
+    },
     pointers, watchedStarts: () => watchedStarts, withMessages() { richMessages = true; }, withFailure() { failedTool = true; },
     prefs, displayPrefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
     showSidebar() { sidebar = true; },
@@ -489,7 +516,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     openDraft() {
       webDocument.activeElement = otherButton;
       const active = launcher.getActive(host.id, bot.id);
-      press(active?.text && !active.operation ? bot.name + " · 继续草稿" : "新话题 " + bot.name);
+      press(active?.text && !active.fork && !active.operation ? bot.name + " · 继续草稿" : "新话题 " + bot.name);
       render();
     },
     pause(hook?: () => Promise<void>) { beforeRequest = hook; },
@@ -1245,7 +1272,10 @@ test("desktop chat keeps drafts on search, isolates topics and returns to A with
   const send = h.button("发送").props.onPress as Action;
   send();
   send();
+  const visible = () => (findAll(h.render(), n => n.type === "Transcript")[0].props.messages as {text: string; delivery?: string}[]);
+  assert.deepEqual(visible().map(m => [m.text, m.delivery]), [["A draft", "发送中…"]]);
   await switchTo("B");
+  assert.deepEqual(visible(), []);
   assert.equal(field().props.value, "B draft");
   block.release();
   await until(() => h.provider.sent[0]);
@@ -1256,6 +1286,7 @@ test("desktop chat keeps drafts on search, isolates topics and returns to A with
   assert.equal(field().props.value, "");
   const transcript = await ready();
   assert.equal((transcript.props.messages as { text: string }[])[0].text, "A draft");
+  assert.deepEqual(visible().map(m => [m.text, m.delivery]), [["A draft", undefined]]);
   assert.deepEqual(h.opened, []);
   h.press("打开原生会话");
   assert.deepEqual(h.opened, [{ agentId: a.agentId, serverId: h.host.id }]);
@@ -1277,6 +1308,7 @@ test("new topic stays beside the list and a late first receipt cannot replace a 
   const late = h.gate();
   h.afterRequest(() => late.promise);
   h.press("发送");
+  assert.match(collectText(h.render()), /original/);
   await until(() => h.provider.sent[0]);
   const otherRow = findAll(h.render(), n => n.type === "Pressable" && String(n.props.accessibilityLabel).startsWith("继续 Other，"))[0];
   (otherRow.props.onPress as Action)();
@@ -2481,4 +2513,367 @@ test("cross-provider confirmation edits the new runtime without carrying the old
   await until(() => h.getParams().chatId !== h.a.agentId ? true : undefined);
   assert.deepEqual(JSON.parse(h.provider.calls.config), { provider: "antigravity/gemini",
     thinkingOptionId: "high", modeId: "full-access", options: { size: "large" } });
+});
+
+test("dispatch bar follows the current topic and host, preserves approvals and opens the child", async t => {
+  const h = await inlineFixture(t);
+  h.navigate(h.params);
+  await h.ready();
+  assert.equal(h.button("派工进度"), undefined);
+  const child = { id: "child", hostId: h.host.id, parentAgentId: h.a.agentId, title: "主程",
+    status: "running", model: "test-model", workspaceId: "worktree" };
+  h.liveAgents.push(child, { ...child, id: "review", title: "评审", status: "idle", attentionReason: "permission" },
+    { ...child, id: "old", title: "旧任务", archivedAt: "today" },
+    { ...child, id: "helper", background: true, title: "后台辅助" },
+    { ...child, id: "waiting", parentAgentId: undefined, labels: { "paseo.parent-agent-id": h.a.agentId },
+      status: "idle", waitingOn: 1, title: "等待任务" },
+    { ...child, id: "other", parentAgentId: "other-topic" }, { ...child, id: "remote", hostId: "remote" },
+    { ...child, id: "conflict", labels: { "paseo.parent-agent-id": "wrong" } });
+  assert.match(collectText(h.render()), /待审批 1 · 执行中 1 · 等待中 1/);
+  assert.match(collectText(h.render()), /等待派工结果/);
+  h.press("派工进度");
+  assert.match(collectText(h.render()), /test-model/);
+  assert.doesNotMatch(collectText(h.render()), /旧任务|后台辅助/);
+  child.status = "error";
+  assert.match(collectText(h.render()), /待审批 1 · 失败 1/);
+  h.press("打开子会话 主程");
+  assert.deepEqual(h.opened, [{ agentId: "child", serverId: h.host.id }]);
+  assert.equal(h.provider.sent.length, 0);
+});
+
+test("optimistic echoes reconcile identical sends by id and preserve earlier history", async t => {
+  const h = await inlineFixture(t);
+  const rows = () => findAll(h.render(), n => n.type === "Transcript")[0].props.messages as {text:string; delivery?: string}[];
+  h.projected.distinctIds = true;
+  h.provider.sent.push({ agentId: h.a.agentId, text: "same", messageId: "older" });
+  h.navigate(h.params);
+  await h.ready();
+  for (let i = 2; i <= 3; i++) {
+    h.type("same");
+    h.press("发送");
+    assert.equal(rows().length, i);
+    assert.equal(rows().at(-1)?.delivery, "发送中…");
+    await until(() => rows().length === i && rows().every(m => !m.delivery) ? true : undefined);
+  }
+  assert.equal(new Set(h.provider.sent.map(m => m.messageId)).size, 3);
+  assert.deepEqual(h.launcher.reply(h.host.id, h.bot.id, h.a.agentId).outgoing, []);
+});
+
+test("composer recalls only the current topic's confirmed prompts and protects edits, selection and IME", async t => {
+  const h = await inlineFixture(t);
+  for (const [i, text] of ["first", "second\nline", "second\nline", "[paseo-plus:bot-schedule]\ncheck"].entries()) {
+    h.provider.sent.push({ agentId: h.a.agentId, messageId: String(i), text });
+  }
+  h.provider.sent.push({ agentId: "other", messageId: "not-ours", text: "other topic" });
+  h.navigate(h.params);
+  await h.ready();
+  const key = (name: string, start = 0, end = start, extra = {}) => {
+    let prevented = false;
+    (h.field().props.onKeyPress as Action)({
+      nativeEvent: { key: name, target: {selectionStart: start, selectionEnd: end}, ...extra },
+      preventDefault: () => { prevented = true; },
+    });
+    return prevented;
+  };
+  assert.equal(key("ArrowUp", 0, 0, { isComposing: true }), false);
+  assert.equal(key("ArrowUp", 0, 0, { shiftKey: true }), false);
+  assert.equal(key("ArrowUp"), true);
+  assert.equal(h.field().props.value, "second\nline");
+  assert.equal(key("ArrowUp", 0, 3), false);
+  assert.equal(key("ArrowUp", 9), false);
+  assert.equal(key("ArrowUp"), true);
+  assert.equal(h.field().props.value, "first");
+  assert.equal(key("ArrowDown"), true);
+  assert.equal(key("ArrowDown", 10), true);
+  assert.equal(h.field().props.value, "");
+  key("ArrowUp");
+  h.type("edited");
+  assert.equal(key("ArrowDown"), false);
+  assert.equal(h.field().props.value, "edited");
+  h.type("");
+  h.paste([screenshot]);
+  await h.launcher.reply(h.host.id, h.bot.id, h.a.agentId).reading;
+  assert.equal(key("ArrowUp"), false);
+  assert.equal(h.provider.sent.length, 5);
+});
+
+test("fork creates a separate unsent draft up to the selected message and keeps the old topic intact", async t => {
+  const h = await inlineFixture(t);
+  h.withMessages();
+  h.openDraft();
+  h.change("keep old draft");
+  const previous = h.getParams().draftId!;
+  for (const [i, text] of ["first", "boundary", "after"].entries()) {
+    h.provider.sent.push({ agentId: h.a.agentId, text, messageId: String(i) });
+  }
+  h.navigate(h.params);
+  await h.ready();
+  h.type("source draft");
+  const forks = findAll(h.render(), n => n.type === "Pressable" && n.props.accessibilityLabel === "从此处分叉话题");
+  assert.equal(forks.length, 3);
+  (forks[1].props.onPress as Action)();
+  await until(() => h.getParams().draftId);
+  assert.notEqual(h.getParams().draftId, previous);
+  assert.equal(h.launcher.getDraft(h.host.id, h.bot.id, previous)?.text, "keep old draft");
+  assert.equal(h.launcher.reply(h.host.id, h.bot.id, h.a.agentId).text, "source draft");
+  assert.equal(h.input().props.value, "");
+  assert.match(collectText(h.render()), /boundary/);
+  assert.equal(h.provider.sent.length, 3);
+  assert.equal(h.button("发送").props.disabled, true);
+  h.change("new instruction");
+  h.press("发送");
+  await until(() => h.provider.sent[3]);
+  const sent = h.provider.sent[3];
+  assert.notEqual(sent.agentId, h.a.agentId);
+  assert.match(sent.text, /仅作引用[\s\S]*first[\s\S]*boundary[\s\S]*new instruction$/);
+  assert.doesNotMatch(sent.text, /after|source draft|keep old draft/);
+  assert.equal(h.provider.agents.has(h.a.agentId), true);
+  Object.assign(h.bot, (await h.service.list()).bots[0]);
+  await until(() => h.button("原话题"));
+  h.press("原话题");
+  assert.equal(h.getParams().chatId, h.a.agentId);
+  await h.ready();
+  assert.equal(h.field().props.value, "source draft");
+});
+
+test("early echo while revisiting a sending topic stays single until the exact receipt arrives", async t => {
+  const h = await inlineFixture(t);
+  h.navigate(h.params);
+  await h.ready();
+  const gate = h.gate();
+  const chat = h.store.chat;
+  h.store.chat = async input => {
+    const result = await chat(input);
+    if (input.submission) await gate.promise;
+    return result;
+  };
+  h.type("early");
+  h.press("发送");
+  await until(() => h.provider.sent[0]);
+  h.openDraft();
+  h.render();
+  h.navigate(h.params);
+  const rows = () => findAll(h.render(), n => n.type === "Transcript")[0]?.props.messages as {text:string; delivery?:string}[];
+  await until(() => rows()?.some(row => row.text === "early" && !row.delivery) ? true : undefined);
+  assert.equal(rows().length, 1);
+  gate.release();
+  await h.ready();
+  assert.equal(rows().length, 1);
+  assert.equal(h.provider.sent.length, 1);
+});
+
+test("native display exposes a fork picker and removing its quote leaves a plain new topic", async t => {
+  const h = await inlineFixture(t);
+  h.displayPrefs.values.mode = "native";
+  h.provider.sent.push({ agentId: h.a.agentId, text: "original", messageId: "source" });
+  h.withMessages();
+  h.navigate(h.params);
+  await h.ready();
+  h.press("选择分叉点");
+  assert.ok(h.button("从此处分叉话题"));
+  h.press("返回原生视图");
+  assert.equal(findAll(h.render(), n => n.type === "AgentChat").length, 1);
+  h.press("选择分叉点");
+  h.press("从此处分叉话题");
+  await until(() => h.input());
+  h.change("new");
+  h.press("移除引用");
+  h.press("发送");
+  await until(() => h.provider.sent[1]);
+  assert.equal(h.provider.sent[1].text, "new");
+  assert.equal(h.requests.at(-1)?.forkedFromAgentId, undefined);
+});
+
+test("queue echo appears only in the banner before and after acknowledgement, then once in the timeline", async t => {
+  const h = await inlineFixture(t);
+  h.projected.distinctIds = true;
+  Object.assign(h.provider.agents.get(h.a.agentId)!, { status: "running" });
+  h.navigate(h.params);
+  await h.ready();
+  const gate = h.gate();
+  const chat = h.store.chat;
+  const reply = h.launcher.reply(h.host.id, h.bot.id, h.a.agentId);
+  const rows = () => findAll(h.render(), n => n.type === "Transcript")[0]?.props.messages as { text: string; delivery?: string }[] | undefined;
+  h.store.chat = async input => {
+    const result = await chat(input);
+    if (input.submission) await gate.promise;
+    return result;
+  };
+  h.type("queued once");
+  h.press("排队发送");
+  await until(() => h.provider.sent.length ? true : undefined);
+  const message = h.provider.sent.pop()!;
+  assert.equal(rows()?.[0]?.delivery, "发送中…");
+  h.emitQueue(h.a.agentId, [{ id: message.messageId, text: message.text }]);
+  assert.match(collectText(h.render()), /排队中.*queued once/);
+  assert.equal(rows()?.length ?? 0, 0);
+  gate.release();
+  await h.ready();
+  assert.equal(rows()?.length ?? 0, 0);
+  assert.equal(reply.outgoing.length, 0);
+  h.provider.sent.push(message);
+  h.emitQueue(h.a.agentId, []);
+  h.refreshTimeline.get(h.a.agentId)!();
+  await until(() => rows()?.[0]?.text);
+  assert.doesNotMatch(collectText(h.render()), /排队中|等待同步/);
+  assert.equal(rows()?.length, 1);
+  assert.equal(rows()?.[0]?.delivery, undefined);
+  assert.equal(h.provider.sent.length, 1);
+});
+
+test("a failed fork keeps the receipt alert and returning to edit removes only the unconfirmed echo", async t => {
+  const h = await inlineFixture(t);
+  h.withMessages();
+  h.provider.sent.push({ agentId: h.a.agentId, messageId: "old", text: "existing" });
+  const chat = h.store.chat;
+  let failHistory = false;
+  h.store.chat = async input => {
+    if (failHistory && !input.submission) throw new Error("fork history unavailable");
+    return chat(input);
+  };
+  h.navigate(h.params);
+  await h.ready();
+  h.provider.onSend(async () => { throw new Error("timeout"); });
+  h.type("unconfirmed");
+  h.press("发送");
+  await until(() => h.button("核对发送回执"));
+  const reply = h.launcher.reply(h.host.id, h.bot.id, h.a.agentId);
+  const error = reply.error!;
+  assert.ok(error);
+  const rows = () => findAll(h.render(), n => n.type === "Transcript")[0].props.messages as { text: string; delivery?: string }[];
+  assert.equal(rows().at(-1)?.delivery, "待核对");
+  failHistory = true;
+  h.press("从此处分叉话题");
+  await until(() => collectText(h.render()).includes("fork history unavailable") ? true : undefined);
+  assert.equal(reply.error, error);
+  assert.ok(collectText(h.render()).includes(error));
+  assert.ok(h.button("核对发送回执"));
+  h.press("已核对，返回编辑");
+  assert.equal(h.field().props.editable, true);
+  assert.equal(h.field().props.value, "unconfirmed");
+  assert.equal(reply.outgoing.length, 0);
+  assert.deepEqual(rows().map(m => m.text), ["existing"]);
+  assert.equal(h.provider.sent.length, 1);
+});
+
+test("slash recall skips the command menu until edited and a fork contributes only its instruction", async t => {
+  const h = await inlineFixture(t);
+  const text = botMessages.forkMessage("用户 > history\n助手 > do not recall", "fork instruction");
+  for (const [i, value] of [text, "/explain", "[paseo-plus:bot-fork]\nbad"].entries()) {
+    h.provider.sent.push({ agentId: h.a.agentId, messageId: String(i), text: value });
+  }
+  let calls = 0;
+  h.commands(async () => { calls++; return [{ name: "explain", kind: "skill", description: "Use skill", argumentHint: "" }]; });
+  h.navigate(h.params);
+  await h.ready();
+  const key = (key: string) => {
+    let handled = false;
+    (h.field().props.onKeyPress as Action)({ nativeEvent: { key }, preventDefault() { handled = true; } });
+    return handled;
+  };
+  assert.ok(key("ArrowUp"));
+  assert.equal(h.field().props.value, "/explain");
+  assert.ok(key("ArrowUp"));
+  assert.equal(h.field().props.value, "fork instruction");
+  assert.ok(key("ArrowDown"));
+  assert.equal(h.field().props.value, "/explain");
+  assert.equal(calls, 0);
+  h.type("/exp");
+  assert.equal(key("ArrowUp"), false);
+  await until(() => calls || undefined);
+  assert.equal(h.field().props.value, "/exp");
+});
+
+test("fork uses the live model, isolates permission and options, and restores separately from a blank topic", async t => {
+  const h = await inlineFixture(t);
+  h.withMessages();
+  Object.assign(h.provider.agents.get(h.a.agentId)!, { model: "fast", thinkingOptionId: "low", currentModeId: "full-access",
+    options: { fast: true }, availableModes: [{ id: "full-access", isUnattended: true }, { id: "ask" }] });
+  h.projected.limit = 1;
+  for (const [i, text] of ["api_key=private-fixture\nreadable line", "last line"].entries()) {
+    h.provider.sent.push({ agentId: h.a.agentId, messageId: String(i), text });
+  }
+  h.navigate(h.params);
+  await h.ready();
+  h.press("从此处分叉话题");
+  await until(() => h.input());
+  const fork = h.draft();
+  assert.equal(fork.model, "fast");
+  assert.equal(fork.thinkingOptionId, "low");
+  assert.equal(fork.modeId, "ask");
+  assert.equal(fork.options, undefined);
+  assert.ok(h.projected.calls.includes("before"));
+  assert.equal(fork.fork?.quote, "用户 > api_key=[已脱敏]\n> readable line\n用户 > last line");
+  assert.doesNotMatch(collectText(h.render()), /private-fixture/);
+  h.change("keep this");
+  h.press("返回原话题");
+  await h.ready();
+  assert.equal(h.getParams().chatId, h.a.agentId);
+  assert.ok(h.button(h.bot.name + " · 恢复分叉草稿"));
+  h.openDraft();
+  assert.notEqual(h.draft().id, fork.id);
+  assert.equal(h.draft().fork, undefined);
+  assert.equal(h.input().props.value, "");
+  h.press(h.bot.name + " · 恢复分叉草稿");
+  assert.equal(h.draft().id, fork.id);
+  assert.equal(h.input().props.value, "keep this");
+  assert.equal(h.provider.sent.length, 2);
+});
+
+test("fork shows clipping, enforces the combined length, and sends only the sanitized preview", async t => {
+  const h = await inlineFixture(t);
+  h.withMessages();
+  h.provider.sent.push({ agentId: h.a.agentId, messageId: "large", text: "Bearer not-for-target\n" + "x".repeat(92_000) });
+  h.navigate(h.params);
+  await h.ready();
+  h.press("从此处分叉话题");
+  await until(() => h.input());
+  assert.match(collectText(h.render()), /历史较长/);
+  const preview = h.draft().fork!.quote;
+  assert.doesNotMatch(preview, /not-for-target/);
+  assert.match(preview, /已截断/);
+  h.change("y".repeat(99_000));
+  assert.match(collectText(h.render()), /含引用最多 100,000/);
+  assert.equal(h.button("发送").props.disabled, true);
+  assert.equal(h.requests.length, 0);
+  h.change("new user instruction");
+  h.press("发送");
+  await until(() => h.provider.sent[1]);
+  assert.equal(h.provider.sent[1].text, botMessages.forkMessage(preview, "new user instruction"));
+  assert.equal(h.requests[0].modeId, null);
+  assert.equal(h.requests[0].options, null);
+});
+
+test("native display can fork across providers, send the masked history and return to the untouched source", async t => {
+  const h = await inlineFixture(t);
+  h.displayPrefs.values.mode = "native";
+  h.withMessages();
+  h.catalogReady();
+  h.provider.setProvidersSnapshot(async () => ({ entries: [{ provider: "codex", status: "ready" },
+    { provider: "antigravity", status: "ready", modes: [{ id: "full-access" }, { id: "ask" }] }] }));
+  const text = "password=\"private value\"\nAuthorization: Basic sample-credential";
+  h.provider.sent.push({ agentId: h.a.agentId, text, messageId: "native-source" });
+  h.navigate(h.params);
+  await h.ready();
+  h.press("选择分叉点");
+  h.press("从此处分叉话题");
+  await until(() => h.input());
+  const quote = h.draft().fork!.quote;
+  assert.doesNotMatch(quote, /private|value|sample-credential/);
+  h.change("continue here");
+  await until(() => h.select()?.props.accessibilityHint === models[0].label ? true : undefined);
+  h.press("本话题模型");
+  h.press("Antigravity");
+  await until(() => h.button("Gemini")?.props.disabled === false ? true : undefined);
+  h.press("Gemini");
+  h.press("发送");
+  await until(() => h.button("原话题"));
+  assert.equal(h.provider.sent[1].text, botMessages.forkMessage(quote, "continue here"));
+  assert.deepEqual(JSON.parse(h.provider.calls.config), { provider: "antigravity/gemini", thinkingOptionId: "medium", modeId: "ask" });
+  h.press("原话题");
+  await h.ready();
+  assert.equal(h.getParams().chatId, h.a.agentId);
+  assert.equal(h.provider.sent[0].text, text);
+  assert.equal(h.provider.sent.length, 2);
+  assert.equal(findAll(h.render(), n => n.type === "AgentChat").length, 1);
 });
