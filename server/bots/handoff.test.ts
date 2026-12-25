@@ -610,3 +610,35 @@ test("cross-provider handoff keeps explicit unattended modes and target controls
     assert.equal((await f.store.read())[0].threads.find(thread => thread.agentId === next.agentId)?.modeId, modeId ?? "ask");
   }
 });
+
+test("handoff rejects missing source provider and fails closed on unverified modes without availableModes", async t => {
+  const missingProvider = await fixture(t);
+  Object.assign(missingProvider.old, { provider: "" });
+  await assert.rejects(missingProvider.service.handoff({ id: missingProvider.bot.id }, missingProvider.paseo), /服务商/);
+  assert.equal(missingProvider.created.length, 0);
+
+  const catalogDowngrade = await fixture(t);
+  catalogDowngrade.setProvidersSnapshot(async () => ({ entries: [{ provider: "codex", status: "ready",
+    modes: [{ id: "auto-approve", isUnattended: true }, { id: "ask" }] }] }));
+  Object.assign(catalogDowngrade.old, { currentModeId: "auto-approve", availableModes: [] });
+  await catalogDowngrade.service.handoff({ id: catalogDowngrade.bot.id }, catalogDowngrade.paseo);
+  assert.equal(catalogDowngrade.created[0].config.modeId, "ask");
+
+  const emptyCatalog = await fixture(t);
+  Object.assign(emptyCatalog.old, { currentModeId: "auto-approve", availableModes: [] });
+  emptyCatalog.setOnCreate(async () => {
+    const created = emptyCatalog.agents.get(emptyCatalog.created[0].agentId)!;
+    Object.assign(created, { currentModeId: "auto-approve", availableModes: [{ id: "auto-approve", isUnattended: true }] });
+  });
+  await assert.rejects(emptyCatalog.service.handoff({ id: emptyCatalog.bot.id }, emptyCatalog.paseo), /无人值守/);
+  assert.deepEqual(emptyCatalog.archived, [emptyCatalog.created[0].agentId]);
+
+  const escalatedSuccessor = await fixture(t);
+  Object.assign(escalatedSuccessor.old, { currentModeId: "custom-safe", availableModes: [{ id: "custom-safe", isUnattended: false }] });
+  escalatedSuccessor.setOnCreate(async () => {
+    const created = escalatedSuccessor.agents.get(escalatedSuccessor.created[0].agentId)!;
+    Object.assign(created, { currentModeId: "custom-safe", availableModes: [{ id: "custom-safe", isUnattended: true }] });
+  });
+  await assert.rejects(escalatedSuccessor.service.handoff({ id: escalatedSuccessor.bot.id }, escalatedSuccessor.paseo), /无人值守/);
+  assert.deepEqual(escalatedSuccessor.archived, [escalatedSuccessor.created[0].agentId]);
+});

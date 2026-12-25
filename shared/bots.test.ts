@@ -143,6 +143,14 @@ test("binding follows workspace and lifetime while topic settings follow the nat
   assert.deepEqual(botTopicRuntime(bot, thread, agent), {
     provider: "codex", model: "new", modeId: "full-access", thinkingOptionId: "high", options: { fast: true },
   });
+  assert.deepEqual(botTopicRuntime(bot, thread, { provider: "claude", model: " " }), {
+    provider: "claude", model: "", modeId: undefined, thinkingOptionId: undefined,
+  });
+  assert.deepEqual(botTopicRuntime(bot, thread, {
+    provider: bot.runtime.provider, model: bot.runtime.model, currentModeId: null, thinkingOptionId: null, options: undefined,
+  }), {
+    provider: bot.runtime.provider, model: bot.runtime.model, modeId: undefined, thinkingOptionId: undefined,
+  });
   assert.equal(botTopicRuntime(bot, thread).modeId, "ask");
   assert.deepEqual(botTopicRuntime(bot, undefined), bot.runtime);
   assert.match(botBindingIssue(bot, { ...agent, workspaceId: "other" })!, /工作区/);

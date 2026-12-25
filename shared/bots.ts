@@ -413,16 +413,31 @@ export function botTopicRuntime(bot: BotRecord, thread: BotThreadRef | undefined
   provider?: string | null; model?: string | null; currentModeId?: string | null;
   thinkingOptionId?: string | null; options?: unknown;
 }): BotRecord["runtime"] {
-  const provider = normalizeProviderId(agent?.provider || thread?.provider || bot.runtime.provider);
-  const model = agent?.model ?? thread?.model ?? bot.runtime.model;
-  const sameProvider = provider === normalizeProviderId(bot.runtime.provider);
+  const provider = normalizeProviderId(agent?.provider?.trim() || thread?.provider?.trim() || bot.runtime.provider);
+  const botProvider = normalizeProviderId(bot.runtime.provider);
+  const threadProvider = normalizeProviderId(thread?.provider?.trim() || bot.runtime.provider);
+  const liveModel = agent?.model?.trim();
+  const threadModel = provider === threadProvider ? thread?.model?.trim() : undefined;
+  const botModel = provider === botProvider ? bot.runtime.model : undefined;
+  const model = liveModel || threadModel || botModel || "";
+  if (agent) {
+    const options = botRuntimeSchema.shape.options.safeParse(agent.options).data;
+    return {
+      provider,
+      model,
+      modeId: agent.currentModeId?.trim() || undefined,
+      thinkingOptionId: agent.thinkingOptionId?.trim() || undefined,
+      ...(options ? { options } : {}),
+    };
+  }
+  const sameProvider = provider === botProvider;
   const defaults = sameProvider && model === bot.runtime.model ? bot.runtime : undefined;
-  const savedMode = thread?.modeId !== undefined && provider === normalizeProviderId(thread.provider ?? bot.runtime.provider)
+  const savedMode = thread?.modeId !== undefined && provider === threadProvider
     ? thread.modeId ?? undefined : sameProvider ? bot.runtime.modeId : undefined;
-  const options = botRuntimeSchema.shape.options.safeParse(agent?.options ?? defaults?.options).data;
+  const options = botRuntimeSchema.shape.options.safeParse(defaults?.options).data;
   return {
-    provider, model, modeId: agent?.currentModeId ?? savedMode,
-    thinkingOptionId: agent?.thinkingOptionId ?? defaults?.thinkingOptionId,
+    provider, model, modeId: savedMode,
+    thinkingOptionId: defaults?.thinkingOptionId,
     ...(options ? { options } : {}),
   };
 }

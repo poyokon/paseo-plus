@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout, clearTimeout } from "node:timers";
 import type { PluginHandlerContext, PluginNotifications, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import { nextBotCron } from "../../shared/bot-cron";
-import { BOT_ID_METADATA_KEY, botBindingIssue, botScheduleSchema, botScheduleEditSchema, isExcludedBotSession, safeBotMode, type BotRecord, type BotSchedule } from "../../shared/bots";
+import { BOT_ID_METADATA_KEY, botBindingIssue, botScheduleSchema, botScheduleEditSchema, isExcludedBotSession, normalizeProviderId, safeBotMode, type BotRecord, type BotSchedule } from "../../shared/bots";
 import { isUnattendedBotMode } from "./provider";
 import type { createBotAutonomy } from "./autonomy";
 import { isBusyBotThread } from "./handoff";
@@ -21,14 +21,19 @@ const defaultTimers = {
 };
 const PENDING_TIMEOUT = 24 * 60 * 60_000;
 
-function permitsScheduledTurn(bot: BotRecord, agent: Parameters<typeof isUnattendedBotMode>[0] & { id: string }) {
+function permitsScheduledTurn(
+  bot: BotRecord,
+  agent: Parameters<typeof isUnattendedBotMode>[0] & { id: string; provider?: string | null },
+) {
   const mode = agent.currentModeId;
   const modes = agent.availableModes ?? [];
   if (!mode) {
     return !bot.runtime.modeId && !bot.threads.find(thread => thread.agentId === agent.id)?.modeId &&
-      !modes.some(item => item.id === "full-access" || item.isUnattended);
+      modes.every(item => item.id !== "full-access" && (item.isUnattended === false || safeBotMode([item]) === item.id));
   }
-  if (mode === bot.runtime.modeId) return true;
+  const sameProvider = Boolean(agent.provider) &&
+    normalizeProviderId(agent.provider!) === normalizeProviderId(bot.runtime.provider);
+  if (sameProvider && mode === bot.runtime.modeId) return true;
   if (isUnattendedBotMode(agent)) return false;
   return modes.some(item => item.id === mode && item.isUnattended === false) || safeBotMode([{ id: mode }]) === mode;
 }

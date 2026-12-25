@@ -107,6 +107,7 @@ export async function handoffBotThread(
           !expected || expected !== agent.workspaceId || boundBotId(agent) !== input.id || isExcludedBotSession(agent)) {
         throw new Error("无法确认旧线程的 Bot 归属");
       }
+      if (!agent.provider) throw new Error("无法确认旧线程的服务商");
       if (isBusyBotThread(agent)) throw new Error("旧线程正在处理消息或等待审批，请等待完成后再续命");
       const live = botTopicRuntime(latest, existingThread, agent);
       if (sourceRuntime && !isDeepStrictEqual(sourceRuntime, live)) throw new Error("旧线程设置已变更，请重新续命");
@@ -156,14 +157,33 @@ export async function handoffBotThread(
     const handoffFile = `${time.replace(/[.:]/g, "-")}-${randomUUID()}.md`;
     const live = botTopicRuntime(bot, existingThread, agent);
     const { provider } = live;
-    const unattended = isUnattendedBotMode(agent);
     const authorized = provider === normalizeProviderId(bot.runtime.provider) && agent.currentModeId === bot.runtime.modeId;
-    const modeId = !agent.currentModeId || (unattended && !authorized)
-      ? safeBotMode(agent.availableModes ?? []) : agent.currentModeId;
+    let modeId = agent.currentModeId?.trim() || undefined;
+    let sourceModes = agent.availableModes ?? [];
+    if (!input.runtime) {
+      if (!modeId) {
+        modeId = safeBotMode(sourceModes);
+      } else if (!authorized) {
+        const isSafeMode = (modes: readonly { id: string; isUnattended?: boolean }[]) =>
+          modes.some(mode => mode.id === modeId && mode.isUnattended === false) ||
+          (modeId !== "full-access" && safeBotMode([{ id: modeId! }]) === modeId &&
+            !modes.some(mode => mode.id === modeId && mode.isUnattended === true));
+        if (!isUnattendedBotMode(agent) && !sourceModes.length && safeBotMode([{ id: modeId }]) !== modeId) {
+          const listed = await paseo.providers?.listModes?.(provider).catch(() => undefined);
+          sourceModes = listed && !listed.error && listed.modes?.length
+            ? listed.modes
+            : (await ensureProviderConfigured(paseo, provider))?.modes ?? [];
+        }
+        if (isUnattendedBotMode({ currentModeId: modeId, availableModes: sourceModes }) || !isSafeMode(sourceModes)) {
+          modeId = safeBotMode(sourceModes);
+        }
+      }
+    }
     const selected = input.runtime ?? { ...live, modeId };
+    if (!selected.model) throw new Error("无法确认续命会话的模型");
     const cross = normalizeProviderId(selected.provider) !== provider;
     if (!cross && selected.modeId && selected.modeId !== agent.currentModeId) {
-      await validateBotMode(paseo, provider, selected.modeId, agent.availableModes);
+      await validateBotMode(paseo, provider, selected.modeId, sourceModes.length ? sourceModes : agent.availableModes);
     }
     if (cross && (!readable || !page || page.error)) {
       throw new Error("无法读取当前对话生成摘要，请稍后重试");
@@ -206,7 +226,9 @@ export async function handoffBotThread(
         (runtime.modeId && successor.currentModeId !== runtime.modeId)) {
       throw new Error("后继会话的服务商或权限与本次交接选择不一致");
     }
-    if (!runtime.modeId && isUnattendedBotMode(successor)) throw new Error("后继会话启用了未选择的无人值守权限");
+    if ((!runtime.modeId || (!input.runtime && !authorized)) && isUnattendedBotMode(successor)) {
+      throw new Error("后继会话启用了未选择的无人值守权限");
+    }
     await refreshIdle();
     let old = existingThread;
     if (!old) {
@@ -214,7 +236,7 @@ export async function handoffBotThread(
       bot.threads.push(old);
     }
     old.provider = provider;
-    old.model = live.model;
+    if (live.model) old.model = live.model;
     old.modeId = agent.currentModeId ?? null;
     old.endedAt = time;
     old.successorAgentId = created.id;
