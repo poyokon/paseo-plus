@@ -6,13 +6,15 @@ import { z } from "zod";
 import type { PaseoApi, AgentTimelineItem } from "./paseo-types";
 import { addStatsMetrics, emptyStatsMetrics, statsMetricsSchema, statsToolSchema, TOOL_KINDS, type StatsMetrics,
   type StatsRange, type StatsResponse, type StatsSnapshot, type StatsTool, type ToolKind } from "../../shared/observatory-stats";
-import { StatsDirectory } from "./stats-directory";
+import { StatsDirectory, statsAgentMetadata } from "./stats-directory";
 import { buildStatsSnapshot } from "./stats-snapshot";
 import { extractTurnContent } from "./turn-content";
 import { STATS_HOUR_MS as HOUR, statsDayText, statsHour, statsLocalDay, statsZone,
   type StatsAgentMetadata, type StatsAgentRecord, type StatsAttribution, type StatsHour, type StatsToolHour } from "./stats-types";
 const MAX_HOURS = 92 * 24, MAX_AGENTS = 2_000;
 const MAX_ATTRIBUTIONS = 30_000;
+const MAX_BACKFILLS = 10, BACKFILL_CONCURRENCY = 4, ATTRIBUTION_SCAN_LIMIT = 512;
+const REFRESH_MS = 500, BACKFILL_MS = 1_000, RETRY_MS = 5 * 60_000;
 const MAX_HOUR_TOOLS = 60, MAX_TOOL_NAMES = 30_000;
 const MAX_TURN_MS = 12 * HOUR, WRITE_DELAY = 20_000, MAX_FILE_BYTES = 64 * 1024 * 1024;
 const id = z.string().min(1).max(256), time = z.number().finite().nonnegative();
@@ -24,6 +26,8 @@ const recordSchema = z.object({
   projectKey: z.string().max(1024).optional(), projectName: z.string().max(240).optional(), title: z.string().max(240).optional(),
 });
 const metadataKeys = ["provider", "model", "projectKey", "projectName", "title"] as const;
+const usable = (value?: string | null) => !!value?.trim() && value !== "unknown" && value !== "未知";
+const hasIdentity = (metadata: StatsAgentMetadata) => usable(metadata.model) || usable(metadata.provider);
 
 const savedSchema = z.object({ version: z.literal(1), change: z.number().int().nonnegative(),
   observedSince: iso.nullable(), contentSince: iso,
@@ -64,11 +68,15 @@ export class StatsStore {
   private readonly directoryCache: StatsDirectory;
   private readonly hours = new Map<string, StatsHour>();
   private readonly attributions = new Map<string, Map<string, StatsAttribution>>();
+  private attributionCursor?: Iterator<StatsAttribution>;
   private attributionCount = 0;
   private readonly toolNames = new Map<string, Map<string, StatsTool>>();
   private readonly toolKinds = new Map<string, Map<ToolKind, StatsTool>>();
   private toolNameCount = 0;
   private readonly records = new Map<string, StatsAgentRecord>();
+  private readonly retryAfter = new Map<string, number>();
+  private readonly refreshing = new Set<string>();
+  private backfillPending: Promise<void> | null = null;
   private readonly running = new Map<string, number>();
   private readonly ended = new Map<string, number>();
   private readonly permissions = new Map<string, Map<string, number>>();
@@ -186,6 +194,7 @@ export class StatsStore {
     await this.directoryCache.refresh(paseo, input.forceRefresh);
     const now = this.now();
     this.advance(now);
+    this.prune(now);
     if (this.directoryCache.loaded) {
       const known = new Map(this.directoryCache.agents.map(agent => [agent.id, agent]));
       for (const record of this.records.values()) {
@@ -198,8 +207,11 @@ export class StatsStore {
           this.running.delete(agentId); this.changed();
         }
       }
+      if (typeof paseo.agents?.ref === "function") {
+        this.backfillPending ??= this.backfill(paseo, known).finally(() => { this.backfillPending = null; });
+        await this.backfillPending;
+      }
     }
-    this.prune(now);
     const walkedAt = this.directoryCache.refreshedAt;
     const ended = new Set([...this.ended].filter(([agentId, at]) => at > walkedAt && !this.running.has(agentId)).map(([agentId]) => agentId));
     const zone = statsZone(input.utcOffsetMinutes, input.timeZone, now), today = statsDayText(statsLocalDay(now, zone));
@@ -219,12 +231,86 @@ export class StatsStore {
     return { ...snapshot, generatedAt: new Date(now).toISOString(), mode: "full", unchanged: false, revision };
   }
 
+  private *attributionEntries() {
+    for (const members of this.attributions.values()) yield* members.values();
+  }
+
+  private backfillCandidates(known: ReadonlyMap<string, unknown>) {
+    const now = this.now();
+    const candidates = new Map<string, StatsAttribution | undefined>();
+    const eligible = (id: string) => !known.has(id) && !this.refreshing.has(id) && (this.retryAfter.get(id) ?? 0) <= now;
+    for (const [id, record] of this.records) {
+      if (!hasIdentity(record) && eligible(id)) candidates.set(id, undefined);
+      if (candidates.size === MAX_BACKFILLS) return candidates;
+    }
+    let available = MAX_AGENTS - this.records.size;
+    this.attributionCursor ??= this.attributionEntries();
+    for (let i = 0; i < ATTRIBUTION_SCAN_LIMIT && available > 0 && candidates.size < MAX_BACKFILLS; i++) {
+      const next = this.attributionCursor.next();
+      if (next.done) { this.attributionCursor = undefined; break; }
+      const entry = next.value, id = entry.agentId;
+      if (this.records.has(id) || candidates.has(id) || !eligible(id)) continue;
+      if (this.attributions.get(entry.hour)?.get(id) !== entry) continue;
+      candidates.set(id, entry);
+      available--;
+    }
+    return candidates;
+  }
+
+  private async backfill(paseo: PaseoApi, known: ReadonlyMap<string, unknown>): Promise<void> {
+    if (this.closed || this.refreshing.size >= BACKFILL_CONCURRENCY) return;
+    const deadline = performance.now() + BACKFILL_MS;
+    const directory = this.directoryCache.agents;
+    const nowListed = (id: string) => this.directoryCache.agents !== directory && this.directoryCache.agents.some(agent => agent.id === id);
+    const candidates = [...this.backfillCandidates(known)];
+    const worker = async () => {
+      while (!this.closed && candidates.length && this.refreshing.size < BACKFILL_CONCURRENCY) {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) break;
+        const [agentId, entry] = candidates.shift()!;
+        const record = this.records.get(agentId);
+        if (nowListed(agentId) || (record ? hasIdentity(record) : !entry)) continue;
+        const metadata = await this.refreshMetadata(paseo, agentId, Math.min(REFRESH_MS, remaining));
+        if (this.closed || nowListed(agentId)) continue;
+        const current = this.records.get(agentId);
+        if (current ? hasIdentity(current) : !entry || this.attributions.get(entry.hour)?.get(agentId) !== entry) continue;
+        this.retryAfter.delete(agentId);
+        if (metadata) {
+          if (current || this.records.size < MAX_AGENTS) this.updateMetadata(current ?? this.agent(agentId, this.now()), metadata);
+        } else {
+          this.retryAfter.set(agentId, this.now() + RETRY_MS);
+          if (this.retryAfter.size > MAX_AGENTS) this.retryAfter.delete(this.retryAfter.keys().next().value!);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(candidates.length, BACKFILL_CONCURRENCY) }, worker));
+  }
+
+  private async refreshMetadata(paseo: PaseoApi, agentId: string, timeout: number): Promise<StatsAgentMetadata | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const request = Promise.resolve(paseo.agents.ref(agentId).refresh());
+      this.refreshing.add(agentId);
+      const snapshot = await Promise.race([
+        request.finally(() => this.refreshing.delete(agentId)),
+        new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), timeout); }),
+      ]);
+      if (!snapshot?.agent || snapshot.agent.id !== agentId) return null;
+      const metadata = statsAgentMetadata(snapshot.agent, snapshot.project ?? undefined);
+      return hasIdentity(metadata) ? metadata : null;
+    } catch {
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   private updateMetadata(record: StatsAgentRecord, metadata: StatsAgentMetadata, keepProject = false): void {
     let updated = false;
     const hasProject = keepProject && !!record.projectKey;
     for (const key of metadataKeys) {
       const value = metadata[key];
-      if (!value || value === "unknown" || value === "未知" || record[key] === value) continue;
+      if (!value || !usable(value) || record[key] === value) continue;
       if (hasProject && (key === "projectKey" || key === "projectName")) continue;
       record[key] = value;
       updated = true;
