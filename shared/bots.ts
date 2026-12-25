@@ -151,6 +151,7 @@ export const botScheduleSchema = botScheduleEditSchema.safeExtend({
 });
 export type BotSchedule = z.infer<typeof botScheduleSchema>;
 export const botThreadRefSchema = z.object({
+  forkedFromAgentId: entityId.optional(),
   pinned: z.boolean().optional(),
   agentId: entityId,
   workspaceId: entityId,
@@ -273,6 +274,7 @@ export const botChatSubmission = z.object({
 export const commitBotDraftRpc = defineRpc({
   name: "bots.draft.commit",
   input: byId.extend({
+    forkedFromAgentId: entityId.optional(),
     hostId: entityId,
     provider: z.string().trim().min(1).max(256),
     draftId: z.string().regex(/^draft-[A-Za-z0-9-]{12,70}$/),
@@ -295,7 +297,7 @@ export const botChatRpc = defineRpc({
     submission: botChatSubmission.optional(),
   }),
   output: z.union([
-    z.object({ agentId: entityId, workspaceId: entityId, status: z.enum(["ready", "sent", "uncertain"]) }),
+    z.object({ agentId: entityId, workspaceId: entityId, messageId: entityId.optional(), status: z.enum(["ready", "sent", "uncertain"]) }),
     z.object({ agentId: entityId, workspaceId: entityId, status: z.literal("readonly"), reason: z.string().min(1) }),
     z.object({ agentId: entityId, status: z.literal("unstarted"), error: z.string() }),
     z.object({ agentId: entityId, status: z.literal("ended") }),

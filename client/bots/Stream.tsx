@@ -16,6 +16,7 @@ import { botChatDisplaySettings } from "../../shared/bots";
 import { displayMessages, type ChatDisplay } from "./chat-display";
 import { Option, Options } from "./Options";
 import { FindBar } from "./FindBar";
+import { canFork } from "./chat-stream";
 import { quoteMessage } from "./logic";
 
 const NativeChat = (HostUI as typeof HostUI & {
@@ -90,13 +91,15 @@ export function useChatDisplay(theme: PluginTheme) {
   return { control, mode };
 }
 
-export function ChatStream({ mode, hostId, active, connected, agentId, workspaceId, scope, bookmarks, canInsert, insert, onError, ...props }: ChatTranscriptProps & {
+export function ChatStream({ mode, hostId, active, connected, agentId, workspaceId, scope, bookmarks, canInsert, insert, fork, forking, onError, ...props }: ChatTranscriptProps & {
   mode: ChatDisplay; hostId: string; active: boolean; connected: boolean; agentId: string; workspaceId: string; scope: string; bookmarks: Set<string>; canInsert: boolean;
   insert(text: string): void; onError(message: string): void;
+  fork(message: ChatTranscriptMessage): void; forking: boolean;
 }) {
   const { theme, messages } = props;
   const { colors } = theme;
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const [selectFork, setSelectFork] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [saved, setSaved] = useState(false);
   const [version, refresh] = useState(0);
@@ -117,7 +120,8 @@ export function ChatStream({ mode, hostId, active, connected, agentId, workspace
   }), [messages, mode, active, expanded]);
   const groups = useMemo(() => projected.filter(item => item.group), [projected]);
   const allOpen = groups.every(item => item.group?.expanded);
-  const native = mode === "native" && !filtered && connected && !!workspaceId && typeof NativeChat === "function";
+  const canEmbed = mode === "native" && connected && !!workspaceId && typeof NativeChat === "function";
+  const native = canEmbed && !filtered && !selectFork;
   const failures = useMemo(() => native ? messages.filter(item => item.tool?.status === "failed").length : 0, [messages, native]);
   const index = found ? matches.findIndex(item => item.id === found) : -1;
   const position = index < 0 ? matches.length - 1 : index;
@@ -130,15 +134,18 @@ export function ChatStream({ mode, hostId, active, connected, agentId, workspace
     if (position >= 0 && position < matches.length - 1) setFound(matches[position + 1].id);
   };
   function actions(message: ChatTranscriptMessage) {
-    if (message.pending || !message.text.trim()) return null;
+    if (message.pending || (!message.text.trim() && !message.imageCount)) return null;
     const id = key(message.id);
     const bookmarked = bookmarks.has(id);
     return <View style={{ ...row, gap: 2 }}>
-      <Button theme={theme} size="sm" label="" icon="Quote" variant="ghost" accessibilityLabel="引用消息" disabled={!canInsert}
+      {connected && canFork(message) && <Button theme={theme} size="sm" label="" icon="GitBranch"
+        variant="ghost" accessibilityLabel="从此处分叉话题" disabled={forking}
+        onPress={() => fork(message)} />}
+      {!!message.text.trim() && <Button theme={theme} size="sm" label="" icon="Quote" variant="ghost" accessibilityLabel="引用消息" disabled={!canInsert}
         onPress={() => {
           try { insert(quoteMessage(message.text, message.role === "user" ? "user" : "assistant")); }
           catch (error) { onError(String(error)); }
-        }} />
+        }} />}
       <Button theme={theme} size="sm" label="" icon="Bookmark" selected={bookmarked} variant="ghost"
         accessibilityLabel={bookmarked ? "取消收藏消息" : "收藏消息"} onPress={() => {
           if (bookmarked) bookmarks.delete(id);
@@ -175,6 +182,9 @@ export function ChatStream({ mode, hostId, active, connected, agentId, workspace
   }
   return <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
     <View style={{ ...row, justifyContent: "flex-end", paddingHorizontal: 12 }}>
+      {forking && <Text style={{ color: colors.foregroundMuted }}>正在读取历史…</Text>}
+      {canEmbed && <Button theme={theme} label={selectFork ? "返回原生视图" : "选择分叉点"} icon="GitBranch"
+        size="sm" variant="ghost" onPress={() => setSelectFork(value => !value)} />}
       {!filtered && groups.length > 0 && <Button theme={theme} label="" icon={allOpen ? "ChevronsDownUp" : "ChevronsUpDown"}
         accessibilityLabel={allOpen ? "全部折叠" : "全部展开"} size="sm" variant="ghost"
         onPress={() => setExpanded(new Set(allOpen ? [] : groups.map(item => item.id)))} />}
@@ -191,6 +201,10 @@ export function ChatStream({ mode, hostId, active, connected, agentId, workspace
     </Text>}
     {native && NativeChat ? <View style={{ flex: 1, minHeight: 0 }}>
       <NativeChat hostId={hostId} agentId={agentId} composer={false} />
+      {messages.filter(item => item.delivery).map(item => <Text key={item.id} numberOfLines={2}
+        style={{ color: colors.foregroundMuted, paddingHorizontal: 12, alignSelf: "flex-end" }}>
+        {item.delivery} · {item.text || item.imageCount + " 张图片"}
+      </Text>)}
     </View> : <ChatTranscript {...props} foldState={expanded} messages={visible}
       actions={actions} renderAssistant={renderAssistant}
       empty={needle || saved ? <Text style={{ padding: 16, color: colors.foregroundMuted }}>已加载的消息中没有匹配项</Text> : props.empty} />}

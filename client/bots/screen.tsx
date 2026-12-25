@@ -82,7 +82,7 @@ function HostScreen({ host, params, layout, theme, navigation, launcher, openSet
       const name = store.bots.find(bot => bot.id === entry.botId)?.name ?? "Bot";
       return <View key={entry.id} style={{ ...row, flexWrap: "wrap" }}>
         <Button theme={theme} icon={entry.completed ? "Check" : "FileText"}
-          label={entry.completed ? `${name} · 查看首发回执` : `${name} · 恢复草稿`}
+          label={entry.completed ? `${name} · 查看首发回执` : entry.fork ? `${name} · 恢复分叉草稿` : `${name} · 恢复草稿`}
           onPress={() => launcher.showDraft(entry)} />
       </View>;
     })}

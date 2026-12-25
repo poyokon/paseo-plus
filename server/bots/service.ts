@@ -1,3 +1,4 @@
+import { messageIds } from "../../shared/bot-messages";
 import { assertHome, assertNewHome, backgroundWorkspace, boundWorkspaceId, canRegisterHome, checkFactoryHome, isWorkspacePermitted, readWorkspace, verifyBoundHome, verifyHomeAgent } from "./background";
 import { AvatarGenerator, AvatarKeyStore } from "./avatar";
 import { avatarKeyStatusRpc, saveAvatarKeyRpc, generateAvatarRpc, previewAvatarRpc, applyAvatarRpc, readAvatarRpc } from "../../shared/bots";
@@ -731,6 +732,7 @@ export class BotService {
     const existing = bot.threads.find(thread => thread.agentId === agentId);
     const thread: BotThreadRef = existing ?? {
       agentId, workspaceId, provider: runtime.provider, model: runtime.model, modeId: runtime.modeId ?? null,
+      ...(receipt.forkedFromAgentId ? { forkedFromAgentId: receipt.forkedFromAgentId } : {}),
       createdAt: now(), endedAt: null,
     };
     if (!existing) bot.threads.push(thread);
@@ -842,13 +844,13 @@ export class BotService {
     }
   }
 
-  commitDraft({ id, hostId, draftId, provider, model, thinkingOptionId, modeId, options, checkOnly, submission: input }: RpcInput<typeof commitBotDraftRpc>, paseo: Paseo) {
+  commitDraft({ id, hostId, draftId, forkedFromAgentId, provider, model, thinkingOptionId, modeId, options, checkOnly, submission: input }: RpcInput<typeof commitBotDraftRpc>, paseo: Paseo) {
     return this.withBotLock(id, async () => {
       const submission = botDraftSubmission.parse(input);
       const identity = submission.kind === "attachment" ? submission.kind : messageDigest(submission, draftId);
       const before = findBot(await this.store.read(), id).draftReceipts?.[draftId];
       const requested = { thinking: thinkingOptionId !== undefined, mode: modeId, options: options !== undefined };
-      if (before && (before.hostId !== hostId || before.submission !== identity || before.runtime.model !== model ||
+      if (before && (before.hostId !== hostId || before.forkedFromAgentId !== forkedFromAgentId || before.submission !== identity || before.runtime.model !== model ||
           normalizeProviderId(before.runtime.provider) !== normalizeProviderId(provider) ||
           (before.requested ? before.requested.thinking !== requested.thinking ||
             before.requested.mode !== modeId || before.requested.options !== requested.options :
@@ -863,7 +865,7 @@ export class BotService {
       if (checkOnly && (!previous || previous.state === "creating")) {
         return { agentId: previous?.agentId ?? stableId("bot-draft", hostId, id, draftId), status: "pending" as const };
       }
-      const receipt = previous ?? await this.reserveDraft(bot, { hostId, draftId, provider, model, thinkingOptionId, modeId, options }, requested, identity, paseo);
+      const receipt = previous ?? await this.reserveDraft(bot, { hostId, draftId, forkedFromAgentId, provider, model, thinkingOptionId, modeId, options }, requested, identity, paseo);
       const { agentId } = receipt;
       if (receipt.state === "creating") {
         if (previous && !receipt.workspaceId) await ensureProviderConfigured(paseo, receipt.runtime.provider, normalizeProviderId(receipt.runtime.provider) !== normalizeProviderId(bot.runtime.provider));
@@ -928,14 +930,18 @@ export class BotService {
   }
 
   private async reserveDraft(bot: StoredBot,
-    { hostId, draftId, provider, model, thinkingOptionId, modeId, options }: Omit<RpcInput<typeof commitBotDraftRpc>, "id" | "submission">,
+    { hostId, draftId, forkedFromAgentId, provider, model, thinkingOptionId, modeId, options }: Omit<RpcInput<typeof commitBotDraftRpc>, "id" | "submission">,
     requested: DraftReceipt["requested"], submission: string, paseo: Paseo) {
     const agentId = stableId("bot-draft", hostId, bot.id, draftId);
     const cross = normalizeProviderId(bot.runtime.provider) !== normalizeProviderId(provider);
     let runtime: BotDraft["runtime"];
     try {
       assertOpenThreadCapacity(bot, agentId);
-      if (cross) {
+      if (forkedFromAgentId) {
+        const source = await this.verifyChat(bot.id, forkedFromAgentId, paseo);
+        if (source.issue || forkedFromAgentId === agentId) throw new Error("无法确认原话题归属");
+      }
+      if (cross || forkedFromAgentId) {
         runtime = await crossProviderRuntime(paseo, { provider, model, thinkingOptionId: thinkingOptionId ?? undefined,
           modeId: modeId ?? undefined, options: options ?? undefined });
       } else {
@@ -961,7 +967,11 @@ export class BotService {
         if (error instanceof Error) throw new DraftPreflightError(error.message);
         throw error;
       }
+      if (forkedFromAgentId && !current.threads.some(t => t.agentId === forkedFromAgentId && !t.endedAt)) {
+        throw new DraftPreflightError("原话题已结束，移除引用后可另开话题");
+      }
       const receipt: DraftReceipt = { hostId, agentId, runtime, requested, submission, state: "creating",
+        ...(forkedFromAgentId ? { forkedFromAgentId } : {}),
         baseProvider: current.runtime.provider, baseModeId: current.runtime.modeId };
       (current.draftReceipts ??= {})[draftId] = receipt;
       return receipt;
@@ -973,7 +983,7 @@ export class BotService {
       const queue = await handle.queue.list();
       if (queue.items.some(item => item.id === messageId)) return true;
       const timeline = await handle.timeline.refetch({ direction: "tail", limit: 60, projection: "canonical" });
-      return timeline.entries.some(({ item }) => item.type === "user_message" && item.messageId === messageId);
+      return timeline.entries.some(({ item }) => item.type === "user_message" && messageIds(item).includes(messageId));
     } catch {
       return false;
     }
@@ -1023,7 +1033,7 @@ export class BotService {
       if (prior || submission.checkOnly) {
         const sent = prior?.sent || await this.hasDraftMessage(handle, messageId);
         if (prior) prior.sent = sent;
-        return { ...target, status: sent ? "sent" as const : "uncertain" as const };
+        return { ...target, messageId, status: sent ? "sent" as const : "uncertain" as const };
       }
       if (agent.pendingPermissions?.length || agent.attentionReason === "permission") {
         throw new ChatPreflightError("请在原生会话中处理审批后再发送");
@@ -1032,7 +1042,7 @@ export class BotService {
       this.chatReceipts.set(messageId, receipt);
       if (this.chatReceipts.size > 2048) this.chatReceipts.delete(this.chatReceipts.keys().next().value!);
       receipt.sent = await handle.send(submission.text, { messageId, activeTurnBehavior: "queue", images: submission.images }).then(() => true, () => false);
-      return { ...target, status: receipt.sent ? "sent" as const : "uncertain" as const };
+      return { ...target, messageId, status: receipt.sent ? "sent" as const : "uncertain" as const };
     });
   }
 

@@ -231,7 +231,7 @@ const TranscriptRow = memo(function TranscriptRow({
         </View>
         {context.actions?.(message)}
         {message.pending ? (
-          <Text style={{ color: t.muted, fontSize: font.small }}>发送中…</Text>
+          <Text style={{ color: t.muted, fontSize: font.small }}>{message.delivery ?? "发送中…"}</Text>
         ) : null}
       </View>
     );

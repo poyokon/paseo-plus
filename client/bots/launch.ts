@@ -1,3 +1,4 @@
+import type { ForkContext } from "./chat-stream";
 import { resolveEnterKey } from "./logic";
 import { type BotRecord, type BotImage, BOT_ID_METADATA_KEY, normalizeProviderId } from "../../shared/bots";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
@@ -35,6 +36,7 @@ export type TopicDraft = ImageQueue & {
   completed?: boolean;
   checkRequired?: boolean;
   returnChatId?: string;
+  fork?: ForkContext;
 };
 
 const browser = globalThis as typeof globalThis & {
@@ -106,10 +108,18 @@ export type QuickReceipt = {
 
 type SyncTarget = { hostId: string; botId: string; agentId?: string; expires: number };
 
+export type Outgoing = {
+  requestId: string; text: string; imageCount?: number; messageId?: string;
+  previousIds?: Set<string>;
+  afterRow?: string;
+  delivery: "发送中…" | "等待同步" | "待核对";
+};
+
 function createReply(release: () => void) {
   let version = 0;
   const listeners = new Set<() => void>();
-  const state: ImageQueue & { text: string; busy?: boolean; uncertain?: string; error?: string } = { text: "" };
+  const state: ImageQueue & { text: string; busy?: boolean; uncertain?: string; error?: string; outgoing: Outgoing[] } =
+    { text: "", outgoing: [] };
   const releaseIfEmpty = () => {
     if (!listeners.size && !state.text && !hasImages(state) && !state.busy && !state.uncertain && !state.error) release();
   };
@@ -166,17 +176,17 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
     drafts.delete(draft.id);
     publish();
   };
-  const openDraft = (hostId: string, botId: string, runtime: TopicRuntime, text = "", separate = false, returnChatId?: string) => {
+  const openDraft = (hostId: string, botId: string, runtime: TopicRuntime, text = "", separate = false, returnChatId?: string, fork?: ForkContext) => {
     const key = draftKey(hostId, botId);
     let draft = getActive(hostId, botId);
-    if (!draft || separate || draft.operation) {
+    if (!draft || separate || draft.operation || draft.fork || fork) {
       const id = newChatRequestId();
       const previous = draft;
       draft = { id: `draft-${id}`, hostId, botId, provider: normalizeProviderId(runtime.provider), model: runtime.model,
-        modeId: runtime.modeId, options: runtime.options, thinkingOptionId: runtime.thinkingOptionId ?? null, text, returnChatId };
+        modeId: runtime.modeId, options: runtime.options, thinkingOptionId: runtime.thinkingOptionId ?? null, text, returnChatId, fork };
       drafts.set(draft.id, draft);
       active.set(key, draft.id);
-      if (previous && !previous.text && !hasImages(previous) && !previous.operation) discard(previous);
+      if (previous && !previous.fork && !previous.text && !hasImages(previous) && !previous.operation) discard(previous);
     }
     showDraft(draft);
   };
@@ -234,7 +244,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
     },
     recoveries(hostId: string) {
       return [...drafts.values()].filter(draft => draft.hostId === hostId &&
-        (draft.completed || draft.operation || getActive(draft.hostId, draft.botId) !== draft));
+        (draft.completed || draft.operation || draft.fork || getActive(draft.hostId, draft.botId) !== draft));
     },
     mount(draft: TopicDraft, view: symbol, saveSelection?: (release: boolean) => void) {
       [...views.values()].at(-1)?.saveSelection?.(true);
@@ -244,7 +254,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
         if ([...views.keys()].at(-1) === view) saveSelection?.(true);
         views.delete(view);
         queueMicrotask(() => {
-          if (drafts.has(draft.id) && ![...views.values()].some(view => view.draftId === draft.id) && !draft.text && !hasImages(draft) && !draft.operation && !draft.completed) {
+          if (drafts.has(draft.id) && ![...views.values()].some(view => view.draftId === draft.id) && !draft.text && !draft.fork && !hasImages(draft) && !draft.operation && !draft.completed) {
             discard(draft);
           } else publish();
         });
@@ -255,6 +265,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
     },
     complete(draft: TopicDraft, retainReceipt: boolean) {
       draft.completed = true;
+      draft.fork = undefined;
       draft.text = "";
       draft.images = draft.imageError = undefined;
       if (!retainReceipt) return discard(draft);

@@ -1,3 +1,4 @@
+import { redactHandoff } from "../../shared/bot-messages";
 import { assertHome, assertNewHome, boundWorkspaceId, isWorkspacePermitted, readWorkspace, verifyHomeAgent } from "./background";
 import { randomUUID } from "node:crypto";
 import { unlink } from "node:fs/promises";
@@ -31,13 +32,7 @@ export function shouldAutoHandoff(bot: BotRecord, agent: Agent) {
     used / max >= bot.autonomy.autoHandoffOnContextRatio;
 }
 
-export function redactHandoff(text: string) {
-  return text
-    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, "[已脱敏私钥]")
-    .replace(/\bBearer\s+[^\s"'\x60,;]+/gi, "Bearer [已脱敏]")
-    .replace(/\b((?:[\w-]*token|[\w-]*api[_ -]?key|[\w-]*secret|authorization)["']?\s*[:=]\s*["']?)[^\s"'\x60,;]+/gi, "$1[已脱敏]")
-    .replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w-]{12,}|github_pat_[\w-]{12,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g, "[已脱敏]");
-}
+export { redactHandoff };
 
 export type WorkspaceScopeSnapshot = Awaited<ReturnType<typeof readWorkspace>>;
 

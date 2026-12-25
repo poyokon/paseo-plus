@@ -6,6 +6,7 @@ import { botIdSchema, botRecordSchema, botRuntimeSchema, botMemoryListSchema, ty
 import { pluginDataDir, pluginDataFile, writeJsonAtomic, writeTextAtomic } from "../data-dir";
 
 const draftReceiptSchema = z.object({
+  forkedFromAgentId: z.string().min(1).optional(),
   hostId: z.string(),
   agentId: z.string(),
   runtime: botRuntimeSchema,
