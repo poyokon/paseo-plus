@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import type { StatsBreakdownRow } from "../../shared/observatory-stats";
 import type { AgentTimelineItem, PaseoApi } from "./paseo-types";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
@@ -115,7 +115,24 @@ test("UTC ledger isolates data, deduplicates, attributes concurrent work and sur
   await restored.close();
 });
 
-test("version 1 records without metadata retain their metrics and use the unknown fallback", async t => {
+const readWeek = { range: "7d", utcOffsetMinutes: 0 } as const;
+const emptyList = async () => ({ entries: [], pageInfo: { hasMore: false } });
+const withRef = (refresh: (id: string) => Promise<unknown>) => ({
+  agents: { list: emptyList, ref: (id: string) => ({ refresh: () => refresh(id) }) },
+}) as unknown as PaseoApi;
+
+async function temporaryStore(t: TestContext, now = Date.now) {
+  const directory = await mkdtemp(join(tmpdir(), "observatory-backfill-"));
+  const store = new StatsStore({ directory, now });
+  t.after(async () => {
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await store.ready;
+  return store;
+}
+
+test("version 1 records without ref fall back to unknown, then recover sanitized metadata across restarts", async t => {
   const directory = await mkdtemp(join(tmpdir(), "observatory-legacy-"));
   const hour = "2026-03-01T12:00:00.000Z";
   const now = Date.parse(hour);
@@ -130,12 +147,138 @@ test("version 1 records without metadata retain their metrics and use the unknow
     await store.close();
     await rm(directory, { recursive: true, force: true });
   });
-  const paseo = { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) } } as unknown as PaseoApi;
-  const stats = statsResponseSchema.parse(await store.read({ range: "7d", utcOffsetMinutes: 0 }, paseo));
+  const paseo = { agents: { list: emptyList } } as unknown as PaseoApi;
+  const stats = statsResponseSchema.parse(await store.read(readWeek, paseo));
   assert.equal(stats.mode, "full");
   assert.equal(stats.models[0]?.label, "未知");
   assert.equal(stats.models[0]?.turns, 2);
   assert.equal(stats.records.longestTurn?.ms, 1000);
+  const calls: string[] = [];
+  const api = withRef(async id => {
+    calls.push(id);
+    return {
+      agent: { id, provider: "claude", model: "claude-sonnet", cwd: "/private-dir/demo", title: "token: private-title-token" },
+      project: { projectKey: "/private-dir/repo", projectName: "Demo project" },
+    };
+  });
+  const recovered = statsResponseSchema.parse(await store.read({ ...readWeek, revision: stats.revision }, api));
+  assert.equal(recovered.mode, "full");
+  assert.notEqual(recovered.revision, stats.revision);
+  assert.equal(recovered.models[0]?.key, "claude-sonnet");
+  assert.equal(recovered.models[0]?.turns, 2);
+  assert.equal(recovered.records.longestTurn?.ms, 1000);
+  assert.equal(recovered.projects[0]?.label, "Demo project");
+  assert.match(recovered.projects[0]!.key, /^local:[a-f0-9]{64}$/);
+  assert.equal((await store.read({ ...readWeek, revision: recovered.revision }, api)).mode, "unchanged");
+  await store.flush();
+  const data = await readFile(join(directory, "observatory-stats.json"), "utf8");
+  assert.doesNotMatch(data + JSON.stringify(recovered), /private-dir|private-title-token/);
+  const saved = JSON.parse(data);
+  assert.equal(saved.version, 1);
+  assert.equal(saved.records[0].provider, "claude");
+  assert.equal(saved.records[0].model, "claude-sonnet");
+  await store.close();
+  const restored = new StatsStore({ directory, now: () => now });
+  t.after(() => restored.close());
+  const afterRestart = await restored.read(readWeek, api);
+  assert.equal(afterRestart.mode, "full");
+  assert.deepEqual(afterRestart.models, recovered.models);
+  assert.deepEqual(calls, ["legacy"]);
+});
+
+test("attribution-only hours share one record and immediately populate all four dimensions", async t => {
+  const now = Date.parse("2026-03-01T12:00Z");
+  const store = await temporaryStore(t, () => now);
+  for (const at of [now - 3_600_000, now]) {
+    store.recordContent("orphan", at, [{ type: "assistant_message" }] as AgentTimelineItem[]);
+  }
+  const calls: string[] = [];
+  const api = withRef(async id => {
+    calls.push(id);
+    return { agent: { id, provider: "claude", model: "claude-sonnet", cwd: "/private-dir/demo" }, project: null };
+  });
+  const result = await store.read(readWeek, api);
+  assert.equal(result.mode, "full");
+  for (const [dimension, key] of [
+    ["models", "claude-sonnet"], ["vendors", "anthropic"], ["providers", "claude"], ["projects", "demo"],
+  ] as const) {
+    assert.deepEqual(result[dimension].map(row => [row.key, row.assistantMessages]), [[key, 2]]);
+  }
+  await store.read(readWeek, api);
+  assert.deepEqual(calls, ["orphan"]);
+});
+
+test("backfill skips listed and cached agents and cools down errors, empty and unusable results", async t => {
+  let now = Date.parse("2026-03-01T12:00Z");
+  const store = await temporaryStore(t, () => now);
+  for (const id of ["listed", "cached", "error", "missing", "unsafe", "wrong"]) {
+    store.record({ type: "turn_ended", agentId: id, turnId: id, outcome: "completed",
+      metadata: id === "cached" ? { provider: "codex" } : undefined });
+  }
+  const calls: string[] = [];
+  const api = { agents: {
+    list: async () => ({ entries: [{ agent: { id: "listed", provider: "codex", status: "idle", createdAt: new Date(now).toISOString() } }],
+      pageInfo: { hasMore: false } }),
+    ref: (id: string) => ({ refresh: async () => {
+      calls.push(id);
+      if (id === "error") throw new Error("unavailable");
+      if (id === "missing") return null;
+      if (id === "wrong") return { agent: { id: "other", model: "wrong" } };
+      return { agent: { id, model: "/private-dir/model", provider: "unknown" } };
+    } }),
+  } } as unknown as PaseoApi;
+  const first = await store.read(readWeek, api);
+  const repeat = await store.read({ ...readWeek, forceRefresh: true, revision: first.revision }, api);
+  assert.equal(repeat.mode, "unchanged");
+  const failures = ["error", "missing", "unsafe", "wrong"];
+  assert.deepEqual(calls, failures);
+  now += 5 * 60_000;
+  await store.read(readWeek, api);
+  assert.deepEqual(calls, [...failures, ...failures]);
+});
+
+test("overlapping directory refreshes share a bounded batch and preserve cooldowns for missing IDs", async t => {
+  const store = await temporaryStore(t);
+  for (let i = 0; i < 15; i++) {
+    store.record({ type: "turn_ended", agentId: String(i), turnId: "turn", outcome: "completed" });
+  }
+  const calls: string[] = [];
+  let active = 0, peak = 0;
+  const api = withRef(async id => {
+    calls.push(id);
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setImmediate(resolve));
+    active--;
+    return null;
+  });
+  const pending = store.read(readWeek, api);
+  await new Promise(resolve => setImmediate(resolve));
+  await Promise.all([pending, store.read({ ...readWeek, forceRefresh: true }, api)]);
+  assert.equal(calls.length, 10);
+  assert.equal(peak, 4);
+  await store.read(readWeek, api);
+  assert.equal(calls.length, 15);
+  assert.equal(new Set(calls).size, 15);
+});
+
+test("timed out refreshes keep their slots and cannot write late metadata", { timeout: 5000 }, async t => {
+  const store = await temporaryStore(t);
+  for (let i = 0; i < 6; i++) {
+    store.record({ type: "turn_ended", agentId: String(i), turnId: "turn", outcome: "completed" });
+  }
+  const finish: (() => void)[] = [];
+  const api = withRef(id => new Promise(resolve => {
+    finish.push(() => resolve({ agent: { id, model: "late" } }));
+  }));
+  const first = await store.read(readWeek, api);
+  await store.read(readWeek, api);
+  assert.equal(finish.length, 4);
+  for (const resolve of finish) resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  const calls: string[] = [];
+  const next = await store.read({ ...readWeek, revision: first.revision }, withRef(async id => { calls.push(id); return null; }));
+  assert.equal(next.mode, "unchanged");
+  assert.deepEqual(calls, ["4", "5"]);
 });
 
 test("lifecycle hooks isolate turns, tolerate missing IDs and flush on unload", async t => {
