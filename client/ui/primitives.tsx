@@ -39,9 +39,12 @@ function ButtonProgressIcon({ icon, size, color, busy }: {
   const id = useId();
   const webId = Platform.OS === "web" ? id : undefined;
   useLayoutEffect(() => {
-    if (webId) {
-      browser.document?.getElementById(webId)?.closest('[role="button"]')?.setAttribute("aria-busy", String(Boolean(busy)));
-    }
+    if (!webId) return;
+    const button = browser.document?.getElementById(webId)?.closest('[role="button"]');
+    button?.setAttribute("aria-busy", String(Boolean(busy)));
+    return () => {
+      button?.setAttribute("aria-busy", "false");
+    };
   }, [webId, busy]);
   return <View nativeID={webId} style={{ width: size, height: size, flexShrink: 0, alignItems: "center", justifyContent: "center" }}>
     {busy ? <ActivityIndicator accessible={false} size={size} color={color} />
@@ -77,7 +80,7 @@ export function Button({ theme, label, onPress, hint, icon, variant = "secondary
       borderWidth: selected || danger ? t.stroke.thin : t.stroke.none,
       borderColor: danger ? t.danger : t.accent,
     })}>
-    {showBusyIndicator ? <ButtonProgressIcon icon={icon} size={iconSize} color={color} busy={busy} />
+    {showBusyIndicator && (busy || icon) ? <ButtonProgressIcon icon={icon} size={iconSize} color={color} busy={busy} />
       : icon ? <Icon name={icon} size={iconSize} color={color} /> : null}
     {(hasLabel || hasHint) ? (
       <View style={{ flexShrink: 1 }}>

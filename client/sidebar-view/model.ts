@@ -1670,11 +1670,6 @@ export function isForegroundUnread(agent: AgentUnreadInput): boolean {
   return !agent.background && agent.status !== "closed" && agent.requiresAttention;
 }
 
-export function isHiddenUnreadAgent(agent: AgentUnreadInput, workspaceHidden: boolean): boolean {
-  return isForegroundUnread(agent) &&
-    (workspaceHidden || isDelegatedSubagent(agent) || isFactoryRunAgent(agent.labels));
-}
-
 export function canArchiveFinishedSubagent(agent: AgentUnreadInput &
   Pick<PluginAgentSnapshot, "attentionReason" | "backgroundWork" | "metadata">): boolean {
   return !agent.background && (agent.status === "idle" || agent.status === "error") &&
