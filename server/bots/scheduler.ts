@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout, clearTimeout } from "node:timers";
 import type { PluginHandlerContext, PluginNotifications, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import { nextBotCron } from "../../shared/bot-cron";
-import { BOT_ID_METADATA_KEY, botBindingIssue, botScheduleSchema, botScheduleEditSchema, isExcludedBotSession, type BotRecord, type BotSchedule } from "../../shared/bots";
+import { BOT_ID_METADATA_KEY, botBindingIssue, botScheduleSchema, botScheduleEditSchema, isExcludedBotSession, normalizeProviderId, safeBotMode, type BotRecord, type BotSchedule } from "../../shared/bots";
 import { isUnattendedBotMode } from "./provider";
 import type { createBotAutonomy } from "./autonomy";
 import { isBusyBotThread } from "./handoff";
@@ -20,6 +20,23 @@ const defaultTimers = {
   clearTimeout: (timer: Timer) => clearTimeout(timer),
 };
 const PENDING_TIMEOUT = 24 * 60 * 60_000;
+
+function permitsScheduledTurn(
+  bot: BotRecord,
+  agent: Parameters<typeof isUnattendedBotMode>[0] & { id: string; provider?: string | null },
+) {
+  const mode = agent.currentModeId;
+  const modes = agent.availableModes ?? [];
+  if (!mode) {
+    return !bot.runtime.modeId && !bot.threads.find(thread => thread.agentId === agent.id)?.modeId &&
+      modes.every(item => item.id !== "full-access" && (item.isUnattended === false || safeBotMode([item]) === item.id));
+  }
+  const sameProvider = Boolean(agent.provider) &&
+    normalizeProviderId(agent.provider!) === normalizeProviderId(bot.runtime.provider);
+  if (sameProvider && mode === bot.runtime.modeId) return true;
+  if (isUnattendedBotMode(agent)) return false;
+  return modes.some(item => item.id === mode && item.isUnattended === false) || safeBotMode([{ id: mode }]) === mode;
+}
 
 function nextTime(rule: Rule, now: number, anchor = now) {
   if (rule.kind === "cron") return new Date(nextBotCron(rule.cron!, now)!).toISOString();
@@ -247,7 +264,7 @@ export class BotScheduler {
           boundWorkspaceId(bot, agentId) !== target || !isWorkspacePermitted(bot, workspace) ||
           agent?.id !== agentId || agent.workspaceId !== target || agent.internal || agent.archivedAt ||
           agent.status === "closed" || botBindingIssue(bot, agent) || isExcludedBotSession(agent) ||
-          (agent.currentModeId !== bot.runtime.modeId && isUnattendedBotMode(agent)) ||
+          !permitsScheduledTurn(bot, agent) ||
           agent.metadata?.[BOT_ID_METADATA_KEY] !== id) {
         status = "skipped_unavailable";
       } else if (inBotQuietHours(current.quietHours, this.now())) {

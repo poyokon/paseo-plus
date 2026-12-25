@@ -32,7 +32,11 @@ async function fixture(t: TestContext) {
   await store.transaction((bots) => { bots.push(bot); });
   let now = start;
   let status = "idle";
-  const permissions: { currentModeId?: string; availableModes?: { id: string; isUnattended: boolean }[] } = {};
+  const permissions: {
+    provider?: string | null;
+    currentModeId?: string;
+    availableModes?: { id: string; isUnattended?: boolean }[];
+  } = { provider: "codex" };
   let workspace: { id: string; projectId?: string; metadata?: Record<string, unknown> } | null = {
     id: "ws-bot", metadata: { [BOT_ID_METADATA_KEY]: bot.id },
   };
@@ -201,6 +205,53 @@ test("scheduler skips topic-only full-access and provider unattended modes even 
     await f.store.transaction(([bot]) => { bot.runtime.modeId = modeId; });
     assert.equal((await scheduler.runNow(f.bot.id, rule.id, f.paseo)).lastStatus, "queued");
     assert.equal(f.sent.length, 1);
+  }
+});
+
+test("scheduler fails closed on missing permission evidence without blocking a known safe change", async t => {
+  const f = await fixture(t);
+  const scheduler = f.scheduler(f.store);
+  const rule = await scheduler.upsert(f.bot.id, draft);
+  for (const permissions of [
+    { currentModeId: "full-access", availableModes: undefined },
+    { currentModeId: "full-access", availableModes: [] },
+    { currentModeId: undefined, availableModes: [{ id: "auto", isUnattended: true }] },
+    { currentModeId: undefined, availableModes: [{ id: "full-access", isUnattended: false }] },
+    { currentModeId: undefined, availableModes: [{ id: "yolo" }] },
+    { currentModeId: "unknown", availableModes: [] },
+    { currentModeId: undefined, availableModes: [] },
+  ]) {
+    if (!permissions.currentModeId && !permissions.availableModes?.length) {
+      await f.store.transaction(([bot]) => { bot.runtime.modeId = "ask"; });
+    }
+    Object.assign(f.permissions, permissions);
+    const result = await scheduler.runNow(f.bot.id, rule.id, f.paseo);
+    assert.equal(result.lastStatus, "skipped_unavailable");
+    assert.equal(result.pendingRun, undefined);
+    assert.equal(f.autonomy.getAutomatedTurn("agent"), undefined);
+    assert.deepEqual(f.sent, []);
+  }
+  f.permissions.currentModeId = "plan";
+  assert.equal((await scheduler.runNow(f.bot.id, rule.id, f.paseo)).lastStatus, "queued");
+  assert.match(f.sent[0].message, /仅做只读检查/);
+});
+
+test("scheduler does not authorize a matching mode name after provider drift", async t => {
+  for (const modeId of ["full-access", "auto"]) {
+    const f = await fixture(t);
+    await f.store.transaction(([bot]) => { bot.runtime.modeId = modeId; });
+    f.permissions.provider = "other";
+    f.permissions.currentModeId = modeId;
+    f.permissions.availableModes = [{ id: modeId, isUnattended: true }];
+    const scheduler = f.scheduler(f.store);
+    const rule = await scheduler.upsert(f.bot.id, draft);
+    const result = await scheduler.runNow(f.bot.id, rule.id, f.paseo);
+    assert.equal(result.lastStatus, "skipped_unavailable");
+    assert.equal(result.pendingRun, undefined);
+    assert.deepEqual(f.sent, []);
+    f.permissions.provider = undefined;
+    assert.equal((await scheduler.runNow(f.bot.id, rule.id, f.paseo)).lastStatus, "skipped_unavailable");
+    assert.deepEqual(f.sent, []);
   }
 });
 

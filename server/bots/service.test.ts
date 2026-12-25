@@ -409,7 +409,7 @@ test("home-only ignores a project default and all-projects accepts one", async (
 test("adoption preserves history and workspace, skips busy reload and rejects duplicate or excluded threads", async (t) => {
   const { service, paseo, agents, calls } = await fixture(t);
   const history = ["existing turn"];
-  const agent = { id: "existing", workspaceId: "original", provider: "codex", currentModeId: "default", status: "running", metadata: {}, timeline: history };
+  const agent = { id: "existing", workspaceId: "original", provider: "other", currentModeId: "full-access", status: "running", metadata: {}, timeline: history };
   agents.set(agent.id, agent);
   const target = await service.create({ ...draft, pinned: true });
   const first = await service.adopt({ id: target.id, agentId: agent.id, reloadNow: true }, paseo);
@@ -420,6 +420,7 @@ test("adoption preserves history and workspace, skips busy reload and rejects du
   assert.equal(agents.get(agent.id)?.metadata[BOT_ID_METADATA_KEY], target.id);
   assert.equal(agents.get(agent.id)?.timeline, history);
   assert.equal((await service.ensure(target.id, paseo)).agentId, agent.id);
+  assert.equal((await service.chat({ id: target.id, hostId: "test-host", agentId: agent.id }, paseo)).status, "ready");
   await assert.rejects(service.adopt({ draft, agentId: agent.id, reloadNow: false }, paseo), /其他 Bot/);
   for (const key of ["paseo-plus.factory-slot", "paseo.parent-agent-id"]) {
     const labels = { [key]: "excluded" };
@@ -1846,7 +1847,7 @@ test("adopt leaves other Bots free during metadata RPC and rolls back on conflic
   assert.equal((await store.read()).find(({ id }) => id === bot.id)?.name, "Changed");
 });
 
-test("chat never follows a promoted thread, and rejects changed binding, permissions and excluded sessions", async t => {
+test("chat never follows a promoted thread, and rejects changed ownership, pending approvals and excluded sessions", async t => {
   const { service, paseo, agents, sent } = await fixture(t);
   const bot = await service.create(draft);
   const other = await service.createThread({ id: bot.id }, paseo);
@@ -1857,17 +1858,12 @@ test("chat never follows a promoted thread, and rejects changed binding, permiss
   assert.equal((await service.chat({ ...input, submission: undefined }, paseo)).status, "ready");
   const original = { ...agent };
   for (const change of [
-    { currentModeId: "full-access" }, { provider: "other" }, { background: true }, { parentAgentId: "parent" },
+    { background: true }, { parentAgentId: "parent" },
     { metadata: { [BOT_ID_METADATA_KEY]: "different" } }, { workspaceId: "original" }, { pendingPermissions: [{}] },
   ]) {
     agents.set(agent.id, { ...original, ...change });
     const read = service.chat({ ...input, submission: undefined }, paseo);
-    if (change.currentModeId || change.provider) {
-      const result = await read;
-      assert.equal(result.status, "readonly");
-      assert.match(result.reason, change.currentModeId ? /权限/ : /服务商/);
-      await assert.rejects(service.chat({ ...input, submission: { ...input.submission, checkOnly: true } }, paseo));
-    } else if (change.pendingPermissions) assert.equal((await read).status, "ready");
+    if (change.pendingPermissions) assert.equal((await read).status, "ready");
     else await assert.rejects(read);
     await assert.rejects(service.chat(input, paseo));
   }
@@ -2039,16 +2035,19 @@ test("background approval and turn notifications use pinned screen params and ne
   assert.notEqual(notices[0].key, notices[1].key);
   assert.deepEqual(notices.map(n => n.body), ["有待处理的审批", "有新回复"]);
   const saved = { ...agent };
-  for (const drift of [{ internal: true }, { currentModeId: "full-access" }, { provider: "claude" },
+  for (const drift of [{ internal: true },
       { status: "closed" }, { metadata: {} }, { workspaceId: "original" }]) {
     h.agents.set(agentId, { ...saved, ...drift });
     await fire("agent.turn.after");
     await fire("agent.permission.before");
     assert.equal(notices.length, 2);
   }
+  h.agents.set(agentId, { ...saved, currentModeId: "full-access", provider: "claude" });
+  await fire("agent.turn.after");
+  assert.equal(notices.length, 3);
   agent.metadata = {};
   await fire("agent.turn.after");
-  assert.equal(notices.length, 2);
+  assert.equal(notices.length, 3);
   assert.equal(h.sent.length, 0);
 });
 
@@ -2319,7 +2318,7 @@ test("cross-provider drafts verify configuration, strip provider options, and re
   assert.equal((await h.store.read())[0].threads[0].modeId, "ask");
 });
 
-test("a committed cross-provider topic can chat until its actual provider or permissions drift", async t => {
+test("a committed cross-provider topic remains writable and idempotent through native runtime changes", async t => {
   const h = await fixture(t);
   const { id } = await h.service.create(draft);
   h.setProvidersSnapshot(async () => ({ entries: [{ provider: "antigravity", status: "ready", modes: [{ id: "ask" }] }] }));
@@ -2332,8 +2331,8 @@ test("a committed cross-provider topic can chat until its actual provider or per
   const original = h.agents.get(agentId)!;
   for (const drift of [{ provider: "codex" }, { provider: undefined }, { currentModeId: "full-access" }, { currentModeId: "default" }]) {
     h.agents.set(agentId, { ...original, ...drift });
-    assert.equal((await h.service.chat(target, h.paseo)).status, "readonly");
-    await assert.rejects(h.service.chat({ ...target, submission }, h.paseo), /服务商|权限/);
+    assert.equal((await h.service.chat(target, h.paseo)).status, "ready");
+    assert.equal((await h.service.chat({ ...target, submission }, h.paseo)).status, "sent");
   }
   assert.equal(h.sent.length, 1);
 });
@@ -2396,7 +2395,7 @@ test("image sends forward ordered SDK payloads once and reject mismatched draft 
   assert.deepEqual(deliveries, [["", images, "queue"], ["caption", images, "queue"]]);
 });
 
-test("image-only submissions respect approval, mode and provider guards for draft and chat", async t => {
+test("image-only drafts enforce selected runtime and both paths enforce approval", async t => {
   for (const change of [{ pendingPermissions: [{}] }, { currentModeId: "full-access" }, { provider: "other" }]) {
     const h = await fixture(t);
     const bot = await h.service.create(draft);
@@ -2406,9 +2405,14 @@ test("image-only submissions respect approval, mode and provider guards for draf
     await assert.rejects(h.service.commitDraft({ ...base, draftId: "draft-image-blocked", provider: "codex", model: "gpt-5",
       submission: { kind: "text", text: "", images } }, h.paseo), /审批|权限|服务商/);
     const [agentId] = h.agents.keys();
-    await assert.rejects(h.service.chat({ ...base, agentId,
-      submission: { requestId: "image-blocked", text: "", images } }, h.paseo), /审批|权限|服务商/);
-    assert.deepEqual(h.sent, []);
+    const send = h.service.chat({ ...base, agentId, submission: { requestId: "image-request", text: "", images } }, h.paseo);
+    if (change.pendingPermissions) {
+      await assert.rejects(send, /审批/);
+      assert.deepEqual(h.sent, []);
+    } else {
+      assert.equal((await send).status, "sent");
+      assert.equal(h.sent.length, 1);
+    }
   }
 });
 
@@ -2439,26 +2443,19 @@ test("draft text and attachment commits preserve explicit mode and options acros
   assert.equal(h.sent.length, 1);
 });
 
-test("mode sync requires idle owned thread, expected binding and valid native mode, then chat stays writable", async t => {
+test("native changes survive service restart without rewriting defaults or thread settings", async t => {
   const h = await fixture(t);
   const { id } = await h.service.create(draft);
-  const { agentId, workspaceId } = await h.service.createThread({ id }, h.paseo);
-  const original = h.agents.get(agentId)!;
-  const input = { id, agentId, workspaceId, hostId: "test-host", previousModeId: "default", modeId: "full-access" };
-  const changed = { ...original, currentModeId: input.modeId, availableModes: [{ id: "full-access" }] };
-  for (const patch of [{ status: "running" }, { activeTurn: {} }, { pendingPermissions: [{}] }, { internal: true },
-    { currentModeId: "default" }, { availableModes: [{ id: "ask" }] }, { workspaceId: "original" }, { provider: "other" },
-    { metadata: { [BOT_ID_METADATA_KEY]: "other" } }]) {
-    h.agents.set(agentId, { ...changed, ...patch });
-    await assert.rejects(h.service.syncMode(input, h.paseo));
-    assert.equal((await h.store.read())[0].threads[0].modeId, "default");
-  }
-  h.agents.set(agentId, changed);
-  await assert.rejects(h.service.syncMode({ ...input, previousModeId: null }, h.paseo));
-  await Promise.all([h.service.syncMode(input, h.paseo), h.service.syncMode(input, h.paseo)]);
+  const { agentId } = await h.service.createThread({ id }, h.paseo);
+  Object.assign(h.agents.get(agentId)!, { provider: "other", currentModeId: "full-access" });
   const fresh = new BotService(new BotStore(h.file, h.root));
-  assert.equal((await fresh.chat(input, h.paseo)).status, "ready");
-  assert.equal((await fresh.list()).bots[0].runtime.modeId, "default");
+  assert.equal((await fresh.ensure(id, h.paseo)).agentId, agentId);
+  const input = { id, hostId: "test-host", agentId, submission: { requestId: "native-message", text: "hello" } };
+  assert.equal((await fresh.chat(input, h.paseo)).status, "sent");
+  const [bot] = (await fresh.list()).bots;
+  assert.equal(bot.runtime.modeId, "default");
+  assert.equal(bot.threads[0].modeId, "default");
+  assert.equal(bot.threads[0].provider, "codex");
 });
 
 test("draft commit blocks sessions that default to an unattended mode when no mode was explicitly selected", async t => {

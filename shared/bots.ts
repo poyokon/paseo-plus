@@ -288,15 +288,6 @@ export const commitBotDraftRpc = defineRpc({
     z.object({ status: z.literal("unstarted"), error: z.string() }),
   ]),
 });
-export const syncBotModeRpc = defineRpc({
-  name: "bots.thread.mode",
-  input: byId.extend({
-    hostId: entityId, agentId: entityId, workspaceId: entityId,
-    previousModeId: z.string().trim().min(1).nullable(),
-    modeId: z.string().trim().min(1),
-  }),
-  output: z.object({ modeId: z.string() }),
-});
 export const botChatRpc = defineRpc({
   name: "bots.thread.chat",
   input: byId.extend({
@@ -409,22 +400,46 @@ export function isActiveBotAgent(bot: Pick<BotRecord, "activeAgentId" | "threads
 }
 
 export function botBindingIssue(bot: BotRecord, agent: {
-  id: string; workspaceId?: string | null; provider?: string | null; currentModeId?: string | null;
+  id: string; workspaceId?: string | null; archivedAt?: string | null;
 }) {
   const thread = bot.threads.find(entry => entry.agentId === agent.id);
   const workspaceId = thread?.workspaceId ?? (bot.activeAgentId === agent.id ? bot.activeWorkspaceId : null);
   if (thread?.endedAt || (workspaceId && workspaceId !== agent.workspaceId)) return "话题已结束或工作区不匹配";
-  const provider = thread?.provider ?? bot.runtime.provider;
-  const expectedMode = thread?.modeId === undefined ? bot.runtime.modeId : thread.modeId;
-  if (agent.provider && normalizeProviderId(agent.provider) !== normalizeProviderId(provider)) {
-    return "会话服务商与 Bot 配置不一致";
-  }
-  const mode = agent.currentModeId;
-  if (expectedMode && !mode) return "无法确认会话权限";
-  if (mode && mode !== expectedMode && (expectedMode || mode === "full-access")) {
-    return "会话权限与 Bot 配置不一致";
-  }
+  if (agent.archivedAt) return "会话已归档";
   return null;
+}
+
+export function botTopicRuntime(bot: BotRecord, thread: BotThreadRef | undefined, agent?: {
+  provider?: string | null; model?: string | null; currentModeId?: string | null;
+  thinkingOptionId?: string | null; options?: unknown;
+}): BotRecord["runtime"] {
+  const provider = normalizeProviderId(agent?.provider?.trim() || thread?.provider?.trim() || bot.runtime.provider);
+  const botProvider = normalizeProviderId(bot.runtime.provider);
+  const threadProvider = normalizeProviderId(thread?.provider?.trim() || bot.runtime.provider);
+  const liveModel = agent?.model?.trim();
+  const threadModel = provider === threadProvider ? thread?.model?.trim() : undefined;
+  const botModel = provider === botProvider ? bot.runtime.model : undefined;
+  const model = liveModel || threadModel || botModel || "";
+  if (agent) {
+    const options = botRuntimeSchema.shape.options.safeParse(agent.options).data;
+    return {
+      provider,
+      model,
+      modeId: agent.currentModeId?.trim() || undefined,
+      thinkingOptionId: agent.thinkingOptionId?.trim() || undefined,
+      ...(options ? { options } : {}),
+    };
+  }
+  const sameProvider = provider === botProvider;
+  const defaults = sameProvider && model === bot.runtime.model ? bot.runtime : undefined;
+  const savedMode = thread?.modeId !== undefined && provider === threadProvider
+    ? thread.modeId ?? undefined : sameProvider ? bot.runtime.modeId : undefined;
+  const options = botRuntimeSchema.shape.options.safeParse(defaults?.options).data;
+  return {
+    provider, model, modeId: savedMode,
+    thinkingOptionId: defaults?.thinkingOptionId,
+    ...(options ? { options } : {}),
+  };
 }
 
 export function safeBotMode(modes: readonly { id: string; isUnattended?: boolean }[]) {

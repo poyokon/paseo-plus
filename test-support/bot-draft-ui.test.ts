@@ -212,10 +212,6 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       if (patch.pinned !== undefined) bot.pinned = patch.pinned;
       return bot;
     },
-    syncMode: (input: Parameters<typeof service.syncMode>[0]) => track(service.syncMode(input, provider.paseo).then(async result => {
-      Object.assign(bot, (await service.list()).bots[0]);
-      return result;
-    })),
     chat: (input: Parameters<typeof service.chat>[0]) => track(chat(input, { paseo: provider.paseo })),
     handoff: (input: Parameters<typeof service.handoff>[0]) => track(service.handoff(input, provider.paseo).then(result => {
       Object.assign(bot, result.bot);
@@ -258,7 +254,6 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   }
   const pointers = new Map<string, (event: { clientX: number }) => void>();
   const storage = new Map<string, string>();
-  const timerDelays: number[] = [];
   const scope = { globalThis: { localStorage: {
     getItem: (key: string) => storage.get(key) ?? null,
     setItem: (key: string, value: string) => storage.set(key, value),
@@ -279,7 +274,6 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     requestAnimationFrame: (fn: () => void) => setTimeout(fn, 0),
     cancelAnimationFrame: clearTimeout,
     setTimeout: (fn: () => void, delay: number) => {
-      timerDelays.push(delay);
       return setTimeout(fn, Math.min(delay, 5));
     },
   };
@@ -483,7 +477,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     await unregister();
   };
   return {
-    launcher, provider, host, bot, service, requests, opened, watched, verified, probes, allBots, liveAgents, store, timerDelays,
+    launcher, provider, host, bot, service, requests, opened, watched, verified, probes, allBots, liveAgents, store,
     commands(callback: typeof loadCommands) { loadCommands = callback; },
     pointers, watchedStarts: () => watchedStarts, withMessages() { richMessages = true; }, withFailure() { failedTool = true; },
     prefs, displayPrefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
@@ -1541,33 +1535,34 @@ test("sleeping topic opens from the list, reads history and sends on the origina
   assert.equal(h.provider.calls.create, 1);
 });
 
-test("permission warnings open read-only history with native and end actions, RPC still rejects sends", async t => {
+test("native provider and full-access changes keep sidebar, history and chat writable", async t => {
   const h = await inlineFixture(t);
   const { agentId, workspaceId } = h.a;
-  h.displayPrefs.values.mode = "native";
   h.provider.sent.push({ agentId, text: "previous", messageId: "prior" });
   const currentModeId = "full-access";
-  Object.assign(h.provider.agents.get(agentId)!, { currentModeId });
+  Object.assign(h.provider.agents.get(agentId)!, { provider: "antigravity", model: "gemini", currentModeId });
   h.liveAgents.push({ id: agentId, workspaceId, hostId: h.host.id, title: "Restricted", status: "idle", currentModeId });
   h.navigate({ botId: h.bot.id, action: "profile" });
-  h.press("进入会话 Restricted，会话权限与 Bot 配置不一致");
-  assert.equal(h.getParams().chatId, agentId);
-  await until(() => h.button("前往原生会话")?.props.disabled === false ? true : undefined);
-  assert.match(collectText(h.render()), /权限与 Bot 配置不一致。仅可查看历史/);
-  assert.equal(h.field(), undefined);
-  assert.equal(h.button("发送"), undefined);
+  h.press("进入会话 Restricted");
+  await until(() => h.getParams().chatId === agentId || undefined);
+  await h.ready();
+  assert.doesNotMatch(collectText(h.render()), /配置不一致|仅可查看历史/);
   const transcript = findAll(h.render(), n => n.type === "Transcript")[0];
   assert.equal((transcript.props.messages as { text: string }[])[0].text, "previous");
-  const result = await h.store.chat({ id: h.bot.id, hostId: h.host.id, agentId,
-    submission: { requestId: "blocked-request", text: "must not send" } });
-  assert.equal(result.status, "unstarted");
-  assert.match(result.error, /权限/);
-  assert.equal(h.provider.sent.length, 1);
-  h.press("前往原生会话");
+  h.type("continue");
+  h.press("发送");
+  await until(() => h.provider.sent[1]);
+  assert.equal(h.provider.sent[1].agentId, agentId);
+  await h.ready();
+  h.press("打开原生会话");
   assert.deepEqual(h.opened, [{ agentId, serverId: h.host.id }]);
   h.navigate(h.params);
+  h.press("Bot 档案与配置");
+  h.press("话题与历史");
+  const closed = t.mock.method(h.store, "closeThread");
   h.press("结束话题");
-  await until(() => h.getParams().action === "profile" ? true : undefined);
+  h.press("确认结束");
+  await until(() => closed.mock.calls[0]?.result);
   assert.ok((await h.service.list()).bots[0].threads[0].endedAt);
   assert.equal(h.provider.agents.get(agentId)!.archivedAt, undefined);
 });
@@ -1623,7 +1618,7 @@ test("an archived topic missing from the live index still opens a recovery view 
   assert.equal(h.field(), undefined);
 });
 
-test("archived and missing agents offer a new draft, binding and mode failures never allow fallback", async t => {
+test("archived and missing agents offer a new draft, ownership remains mandatory after native mode changes", async t => {
   const h = await inlineFixture(t);
   const agent = h.provider.agents.get(h.a.agentId)!;
   const input = { id: h.bot.id, agentId: agent.id, hostId: h.host.id };
@@ -1634,7 +1629,7 @@ test("archived and missing agents offer a new draft, binding and mode failures n
   h.provider.agents.set(agent.id, { ...agent, metadata: {} });
   await assert.rejects(h.store.chat(input), /归属/);
   h.provider.agents.set(agent.id, { ...agent, currentModeId: "full-access" });
-  assert.equal((await h.store.chat(input)).status, "readonly");
+  assert.equal((await h.store.chat(input)).status, "ready");
   assert.equal(h.provider.sent.length, 0);
 });
 
@@ -1871,18 +1866,17 @@ test("open skills reauthorize on scope and runtime changes and discard old actio
   assert.equal(h.button("/skill2"), undefined);
   assert.ok(h.button("/skill3"));
   assert.equal(h.field().props.value, "keep");
-  const runtime = { ...h.bot.runtime, modeId: "readonly" };
-  await h.service.update({ id: h.bot.id, patch: { runtime } });
-  h.bot.runtime = runtime;
-  await until(() => collectText(h.render()).includes("权限") ? true : undefined);
-  assert.equal(h.button("/skill3"), undefined);
-  const changedProvider = { ...runtime, provider: "other" };
-  await h.service.update({ id: h.bot.id, patch: { runtime: changedProvider } });
-  h.bot.runtime = changedProvider;
-  // The topic is pinned to codex. Changing the Bot default cannot repoint it.
-  await until(() => collectText(h.render()).includes("权限") ? true : undefined);
-  assert.doesNotMatch(collectText(h.render()), /服务商与 Bot 配置不一致/);
-  assert.equal(reads, 3);
+  const starts = h.watchedStarts();
+  for (const patch of [{ modeId: "readonly" }, { provider: "other" }]) {
+    const runtime = { ...h.bot.runtime, ...patch };
+    await h.service.update({ id: h.bot.id, patch: { runtime } });
+    h.bot.runtime = runtime;
+    h.render();
+    await h.ready();
+    assert.equal(h.field().props.value, "keep");
+    assert.equal(h.watchedStarts(), starts);
+    assert.doesNotMatch(collectText(h.render()), /配置不一致|仅可查看历史/);
+  }
   assert.equal(h.provider.sent.length, 0);
 });
 
@@ -2381,7 +2375,7 @@ test("narrow dark draft applies mode, thinking, toggle and select together befor
   assert.equal(h.provider.sent.length, 0);
 });
 
-test("chat uses live options, keeps rejected mode clean and syncs accepted mode before the next send", async t => {
+test("chat uses live options, keeps rejected mode clean and applies native mode without changing thread defaults", async t => {
   const h = await inlineFixture(t);
   const agent = h.provider.agents.get(h.a.agentId)!;
   Object.assign(agent, { currentModeId: "ask", availableModes: [{ id: "full-access", label: "完全访问" }, { id: "ask" }],
@@ -2418,7 +2412,8 @@ test("chat uses live options, keeps rejected mode clean and syncs accepted mode 
   reject = false;
   h.press("审核模式");
   h.press("完全访问");
-  await until(() => h.bot.threads[0].modeId);
+  await until(() => agent.currentModeId === "full-access" || undefined);
+  assert.equal((await h.service.list()).bots[0].threads[0].modeId, undefined);
   await h.ready();
   h.type("still writable");
   h.press("发送");
@@ -2426,49 +2421,43 @@ test("chat uses live options, keeps rejected mode clean and syncs accepted mode 
   assert.equal(h.provider.sent[0].agentId, agent.id);
 });
 
-test("chat retries mode sync with backoff and rolls native permissions back on persistent failure", async t => {
-  for (const rejectRollback of [false, true]) {
-    const h = await inlineFixture(t);
-    const agent = h.provider.agents.get(h.a.agentId)!;
-    Object.assign(agent, { currentModeId: "ask", availableModes: [{ id: "ask" }, { id: "full-access" }] });
-    const attempts: number[] = [];
-    const modes: string[] = [];
-    h.store.syncMode = async () => {
-      attempts.push(h.timerDelays.length);
-      throw new Error("同步不可用");
-    };
-    const makeSnapshot = (mode: string) => {
-      const snapshot = Object.assign(makeNative(agent.id, h.bot.id), {
-        async setModel() {},
-        async setMode(value: string) {
-          modes.push(value);
-          if (rejectRollback && value === "ask") throw new Error("拒绝恢复");
-          agent.currentModeId = value;
-          h.attach(makeSnapshot(value));
-        },
-      });
-      Object.assign(snapshot.agent, { provider: "codex", mode });
-      return snapshot;
-    };
-    h.attach(makeSnapshot("ask"));
-    h.catalogReady();
-    h.navigate(h.params);
-    await h.ready();
-    h.press("审核模式");
-    h.press("full-access");
-    await until(() => attempts.length === 2 ? true : undefined);
-    assert.ok(h.timerDelays.slice(attempts[0], attempts[1]).some(delay => delay >= 150 && delay <= 300));
-    await until(() => collectText(h.render()).includes(rejectRollback ? "前往原生会话核对" : "同步不可用") || undefined);
-    assert.deepEqual(modes, ["full-access", "ask"]);
-    assert.equal(agent.currentModeId, rejectRollback ? "full-access" : "ask");
-    assert.equal((await h.service.list()).bots[0].threads[0].modeId, undefined);
-    if (!rejectRollback) {
-      await h.ready();
-      h.type("after rollback");
-      h.press("发送");
-      await until(() => h.provider.sent[0]);
-    }
-  }
+test("after a native provider switch chat targets the live composer and hands off back to the original provider", async t => {
+  const h = await inlineFixture(t);
+  const agent = h.provider.agents.get(h.a.agentId)!;
+  Object.assign(agent, { provider: "antigravity", model: "gemini", currentModeId: "full-access",
+    thinkingOptionId: "high", availableModes: [{ id: "ask" }, { id: "full-access" }] });
+  const changes: string[] = [];
+  const native = Object.assign(makeNative(agent.id, h.bot.id), {
+    async setModel(value: string) { changes.push(value); },
+    async setThinking(value: string) { changes.push(value); },
+    async setMode(value: string) { changes.push(value); agent.currentModeId = value; },
+  });
+  Object.assign(native.agent, { provider: "antigravity" });
+  h.attach(native);
+  h.catalogReady();
+  h.navigate(h.params);
+  await h.ready();
+  await until(() => h.button("思考档位"));
+  assert.equal(h.button("当前话题模型").props.accessibilityHint, "Gemini");
+  assert.equal(h.button("思考档位").props.accessibilityHint, "high");
+  assert.equal(h.button("审核模式").props.accessibilityHint, "full-access");
+  h.press("思考档位");
+  h.press("medium");
+  await until(() => changes[0]);
+  await h.ready();
+  h.press("审核模式");
+  h.press("ask");
+  await until(() => changes[1]);
+  await h.ready();
+  assert.deepEqual(changes, ["medium", "ask"]);
+  assert.equal(h.bot.threads[0].modeId, undefined);
+  h.press("当前话题模型");
+  await until(() => h.button("OpenAI Codex"));
+  h.press("OpenAI Codex");
+  await until(() => h.button("Fast")?.props.disabled === false || undefined);
+  h.press("Fast");
+  assert.ok(h.button("确认交接"));
+  assert.deepEqual(changes, ["medium", "ask"]);
 });
 
 test("cross-provider confirmation edits the new runtime without carrying the old options", async t => {

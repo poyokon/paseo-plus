@@ -9,7 +9,7 @@ import type { RpcInput } from "@getpaseo/plugin";
 import {
   DEFAULT_BOTS_SETTINGS, type BotsSettingsValues, BOT_ID_METADATA_KEY, BOT_MAX_OPEN_THREADS,
   BOT_BACKGROUND_METADATA_KEY, BOT_TOPIC_WORKSPACE_METADATA_KEY,
-  adoptBotAgentRpc, allowsBotProject, botBindingIssue, botChatRpc, syncBotModeRpc, botProviderModel, botRecordSchema, boundBotId,
+  adoptBotAgentRpc, allowsBotProject, botBindingIssue, botChatRpc, botProviderModel, botRecordSchema, boundBotId,
   closeBotThreadRpc, commitBotDraftRpc, createBotRpc, createBotThreadRpc, deleteBotRpc, ensureBotAgentRpc,
   findBotAgentRpc, getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, listBotsRpc, normalizeProviderId,
   pinBotThreadRpc, renameBotThreadRpc, selectBotThreadRpc,
@@ -893,6 +893,9 @@ export class BotService {
         if (before === "ready") {
           const issue = botBindingIssue(current, agent);
           if (issue) throw new Error(issue);
+          if (entry.runtime.modeId && agent.currentModeId !== entry.runtime.modeId) {
+            throw new Error("会话权限与草稿选择不一致");
+          }
           if (!entry.runtime.modeId && isUnattendedBotMode(agent)) {
             throw new Error("会话默认启用了无人值守权限，请明确选择模式");
           }
@@ -995,50 +998,9 @@ export class BotService {
       const bot = findBot(bots, id);
       if (boundWorkspaceId(bot, agentId) !== workspaceId) throw new Error("话题不存在或工作区不匹配");
       assertWorkspacePermitted(bot, workspace);
-      if (!agent.provider && bot.threads.some(thread => thread.agentId === agentId && thread.provider)) {
-        return "无法确认会话服务商";
-      }
       return botBindingIssue(bot, agent);
     });
     return { agent, handle, workspaceId, issue };
-  }
-
-  syncMode({ id, agentId, workspaceId, previousModeId, modeId }: RpcInput<typeof syncBotModeRpc>, paseo: Paseo) {
-    return this.withBotLock(id, async () => {
-      const { agent } = await this.verifyChat(id, agentId, paseo);
-      if (!agent.provider || agent.workspaceId !== workspaceId || agent.currentModeId !== modeId ||
-          agent.status !== "idle" || isBusyBotThread(agent)) throw new Error("会话忙碌或权限尚未生效");
-      await validateBotMode(paseo, agent.provider, modeId, agent.availableModes);
-      const workspace = await readWorkspace(findBot(await this.store.read(), id), workspaceId, paseo);
-      if (!workspace || workspace.archivingAt) throw new Error("话题工作区不可用");
-      const latest = (await paseo.agents.ref(agentId).refresh())?.agent;
-      return this.store.transaction(bots => {
-        const bot = findBot(bots, id);
-        assertWorkspacePermitted(bot, workspace);
-        if (!latest || latest.id !== agentId || latest.workspaceId !== workspaceId || latest.internal ||
-            latest.archivedAt || latest.status !== "idle" || isBusyBotThread(latest) ||
-            latest.provider !== agent.provider || !latest.provider || latest.currentModeId !== modeId ||
-            (latest.availableModes?.length && !latest.availableModes.some(item => item.id === modeId)) ||
-            boundBotId(latest) !== id || isExcludedBotSession(latest) || boundWorkspaceId(bot, agentId) !== workspaceId) {
-          throw new Error("会话已变更，无法同步权限");
-        }
-        let thread = bot.threads.find(item => item.agentId === agentId);
-        const expected = thread?.modeId === undefined ? bot.runtime.modeId ?? null : thread.modeId;
-        if ((expected !== previousModeId && expected !== modeId) ||
-            normalizeProviderId(thread?.provider ?? bot.runtime.provider) !== normalizeProviderId(latest.provider)) {
-          throw new Error("会话绑定已变更，请重新核对权限");
-        }
-        if (!thread) {
-          thread = { agentId, workspaceId, createdAt: now() };
-          bot.threads.push(thread);
-        }
-        if (thread.modeId !== modeId) {
-          thread.modeId = modeId;
-          bot.updatedAt = now();
-        }
-        return { modeId };
-      });
-    });
   }
 
   chat({ id, agentId, submission: input }: RpcInput<typeof botChatRpc>, paseo: Paseo) {
@@ -1582,10 +1544,6 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   });
   server.handle(createBotThreadRpc, async (input, context) => {
     return service.createThread(input, context.paseo);
-  });
-  server.handle(syncBotModeRpc, async (input, context) => {
-    if (input.hostId !== await hostIdFor(context.paseo)) throw new Error("话题与当前宿主不匹配");
-    return service.syncMode(input, context.paseo);
   });
   server.handle(botChatRpc, async (input, context) => {
     if (input.hostId !== await hostIdFor(context.paseo)) throw new Error("话题与当前宿主不匹配");
