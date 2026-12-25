@@ -1322,8 +1322,8 @@ test("chat unmounts on loss of access, ignores foreign routes and disables sendi
   assert.equal(h.provider.sent.length, 0);
 });
 
-async function inlineFixture(t: TestContext, nativeChat = true) {
-  const h = await setup(t, light, 1100, nativeChat);
+async function inlineFixture(t: TestContext, nativeChat = true, theme = light) {
+  const h = await setup(t, theme, 1100, nativeChat);
   const a = await h.service.createThread({ id: h.bot.id }, h.provider.paseo);
   Object.assign(h.bot, (await h.service.list()).bots[0]);
   const params = { hostId: h.host.id, botId: h.bot.id, chatId: a.agentId };
@@ -1704,6 +1704,27 @@ test("conversation composer resolves skills without sending, then ignores IME, r
   assert.equal(h.provider.sent.length, 1);
   assert.equal(h.field().props.value, "");
 });
+
+for (const theme of [light, dark]) {
+  test(`Bot quick choices use the ${theme === dark ? "dark" : "light"} theme for cards and notes`, async t => {
+    const h = await inlineFixture(t, true, theme);
+    h.withMessages();
+    h.navigate(h.params);
+    await h.ready();
+    await until(() => h.button("A · 继续"));
+    const note = findAll(h.render(), node => node.props.placeholder === "补充说明")[0];
+    assert.equal(note.props.placeholderTextColor, theme.colors.foregroundMuted);
+    assert.equal(style(note).color, theme.colors.foreground);
+    assert.equal(style(note).backgroundColor, theme.colors.surface1);
+    assert.equal(style(note).borderColor, theme.colors.border);
+    const cardStyle = (pressed = false) => (h.button("A · 继续").props.style as
+      (state: { pressed: boolean }) => Record<string, unknown>)({ pressed });
+    assert.equal(cardStyle().borderColor, theme.colors.border);
+    assert.equal(cardStyle(true).backgroundColor, theme.colors.surface2);
+    h.press("A · 继续");
+    assert.equal(cardStyle().borderColor, theme.colors.accent);
+  });
+}
 
 test("loaded messages support scoped bookmarks, search, quotes, rich replies and unsubmitted choices", async t => {
   const h = await inlineFixture(t);

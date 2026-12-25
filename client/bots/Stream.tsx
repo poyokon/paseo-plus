@@ -31,15 +31,19 @@ if (typeof NativeChat === "function") modes.push({ value: "native", label: "跟�
 function Choices({ spec, theme, insert, enabled }: { enabled: boolean; spec: NormalizedChoicesSpec; theme: PluginTheme; insert(text: string): void }) {
   const [state, update] = useState(createQuickChoicesState);
   const result = buildFormSubmission(spec, state);
-  return <View style={{ gap: 8 }}>
+  return <View style={{ gap: 12, paddingVertical: 8 }}>
     {!!spec.title && <Text style={{ color: theme.colors.foreground }}>{spec.title}</Text>}
-    {spec.questions.map(question => <View key={question.id} style={{ gap: 4 }}>
+    {spec.questions.map(question => <View key={question.id} style={{ gap: 8 }}>
       {!!question.title && <Text style={{ color: theme.colors.foreground }}>{question.title}</Text>}
-      {question.options.map(option => <Option key={option.key} theme={theme}
+      {question.options.map(option => <Option card key={option.key} theme={theme}
         label={option.key + " · " + option.label}
         hint={[option.recommended ? "推荐" : "", option.description].filter(Boolean).join(" · ")} selected={state.answers[question.id]?.selectedKeys.includes(option.key)}
         onPress={() => update(value => toggleChoiceOption(spec, value, question.id, option.key))} />)}
       {question.allowOther && <TextInput placeholder="补充说明" accessibilityLabel={(question.title ?? "") + "补充说明"}
+        placeholderTextColor={theme.colors.foregroundMuted}
+        style={{ color: theme.colors.foreground, backgroundColor: theme.colors.surface1, borderColor: theme.colors.border,
+          borderWidth: 1, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 10, minHeight: 64,
+          fontSize: 14, lineHeight: 20, textAlignVertical: "top" }}
         value={state.answers[question.id]?.otherText ?? ""} multiline
         onChangeText={text => update(value => setChoiceOtherText(spec, value, question.id, text))} />}
     </View>)}

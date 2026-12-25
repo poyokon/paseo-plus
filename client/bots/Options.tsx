@@ -74,17 +74,18 @@ export function Options({ theme, title, close, anchor, children }: {
   </Modal>;
 }
 
-export function Option({ theme, label, hint, selected, icon, onPress, disabled, accessibilityLabel, compact }: {
+export function Option({ theme, label, hint, selected, icon, onPress, disabled, accessibilityLabel, compact, card }: {
   theme: PluginTheme; label: string; hint?: string; selected?: boolean; icon?: string;
-  onPress(): void; disabled?: boolean; accessibilityLabel?: string; compact?: boolean;
+  onPress(): void; disabled?: boolean; accessibilityLabel?: string; compact?: boolean; card?: boolean;
 }) {
   const { colors } = theme;
   const { hovered, hoverProps } = useHover();
   return <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? label}
     accessibilityState={{ selected, disabled }} accessibilityHint={hint} disabled={disabled} onPress={onPress} {...hoverProps}
     style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 10, minHeight: compact ? 36 : 44, padding: compact ? 7 : 10,
+      ...(card && { borderWidth: 1, borderColor: selected || hovered || pressed ? colors.accent : colors.border }),
       borderRadius: 8, opacity: disabled ? 0.5 : 1, backgroundColor: selected ? nativeTokens(colors).surfaceSidebarSelected
-        : pressed || hovered ? colors.surface2 : "transparent" })}>
+        : pressed || hovered ? colors.surface2 : card ? colors.surface1 : "transparent" })}>
     {icon && <Icon name={icon} size={16} color={colors.foregroundMuted} />}
     <View style={{ flex: 1, gap: 3 }}>
       <Text style={{ color: colors.foreground, fontWeight: selected ? "600" : "400" }}>{label}</Text>
