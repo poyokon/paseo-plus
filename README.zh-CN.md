@@ -6,6 +6,7 @@ Paseo Plus 是面向 [Paseo](https://paseo.sh)（`>=0.19.1`）的效率增强插
 
 ## 功能概览
 
+- **共享待办** 支持工具的 Bot 和普通交互会话共用同一主机的待办页。`todo_list` 按 query、status、source、pinned 跨来源搜索筛选，用 offset、limit 翻页。`todo_get` 按 id 查看详情，内容仅供参考。`todo_create` 自动关联当前会话，`todo_capture` 仅摘录当前会话并脱敏，不归档。`todo_update` 按 id 编辑 title、note、summary 或 pinned。`todo_complete` 标为完成，传 `done: false` 重开。`todo_delete` 只发起请求，请在五分钟内到待办页核对目标和发起会话，点「确认删除」才生效。取消、过期或待办已变更均不会删除。
 - **分组折叠侧边栏视图** 在 **Settings → Sidebar → Sidebar view** 选择「分组折叠项目视图」。顶部显示未读、运行中、最近和置顶工作区。可快速归档、撤销归档或搜索项目。支持按名称前缀或目录路径分组。没有未置顶工作区的顶层分类整体归入空闲区，折叠偏好按设备保存。
 - **Workspace 子仓库选择**：在普通目录项目的新建工作区页面直接选择项目根目录下或 `app` / `apps` 子目录中的子 Git 仓库，并支持本地目录或独立 Worktree 隔离。
 - **Worktree 默认根目录**：在 **Settings → Plugins → Worktree 位置** 修改默认 worktree 根目录（修改后需手动重启 daemon 生效）。

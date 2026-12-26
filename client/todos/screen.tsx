@@ -3,7 +3,7 @@ import { copyText, Icon, Modal, ScrollView, SidebarRow, useToast } from "@getpas
 import { useLayoutEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { BotRecord } from "../../shared/bots";
-import { deleteTodo, TODOS_SCREEN_ID, updateTodo, watchTodos, type Todo, type TodoSnapshot } from "../../shared/todos";
+import { decideTodoDeletion, watchTodoDeletions, type TodoDeletion, deleteTodo, TODOS_SCREEN_ID, updateTodo, watchTodos, type Todo, type TodoSnapshot } from "../../shared/todos";
 import type { BotLauncher } from "../bots/launch";
 import { useBotList } from "../bots/store";
 import { todoExcerpt } from "../../shared/todo-text";
@@ -124,6 +124,24 @@ function TodoRow({ theme, todo, edit, bots, active, navigation, host, resume, co
   </Card>;
 }
 
+function DeletionRequests({ theme }: Pick<PageProps, "theme">) {
+  const [requests, setRequests] = useState<TodoDeletion[]>([]);
+  const subscription = useSubscription(watchTodoDeletions, {}, event => setRequests(event.requests));
+  const decide = useRpc(decideTodoDeletion);
+  const toast = useToast();
+  if (subscription.status === "error" || subscription.status === "closed") {
+    return <Notice theme={theme} tone="danger" message="删除请求连接中断，请重新打开待办。" />;
+  }
+  return <>{requests.map(({ requestId, id, title, source, agentId }) => {
+    const respond = (approve: boolean) => {
+      void decide({ id, requestId, approve }).catch(() => toast.error("删除请求已失效或处理失败，请核对待办。"));
+    };
+    return <ConfirmBar key={requestId} theme={theme} label="确认删除"
+      message={["会话请求删除待办及断点记录", title, origin(source), "待办 ID " + id, "发起会话 " + agentId].join("\n")}
+      onCancel={() => respond(false)} onConfirm={() => respond(true)} />;
+  })}</>;
+}
+
 export function TodosScreen({ theme: hostTheme, host, layout, navigation, params, launcher, initialCapture, clearCapture }: PageProps) {
   const { todos, loading, error } = useTodos();
   const [demo, setDemo] = useState<keyof typeof previewThemes>("light");
@@ -159,6 +177,7 @@ export function TodosScreen({ theme: hostTheme, host, layout, navigation, params
       {preview && <Segmented theme={theme} value={demo} onChange={setDemo}
         options={[{ value: "light", label: "浅色示例" }, { value: "dark", label: "深色示例" }]} />}
       <TodoOverview theme={theme} compact={layout.compact} todos={todos} create={() => edit("new")} />
+      <DeletionRequests key={host.id} theme={theme} />
       <SearchField theme={theme} value={query} onChangeText={search} placeholder="搜索标题、备注或断点" />
       <View style={{ ...row, justifyContent: "space-between" }}>
         <Segmented<StateFilter> theme={theme} accessibilityLabel="待办状态" value={state} onChange={setState}

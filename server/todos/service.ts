@@ -1,11 +1,12 @@
 import type { RpcInput } from "@getpaseo/plugin";
-import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type { AgentToolContext, PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { boundBotId, type BotRecord } from "../../shared/bots";
 import type { NextPromptSettingsValues } from "../../shared/next-prompt";
 import { captureTodo, createTodo, deleteTodo, listTodos, updateTodo, watchTodos, type TodoSource } from "../../shared/todos";
 import { isBusyBotThread } from "../bots/handoff";
 import { hasOtherUnarchivedAgents } from "../bots/service";
 import { withAbort } from "../next-prompt/predictor";
+import { registerTodoTools } from "./tools";
 import { TodoStore } from "./store";
 import { checkpoint, redactTodo } from "./summarizer";
 
@@ -47,7 +48,7 @@ async function archive(paseo: Paseo, input: Capture, source: TodoSource, options
   }
 }
 
-export async function capture(store: TodoStore, paseo: Paseo, input: Capture, options: Options) {
+async function resolveSource(paseo: Paseo, input: Capture, options: Options, caller?: AgentToolContext) {
   const { agentId, workspaceId } = input;
   if (input.hostId && (await paseo.hosts.list()).self.serverId !== input.hostId) throw new Error("请在会话所属主机转入待办。");
   const [snapshot, workspace, settings, owner] = await Promise.all([
@@ -61,6 +62,10 @@ export async function capture(store: TodoStore, paseo: Paseo, input: Capture, op
   }
   const clean = (text: string) => redactTodo(text, settings?.apiKey);
   const botId = boundBotId(agent) ?? owner?.id;
+  if (caller && (agent.archivedAt || agent.status === "closed" || workspace.archivingAt ||
+    (boundBotId(caller.agent) ?? botId) !== botId || botId !== owner?.id)) {
+    throw new Error("无法核实当前会话状态或 Bot 归属。");
+  }
   const bot = botId && (owner?.id === botId ? owner : await options.findBot(botId));
   const workspaceTitle = clean(workspace.title || workspace.name || "");
   const source: TodoSource = {
@@ -69,9 +74,15 @@ export async function capture(store: TodoStore, paseo: Paseo, input: Capture, op
     projectName: clean(workspace.projectCustomName || workspace.projectDisplayName || workspace.projectId),
     branch: clean(workspace.gitRuntime?.currentBranch || "") || undefined,
   };
+  return { agent, source, settings, clean, workspaceTitle };
+}
+
+export async function capture(store: TodoStore, paseo: Paseo, input: Capture, options: Options, caller?: AgentToolContext) {
+  const { agent, source, settings, clean, workspaceTitle } = await resolveSource(paseo, input, options, caller);
   const busy = isBusyBotThread(agent);
   const updatedAt = agent.updatedAt;
-  const context = await checkpoint(paseo, agentId, settings);
+  const context = await checkpoint(paseo, agent.id, settings);
+  caller?.signal.throwIfAborted();
   const todo = await store.add({
     title: clean(input.title || agent.title || workspaceTitle || "未命名会话").slice(0, 240),
     note: clean(input.note ?? "").slice(0, 4000), source, ...context,
@@ -83,8 +94,7 @@ export async function capture(store: TodoStore, paseo: Paseo, input: Capture, op
   return { todo, archived: !warning, warning };
 }
 
-export function registerTodos(server: PluginServerContext, options: Options) {
-  const store = new TodoStore();
+export function registerTodos(server: PluginServerContext, options: Options, store = new TodoStore()) {
   server.handle(listTodos, () => store.list());
   server.handle(watchTodos, (_, { push, signal }) => store.subscribe(push, signal));
   server.handle(createTodo, async ({ botId, projectId, ...fields }, { paseo }) => {
@@ -103,4 +113,17 @@ export function registerTodos(server: PluginServerContext, options: Options) {
   server.handle(updateTodo, input => store.update(input));
   server.handle(deleteTodo, ({ id }) => store.remove(id));
   server.handle(captureTodo, (input, { paseo }) => capture(store, paseo, input, options));
+  return registerTodoTools(server, store, async (fields, caller, withExcerpt) => {
+    const { agent, paseo, signal } = caller;
+    if (!agent.workspaceId) throw new Error("当前会话未关联工作区。");
+    const input = { agentId: agent.id, workspaceId: agent.workspaceId, title: fields.title, note: fields.note };
+    if (withExcerpt) return capture(store, paseo, input, options, caller);
+    const { source, clean } = await resolveSource(paseo, input, options, caller);
+    signal.throwIfAborted();
+    const todo = await store.add({
+      title: clean(fields.title ?? ""), note: clean(fields.note ?? ""), summary: clean(fields.summary ?? ""),
+      source, excerpt: "",
+    });
+    return { todo };
+  });
 }

@@ -46,3 +46,15 @@ export const captureTodo = defineRpc({
   }),
   output: z.object({ todo: todoSchema, archived: z.boolean(), warning: z.string().optional() }),
 });
+
+const deletion = z.strictObject({
+  requestId: z.uuid(), id, title, source, agentId: id,
+});
+export type TodoDeletion = z.infer<typeof deletion>;
+export const watchTodoDeletions = defineSubscription({
+  name: "todos.deletions", input: z.object({}), event: z.object({ requests: z.array(deletion) }),
+});
+export const decideTodoDeletion = defineRpc({
+  name: "todos.decide-deletion", input: z.strictObject({ requestId: z.uuid(), id, approve: z.boolean() }),
+  output: z.object({ deleted: z.boolean() }),
+});
