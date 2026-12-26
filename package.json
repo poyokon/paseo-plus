@@ -1,6 +1,6 @@
 {
   "name": "paseo-plus",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "description": "Productivity enhancements for Paseo: grouped collapsible sidebar view, repository picker, worktree root configuration, prompt bookmarks, next-prompt suggestions, Gemini Auto permission review, live token speed dashboard, active model fingerprint probes, and software factory pipeline orchestration.",
   "license": "Apache-2.0",
   "private": true,
