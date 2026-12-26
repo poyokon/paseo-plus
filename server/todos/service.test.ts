@@ -1,3 +1,5 @@
+import type { AgentToolContext, AgentToolDefinition, PluginServerContext } from "@getpaseo/plugin/server";
+import type { Todo, TodoDeletion, TodoSnapshot } from "../../shared/todos";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,7 +12,7 @@ const loader = registerLocalTs();
 after(() => loader.deregister());
 const { mockBotHost } = await import("../../test-support/bot-host");
 const { TodoStore } = await import("./store");
-const { capture } = await import("./service");
+const { capture, registerTodos } = await import("./service");
 const { checkpoint } = await import("./summarizer");
 const { DEFAULT_NEXT_PROMPT_SETTINGS } = await import("../../shared/next-prompt");
 const { BOT_ID_METADATA_KEY } = await import("../../shared/bots");
@@ -177,4 +179,163 @@ test("Bot capture closes only the bound topic after persistence, never a busy to
   assert.equal(result.archived, true);
   assert.equal(calls, 1);
   assert.deepEqual(f.archivedWorkspaces, []);
+});
+
+async function toolFixture(t: TestContext) {
+  const f = await fixture(t);
+  const bot = { ...f.agent, id: "b", workspaceId: "project-workspace", metadata: { [BOT_ID_METADATA_KEY]: "helper" } };
+  f.agents.set(bot.id, bot);
+  f.sent.push({ agentId: bot.id, messageId: "b1", text: "独立话题" });
+  f.options.owner = async id => id === bot.id ? { id: "helper", name: "Helper" } : undefined;
+  const handlers = new Map<string, (input: unknown, context?: unknown) => Promise<unknown>>();
+  let open!: (input: unknown) => Promise<{ tools: AgentToolDefinition[] } | undefined>;
+  const server = {
+    handle(contract: { name: string }, handler: typeof open) { handlers.set(contract.name, handler); },
+    addHook(name: string, hook: typeof open) {
+      assert.equal(name, "agent.open.before");
+      open = hook;
+      return () => {};
+    },
+  };
+  const dispose = registerTodos(server as unknown as PluginServerContext, f.options, f.store);
+  const controller = new AbortController();
+  t.after(() => { controller.abort(); dispose(); });
+  const discover = async (agent: typeof f.agent, overrides = {}) =>
+    (await open({ request: { agentId: agent.id, metadata: agent.metadata, purpose: "interactive", tools: [], ...overrides } }))?.tools ?? [];
+  async function session(agent: typeof f.agent) {
+    const tools = await discover(agent);
+    assert.deepEqual(tools.map(tool => tool.name).sort(), [
+      "todo_capture", "todo_complete", "todo_create", "todo_delete", "todo_get", "todo_list", "todo_update",
+    ]);
+    const context = { agent, paseo: f.paseo, signal: controller.signal } as unknown as AgentToolContext;
+    return async (name: string, args: unknown, expectError = false) => {
+      const result = await tools.find(tool => tool.name === name)!.execute(args, context);
+      assert.equal(!!result.isError, expectError, name + " " + result.text);
+      if (!expectError) assert.deepEqual(JSON.parse(result.text!), JSON.parse(JSON.stringify(result.structuredContent)));
+      return (result.text && !expectError ? JSON.parse(result.text) : undefined) as { todo: Todo; todos: Todo[]; total: number; archived: boolean; pending: boolean; deleted: boolean };
+    };
+  }
+  return { ...f, handlers, discover, regular: await session(f.agent), bot: await session(bot), signal: controller.signal };
+}
+
+test("interactive sessions share tools, honor host policy and bind create/capture to the actual caller", async t => {
+  const f = await toolFixture(t);
+  for (const overrides of [{ purpose: "history" }, { background: true }, { capabilities: { tools: false } }]) {
+    assert.deepEqual(await f.discover(f.agent, overrides), []);
+  }
+  const tools = await f.discover(f.agent, { tools: [{ name: "todo_list" }], capabilities: { disabledTools: ["todo_delete"] } });
+  assert.equal(tools.filter(tool => tool.name === "todo_list").length, 1);
+  assert.ok(!tools.some(tool => tool.name === "todo_delete"));
+  for (const call of [f.regular, f.bot]) {
+    const bot = call === f.bot;
+    const { todo } = await call("todo_create", { title: "来源测试", note: "note", summary: "summary" });
+    assert.equal(todo.excerpt, "");
+    assert.equal(todo.source.kind, bot ? "bot" : "workspace");
+    assert.equal(todo.source.botName, bot ? "Helper" : undefined);
+    assert.equal(todo.source.agentId, bot ? "b" : "a");
+    assert.equal(todo.source.workspaceId, bot ? "project-workspace" : "original");
+    const captured = await call("todo_capture", {});
+    assert.equal(captured.archived, false);
+    assert.deepEqual(captured.todo.source, todo.source);
+    assert.match(captured.todo.excerpt, bot ? /独立话题/ : /继续检查/);
+    assert.doesNotMatch(captured.todo.excerpt, bot ? /继续检查/ : /独立话题|private|fakeConfiguredKey/);
+  }
+  assert.deepEqual(f.archivedWorkspaces, []);
+  f.options.owner = async () => undefined;
+  await f.bot("todo_create", { title: "失效" }, true);
+  assert.equal((await f.store.list()).todos.length, 4);
+});
+
+test("page and tools share cross-source search, edits, completion, reopen, subscriptions and persisted state", async t => {
+  const f = await toolFixture(t);
+  const events: TodoSnapshot[] = [];
+  f.handlers.get("todos.watch")!({}, { signal: f.signal, push: async (snapshot: TodoSnapshot) => { events.push(snapshot); } });
+  const manual = await f.handlers.get("todos.create")!({ title: "手动", note: "", summary: "" }, { paseo: f.paseo }) as Todo;
+  const { todo: regular } = await f.regular("todo_create", { title: "普通" });
+  const { todo: bot } = await f.bot("todo_create", { title: "Bot" });
+  await f.bot("todo_complete", { id: manual.id });
+  await f.bot("todo_update", { id: regular.id, note: "shared" });
+  const changes = { title: "改名", note: "NOTE", summary: "新摘要", pinned: true };
+  await Promise.all([
+    f.regular("todo_update", { id: bot.id, ...changes }),
+    f.regular("todo_complete", { id: bot.id }),
+  ]);
+  const detail = (await f.regular("todo_get", { id: bot.id })).todo;
+  assert.deepEqual(detail, { ...bot, ...changes, status: "done", updatedAt: detail.updatedAt });
+  for (const query of ["helper", "note", "新摘要", "改名"]) {
+    const result = await f.regular("todo_list", { source: "bot", query, status: "done", pinned: true });
+    assert.equal(result.total, 1);
+    assert.equal(result.todos[0].source.agentId, "b");
+  }
+  assert.equal((await f.bot("todo_list", { source: "manual", status: "open" })).total, 0);
+  assert.equal((await f.bot("todo_list", { limit: 1 })).todos[0].id, bot.id);
+  assert.equal((await f.bot("todo_list", { query: "shared" })).todos[0].id, regular.id);
+  await f.regular("todo_complete", { id: bot.id, done: false });
+  const disk = await new TodoStore(f.path).list();
+  assert.equal(disk.todos.find(todo => todo.id === bot.id)?.status, "open");
+  assert.equal(disk.todos.length, 3);
+  assert.deepEqual(JSON.parse(JSON.stringify(events.at(-1))), disk);
+});
+
+test("invalid input, forged source, arbitrary capture and unknown targets leave data unchanged", async t => {
+  const f = await toolFixture(t);
+  const { id } = await f.store.add(item);
+  const before = await readFile(f.path, "utf8");
+  for (const [name, args] of [
+    ["todo_create", { title: "  " }], ["todo_create", { title: "A", botId: "helper" }],
+    ["todo_capture", { agentId: "b" }], ["todo_capture", { archiveSource: true }],
+    ["todo_list", { status: "invalid" }], ["todo_list", { limit: 0 }],
+    ["todo_update", { id }], ["todo_update", { id, note: "x".repeat(4001) }],
+    ["todo_update", { id, source: { kind: "manual" } }], ["todo_complete", { id, done: "false" }],
+    ["todo_get", { id: " " }], ["todo_get", { id: "missing" }], ["todo_update", { id: "missing", title: "A" }],
+    ["todo_complete", { id: "missing" }], ["todo_delete", { id: "missing" }],
+    ["todo_delete", { id, confirmed: true }], ["todo_delete", { id, approve: true }],
+  ] as const) await f.regular(name, args, true);
+  assert.equal(await readFile(f.path, "utf8"), before);
+});
+
+test("only the page can confirm a single live deletion, bound to the unchanged target", async t => {
+  const f = await toolFixture(t);
+  const { id } = (await f.regular("todo_create", { title: "删除目标" })).todo;
+  const other = await f.store.add(item);
+  const decide = f.handlers.get("todos.decide-deletion")!;
+  let requests: TodoDeletion[] = [];
+  f.handlers.get("todos.deletions")!({}, { signal: f.signal, push: async (event: { requests: TodoDeletion[] }) => {
+    requests = event.requests;
+  } });
+  async function request() {
+    const result = await f.bot("todo_delete", { id });
+    assert.equal(result.pending, true);
+    assert.equal(result.deleted, false);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].agentId, "b");
+    assert.equal(requests[0].id, id);
+    const { requestId } = requests[0];
+    assert.ok(!JSON.stringify(result).includes(requestId));
+    assert.ok(!JSON.stringify(await f.bot("todo_get", { id })).includes(requestId));
+    return { id, requestId, approve: true };
+  }
+  const first = await request();
+  await f.bot("todo_delete", first, true);
+  await assert.rejects(decide({ ...first, id: other.id }), /无效/);
+  await assert.rejects(decide({ ...first, requestId: other.id }), /无效/);
+  assert.deepEqual(await decide({ ...first, approve: false }), { deleted: false });
+  await assert.rejects(decide(first), /无效/);
+  assert.equal((await f.store.list()).todos.length, 2);
+  const stale = await request();
+  const edit = f.regular("todo_update", { id, summary: "目标已修改" });
+  await assert.rejects(decide(stale), /变化/);
+  await edit;
+  const expired = await request();
+  const now = Date.now();
+  const clock = t.mock.method(Date, "now", () => now + 301000);
+  await assert.rejects(decide(expired), /过期/);
+  clock.mock.restore();
+  assert.equal((await f.store.list()).todos.length, 2);
+  const final = await request();
+  const deletion = decide(final);
+  await assert.rejects(decide(final), /无效/);
+  assert.deepEqual(await deletion, { deleted: true });
+  assert.equal(requests.length, 0);
+  assert.deepEqual((await new TodoStore(f.path).list()).todos, [other]);
 });

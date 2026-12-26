@@ -59,7 +59,7 @@ export default function contribute(server: PluginServerContext) {
     claimFactoryRuns: (agentId, botId) => cleanupFactory.claimFactoryRuns(agentId, botId),
     factorySummary: (botId, agentId) => cleanupFactory.botTaskSummary(botId, agentId),
   });
-  registerTodos(server, {
+  const cleanupTodos = registerTodos(server, {
     settings: () => readNextPromptSettings(),
     findBot: async id => cleanupBots.bridge.resolveBotById?.(id),
     owner: cleanupBots.bridge.resolveBotForAgent,
@@ -92,6 +92,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(writeLocation, ({ root }) => setLocation(root));
 
   return async () => {
+    cleanupTodos();
     stopTokenRefresh();
     await cleanupInsights();
     await fingerprint.close();

@@ -28,6 +28,12 @@ export class TodoStore {
     }
   }
 
+  async get(id: string) {
+    const todo = (await this.list()).todos.find(t => t.id === id);
+    if (!todo) throw new Error("待办不存在或已删除。");
+    return todo;
+  }
+
   subscribe(push: (event: TodoSnapshot) => Promise<void>, signal: AbortSignal) {
     if (signal.aborted) return;
     let changed = false;
@@ -80,9 +86,12 @@ export class TodoStore {
     });
   }
 
-  remove(id: string) {
+  remove(id: string, expected?: Todo) {
     return this.write(todos => {
       const index = todos.findIndex(t => t.id === id);
+      if (expected && JSON.stringify(todos[index]) !== JSON.stringify(expected)) {
+        throw new Error("待办已变化或已删除，请重新核对。");
+      }
       if (index >= 0) todos.splice(index, 1);
       return { deleted: index >= 0 };
     });

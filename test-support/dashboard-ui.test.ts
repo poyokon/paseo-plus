@@ -87,8 +87,7 @@ function dashboardRenderer(compact: boolean) {
   return { renderer, modules, load };
 }
 
-for (const compact of [false,true]) for (const night of [false,true])
-test("renders todos in " + (compact ? "compact" : "wide") + (night ? " dark" : " light"), async () => {
+function renderTodos(compact: boolean, night: boolean) {
   const { renderer, modules, load } = dashboardRenderer(compact);
   const host = { id: "host" };
   const theme = night ? dark : light;
@@ -98,13 +97,34 @@ test("renders todos in " + (compact ? "compact" : "wide") + (night ? " dark" : "
   const todo = todoContracts.todoSchema.parse({ id: "t", title: "回归", source, status: "open", pinned: true,
     summary: "当前进展：通过\n下一步：复查", note: "重点检查", excerpt, createdAt: stamp, updatedAt: stamp });
   const jumps: unknown[] = [], copies: string[] = [], drafts: unknown[][] = [], captures: unknown[] = [];
+  const decisions: unknown[] = [];
+  let publishDeletion: (event: unknown) => void;
+  const deletions = {
+    status: "live",
+    push(requests: unknown[]) {
+      publishDeletion(todoContracts.watchTodoDeletions.event.parse({ requests }));
+    },
+  };
   let active = true;
   const composer = { context: "agent" };
   Object.assign(modules["@getpaseo/plugin/client"]!, {
     useAgent: () => null, useAgents: () => [], useProjects: () => [], useComposer: () => composer,
     useWorkspaces: () => active ? [{ id: "w" }] : [],
-    useSubscription: (_: unknown, __: unknown, set: (value: unknown) => void) => { set({ todos: [todo] }); return {}; },
+    useSubscription: (contract: unknown, _: unknown, set: (value: unknown) => void) => {
+      if (contract === todoContracts.watchTodos) {
+        set(todoContracts.watchTodos.event.parse({ todos: [todo] }));
+        return { status: "live" };
+      }
+      assert.equal(contract, todoContracts.watchTodoDeletions);
+      publishDeletion = set;
+      return { status: deletions.status };
+    },
     useRpc: (contract: unknown) => async (input: unknown) => {
+      if (contract === todoContracts.decideTodoDeletion) {
+        const decision = todoContracts.decideTodoDeletion.input.parse(input);
+        decisions.push(decision);
+        return { deleted: decision.approve };
+      }
       if (contract === todoContracts.updateTodo || contract === todoContracts.createTodo) return {};
       assert.equal(contract, todoContracts.captureTodo);
       captures.push(input);
@@ -129,6 +149,44 @@ test("renders todos in " + (compact ? "compact" : "wide") + (night ? " dark" : "
     theme, host, params: {}, layout: { compact }, launcher: { openDraft: (...args: unknown[]) => drafts.push(args) },
     navigation: { openWorkspace: (target: unknown) => jumps.push(target) },
   }));
+  return { renderer, theme, host, stamp, todo, decisions, deletions, jumps, copies, drafts, captures,
+    composer, dialogs, TodosScreen, archiveWorkspace: () => { active = false; } };
+}
+
+for (const approve of [true, false])
+test("todo deletion bar sends a target-bound " + (approve ? "confirmation" : "cancellation"), () => {
+  const { renderer, todo, deletions, decisions } = renderTodos(false, false);
+  const requestId = "b28d84b2-f13e-4a89-9184-8d4e4b622f03";
+  const { id, title, source } = todo;
+  deletions.push([{ requestId, id, title, source, agentId: "agent-a" }]);
+  const tree = renderer.rerender();
+  assert.match(collectText(tree), /会话请求删除待办及断点记录\n回归\n项目\n待办 ID t\n发起会话 agent-a/);
+  assert.deepEqual(decisions, []);
+  const buttons = findPressables(tree, approve ? "确认删除" : /^\s*取消\s*$/);
+  assert.equal(buttons.length, 1);
+  (buttons[0].props.onPress as () => void)();
+  assert.deepEqual(decisions, [{ id, requestId, approve }]);
+  deletions.push([]);
+  assert.equal(findPressables(renderer.rerender(), "确认删除").length, 0);
+});
+
+for (const status of ["closed", "error"])
+test("todo deletion bar hides stale actions when subscription is " + status, () => {
+  const { renderer, todo, deletions, decisions } = renderTodos(true, true);
+  const { id, title, source } = todo;
+  deletions.push([{ requestId: "3d6aea67-ffcb-4a60-81ae-b25ba9cf7963", id, title, source, agentId: "agent-b" }]);
+  assert.equal(findPressables(renderer.rerender(), "确认删除").length, 1);
+  deletions.status = status;
+  const tree = renderer.rerender();
+  assert.match(collectText(tree), /删除请求连接中断，请重新打开待办。/);
+  assert.equal(findPressables(tree, /确认删除|^\s*取消\s*$/).length, 0);
+  assert.deepEqual(decisions, []);
+});
+
+for (const compact of [false,true]) for (const night of [false,true])
+test("renders todos in " + (compact ? "compact" : "wide") + (night ? " dark" : " light"), async () => {
+  const { renderer, theme, host, stamp, jumps, copies, drafts, captures, composer, dialogs, TodosScreen,
+    archiveWorkspace } = renderTodos(compact, night);
   let tree = renderer.rerender();
   const press = (label: string) => {
     const button = findPressables(tree, label)[0];
@@ -145,7 +203,7 @@ test("renders todos in " + (compact ? "compact" : "wide") + (night ? " dark" : "
   assert.equal(findAll(tree, n => Array.isArray(n.props.style) && n.props.style[1]?.borderLeftWidth === 3).length, 1);
   press("继续处理");
   assert.deepEqual(jumps, [{ workspaceId: "w", serverId: "host" }]);
-  active = false;
+  archiveWorkspace();
   tree = renderer.rerender();
   assert.match(collectText(tree), /原会话已归档/);
   assert.equal(findPressables(tree, "继续处理").length, 0);
