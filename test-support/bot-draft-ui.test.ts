@@ -199,7 +199,8 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     native = value;
     composerSnapshot = value ? [value] : [];
   }
-  const host = { id: "test-host" };
+  const host = { id: "test-host", label: "Mac Studio" };
+  const hosts = [{ serverId: host.id, label: host.label }];
   const allBots = [bot];
   const liveAgents: { waitingOn?: number; parentAgentId?: string; labels?: Record<string,string>; model?: string; id: string; hostId: string; title: string; status: string; workspaceId: string; archivedAt?: string; attentionReason?: string; requiresAttention?: boolean; currentModeId?: string; lastActivityAt?: string; background?: boolean }[] = [];
   const probes = { lists: 0, individual: 0 };
@@ -331,9 +332,9 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     return handles.get(id);
   }
   const mods: Record<string, unknown> = {
-    react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
+    react: { ...renderer.react, memo: <T,>(component: T) => component }, "react/jsx-runtime": renderer.reactRuntime,
     "react-native": { ...widgets(["Modal", "Image", "ScrollView", "Text", "View", "Pressable", "ActivityIndicator", "KeyboardAvoidingView", "Switch"]),
-      TextInput: widget("TextInput"),
+      StyleSheet: { hairlineWidth: 1 }, TextInput: widget("TextInput"),
       Platform: { OS: "web", select: (options: { web: string }) => options.web },
       Animated: { View: widget("AnimatedView"), Value: class { interpolate() { return "0deg"; } setValue() {} },
         loop: () => ({ start() {}, stop() {} }), timing() {} }, Easing: { linear() {} },
@@ -350,7 +351,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       useToast: () => ({ show() {}, error(message: string) { errors.push(message); } }),
     },
     "@getpaseo/plugin/client": {
-      useProjects: () => [], useWorkspaces: () => [], useProject: () => null, useWorkspace: () => null,
+      useHosts: () => hosts, useProjects: () => [], useWorkspaces: () => [], useProject: () => null, useWorkspace: () => null,
       useSettings: (contract: unknown) => contract === shared.botChatDisplaySettings ? displayPrefs : prefs,
       useAgents: (query: { hosts: string[]; where(agent: typeof liveAgents[number]): boolean; groupBy(agent: typeof liveAgents[number]): unknown }) => {
         probes.lists++;
@@ -442,6 +443,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   load("./chat-stream", "../client/bots/chat-stream.ts");
   for (const name of ["Options", "Composer", "ChatPaneFrame", "FindBar", "Stream"]) load("./" + name, "../client/bots/" + name + ".tsx");
   load("./topic-model", "../client/bots/topic-model.tsx");
+  load("./UserBubble", "../client/bots/UserBubble.tsx");
   load("./draft", "../client/bots/draft.tsx");
   load("./use-open-topic", "../client/bots/use-open-topic.ts");
   load("./inspector-pane", "../client/bots/inspector-pane.tsx");
@@ -498,7 +500,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     await unregister();
   };
   return {
-    launcher, provider, host, bot, service, requests, opened, watched, verified, probes, allBots, liveAgents, store,
+    launcher, provider, host, hosts, bot, service, requests, opened, watched, verified, probes, allBots, liveAgents, store,
     commands(callback: typeof loadCommands) { loadCommands = callback; },
     projected, refreshTimeline,
     emitQueue(id: string, items: QueueItem[]) {
@@ -641,7 +643,7 @@ test("host sidebar has one Bots row and opens the panel even with pinned Bots an
   h.navigate({}, "new-workspace");
   const rows = () => findAll(h.render(), n => n.type === "SidebarRow");
   assert.deepEqual(rows().map(({ props }) => [props.id, props.icon, props.label, props.active]),
-    [["bots", "Bot", "Bots", false]]);
+    [[undefined, "Bot", "Bots", false]]);
   assert.equal(h.probes.lists, 0);
   h.press("Bots");
   assert.ok(h.button("收起 " + h.bot.name + " 的话题"));
@@ -658,6 +660,24 @@ test("host sidebar has one Bots row and opens the panel even with pinned Bots an
   assert.equal(h.button(h.bot.name + " 更多操作"), undefined);
   h.press("Bots");
   assert.deepEqual(h.getParams(), {});
+});
+
+test("multi-host sidebar and panel identify their host and keep the other host inactive", async t => {
+  const h = await setup(t, light, 1100);
+  h.hosts.push({ serverId: "remote", label: "A7800" });
+  h.showSidebar();
+  h.navigate({ hostId: "remote" });
+  const row = () => findAll(h.render(), n => n.type === "SidebarRow")[0];
+  assert.equal(row().props.active, false);
+  assert.equal(row().props.id, undefined);
+  h.press("Bots · Mac Studio");
+  assert.equal(h.getParams().hostId, h.host.id);
+  assert.equal(row().props.active, true);
+  const headings = () => findAll(h.render(), n => n.props.accessibilityRole === "header").map(collectText);
+  assert.ok(headings().some(text => text.includes("Mac Studio") && text.includes(h.bot.name)));
+  h.hosts[0].label = "A7800 Lab";
+  assert.equal(row().props.label, "Bots · A7800 Lab");
+  assert.ok(headings().some(text => text.includes("A7800 Lab")));
 });
 
 test("compact Bot editor uses a tall sheet, clear placeholders and explicit confirmation by default", async t => {
@@ -1359,6 +1379,31 @@ async function inlineFixture(t: TestContext, nativeChat = true, theme = light) {
   return { ...h, a, params, field, type, ready };
 }
 
+test("typing updates only the reply editor and keeps history row props stable", async t => {
+  const h = await inlineFixture(t);
+  h.provider.sent.push({ agentId: h.a.agentId, text: "history", messageId: "1" });
+  h.navigate(h.params);
+  await h.ready();
+  const reply = h.launcher.reply(h.host.id, h.bot.id, h.a.agentId);
+  const transcript = () => findAll(h.render(), node => node.type === "Transcript")[0].props;
+  const before = transcript();
+  assert.ok((before.messages as unknown[]).length);
+  const activity = reply.activitySnapshot();
+  const version = reply.snapshot();
+  let historyUpdates = 0;
+  const stop = reply.subscribe(() => { if (reply.activitySnapshot() !== activity) historyUpdates++; });
+  for (const text of ["a", "ab", "abc"]) {
+    h.type(text);
+    assert.equal(h.field().props.value, text);
+    const after = transcript();
+    for (const key of ["messages", "actions", "renderAssistant"]) assert.equal(after[key], before[key], key);
+  }
+  assert.equal(reply.snapshot(), version + 3);
+  assert.equal(historyUpdates, 0);
+  assert.equal(h.button("发送").props.disabled, false);
+  stop();
+});
+
 test("automatic selection falls back in the same Bot only for an invalid, unedited topic", async t => {
   for (const mode of ["automatic", "edited", "explicit"]) {
     const h = await inlineFixture(t);
@@ -1860,13 +1905,26 @@ test("sidebar hover and keyboard actions stay independent, pointer drags clean u
 test("first-message Meta+Enter and repeated clicks submit one request through the shared composer", async t => {
   const h = await setup(t, light, 1100);
   h.openDraft();
+  const version = h.launcher.snapshot();
   h.change("meta");
+  assert.equal(h.launcher.snapshot(), version);
+  const gate = h.gate();
+  h.pause(() => gate.promise);
   await until(() => h.active() ? true : undefined);
   assert.equal(style(findAll(h.render(), node => node.props.testID === "bots-composer")[0]).borderRadius, 16);
   assert.ok(findAll(h.render(), n => n.type === "View" && style(n)?.maxWidth === 820).length);
   const send = h.button("发送").props.onPress as Action;
   assert.equal(h.key({ key: "Enter", metaKey: true }), true);
   send();
+  const tree = h.render();
+  const bubble = findAll(tree, n => n.props.accessibilityLabel === "你的消息")[0];
+  assert.equal(style(bubble).maxWidth, "78%");
+  assert.equal(style(bubble).backgroundColor, light.colors.surface2);
+  assert.ok(findAll(tree, n => style(n)?.maxWidth === 820 && style(n)?.alignSelf === "center" && collectText(n).includes("发送中…")).length);
+  assert.equal(collectText(bubble).trim(), "meta");
+  assert.equal(h.input().props.value, "");
+  assert.equal(h.draft().text, "meta");
+  gate.release();
   await until(() => h.getParams().chatId);
   assert.equal(h.requests.length, 1);
   assert.deepEqual(h.provider.sent.map(item => item.text), ["meta"]);
@@ -2617,7 +2675,10 @@ test("fork creates a separate unsent draft up to the selected message and keeps 
   assert.equal(h.launcher.getDraft(h.host.id, h.bot.id, previous)?.text, "keep old draft");
   assert.equal(h.launcher.reply(h.host.id, h.bot.id, h.a.agentId).text, "source draft");
   assert.equal(h.input().props.value, "");
-  assert.match(collectText(h.render()), /boundary/);
+  const preview = findAll(h.render(), n => n.props.testID === "bot-fork-preview")[0];
+  assert.equal(style(preview).maxWidth, 820);
+  assert.equal(style(preview).alignSelf, "center");
+  assert.match(collectText(preview), /boundary/);
   assert.equal(h.provider.sent.length, 3);
   assert.equal(h.button("发送").props.disabled, true);
   h.change("new instruction");

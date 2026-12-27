@@ -1,3 +1,6 @@
+import { COMPACT_WIDTH_BREAKPOINT, UserBubble } from "./UserBubble";
+import { CONTENT_MAX_WIDTH } from "./native";
+import { space } from "../ui/tokens";
 import { forkMessage } from "../../shared/bot-messages";
 import { TopicModelPicker } from "./topic-model";
 import { RoundButton } from "./Composer";
@@ -54,6 +57,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
   const paseo = usePaseo();
   const view = useRef(Symbol());
   useSyncExternalStore(launcher.subscribe, launcher.snapshot);
+  const [, refreshInput] = useState(0);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [copyStatus, setCopyStatus] = useState<{ message: string; failed: boolean }>();
   const editor = useRef<ComponentRef<typeof TextInput>>(null);
@@ -247,6 +251,8 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
     leave(true);
   }
 
+  const [compact, setCompact] = useState(false);
+  const showPending = draft.operation === "text" && !!draft.busy && !draft.completed;
   const resultStatus = draft.result?.status;
   const firstSubmit = draft.busy === "submit";
   const showToolbar = !draft.completed && (!draft.operation || firstSubmit);
@@ -272,7 +278,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
         writable: () => editable && owns() && !draft.operation && !draft.completed && revision === launcher.revision() },
       field: {
         accessibilityLabel: "首条消息", "aria-describedby": draft.error ? errorId : undefined,
-        editable, value: draft.text, placeholder: "发送消息给 " + (bot?.name ?? "Bot"),
+        editable, value: showPending ? "" : draft.text, placeholder: "发送消息给 " + (bot?.name ?? "Bot"),
         onFocus: () => { if (owns()) focusedInput.current = inputElement() ?? null; },
         onBlur: () => saveFocusedSelection(true),
         onSelectionChange: event => {
@@ -288,7 +294,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
           draft.text = text;
           const input = inputElement();
           if (input && browser.document?.activeElement === input) saveSelection(input);
-          launcher.publish();
+          refreshInput(n => n + 1);
         },
       },
       onSubmit: () => void submit("text"),
@@ -343,28 +349,28 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
           onPress={() => draft.fork || draft.text || hasImages(draft) ? setConfirmCancel(true) : abandon()} />
       </>,
     }}>
-      {draft.operation === "text" && !draft.completed ? <View style={{ flex: 1, justifyContent: "flex-end", padding: 14 }}>
-        <View style={{ alignSelf: "flex-end", maxWidth: "90%", backgroundColor: colors.surface1, padding: 12, borderRadius: 14 }}>
-          {!!draft.images?.length && <Text style={muted}>{draft.images.length} 张图片</Text>}
-          {!!draft.text && <Text numberOfLines={6} style={{ color: colors.foreground }}>{draft.text}</Text>}
-          <Text style={muted}>{draft.busy ? "发送中…" : "等待确认"}</Text>
-        </View>
-      </View> : draft.fork && !draft.completed ? <View style={{ flex: 1, padding: 16, gap: 10 }}>
-        <Text style={{ color: colors.foreground, fontWeight: "600" }}>话题分叉 · 引用 {draft.fork.count} 条对话</Text>
-        <Text style={muted}>默认沿用原话题模型和推理档，不继承权限、审批或任务。引用已自动遮盖常见密钥，发送前请核对内容和服务商。</Text>
-        {draft.fork.shortened && <Notice theme={theme} tone="warning" message="历史较长，仅引用下方显示的内容。" />}
-        <ScrollView style={{ flex: 1, backgroundColor: colors.surface1, borderRadius: 12 }}
-          keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 12 }}>
-          <Text selectable style={{ color: colors.foreground, lineHeight: 21 }}>{draft.fork.quote}</Text>
-        </ScrollView>
-        <View style={actions}>
-          <Button theme={theme} label="移除引用" size="sm" disabled={!editable} onPress={() => {
-            if (!owns() || draft.operation || draft.completed || launcher.revision() !== revision) return;
-            draft.fork = undefined;
-            launcher.publish();
-          }} />
-          {draft.returnChatId && <Button theme={theme} label="返回原话题" size="sm" disabled={!editable}
-            onPress={() => { if (owns() && draft.returnChatId) leave(true); }} />}
+      {showPending ? <View onLayout={event => setCompact(event.nativeEvent.layout.width < COMPACT_WIDTH_BREAKPOINT)}
+        style={{ flex: 1, justifyContent: "flex-end", paddingHorizontal: compact ? space.md : space.lg, paddingVertical: space.md }}>
+        <UserBubble theme={theme} compact={compact} text={draft.text} imageCount={draft.images?.length}
+          pending delivery={draft.busy === "check" ? "等待确认" : "发送中…"} numberOfLines={6} />
+      </View> : draft.fork && !draft.completed ? <View style={{ flex: 1, padding: 16 }}>
+        <View testID="bot-fork-preview" style={{ flex: 1, width: "100%", maxWidth: CONTENT_MAX_WIDTH, alignSelf: "center", gap: 10 }}>
+          <Text style={{ color: colors.foreground, fontWeight: "600" }}>话题分叉 · 引用 {draft.fork.count} 条对话</Text>
+          <Text style={muted}>默认沿用原话题模型和推理档，不继承权限、审批或任务。引用已自动遮盖常见密钥，发送前请核对内容和服务商。</Text>
+          {draft.fork.shortened && <Notice theme={theme} tone="warning" message="历史较长，仅引用下方显示的内容。" />}
+          <ScrollView style={{ flex: 1, backgroundColor: colors.surface1, borderRadius: 12 }}
+            keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 12 }}>
+            <Text selectable style={{ color: colors.foreground, lineHeight: 21 }}>{draft.fork.quote}</Text>
+          </ScrollView>
+          <View style={actions}>
+            <Button theme={theme} label="移除引用" size="sm" disabled={!editable} onPress={() => {
+              if (!owns() || draft.operation || draft.completed || launcher.revision() !== revision) return;
+              draft.fork = undefined;
+              launcher.publish();
+            }} />
+            {draft.returnChatId && <Button theme={theme} label="返回原话题" size="sm" disabled={!editable}
+              onPress={() => { if (owns() && draft.returnChatId) leave(true); }} />}
+          </View>
         </View>
       </View> : undefined}
     </ChatPane>

@@ -257,6 +257,7 @@ test("status rows align status dots on the left rail and render a 30px frameless
   const avatarChildren = children(avatarWrap);
   assert.equal(avatarChildren.length, 1);
   assert.equal(avatarChildren[0].type, "GeneratedAvatar");
+  assert.equal((avatarChildren[0].props as { hostId?: string }).hostId, "host-a");
   assert.equal((avatarChildren[0].props as { size?: number }).size, 30);
   assert.ok(dedicated.metaRow);
   const dedicatedMetaChildren = children(dedicated.metaRow);

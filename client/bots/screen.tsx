@@ -2,6 +2,7 @@ import { useLayoutEffect, useSyncExternalStore } from "react";
 import type { BotLauncher } from "./launch";
 import type { PluginClientContext, PluginScreenProps } from "@getpaseo/plugin/client";
 import { View, useWindowDimensions } from "react-native";
+import { useBotsTitle } from "./panel-header";
 import { BotsPanel } from "./panel";
 import { Button, Notice, row } from "../ui/primitives";
 import { useBots } from "./store";
@@ -35,6 +36,7 @@ export function BotsScreen(props: BotsScreenProps) {
 }
 
 function HostScreen({ host, params, layout, theme, navigation, launcher, openSettings, composers }: BotsScreenProps) {
+  const title = useBotsTitle(host);
   const store = useBots();
   useSyncExternalStore(launcher.subscribe, launcher.snapshot);
   const owner = store.bots.find(bot => bot.id === params.botId);
@@ -68,7 +70,7 @@ function HostScreen({ host, params, layout, theme, navigation, launcher, openSet
     </Notice>;
   }
   const editor = ["create", "adopt", "edit"].includes(params.action ?? "") ? params.action : undefined;
-  return <BotsPanel key={JSON.stringify([host.id, params.requestId, editor])}
+  return <BotsPanel title={title} key={JSON.stringify([host.id, params.requestId, editor])}
     launcher={launcher} theme={theme} store={store} initialId={params.botId} chatId={params.chatId} awaitingTopic={waiting && !!params.chatId} draft={draft}
     composers={composers} compactLayout={layout.compact} action={params.action} agentId={params.agentId} settings={() => openSettings("bots")}
     createTopic={bot => launcher.openDraft(host.id, bot.id, bot.runtime, "", true,

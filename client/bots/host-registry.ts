@@ -1,0 +1,94 @@
+import { settingsRpc } from "@getpaseo/plugin";
+import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { botsSettings, readAvatarRpc, type BotRecord, type BotsSettingsValues } from "../../shared/bots";
+import type { createBotListFeed } from "./list-feed";
+
+type Directory = Pick<BotsSettingsValues, "workspaceRoot" | "projectId">;
+export type BotHost = {
+  bots: readonly BotRecord[];
+  directory?: Directory;
+  readAvatar(id: string): Promise<{ image: string }>;
+};
+
+function createRegistry() {
+  const sources = new Map<symbol, { hostId: string; host: BotHost } | null>();
+  const listeners = new Set<() => void>();
+  let snapshot: ReadonlyMap<string, BotHost> = new Map();
+  function publish() {
+    const next = new Map<string, BotHost>();
+    for (const source of sources.values()) if (source) next.set(source.hostId, source.host);
+    if (next.size === snapshot.size && [...next].every(([id, host]) => snapshot.get(id) === host)) return;
+    snapshot = next;
+    for (const listener of listeners) listener();
+  }
+  return {
+    read: () => snapshot,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    register() {
+      const token = Symbol();
+      sources.set(token, null);
+      return {
+        update(value: { hostId: string; host: BotHost } | null) {
+          if (!sources.has(token)) return;
+          sources.set(token, value);
+          publish();
+        },
+        dispose() { if (sources.delete(token)) publish(); },
+      };
+    },
+  };
+}
+
+const key = Symbol.for("paseo-plus.bot-hosts.v1");
+const runtime = globalThis as typeof globalThis & { [key]?: ReturnType<typeof createRegistry> };
+export const botHosts = runtime[key] ??= createRegistry();
+
+export function registerBotHost(client: PluginClientContext, feed: ReturnType<typeof createBotListFeed>) {
+  const source = botHosts.register();
+  const readAvatar = (id: string) => client.rpc(readAvatarRpc, { id });
+  let directory: Directory | undefined;
+  let generation = 0;
+  let disposed = false;
+  function update() {
+    const { snapshot } = feed.read();
+    source.update(snapshot?.hostId ? {
+      hostId: snapshot.hostId, host: { bots: snapshot.bots, directory, readAvatar },
+    } : null);
+  }
+  const stopList = feed.subscribe(update);
+  update();
+  const contract = settingsRpc(botsSettings.id);
+  async function refresh() {
+    if (disposed) return;
+    const run = ++generation;
+    try {
+      const result = await client.rpc(contract.read, {});
+      if (disposed || run !== generation) return;
+      const parsed = result.status === "ready" && botsSettings.schema.safeParse(result.values);
+      directory = parsed && parsed.success
+        ? { workspaceRoot: parsed.data.workspaceRoot, projectId: parsed.data.projectId } : undefined;
+      update();
+    } catch {}
+  }
+  const events = client.paseo.observeEvents(["status.plugin_settings_changed"]);
+  void events.ready.catch(() => {});
+  const stopSettings = events.subscribe({
+    snapshot: () => void refresh(),
+    update(message) {
+      if (message.type === "status" && message.payload.status === "plugin_settings_changed" &&
+          message.payload.settingsId === botsSettings.id) void refresh();
+    },
+  });
+  void refresh();
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    stopList();
+    source.dispose();
+    stopSettings();
+    void events.release().catch(() => {});
+  };
+}

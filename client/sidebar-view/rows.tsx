@@ -459,7 +459,7 @@ export interface WorkspaceRowBotBadge {
 
 const BOT_LEAD_AVATAR_SIZE = 30;
 
-function BotLeadAvatar({ bot }: { bot: WorkspaceRowBotBadge }) {
+function BotLeadAvatar({ bot, hostId }: { bot: WorkspaceRowBotBadge; hostId: string }) {
   return (
     <View
       style={{
@@ -472,6 +472,7 @@ function BotLeadAvatar({ bot }: { bot: WorkspaceRowBotBadge }) {
     >
       {bot.avatar.kind === "generated" ? (
         <GeneratedAvatar
+          hostId={hostId}
           id={bot.avatar.value}
           size={BOT_LEAD_AVATAR_SIZE}
           accent={bot.avatar.accent}
@@ -602,14 +603,14 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
       ? colors.statusWarning
       : null;
 
-  const botBadge = showProjectName && botContext ? botContext.resolveBot(workspace) : null;
+  const botBadge = botContext ? botContext.resolveBot(workspace) : null;
   const projectDisplayNameOverride = showProjectName && botContext && workspace.project?.key
     ? botContext.projectDisplayNameByKey.get(workspace.project.key) ?? null
     : null;
   const metaParts: string[] = [];
   if (showProjectName) {
     if (botBadge) {
-      if (!projectDisplayNameOverride && workspace.projectDisplayName) {
+      if (!projectDisplayNameOverride && workspace.projectDisplayName && workspace.projectDisplayName !== "bot-workspaces") {
         metaParts.push(workspace.projectDisplayName);
       }
     } else if (projectDisplayNameOverride ?? workspace.projectDisplayName) {
@@ -706,7 +707,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
         })}
       >
         <IndicatorDot indicator={effectiveIndicator} colors={colors} size={8} />
-        {botBadge ? <BotLeadAvatar bot={botBadge} /> : null}
+        {botBadge ? <BotLeadAvatar bot={botBadge} hostId={workspace.hostId} /> : null}
         <View style={{ flex: 1, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Text

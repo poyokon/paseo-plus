@@ -2,7 +2,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useSettings } from "@getpaseo/plugin/client";
 import * as HostUI from "@getpaseo/plugin/client/ui";
 import { Markdown, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { useMemo, useRef, useState, type ComponentType } from "react";
+import { memo, useCallback, useMemo, useRef, useState, type ComponentType } from "react";
 import { Text, View } from "react-native";
 import { parseFactoryCard } from "../../shared/factory-card";
 import { parseChoicesBlock, type NormalizedChoicesSpec } from "../../shared/quick-choices";
@@ -91,7 +91,7 @@ export function useChatDisplay(theme: PluginTheme) {
   return { control, mode };
 }
 
-export function ChatStream({ mode, hostId, active, connected, agentId, workspaceId, scope, bookmarks, canInsert, insert, fork, forking, onError, ...props }: ChatTranscriptProps & {
+export const ChatStream = memo(function ChatStream({ mode, hostId, active, connected, agentId, workspaceId, scope, bookmarks, canInsert, insert, fork, forking, onError, ...props }: ChatTranscriptProps & {
   mode: ChatDisplay; hostId: string; active: boolean; connected: boolean; agentId: string; workspaceId: string; scope: string; bookmarks: Set<string>; canInsert: boolean;
   insert(text: string): void; onError(message: string): void;
   fork(message: ChatTranscriptMessage): void; forking: boolean;
@@ -133,7 +133,7 @@ export function ChatStream({ mode, hostId, active, connected, agentId, workspace
   const findNewer = () => {
     if (position >= 0 && position < matches.length - 1) setFound(matches[position + 1].id);
   };
-  function actions(message: ChatTranscriptMessage) {
+  const actions = useCallback((message: ChatTranscriptMessage) => {
     if (message.pending || (!message.text.trim() && !message.imageCount)) return null;
     const id = key(message.id);
     const bookmarked = bookmarks.has(id);
@@ -154,8 +154,8 @@ export function ChatStream({ mode, hostId, active, connected, agentId, workspace
           refresh(n => n + 1);
         }} />
     </View>;
-  }
-  function renderAssistant(message: ChatTranscriptMessage, compact: boolean) {
+  }, [scope, bookmarks, version, connected, theme, forking, fork, canInsert, insert, onError]);
+  const renderAssistant = useCallback((message: ChatTranscriptMessage, compact: boolean) => {
     if (message.pending || !connected) return null;
     const card = parseFactoryCard(message.text);
     if (card && workspaceId) return <>
@@ -179,7 +179,7 @@ export function ChatStream({ mode, hostId, active, connected, agentId, workspace
       }
       return <Text key={id} selectable style={{ color: colors.foreground }}>{segment.code}</Text>;
     });
-  }
+  }, [connected, workspaceId, agentId, theme, scope, canInsert, insert]);
   return <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
     <View style={{ ...row, justifyContent: "flex-end", paddingHorizontal: 12 }}>
       {forking && <Text style={{ color: colors.foregroundMuted }}>正在读取历史…</Text>}
@@ -211,4 +211,4 @@ export function ChatStream({ mode, hostId, active, connected, agentId, workspace
     {(saved || !!needle) && !matches.length && props.onLoadOlder && <Button theme={theme} label="查找更早的消息"
       disabled={props.loadingOlder} onPress={props.onLoadOlder} />}
   </View>;
-}
+});
