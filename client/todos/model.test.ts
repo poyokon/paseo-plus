@@ -94,3 +94,21 @@ test("resume opens a separate populated draft, preserving the previous unsent dr
   assert.doesNotMatch(current!.text, /raw/);
   assert.match(continuation({ ...todo, summary: "" }), /raw/);
 });
+
+test("combined filters distinguish no assignment from all and group by id after sorting", async () => {
+  const { queryTodos, groupTodos } = await import("./model");
+  const a = { ...todo, priority: "P2" as const, labels: ["UI", "check"], projectId: "a", projectName: "Same", dueDate: "2028-02-29" };
+  const b = { ...a, priority: "P0" as const, id: "2", projectId: "b", assigneeBotId: "bot", dueDate: "2028-02-28" };
+  const c = { ...a, id: "3", pinned: true, priority: null, dueDate: null };
+  const list = [a, b, c, todo];
+  assert.deepEqual(queryTodos(list, { priority: null }), [c, todo]);
+  assert.deepEqual(queryTodos(list, { label: "UI", pinned: false, projectId: "a", assigneeBotId: null }, "same"), [a]);
+  for (const sort of ["priority", "dueDate"] as const) {
+    const result = queryTodos(list, { sort }, "check");
+    assert.deepEqual(result, [c, b, a]);
+    assert.deepEqual(groupTodos(result, "projectId").map(g => g.items), [[c, a], [b]]);
+    assert.deepEqual(groupTodos(result, "priority").map(g => g.items), [[b], [a], [c]]);
+    assert.deepEqual(groupTodos(result, "assigneeBotId").map(g => g.items), [[b], [c, a]]);
+    assert.deepEqual(groupTodos(result, "status").map(g => g.items), [[c, b, a]]);
+  }
+});

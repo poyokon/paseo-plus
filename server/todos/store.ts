@@ -1,8 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import type { RpcInput } from "@getpaseo/plugin";
-import { todoFile, todoSchema, type Todo, type TodoSnapshot, type updateTodo } from "../../shared/todos";
+import { todoFile, todoSchema, type Todo, type TodoSnapshot } from "../../shared/todos";
 import { pluginDataFile, writeJsonAtomic } from "../data-dir";
+
+type Changes = Partial<Omit<Todo, "source" | "excerpt" | "id" | "createdAt" | "updatedAt">>;
+
+function withProject(todo: Todo) {
+  if (todo.projectId === undefined && todo.source.projectId) {
+    return todoSchema.parse({ ...todo, projectId: todo.source.projectId, projectName: todo.source.projectName ?? todo.source.projectId });
+  }
+  return todo;
+}
 
 export class TodoStore {
   private readonly path: string;
@@ -22,7 +30,7 @@ export class TodoStore {
       throw new Error("无法读取 todos.json，请检查文件权限。");
     }
     try {
-      return { todos: todoFile.parse(JSON.parse(raw)).todos };
+      return { todos: todoFile.parse(JSON.parse(raw)).todos.map(withProject) };
     } catch {
       throw new Error("todos.json 格式损坏，已保留原文件。");
     }
@@ -55,10 +63,10 @@ export class TodoStore {
     });
   }
 
-  private write<T>(change: (todos: Todo[]) => T) {
+  private write<T>(change: (todos: Todo[]) => T | Promise<T>) {
     const run = this.tail.then(async () => {
       const { todos } = await this.list();
-      const result = change(todos);
+      const result = await change(todos);
       await writeJsonAtomic(this.path, todoFile.parse({ version: 1, todos }));
       for (const listener of this.listeners) listener({ todos });
       return result;
@@ -67,20 +75,21 @@ export class TodoStore {
     return run;
   }
 
-  add(input: Pick<Todo, "title" | "note" | "summary" | "excerpt" | "source">) {
+  add(input: Pick<Todo, "title" | "note" | "summary" | "excerpt" | "source"> & Changes) {
     return this.write(todos => {
       const now = new Date().toISOString();
-      const todo = todoSchema.parse({ ...input, id: randomUUID(), createdAt: now, updatedAt: now, status: "open", pinned: false });
+      const todo = withProject(todoSchema.parse({ ...input, id: randomUUID(), createdAt: now, updatedAt: now, status: input.status ?? "open", pinned: input.pinned ?? false }));
       todos.unshift(todo);
       return todo;
     });
   }
 
-  update({ id, changes }: RpcInput<typeof updateTodo>) {
-    return this.write(todos => {
+  update({ id, changes }: { id: string; changes: Changes | (() => Promise<Changes>) }) {
+    return this.write(async todos => {
       const index = todos.findIndex(t => t.id === id);
       if (index < 0) throw new Error("待办不存在或已删除。");
-      const todo = todoSchema.parse({ ...todos[index], ...changes, updatedAt: new Date().toISOString() });
+      const patch = typeof changes === "function" ? await changes() : changes;
+      const todo = todoSchema.parse({ ...todos[index], ...patch, updatedAt: new Date().toISOString() });
       todos[index] = todo;
       return todo;
     });
