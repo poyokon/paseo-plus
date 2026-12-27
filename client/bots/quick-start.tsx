@@ -1,4 +1,4 @@
-import { useComposer, useNewWorkspace, type PluginHostProps } from "@getpaseo/plugin/client";
+import { useComposer, useHosts, useNewWorkspace, type PluginHostProps } from "@getpaseo/plugin/client";
 import { Combobox, Modal, Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -15,6 +15,7 @@ type Props = PluginHostProps & { launcher: BotLauncher };
 
 export function BotShortcuts(props: Props) {
   const workspace = useNewWorkspace();
+  useLayoutEffect(() => props.launcher.mountWorkspace(workspace.host.id), [props.launcher, workspace.host.id]);
   if (workspace.host.id !== props.host.id) return null;
   return <BotActions key={props.host.id} {...props} />;
 }
@@ -22,7 +23,14 @@ export function BotShortcuts(props: Props) {
 export function BotComposer(props: Props) {
   const composer = useComposer();
   if (props.layout.compact || composer.context !== "new-workspace") return null;
-  return <BotActions key={props.host.id} {...props} composer={composer} />;
+  return <WorkspaceComposer {...props} composer={composer} />;
+}
+
+function WorkspaceComposer(props: Props & { composer: ReturnType<typeof useComposer> }) {
+  const hosts = useHosts();
+  const selected = useSyncExternalStore(props.launcher.subscribe, props.launcher.workspaceHost);
+  if ((selected ?? (hosts.length === 1 ? hosts[0].serverId : undefined)) !== props.host.id) return null;
+  return <BotActions key={props.host.id} {...props} />;
 }
 
 function BotActions({ host, theme, layout, launcher, composer }: Props & { composer?: ReturnType<typeof useComposer> }) {

@@ -116,6 +116,7 @@ export type Outgoing = {
 };
 
 function createReply(release: () => void) {
+  let activity = 0;
   let version = 0;
   const listeners = new Set<() => void>();
   const state: ImageQueue & { text: string; busy?: boolean; uncertain?: string; error?: string; outgoing: Outgoing[] } =
@@ -125,11 +126,13 @@ function createReply(release: () => void) {
   };
   return Object.assign(state, {
     snapshot: () => version,
+    activitySnapshot: () => activity,
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => { listeners.delete(listener); queueMicrotask(releaseIfEmpty); };
     },
-    publish() {
+    publish(kind?: "edit") {
+      if (kind !== "edit") activity++;
       version++;
       listeners.forEach(listener => listener());
       releaseIfEmpty();
@@ -138,6 +141,7 @@ function createReply(release: () => void) {
 }
 
 export function createBotLauncher(openScreen: PluginClientContext["openScreen"]) {
+  let workspace: { hostId: string } | undefined;
   const bookmarks = new Set<string>();
   const receipts = new Map<string, QuickReceipt>();
   let syncing: SyncTarget | undefined;
@@ -193,6 +197,16 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
 
   return {
     sidebarViews, bookmarks, openDraft, getActive, showDraft, discard, snapshot, subscribe, publish,
+    mountWorkspace(hostId: string) {
+      const current = workspace = { hostId };
+      publish();
+      return () => {
+        if (workspace !== current) return;
+        workspace = undefined;
+        publish();
+      };
+    },
+    workspaceHost: () => workspace?.hostId,
     revision: () => navigation,
     expectSync(hostId: string, botId: string, agentId?: string) {
       syncing = { hostId, botId, agentId, expires: Date.now() + 5000 };

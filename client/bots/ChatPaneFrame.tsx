@@ -5,13 +5,14 @@ import type { BotRecord } from "../../shared/bots";
 import { BotAvatar } from "./identity";
 import { Composer } from "./Composer";
 
-export function ChatPane({ theme, bot, children, composer }: {
-  theme: PluginTheme; bot?: BotRecord; children?: ReactNode; composer?: Omit<ComponentProps<typeof Composer>, "theme">;
+export function ChatPane({ theme, bot, children, composer, footer }: {
+  theme: PluginTheme; bot?: BotRecord; children?: ReactNode; footer?: ReactNode; composer?: Omit<ComponentProps<typeof Composer>, "theme">;
 }) {
   const { colors } = theme;
   return <KeyboardAvoidingView style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}
     behavior={Platform.OS === "ios" ? "padding" : undefined}>
     {children ?? <EmptyChat theme={theme} bot={bot} />}
+    {footer}
     {composer && <Composer theme={theme} {...composer} />}
   </KeyboardAvoidingView>;
 }

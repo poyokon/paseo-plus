@@ -494,6 +494,7 @@ export function ProjectFolderNode({
                         hasRunningAgent={shared.runningAgentWorkspaceKeys.has(workspaceRef.key)}
                         hitstopActive={shared.hitstopKeys.has(workspaceRef.key)}
                         showProjectName={false}
+                        botContext={shared.botRowContext}
                         showDiffStat={shared.showDiffStat}
                         nested
                         hostLabel={null}

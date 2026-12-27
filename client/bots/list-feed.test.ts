@@ -6,6 +6,12 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 const loader = registerLocalTs();
 after(() => loader.deregister());
 const { createBotListFeed } = await import("./list-feed");
+const { registerBotHost, botHosts } = await import("./host-registry");
+const { buildBotHostIndexes, resolveWorkspaceBot, resolveBotProjectDisplayName, newBotDraft } = await import("./model");
+const { botRecordSchema, BOT_ID_METADATA_KEY } = await import("../../shared/bots");
+const { botWorkspaceThreadGroup, shouldHideBotWorkspace } = await import("../sidebar-view/model");
+const { taskOwnerLookup } = await import("../../shared/bot-workspaces");
+const { compileTsx, createRenderer } = await import("../../test-support/tsx-renderer");
 
 function fixture() {
   const streams: { push: (value: unknown) => void; close: () => void; releases: number }[] = [];
@@ -80,4 +86,83 @@ test("first frame timeout releases the list and manual retry accepts only fresh 
   streams[1].push(snapshot);
   assert.equal(feed.read().snapshot, snapshot);
   feed.dispose();
+});
+
+test("two host clients isolate colliding workspace, topic, Bot and avatar IDs and release registrations", async t => {
+  const now = new Date().toISOString();
+  function mount(id: string, name: string) {
+    const { feed, streams } = fixture();
+    const bot = botRecordSchema.parse({ ...newBotDraft(), name, id: "same", runtime: { provider: "codex", model: "fast" },
+      threads: [{ agentId: "topic", workspaceId: "home", createdAt: now }], createdAt: now, updatedAt: now });
+    let released = 0;
+    const client = {
+      rpc: async (contract: { name: string }) => contract.name === "bots.avatar.read" ? { image: name }
+        : { status: "ready", values: { workspaceRoot: "/" + name, projectId: name } },
+      paseo: { observeEvents: () => ({
+        ready: Promise.resolve(), subscribe: () => () => {}, release: async () => { released++; },
+      }) },
+    } as unknown as PluginClientContext;
+    const unregister = registerBotHost(client, feed);
+    streams[0].push({ hostId: id, bots: [bot], error: null });
+    const dispose = () => { unregister(); feed.dispose(); };
+    t.after(dispose);
+    return { dispose, streams, released: () => released };
+  }
+  const a = mount("a", "Mac"), b = mount("b", "GPU");
+  await Promise.resolve();
+  const hosts = botHosts.read();
+  const indexes = buildBotHostIndexes(hosts);
+  assert.equal(indexes.size, 2);
+  const renderer = createRenderer();
+  const ownerModule: Record<string, unknown> = {};
+  const modules: Record<string, unknown> = {
+    react: renderer.react, "../../shared/bots": { BOT_ID_METADATA_KEY }, "../../shared/bot-workspaces": { taskOwnerLookup },
+    "@getpaseo/plugin/client": { useWorkspaces: () => [{ key: "same", items: ["a", "b"].map(hostId => ({ hostId, id: "home" })) }] },
+  };
+  compileTsx(new URL("./use-task-owner.ts", import.meta.url))(ownerModule, key => modules[key]);
+  const lookup = (ownerModule.useTaskOwner as typeof import("./use-task-owner").useTaskOwner)([], null, indexes);
+  for (const [hostId, name] of [["a", "Mac"], ["b", "GPU"]]) {
+    const host = indexes.get(hostId)!;
+    const ws = { hostId, ref: { key: JSON.stringify([hostId, "home"]) }, metadata: { [BOT_ID_METADATA_KEY]: "same" } };
+    assert.equal(resolveWorkspaceBot(ws, host.lookup, hostId)?.name, name);
+    assert.equal(resolveWorkspaceBot({ ...ws, metadata: {} }, host.lookup, hostId)?.name, name);
+    assert.equal(resolveBotProjectDisplayName({ hostId, displayName: "same", rootPath: "/" + name + "/same" }, host.projects, hostId), "bots/" + name);
+    assert.equal(resolveBotProjectDisplayName({ hostId, displayName: "bot-workspaces", rootPath: "/srv/bot-workspaces" }, host.projects, hostId), "bots/共享");
+    assert.equal(host.projects.sharedProjectId, name);
+    assert.equal((await hosts.get(hostId)!.readAvatar("avatar")).image, name);
+    assert.equal(botWorkspaceThreadGroup({ hostId, id: "topic", background: false, labels: {}, parentAgentId: null }, host.agents, hostId), "bot-thread");
+    assert.ok(shouldHideBotWorkspace(ws, hostId, new Set(), new Set()));
+    assert.ok(!shouldHideBotWorkspace(ws, hostId, new Set(), new Set([ws.ref.key])));
+    const task = { hostId, background: false, metadata: { "paseo-plus.workspaceSource": "supervisor" },
+      parentAgent: null, parentWorkspace: { kind: "workspace" as const, hostId, id: "home", key: ws.ref.key } };
+    assert.equal(lookup(task)?.bot.name, name);
+    assert.equal(lookup({ ...task, hostId: hostId === "a" ? "b" : "a" }), null);
+  }
+  const avatar: Record<string, unknown> = {};
+  const queries: { queryKey: unknown[]; queryFn(): Promise<{ image: string }>; enabled: boolean }[] = [];
+  Object.assign(modules, {
+    "react/jsx-runtime": renderer.reactRuntime, "react-native": { Image: "Image" },
+    "@getpaseo/plugin/client/ui": { Icon: "Icon" },
+    "@getpaseo/plugin/client": { useRpc: () => () => assert.fail("unexpected local RPC") },
+    "./store": { useBotList: () => ({ snapshot }), useBotHosts: botHosts.read },
+    "@tanstack/react-query": { useQuery: (query: typeof queries[number]) => { queries.push(query); return {}; } },
+  });
+  compileTsx(new URL("./generated-avatar.tsx", import.meta.url))(avatar, key => modules[key]);
+  for (const hostId of ["a", "b", "missing"]) renderer.render({
+    type: avatar.GeneratedAvatar, props: { hostId, id: "avatar", accent: "#123456", size: 30 }, key: hostId,
+  });
+  assert.notDeepEqual(queries[0].queryKey, queries[1].queryKey);
+  assert.equal((await queries[1].queryFn()).image, "GPU");
+  assert.equal(queries[2].enabled, false);
+  const next = mount("a", "replacement");
+  a.dispose();
+  a.dispose();
+  a.streams[0].push(snapshot);
+  assert.equal(a.released(), 1);
+  assert.equal(a.streams[0].releases, 1);
+  assert.equal(botHosts.read().get("a")?.bots[0].name, "replacement");
+  next.dispose();
+  assert.deepEqual([...botHosts.read().keys()], ["b"]);
+  b.streams[0].close();
+  assert.equal(botHosts.read().size, 0);
 });
