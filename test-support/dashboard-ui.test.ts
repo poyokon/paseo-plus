@@ -23,6 +23,7 @@ const fingerprint = await import("../shared/fingerprint");
 const uptime = await import("../client/fingerprint/uptime");
 const examples = await import("../client/observatory/preview");
 const { sampleFingerprint } = examples;
+const deviceQueue = await import("../client/sidebar-view/device-queue");
 const todoModel = await import("../client/todos/model");
 const todoContracts = await import("../shared/todos");
 const todoText = await import("../shared/todo-text");
@@ -87,7 +88,26 @@ function dashboardRenderer(compact: boolean) {
   return { renderer, modules, load };
 }
 
-function renderTodos(compact: boolean, night: boolean) {
+function todoDevice() {
+  const settings = todoContracts.todoViewSettings;
+  return {
+    status: "ready", values: settings.schema.parse({}), revision: "1", writes: 0, reloads: 0, conflict: false,
+    async save(values: unknown, revision: string) {
+      assert.equal(revision, this.revision);
+      if (this.conflict) {
+        this.conflict = false;
+        return false;
+      }
+      this.values = settings.schema.parse(JSON.parse(JSON.stringify(values)));
+      this.revision = String(Number(this.revision) + 1);
+      this.writes++;
+      return true;
+    },
+    async reload() { this.reloads++; },
+  };
+}
+
+function renderTodos(compact: boolean, night: boolean, device = todoDevice()) {
   const { renderer, modules, load } = dashboardRenderer(compact);
   const host = { id: "host" };
   const theme = night ? dark : light;
@@ -98,6 +118,8 @@ function renderTodos(compact: boolean, night: boolean) {
     summary: "当前进展：通过\n下一步：复查", note: "重点检查", excerpt, createdAt: stamp, updatedAt: stamp });
   const jumps: unknown[] = [], copies: string[] = [], drafts: unknown[][] = [], captures: unknown[] = [];
   const decisions: unknown[] = [];
+  const edits: unknown[] = [];
+  const todos = [todo];
   let publishDeletion: (event: unknown) => void;
   const deletions = {
     status: "live",
@@ -108,11 +130,16 @@ function renderTodos(compact: boolean, night: boolean) {
   let active = true;
   const composer = { context: "agent" };
   Object.assign(modules["@getpaseo/plugin/client"]!, {
-    useAgent: () => null, useAgents: () => [], useProjects: () => [], useComposer: () => composer,
+    useSettings: (settings: unknown) => {
+      assert.equal(settings, todoContracts.todoViewSettings);
+      return device;
+    },
+    useAgent: () => null, useAgents: () => [], useProjects: () => [{ key: "p", id: "p" }, { key: "q", id: "q" }],
+    useProject: ({ id }: { id: string }) => ({ displayName: id === "p" ? "项目甲" : "项目乙" }), useComposer: () => composer,
     useWorkspaces: () => active ? [{ id: "w" }] : [],
     useSubscription: (contract: unknown, _: unknown, set: (value: unknown) => void) => {
       if (contract === todoContracts.watchTodos) {
-        set(todoContracts.watchTodos.event.parse({ todos: [todo] }));
+        set(todoContracts.watchTodos.event.parse({ todos }));
         return { status: "live" };
       }
       assert.equal(contract, todoContracts.watchTodoDeletions);
@@ -125,7 +152,16 @@ function renderTodos(compact: boolean, night: boolean) {
         decisions.push(decision);
         return { deleted: decision.approve };
       }
-      if (contract === todoContracts.updateTodo || contract === todoContracts.createTodo) return {};
+      if (contract === todoContracts.updateTodo) {
+        const patch = todoContracts.updateTodo.input.parse(input);
+        edits.push(patch);
+        Object.assign(todo, patch.changes);
+        const { projectId, assigneeBotId } = patch.changes;
+        if (projectId !== undefined) todo.projectName = projectId && (projectId === "p" ? "项目甲" : "项目乙");
+        if (assigneeBotId !== undefined) todo.assigneeBotName = assigneeBotId && (assigneeBotId === "b" ? "助手甲" : "助手乙");
+        return todo;
+      }
+      if (contract === todoContracts.createTodo) return {};
       assert.equal(contract, todoContracts.captureTodo);
       captures.push(input);
       return { archived: true };
@@ -139,19 +175,178 @@ function renderTodos(compact: boolean, night: boolean) {
   Object.assign(modules, {
     "../../shared/bots": bots, "../../shared/todos": todoContracts, "../../shared/todo-text": todoText,
     "../observatory/preview": examples, "../ui/primitives": load("ui/primitives"), "./model": todoModel,
-    "../bots/store": { useBotList: () => ({ snapshot: { hostId: host.id, bots: [{ id: "b", name: "助手甲", runtime: {} }] } }) },
+    "../bots/store": { useBotList: () => ({ snapshot: { hostId: host.id, bots: [{ id: "b", name: "助手甲", runtime: {} }, { id: "c", name: "助手乙", runtime: {} }] } }) },
   });
   const dialogs = load("todos/dialogs");
   modules["./dialogs"] = dialogs;
+  modules["../sidebar-view/device-queue"] = deviceQueue;
+  modules["./view"] = load("todos/view");
   modules["./overview"] = load("todos/overview");
   const { TodosScreen } = load("todos/screen");
   renderer.render(renderer.reactRuntime.jsx(TodosScreen, {
     theme, host, params: {}, layout: { compact }, launcher: { openDraft: (...args: unknown[]) => drafts.push(args) },
     navigation: { openWorkspace: (target: unknown) => jumps.push(target) },
   }));
-  return { renderer, theme, host, stamp, todo, decisions, deletions, jumps, copies, drafts, captures,
+  return { renderer, theme, host, stamp, todo, todos, edits, decisions, deletions, jumps, copies, drafts, captures,
     composer, dialogs, TodosScreen, archiveWorkspace: () => { active = false; } };
 }
+
+function todoInteractions(compact: boolean, night: boolean, device = todoDevice()) {
+  const fixture = renderTodos(compact, night, device);
+  const tree = () => fixture.renderer.rerender();
+  function button(label: string) {
+    const matches = findAll(tree(), n => n.type === "Pressable" &&
+      (n.props.accessibilityLabel ?? collectText(n).trim()) === label);
+    assert.equal(matches.length, 1, label);
+    return matches[0];
+  }
+  async function press(label: string) {
+    const target = button(label);
+    assert.ok(!target.props.disabled, label);
+    await (target.props.onPress as () => unknown)();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    tree();
+  }
+  function type(label: string, text: string) {
+    const input = findAll(tree(), n => n.type === "TextInput" && n.props.accessibilityLabel === label)[0];
+    assert.ok(input, label);
+    (input.props.onChangeText as (value: string) => void)(text);
+  }
+  async function choose(cell: string, option: string, changes: object) {
+    const count = fixture.edits.length;
+    await press(cell);
+    await press(option);
+    assert.equal(fixture.edits.length, count + 1);
+    assert.deepEqual(fixture.edits.at(-1), { id: fixture.todo.id, changes });
+  }
+  return { ...fixture, tree, button, press, type, choose };
+}
+
+test("inline priority and five states update independently of pinning and reopen", async () => {
+  const { choose, todo, button } = todoInteractions(false, false);
+  for (const [value, title] of todoModel.priorities) {
+    await choose("优先级 · " + (todo.priority ?? "未指定"), title, { priority: value === "none" ? null : value });
+  }
+  let current = "待处理";
+  for (const [status, title] of [...todoModel.states.slice(1), todoModel.states[0]]) {
+    await choose("状态 · " + current, title, { status });
+    current = title;
+  }
+  assert.equal(todo.status, "open");
+  assert.equal(todo.pinned, true);
+  button("取消置顶");
+});
+
+test("compact inline editor rejects invalid dates, saves calendar strings and clears dates and labels", async () => {
+  const { press, type, button, edits, choose } = todoInteractions(true, true);
+  await press("截止日期 · 无日期");
+  type("截止日期", "2027-02-29");
+  assert.equal(button("应用").props.disabled, true);
+  type("截止日期", "2028-02-29");
+  await press("应用");
+  assert.deepEqual(edits.at(-1), { id: "t", changes: { dueDate: "2028-02-29" } });
+  await choose("截止日期 · 2028-02-29", "清空", { dueDate: null });
+  await press("标签 · 标签");
+  type("标签", " UI，QA, UI ");
+  await press("应用");
+  assert.deepEqual(edits.at(-1), { id: "t", changes: { labels: ["UI", "QA"] } });
+  await choose("标签 · UI · QA", "清空", { labels: [] });
+  button("截止日期 · 无日期");
+  button("标签 · 标签");
+});
+
+test("inline project and Bot choices replace and clear independently, preserving the original workspace", async () => {
+  const { choose, button, todo, drafts, jumps } = todoInteractions(false, true);
+  await choose("项目 · 无项目", "项目甲", { projectId: "p" });
+  await choose("负责 Bot · 未分配", "助手甲", { assigneeBotId: "b" });
+  await choose("项目 · 项目甲", "项目乙", { projectId: "q" });
+  await choose("负责 Bot · 助手甲", "助手乙", { assigneeBotId: "c" });
+  await choose("项目 · 项目乙", "无项目", { projectId: null });
+  await choose("负责 Bot · 助手乙", "未分配", { assigneeBotId: null });
+  button("项目 · 无项目");
+  button("负责 Bot · 未分配");
+  assert.equal(todo.source.workspaceId, "w");
+  assert.deepEqual([drafts, jumps], [[], []]);
+});
+
+test("wide filter and sort panels take an entire row below the search toolbar", async () => {
+  const { tree, press } = todoInteractions(false, false);
+  for (const [toggle, option] of [["筛选", "优先级 · 全部"], ["分组与排序", "排序 · 最近更新"]]) {
+    await press(toggle);
+    const panel = findAll(tree(), n => n.type === "View" &&
+      findPressables(n, option).length === 1 && !findPressables(n, "重置").length).at(0);
+    assert.ok(panel);
+    assert.equal((panel.props.style as { width: string }).width, "100%", toggle);
+  }
+});
+
+test("filter buttons keep distinct sibling keys for all, null and concrete values", () => {
+  const { renderer, modules, load } = dashboardRenderer(false);
+  Object.assign(modules, {
+    "../../shared/todos": todoContracts, "../sidebar-view/device-queue": deviceQueue,
+    "./model": todoModel, "../ui/primitives": { Button: "Pressable" },
+  });
+  const { ViewControls } = load("todos/view");
+  const initial = renderer.render(renderer.reactRuntime.jsx(ViewControls, {
+    theme: light, view: todoContracts.defaultView, todos: [{ projectId: "null", assigneeBotId: "undefined", dueDate: "2028-02-29" }],
+  }));
+  (findPressables(initial, "筛选")[0].props.onPress as () => void)();
+  const tree = renderer.rerender();
+  for (const field of ["优先级", "项目", "负责 Bot", "截止日期"]) {
+    const keys = findPressables(tree, field + " · ").map(node => node.key);
+    assert.ok(keys.length >= 3, field);
+    assert.ok(!keys.includes(null));
+    assert.equal(new Set(keys).size, keys.length, field);
+  }
+});
+
+test("filter choices distinguish unassigned from all and persist null on the device", async () => {
+  const device = todoDevice();
+  const { press, tree, todo, todos } = todoInteractions(false, false, device);
+  todos.push({ ...todo, id: "linked", title: "已关联", projectId: "p", assigneeBotId: "b",
+    priority: "P1", dueDate: "2028-02-29" });
+  await press("筛选");
+  for (const [name, option, key] of [["优先级", "未指定", "priority"], ["项目", "无项目", "projectId"],
+    ["负责 Bot", "未分配", "assigneeBotId"], ["截止日期", "无日期", "dueDate"]] as const) {
+    await press("筛选" + name + " · " + option);
+    assert.equal(device.values[key], null);
+    assert.equal(findPressables(tree(), "详情 · 已关联").length, 0);
+    await press("筛选" + name + " · 全部");
+    assert.equal(device.values[key], undefined);
+    assert.equal(findPressables(tree(), "详情 · 已关联").length, 1);
+  }
+  assert.equal(device.writes, 8);
+});
+
+test("the device restores combined filters, grouping and sort after remount and saves reset", async () => {
+  const device = todoDevice();
+  const first = todoInteractions(false, true, device);
+  first.todos.push({ ...first.todo, id: "done", title: "完成项", status: "done" });
+  await first.press("筛选");
+  device.conflict = true;
+  await first.press("筛选状态 · 待处理");
+  assert.equal(device.reloads, 1);
+  await first.press("筛选项目 · 无项目");
+  assert.equal(findPressables(first.tree(), "详情 · 完成项").length, 0);
+  await first.press("分组与排序");
+  await first.press("分组 · 优先级");
+  await first.press("排序 · 截止日期");
+  assert.deepEqual(device.values, { status: "open", projectId: null, group: "priority", sort: "dueDate" });
+  first.renderer.render(first.renderer.reactRuntime.jsx("View", {}));
+  const second = todoInteractions(true, false, device);
+  second.todos.push({ ...second.todo, id: "late", title: "较晚", priority: "P1", dueDate: "2028-03-01" },
+    { ...second.todo, id: "early", title: "较早", priority: "P1", dueDate: "2028-02-29" },
+    { ...second.todo, id: "done", title: "完成项", status: "done" });
+  second.tree();
+  const body = collectText(second.tree());
+  assert.match(body, /筛选 · 2.*优先级 · 截止日期.*P1 高 2.*较早.*较晚.*未指定 1.*回归/s);
+  assert.doesNotMatch(body, /完成项/);
+  await second.press("重置");
+  assert.deepEqual(device.values, todoContracts.defaultView);
+  assert.match(collectText(second.tree()), /所有待办 4.*完成项/s);
+  const third = todoInteractions(false, false, device);
+  assert.match(collectText(third.tree()), /不分组 · 最近更新.*所有待办 1/s);
+});
 
 for (const approve of [true, false])
 test("todo deletion bar sends a target-bound " + (approve ? "confirmation" : "cancellation"), () => {
@@ -196,18 +391,19 @@ test("renders todos in " + (compact ? "compact" : "wide") + (night ? " dark" : "
     return result;
   };
   const body = collectText(tree);
-  assert.match(body, /待办事项.*新建待办.*今日新增.*当前进展：通过.*下一步：复查.*备注.*重点检查/s);
-  assert.ok(body.includes(time.localTime(stamp)));
-  assert.doesNotMatch(body, /2026-|T18:|历史记录|脱敏原文|原会话已归档/);
-  assert.ok(findAll(tree, n => n.props.numberOfLines === 3 && collectText(n).includes("复查")).length);
-  assert.equal(findAll(tree, n => Array.isArray(n.props.style) && n.props.style[1]?.borderLeftWidth === 3).length, 1);
+  assert.match(body, /待办事项.*今日新增.*新建待办.*未指定.*待处理.*回归.*无项目.*未分配.*无日期/s);
+  assert.doesNotMatch(body, /当前进展|重点检查|脱敏原文/);
+  press("详情");
+  assert.match(collectText(tree), /当前进展：通过.*下一步：复查.*备注.*重点检查/s);
+  assert.ok(collectText(tree).includes(time.localTime(stamp)));
+  assert.doesNotMatch(collectText(tree), /2026-|T18:|历史记录|原会话已归档/);
+  assert.equal(findPressables(tree, "新建待办").length, compact ? 0 : 1);
   press("继续处理");
   assert.deepEqual(jumps, [{ workspaceId: "w", serverId: "host" }]);
   archiveWorkspace();
   tree = renderer.rerender();
   assert.match(collectText(tree), /原会话已归档/);
   assert.equal(findPressables(tree, "继续处理").length, 0);
-  press("详情");
   assert.match(collectText(tree), /断点摘要.*脱敏原文摘录/s);
   assert.doesNotMatch(collectText(tree), /历史记录/);
   press("脱敏原文摘录");
@@ -239,6 +435,7 @@ test("renders todos in " + (compact ? "compact" : "wide") + (night ? " dark" : "
   assert.equal(field("断点摘要").props.editable, false);
   await update;
   tree = renderer.rerender();
+  press("收起");
   press("新建待办");
   (field("待办标题").props.onChangeText as (s: string) => void)("关联");
   tree = renderer.rerender();

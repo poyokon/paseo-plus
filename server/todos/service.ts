@@ -2,7 +2,7 @@ import type { RpcInput } from "@getpaseo/plugin";
 import type { AgentToolContext, PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { boundBotId, type BotRecord } from "../../shared/bots";
 import type { NextPromptSettingsValues } from "../../shared/next-prompt";
-import { captureTodo, createTodo, deleteTodo, listTodos, updateTodo, watchTodos, type TodoSource } from "../../shared/todos";
+import { captureTodo, createTodo, deleteTodo, listTodos, updateTodo, watchTodos, type Todo, type TodoSource } from "../../shared/todos";
 import { isBusyBotThread } from "../bots/handoff";
 import { hasOtherUnarchivedAgents } from "../bots/service";
 import { withAbort } from "../next-prompt/predictor";
@@ -77,15 +77,39 @@ async function resolveSource(paseo: Paseo, input: Capture, options: Options, cal
   return { agent, source, settings, clean, workspaceTitle };
 }
 
+type Attributes = Pick<Capture, "assigneeBotId" | "projectId" | "status" | "pinned" | "labels" | "priority" | "dueDate">;
+
+async function attributes(paseo: Paseo, options: Options, input: Attributes) {
+  const fields: Attributes & Pick<Todo, "projectName" | "assigneeBotName"> = {};
+  for (const key of ["status", "pinned", "labels", "priority", "dueDate"] as const) {
+    if (input[key] !== undefined) Object.assign(fields, { [key]: input[key] });
+  }
+  if (input.labels) fields.labels = input.labels.map(label => redactTodo(label));
+  if (input.projectId !== undefined) {
+    const project = input.projectId && (await paseo.projects.list()).projects.find(p => p.projectId === input.projectId);
+    if (input.projectId && !project) throw new Error("关联的项目已不存在。");
+    fields.projectId = input.projectId;
+    fields.projectName = project ? project.projectCustomName || project.projectDisplayName || project.projectId : null;
+  }
+  if (input.assigneeBotId !== undefined) {
+    const bot = input.assigneeBotId && await options.findBot(input.assigneeBotId);
+    if (input.assigneeBotId && !bot) throw new Error("负责 Bot 已不存在。");
+    fields.assigneeBotId = input.assigneeBotId;
+    fields.assigneeBotName = bot ? bot.name : null;
+  }
+  return fields;
+}
+
 export async function capture(store: TodoStore, paseo: Paseo, input: Capture, options: Options, caller?: AgentToolContext) {
   const { agent, source, settings, clean, workspaceTitle } = await resolveSource(paseo, input, options, caller);
+  const extra = await attributes(paseo, options, input);
   const busy = isBusyBotThread(agent);
   const updatedAt = agent.updatedAt;
   const context = await checkpoint(paseo, agent.id, settings);
   caller?.signal.throwIfAborted();
   const todo = await store.add({
     title: clean(input.title || agent.title || workspaceTitle || "未命名会话").slice(0, 240),
-    note: clean(input.note ?? "").slice(0, 4000), source, ...context,
+    note: clean(input.note ?? "").slice(0, 4000), source, ...context, ...extra,
   });
   if (input.archiveSource && busy) return { todo, archived: false, warning: "会话正在运行或等待审批，未归档。" };
   if (!context.excerpt) return { todo, archived: false, warning: "未读取到对话，仅保存待办信息，已保留原会话。" };
@@ -97,33 +121,33 @@ export async function capture(store: TodoStore, paseo: Paseo, input: Capture, op
 export function registerTodos(server: PluginServerContext, options: Options, store = new TodoStore()) {
   server.handle(listTodos, () => store.list());
   server.handle(watchTodos, (_, { push, signal }) => store.subscribe(push, signal));
-  server.handle(createTodo, async ({ botId, projectId, ...fields }, { paseo }) => {
-    let source: TodoSource = { kind: "manual" };
-    if (botId) {
-      const bot = await options.findBot(botId);
-      if (!bot) throw new Error("关联的 Bot 已不存在。");
-      source = { kind: "bot", botId, botName: bot.name };
-    } else if (projectId) {
-      const project = (await paseo.projects.list()).projects.find(p => p.projectId === projectId);
-      if (!project) throw new Error("关联的项目已不存在。");
-      source = { kind: "workspace", projectId, projectName: project.projectCustomName || project.projectDisplayName };
-    }
-    return store.add({ ...fields, source, excerpt: "" });
+  server.handle(createTodo, async ({ botId, title, note, summary, ...fields }, { paseo }) => {
+    const extra = await attributes(paseo, options, { ...fields, assigneeBotId: fields.assigneeBotId ?? botId });
+    const source: TodoSource = botId ? { kind: "bot", botId, botName: extra.assigneeBotName ?? botId } : { kind: "manual" };
+    return store.add({ title, note, summary, ...extra, source, excerpt: "" });
   });
-  server.handle(updateTodo, input => store.update(input));
+  function update(id: string, changes: RpcInput<typeof updateTodo>["changes"], context: { paseo: Paseo; signal?: AbortSignal }) {
+    return store.update({ id, changes: async () => {
+      const extra = await withAbort(attributes(context.paseo, options, changes), AbortSignal.timeout(5000));
+      context.signal?.throwIfAborted();
+      return { ...changes, ...extra };
+    } });
+  }
+  server.handle(updateTodo, ({ id, changes }, context) => update(id, changes, context));
   server.handle(deleteTodo, ({ id }) => store.remove(id));
   server.handle(captureTodo, (input, { paseo }) => capture(store, paseo, input, options));
   return registerTodoTools(server, store, async (fields, caller, withExcerpt) => {
     const { agent, paseo, signal } = caller;
     if (!agent.workspaceId) throw new Error("当前会话未关联工作区。");
-    const input = { agentId: agent.id, workspaceId: agent.workspaceId, title: fields.title, note: fields.note };
+    const input = { ...fields, agentId: agent.id, workspaceId: agent.workspaceId };
     if (withExcerpt) return capture(store, paseo, input, options, caller);
     const { source, clean } = await resolveSource(paseo, input, options, caller);
+    const extra = await attributes(paseo, options, fields);
     signal.throwIfAborted();
     const todo = await store.add({
       title: clean(fields.title ?? ""), note: clean(fields.note ?? ""), summary: clean(fields.summary ?? ""),
-      source, excerpt: "",
+      ...extra, source, excerpt: "",
     });
     return { todo };
-  });
+  }, update);
 }

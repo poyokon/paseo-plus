@@ -3,25 +3,8 @@ import { todoExcerpt } from "../../shared/todo-text";
 import type { BotRecord } from "../../shared/bots";
 import type { BotLauncher, TopicRuntime } from "../bots/launch";
 
-export const states = [["open", "待处理"], ["done", "已完成"], ["all", "全部"]] as const;
-export const sources = [["all", "全部来源"], ["bot", "Bot"], ["workspace", "项目"], ["manual", "手动"]] as const;
-export type StateFilter = Todo["status"] | "all";
-export type SourceFilter = TodoSource["kind"] | "all";
-
-export function origin(s: TodoSource) {
-  if (s.kind === "bot") return "Bot · " + (s.botName || s.botId);
-  if (s.kind === "manual") return "手动";
-  return [s.projectName || "项目", s.branch || s.workspaceTitle].filter(Boolean).join(" · ");
-}
-
-export function filterTodos(todos: Todo[], state: StateFilter, kind: SourceFilter, query: string) {
-  const search = query.trim().toLowerCase();
-  return todos.filter(t => (state === "all" || t.status === state) && (kind === "all" || t.source.kind === kind)
-    && (!search || [t.title, t.note, t.summary !== t.excerpt && t.summary ? todoExcerpt(t.summary) : "",
-      todoExcerpt(t.excerpt), origin(t.source), t.source.projectName, t.source.workspaceTitle]
-      .some(value => value?.toLowerCase().includes(search))))
-    .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt));
-}
+import { origin } from "../../shared/todo-query";
+export * from "../../shared/todo-query";
 
 export function resumeAction(source: TodoSource, bots: BotRecord[], active: ReadonlySet<string>, canNavigate: boolean) {
   if (source.kind === "workspace" && source.workspaceId) {
@@ -49,4 +32,29 @@ export function continuation(todo: Todo) {
 export function resumeDraft(launcher: Pick<BotLauncher, "openDraft">, hostId: string,
   bot: { id: string; runtime: TopicRuntime }, todo: Todo) {
   launcher.openDraft(hostId, bot.id, bot.runtime, continuation(todo), true);
+}
+
+import type { TodoView } from "../../shared/todos";
+import { priorities, states } from "../../shared/todo-query";
+
+export const groups = [["none", "不分组"], ["projectId", "项目"], ["priority", "优先级"],
+  ["status", "状态"], ["assigneeBotId", "负责 Bot"]] as const;
+
+export function groupTodos(todos: Todo[], by: TodoView["group"]) {
+  const result = new Map<string | null, { key: string | null; title: string; items: Todo[]; order: number }>();
+  for (const todo of todos) {
+    const key = by === "none" ? null : todo[by] ?? null;
+    let group = result.get(key);
+    if (!group) {
+      const options = by === "priority" ? priorities : states;
+      const order = options.findIndex(([value]) => value === (key ?? "none"));
+      const title = by === "none" ? "所有待办" :
+        by === "projectId" ? todo.projectName || key || "无项目" :
+        by === "assigneeBotId" ? todo.assigneeBotName || key || "未分配" : options[order][1];
+      group = { key, title, items: [], order: by === "priority" || by === "status" ? order : key ? 0 : 1 };
+      result.set(key, group);
+    }
+    group.items.push(todo);
+  }
+  return [...result.values()].sort((a, b) => a.order - b.order || a.title.localeCompare(b.title));
 }

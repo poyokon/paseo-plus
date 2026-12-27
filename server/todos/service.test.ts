@@ -326,6 +326,10 @@ test("only the page can confirm a single live deletion, bound to the unchanged t
   const edit = f.regular("todo_update", { id, summary: "目标已修改" });
   await assert.rejects(decide(stale), /变化/);
   await edit;
+  const beforeBinding = await request();
+  const bind = f.regular("todo_update", { id, projectId: null });
+  await assert.rejects(decide(beforeBinding), /变化/);
+  await bind;
   const expired = await request();
   const now = Date.now();
   const clock = t.mock.method(Date, "now", () => now + 301000);
@@ -338,4 +342,56 @@ test("only the page can confirm a single live deletion, bound to the unchanged t
   assert.deepEqual(await deletion, { deleted: true });
   assert.equal(requests.length, 0);
   assert.deepEqual((await new TodoStore(f.path).list()).todos, [other]);
+});
+
+test("tools share assignment, status and calendar filters without replacing origin or launching a Bot", async t => {
+  const f = await toolFixture(t);
+  f.options.findBot = async id => id === "helper" ? { id, name: "Helper" } : undefined;
+  const before = f.sent.length;
+  const fields = { priority: "P0", labels: ["发布", "QA"], dueDate: "2028-02-29", status: "blocked", assigneeBotId: "helper" };
+  const { todo } = await f.regular("todo_create", { title: "review", ...fields });
+  assert.equal(todo.projectId, "allowed");
+  assert.equal(todo.assigneeBotName, "Helper");
+  const captured = await f.bot("todo_capture", { ...fields, projectId: null, status: "in_progress" });
+  assert.equal(captured.todo.projectId, null);
+  assert.equal(captured.todo.source.projectId, "allowed");
+  assert.equal(captured.todo.status, "in_progress");
+  const result = await f.bot("todo_list", { projectId: "allowed", label: "QA", priority: "P0",
+    dueDate: fields.dueDate, assigneeBotId: "helper", status: "blocked", sort: "priority" });
+  assert.equal(result.total, 1);
+  assert.deepEqual(result.todos[0].labels, fields.labels);
+  for (const patch of [{ projectId: "missing" }, { assigneeBotId: "missing" }, { projectName: "fake" },
+    { dueDate: "2027-02-29" }, { status: "invalid" }, { priority: "P4" }, { labels: [" "] }]) {
+    await f.regular("todo_update", { id: todo.id, ...patch }, true);
+  }
+  assert.deepEqual((await f.bot("todo_get", { id: todo.id })).todo, todo);
+  const cleared = { projectId: null, assigneeBotId: null, labels: [], priority: null, dueDate: null, status: "canceled" };
+  await f.bot("todo_update", { id: todo.id, ...cleared });
+  const detail = (await f.regular("todo_get", { id: todo.id })).todo;
+  assert.deepEqual(detail, { ...todo, ...cleared, updatedAt: detail.updatedAt, assigneeBotName: null, projectName: null });
+  await f.regular("todo_complete", { id: todo.id, done: false });
+  assert.equal((await f.bot("todo_list", { priority: null, projectId: null, status: "open" })).total, 1);
+  assert.equal(f.sent.length, before);
+});
+
+test("v1 project fallback is read-only, survives rewrite and stays cleared after restart", async t => {
+  const f = await fixture(t);
+  const stamp = "2026-02-01T23:59:00.000Z";
+  const old = { ...item, id: "v1", source: { kind: "workspace", projectId: "old", projectName: "Legacy",
+    workspaceId: "w", agentId: "a", branch: "main" }, note: "  note\n", summary: "summary\n", excerpt: "raw",
+    createdAt: stamp, updatedAt: stamp, status: "open", pinned: true };
+  const done = { ...old, id: "other", source: { kind: "bot", botId: "helper", botName: "Bot" }, status: "done" };
+  const raw = JSON.stringify({ version: 1, todos: [old, done] });
+  await writeFile(f.path, raw);
+  const linked = { ...old, projectId: "old", projectName: "Legacy" };
+  assert.deepEqual((await f.store.list()).todos, [linked, done]);
+  assert.equal(await readFile(f.path, "utf8"), raw);
+  const patch = { priority: "P3" as const, dueDate: "2028-02-29", labels: ["UI", "QA"] };
+  const updated = await f.store.update({ id: old.id, changes: patch });
+  const reloaded = new TodoStore(f.path);
+  assert.deepEqual((await reloaded.list()).todos, [{ ...linked, ...patch, updatedAt: updated.updatedAt }, done]);
+  await reloaded.update({ id: old.id, changes: { projectId: null, projectName: null } });
+  const cleared = await new TodoStore(f.path).get(old.id);
+  assert.equal(cleared.projectId, null);
+  assert.deepEqual(cleared.source, old.source);
 });

@@ -4,7 +4,8 @@ import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Switch, Text, View } from "react-native";
 import type { BotRecord } from "../../shared/bots";
-import { captureTodo, createTodo, updateTodo, type Todo } from "../../shared/todos";
+import { priorities, states } from "./model";
+import { todoAttributes, captureTodo, createTodo, updateTodo, type Todo } from "../../shared/todos";
 import { Button, Notice, SegmentedControl, row } from "../ui/primitives";
 import { fieldStyle, font, space } from "../ui/tokens";
 
@@ -115,13 +116,29 @@ export function CaptureDialog({ theme, target, close }: Omit<DialogProps, "hostI
   </Modal>;
 }
 
+type LinkField = "projectId" | "assigneeBotId";
+
+function LinkChoices({ theme, hostId, bots, field, value, choose, busy }: {
+  theme: PluginTheme; hostId: string; bots: BotRecord[]; field: LinkField;
+  value?: string | null; choose(id: string | null): void; busy?: boolean;
+}) {
+  const projects = useProjects({ hosts: [hostId] });
+  return <View style={row}>
+    <Button disabled={busy} theme={theme} size="sm" label={field === "projectId" ? "无项目" : "未分配"}
+      selected={!value} onPress={() => choose(null)} />
+    {field === "projectId" ? projects.map(p =>
+      <ProjectChoice disabled={!!busy} theme={theme} key={p.key} reference={p} selected={value === p.id} choose={() => choose(p.id)} />)
+      : bots.map(b => <Button disabled={busy} theme={theme} key={b.id} size="sm" selected={value === b.id}
+        label={b.name} onPress={() => choose(b.id)} />)}
+  </View>;
+}
+
 export function TodoEditor({ theme, hostId, todo, bots, close, onCreated }: DialogProps & { todo?: Todo; bots: BotRecord[]; onCreated(): void }) {
   const [title, setTitle] = useState(todo?.title ?? "");
   const [note, setNote] = useState(todo?.note ?? "");
   const [summary, setSummary] = useState(todo?.summary ?? "");
-  const [kind, setKind] = useState<"manual" | "bot" | "workspace">("manual");
-  const [link, setLink] = useState<string>();
-  const projects = useProjects({ hosts: [hostId] });
+  const [field, select] = useState<LinkField>();
+  const [links, setLinks] = useState<Pick<Todo, LinkField>>({});
   const create = useRpc(createTodo);
   const update = useRpc(updateTodo);
   const { busy, error, save, cancel } = useSave(close);
@@ -130,28 +147,60 @@ export function TodoEditor({ theme, hostId, todo, bots, close, onCreated }: Dial
       <Fields {...{ theme, title, setTitle, note, setNote, busy }} />
       <TextInput accessibilityLabel="断点摘要" value={summary} editable={!busy} onChangeText={setSummary} multiline maxLength={6000}
         style={[fieldStyle(theme), { minHeight: 90 }]} placeholder="断点摘要（可选）" placeholderTextColor={theme.colors.foregroundMuted} />
-      {!todo && <View style={{ gap: space.sm }}>
-        <SegmentedControl disabled={busy} theme={theme} value={kind} options={[["manual", "不关联"], ["bot", "关联 Bot"], ["workspace", "关联项目"]]}
-          onChange={value => { setKind(value); setLink(undefined); }} />
-        {kind === "bot" && <View style={row}>{bots.length ? bots.map(b =>
-          <Button disabled={busy} theme={theme} key={b.id} size="sm" selected={link === b.id} label={b.name} onPress={() => setLink(b.id)} />)
-          : <Notice theme={theme} message="暂无可用 Bot" />}</View>}
-        {kind === "workspace" && <View style={row}>{projects.length ? projects.map(p =>
-          <ProjectChoice disabled={busy} theme={theme} key={p.key} reference={p} selected={link === p.id} choose={() => setLink(p.id)} />)
-          : <Notice theme={theme} message="暂无可用项目" />}</View>}
-      </View>}
+      <View style={row}>
+        <Button theme={theme} label="关联项目" disabled={busy} selected={field === "projectId"} onPress={() => select("projectId")} />
+        <Button theme={theme} label="关联 Bot" disabled={busy} selected={field === "assigneeBotId"} onPress={() => select("assigneeBotId")} />
+      </View>
+      {field && <LinkChoices {...{ theme, hostId, bots, field, busy }} value={field in links ? links[field] : todo?.[field]}
+        choose={value => setLinks({ ...links, [field]: value })} />}
       {!!error && <Notice theme={theme} tone="danger" message={error} />}
       <View style={{ ...row, justifyContent: "flex-end" }}>
         <Button theme={theme} label="取消" onPress={cancel} disabled={busy} />
-        <Button theme={theme} label="保存" variant="primary" busy={busy} disabled={busy || !title.trim() || (kind !== "manual" && !link)}
+        <Button theme={theme} label="保存" variant="primary" busy={busy} disabled={busy || !title.trim()}
           onPress={() => save(async () => {
-            if (todo) await update({ id: todo.id, changes: { title, note, summary } });
+            if (todo) await update({ id: todo.id, changes: {
+              ...(title !== todo.title && { title }), ...(note !== todo.note && { note }),
+              ...(summary !== todo.summary && { summary }), ...links,
+            } });
             else {
-              await create({ title, note, summary, botId: kind === "bot" ? link : undefined, projectId: kind === "workspace" ? link : undefined });
+              await create({ title, note, summary, ...links });
               onCreated();
             }
           })} />
       </View>
     </Modal.Content>
   </Modal>;
+}
+
+export type QuickField = LinkField | "priority" | "status" | "dueDate" | "labels";
+
+export function QuickEdit({ theme, hostId, bots, todo, field, save, close }: {
+  hostId: string; bots: BotRecord[];
+  theme: PluginTheme; todo: Todo; field: QuickField; close(): void;
+  save(changes: Partial<Pick<Todo, QuickField>>): void;
+}) {
+  const [text, setText] = useState(field === "labels" ? todo.labels?.join(", ") ?? "" : todo.dueDate ?? "");
+  const labels = [...new Set(text.split(/[,，]/).map(s => s.trim()).filter(Boolean))];
+  const date = field === "dueDate";
+  const parsed = date ? todoAttributes.shape.dueDate.safeParse(text.trim() || null)
+    : todoAttributes.shape.labels.safeParse(labels);
+  return <View style={{ gap: space.sm, padding: space.sm, backgroundColor: theme.colors.surface1 }}>
+    {field === "projectId" || field === "assigneeBotId" ?
+      <LinkChoices {...{ theme, hostId, bots, field }} value={todo[field]} choose={id => save({ [field]: id })} />
+      : field === "priority" ? <SegmentedControl theme={theme} options={priorities} value={todo.priority ?? "none"}
+      onChange={value => save({ priority: value === "none" ? null : value })} />
+      : field === "status" ? <SegmentedControl theme={theme} options={states} value={todo.status}
+        onChange={status => save({ status })} />
+      : <>
+        <Text style={{ color: theme.colors.foreground }}>{date ? "截止日期 · YYYY-MM-DD" : "标签 · 用逗号分隔"}</Text>
+        <TextInput accessibilityLabel={date ? "截止日期" : "标签"} value={text} onChangeText={setText} style={fieldStyle(theme)} />
+        {!parsed.success && <Notice theme={theme} tone="danger" message={date ? "请输入有效日期" : "最多 30 个标签，每个不超过 40 字"} />}
+        <View style={row}>
+          <Button theme={theme} size="sm" label="应用" variant="primary" disabled={!parsed.success}
+            onPress={() => save(date ? { dueDate: text.trim() || null } : { labels })} />
+          <Button theme={theme} size="sm" label="清空" onPress={() => save(date ? { dueDate: null } : { labels: [] })} />
+          <Button theme={theme} size="sm" label="取消" onPress={close} />
+        </View>
+      </>}
+  </View>;
 }
