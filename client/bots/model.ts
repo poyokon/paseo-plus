@@ -269,6 +269,18 @@ export type BotProjectNameInput = {
   readonly rootPath?: string | null;
 };
 
+export type BotHostSource = {
+  bots: readonly BotRecord[];
+  directory?: { workspaceRoot: string; projectId: string | null };
+};
+
+export function buildBotHostIndexes(hosts: ReadonlyMap<string, BotHostSource>) {
+  return new Map([...hosts].map(([hostId, { bots, directory }]) => [hostId, {
+    bots, agents: botOwnerIds(bots), lookup: buildBotWorkspaceLookup(bots, hostId),
+    projects: buildBotProjectDisplayNameIndex(bots, directory?.workspaceRoot, directory?.projectId),
+  }] as const));
+}
+
 export function buildBotProjectDisplayNameIndex(
   bots: readonly Pick<BotRecord, "id" | "name">[],
   workspaceRoot?: string | null,
@@ -408,7 +420,7 @@ export function resolveBotProjectDisplayName(
     return project.displayName;
   }
   const rawRoot = project.rootPath?.trim() ?? "";
-  if (rawRoot.length > 0 && isSharedBotProjectRootPath(rawRoot, index.workspaceRoot)) {
+  if ((!rawRoot && project.displayName === "bot-workspaces") || (rawRoot && isSharedBotProjectRootPath(rawRoot, index.workspaceRoot))) {
     return "bots/共享";
   }
   if (index.labelsById.size === 0) {

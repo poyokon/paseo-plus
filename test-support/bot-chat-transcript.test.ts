@@ -9,6 +9,7 @@ const loader = registerLocalTs();
 const { compileTsx, createRenderer, collectText, findAll, findPressables } = await import("./tsx-renderer");
 const tokens = await import("../client/ui/tokens");
 const primitivesMod = compileTsx(new URL("../client/ui/primitives.tsx", import.meta.url));
+const bubbleMod = compileTsx(new URL("../client/bots/UserBubble.tsx", import.meta.url));
 const transcriptMod = compileTsx(new URL("../client/bots/chat-transcript.tsx", import.meta.url));
 loader.deregister();
 
@@ -120,9 +121,12 @@ function mountTranscript(initialProps: ChatTranscriptProps, platform: "web" | "i
   };
 
   const primitivesExports: Record<string, unknown> = {};
+  const bubbleExports = {};
   const transcriptExports: Record<string, unknown> = {};
 
   const baseRequire = (id: string): unknown => {
+    if (id === "./native") return { CONTENT_MAX_WIDTH: 820 };
+    if (id === "./UserBubble") return bubbleExports;
     if (id === "react") return react;
     if (id === "react/jsx-runtime") return renderer.reactRuntime;
     if (id === "react-native") return rn;
@@ -133,6 +137,7 @@ function mountTranscript(initialProps: ChatTranscriptProps, platform: "web" | "i
   };
 
   primitivesMod(primitivesExports, baseRequire);
+  bubbleMod(bubbleExports, baseRequire);
   transcriptMod(transcriptExports, baseRequire);
 
   const ChatTranscript = transcriptExports.ChatTranscript as (props: ChatTranscriptProps) => VNode;
@@ -260,6 +265,16 @@ test("renders loading, empty, empty-error retry, and inline error banner states"
   assert.match(collectText(h.getTree()), /同步失败/);
   h.pressTreeButton("重试");
   assert.equal(retries, 2);
+});
+
+test("web bounds the initial batch and retains the row renderer during streaming", () => {
+  const messages = Array.from({ length: 200 }, (_, i) => ({ id: String(i), role: "assistant" as const, text: "reply" }));
+  const props = { theme: lightTheme, messages, loading: false, botName: "Bot" };
+  const h = mountTranscript(props);
+  const list = h.getFlatList();
+  assert.equal(list.props.initialNumToRender, 24);
+  h.render({ ...props, messages: [...messages, { id: "next", role: "assistant", text: "more" }] });
+  assert.equal(h.getFlatList().props.renderItem, list.props.renderItem);
 });
 
 test("renders user, assistant, tool, and system messages with expected alignment and tool expand", () => {

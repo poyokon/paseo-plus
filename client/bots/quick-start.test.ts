@@ -18,6 +18,7 @@ const loadTopicPicker = compileTsx("./topic-picker.tsx", import.meta.url);
 function renderBotPicker(compact: boolean, composer = false, layer?: unknown) {
   const renderer = createTestRenderer();
   const layout = { compact };
+  const hosts = [{ serverId: "host" }];
   const entry: Record<string, unknown> = {};
   const calls: string[] = [];
   const draft = { context: "new-workspace", prompt: "Desktop draft", setPrompt: (text: string) => { draft.prompt = text; } };
@@ -44,7 +45,7 @@ function renderBotPicker(compact: boolean, composer = false, layer?: unknown) {
     "react/jsx-runtime": renderer.reactRuntime,
     "react-native": { Text: "Text", View: "View", Pressable: "Pressable", Platform: { OS: "web" } },
     "@getpaseo/plugin/client": {
-      useComposer: () => draft,
+      useHosts: () => hosts, useComposer: () => draft,
       useNewWorkspace: () => ({ host: { id: "host" } }), usePaseo: () => ({ agents: { ref: () => transport } }),
     },
     "@getpaseo/plugin/client/ui": {
@@ -90,7 +91,7 @@ function renderBotPicker(compact: boolean, composer = false, layer?: unknown) {
     (picker().onSelect as (input: { item: { id: string; label: string } }) => void | Promise<void>)({ item: { id, label } });
   const send = () => nodes("Pressable").find(n => n.props.accessibilityLabel === "仅发送文字给 Avery")!;
   const unmount = () => renderer.render({ type: "View", props: {}, key: null });
-  return { layout, nodes, press, input, search, select, send, requests, calls, draft, transport, renderer, store, launcher, unmount, text: () => collectText(renderer.getTree()) };
+  return { hosts, layout, nodes, press, input, search, select, send, requests, calls, draft, transport, renderer, store, launcher, unmount, text: () => collectText(renderer.getTree()) };
 }
 
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -333,6 +334,31 @@ test("mobile search empty state and collapse", () => {
   ui.press("新话题");
   assert.equal(ui.nodes("SearchField").length, 0);
   assert.equal(renderBotPicker(true, true).text(), "");
+});
+
+test("multi-host composer follows the selected workspace and drops previous recipients", () => {
+  const ui = renderBotPicker(false, true);
+  ui.hosts.push({ serverId: "other" });
+  const count = () => {
+    ui.renderer.rerender();
+    return ui.nodes("Combobox").filter(node => node.props.title === "发给 Bot").length;
+  };
+  assert.equal(count(), 0);
+  const first = ui.launcher.mountWorkspace("host");
+  assert.equal(count(), 1);
+  ui.select();
+  ui.renderer.rerender();
+  assert.ok(ui.send());
+  const next = ui.launcher.mountWorkspace("other");
+  first();
+  assert.equal(count(), 0);
+  assert.equal(ui.send(), undefined);
+  const last = ui.launcher.mountWorkspace("host");
+  next();
+  assert.equal(count(), 1);
+  assert.equal(ui.send(), undefined);
+  last();
+  assert.equal(count(), 0);
 });
 
 test("unavailable stores hide both entries", () => {

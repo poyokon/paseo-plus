@@ -4,11 +4,11 @@ import { Modal } from "@getpaseo/plugin/client/ui";
 import { matchesCatalogModel, RuntimeFields, useProviderModels } from "./bot-editor-modal";
 import { TopicModelPicker } from "./topic-model";
 import { ChatPane, EmptyChat } from "./ChatPaneFrame";
-import { Ring, RoundButton } from "./Composer";
+import { Composer, Ring, RoundButton } from "./Composer";
 import { DispatchProgress, useDelegations } from "./DispatchProgress";
 import { ChatStream } from "./Stream";
 import { sentHistory, appendDraftText, contextUsage, formatTokenCount, meterTone } from "./logic";
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { memo, useCallback, useMemo, type ComponentProps, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
 import { safeBotMode, botTopicRuntime, botBindingIssue, boundBotId, isExcludedBotSession, type BotRecord } from "../../shared/bots";
 import { Button, Notice, StatusDot, row } from "../ui/primitives";
@@ -21,7 +21,14 @@ import { useBotHandle, type Bots } from "./store";
 
 const loading: ChatState = { messages: [], loading: true };
 
-export function Conversation({ display, theme, hostId, bot, agentId, store, launcher, composers, open, enter, approval, readOnlyReason, endTopic, newTopic }: {
+type Reply = ReturnType<BotLauncher["reply"]>;
+
+function ReplyComposer({ reply, render }: { reply: Reply; render(): ComponentProps<typeof Composer> }) {
+  useSyncExternalStore(reply.subscribe, reply.snapshot);
+  return <Composer {...render()} />;
+}
+
+export const Conversation = memo(function Conversation({ display, theme, hostId, bot, agentId, store, launcher, composers, open, enter, approval, readOnlyReason, endTopic, newTopic }: {
   theme: PluginTheme; hostId: string; bot: BotRecord; agentId: string; store: Bots; launcher: BotLauncher;
   composers: PluginClientContext["composers"];
   enter(agentId: string): void;
@@ -40,7 +47,7 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
   const forkLock = useRef(false);
   const [attempt, retry] = useState(0);
   const reply = launcher.reply(hostId, bot.id, agentId);
-  useSyncExternalStore(reply.subscribe, reply.snapshot);
+  useSyncExternalStore(reply.subscribe, reply.activitySnapshot);
   useLayoutEffect(() => {
     update(loading);
     if (!handle) {
@@ -77,11 +84,11 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
     }))] : state.messages;
   const canCheck = writable && !!reply.uncertain && !reply.busy;
   const hasMessage = () => !reply.reading && !!(reply.text.trim() || reply.images?.length) && reply.text.length <= 100_000;
-  const canSend = writable && !waiting && !reply.uncertain && !reply.busy && hasMessage();
+  const canSend = () => writable && !waiting && !reply.uncertain && !reply.busy && hasMessage();
   const revision = launcher.revision();
   async function send(checkOnly = false) {
     const active = reader.current;
-    if (!(checkOnly ? canCheck : canSend) || !active?.canSend(checkOnly) || reply.busy || !!reply.uncertain !== checkOnly ||
+    if (!(checkOnly ? canCheck : canSend()) || !active?.canSend(checkOnly) || reply.busy || !!reply.uncertain !== checkOnly ||
         revision !== launcher.revision() || !hasMessage()) return;
     const requestId = reply.uncertain ?? newChatRequestId();
     const text = reply.text;
@@ -122,7 +129,18 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
       reply.publish();
     }
   }
-  async function fork(message: ChatMessage) {
+  const usage = contextUsage(state.agent?.lastUsage);
+  const running = state.agent?.status === "running" || !!state.agent?.activeTurn;
+  const editable = writable && !reply.busy && !reply.uncertain;
+  const liveComposers = useComposers({ agentId });
+  const target = resolveTopicComposer(composers, agentId, bot.id);
+  const thread = bot.threads.find(item => item.agentId === agentId);
+  const source = thread?.forkedFromAgentId && bot.threads.find(item =>
+    !item.endedAt && item.agentId !== agentId && item.agentId === thread.forkedFromAgentId);
+  const currentRuntime = botTopicRuntime(bot, thread, state.agent);
+  const { provider, model: currentModel } = currentRuntime;
+  const safeMode = safeBotMode(state.agent?.availableModes ?? []);
+  const fork = useCallback(async (message: ChatMessage) => {
     const active = reader.current;
     if (!writable || !active || forkLock.current || revision !== launcher.revision()) return;
     const current = () => reader.current === active && launcher.revision() === revision;
@@ -135,7 +153,7 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
       const { provider, model, thinkingOptionId } = currentRuntime;
       if (!model) throw new Error("无法确认原话题模型，请刷新后重试");
       launcher.openDraft(hostId, bot.id, {
-        provider, model, thinkingOptionId, modeId: safeBotMode(state.agent?.availableModes ?? []),
+        provider, model, thinkingOptionId, modeId: safeMode,
       }, "", true, agentId, context);
     } catch (error) {
       if (current()) setForkError(formatBotRpcError(error, "无法读取分叉历史"));
@@ -143,17 +161,8 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
       forkLock.current = false;
       if (reader.current) setForking(false);
     }
-  }
-  const usage = contextUsage(state.agent?.lastUsage);
-  const running = state.agent?.status === "running" || !!state.agent?.activeTurn;
-  const editable = writable && !reply.busy && !reply.uncertain;
-  const liveComposers = useComposers({ agentId });
-  const target = resolveTopicComposer(composers, agentId, bot.id);
-  const thread = bot.threads.find(item => item.agentId === agentId);
-  const source = thread?.forkedFromAgentId && bot.threads.find(item =>
-    !item.endedAt && item.agentId !== agentId && item.agentId === thread.forkedFromAgentId);
-  const currentRuntime = botTopicRuntime(bot, thread, state.agent);
-  const { provider, model: currentModel } = currentRuntime;
+  }, [writable, revision, launcher, hostId, bot.id, agentId, currentRuntime.provider, currentRuntime.model,
+    currentRuntime.thinkingOptionId, safeMode]);
   const hasModelControl = target && liveComposers.length === 1 && typeof target.setModel === "function" &&
     normalizeProviderId(target.agent.provider ?? "") === provider;
   const switchDisabled = !editable || !!reply.reading || running || waiting || state.agent?.status === "initializing";
@@ -225,13 +234,19 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
       reply.publish();
     }
   }
-  function change(text: string) {
+  const change = useCallback((text: string) => {
     if (!editable || !reader.current || revision !== launcher.revision() || reply.busy || reply.uncertain) return;
     reply.error = undefined;
     reply.text = text;
-    reply.publish();
-  }
-  return <ChatPane theme={theme} bot={bot} composer={reason || (handle && state.error) ? undefined : {
+    reply.publish("edit");
+  }, [editable, revision, launcher, reply]);
+  const insert = useCallback((text: string) => change(appendDraftText(reply.text, text)), [change, reply]);
+  const onError = useCallback((message: string) => { reply.error = message; reply.publish(); }, [reply]);
+  const onRetry = useCallback(() => retry(n => n + 1), []);
+  const empty = useMemo(() => <EmptyChat theme={theme} bot={bot} />, [theme, bot]);
+  return <ChatPane theme={theme} bot={bot} footer={reason || (handle && state.error) ? undefined :
+    <ReplyComposer reply={reply} render={() => ({
+    theme,
     history: () => sentHistory(state.messages),
     imageEditor: { queue: reply, publish: reply.publish,
       writable: () => editable && !!reader.current && revision === launcher.revision() && !reply.busy && !reply.uncertain },
@@ -278,9 +293,9 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
       {running && open && <Button theme={theme} variant="ghost" size="sm" icon="Square" label=""
         accessibilityLabel="前往原生停止" onPress={() => open(agentId)} />}
       <RoundButton theme={theme} label={running ? "排队发送" : "发送"} busy={reply.busy}
-        disabled={!canSend} onPress={() => void send()} />
+        disabled={!canSend()} onPress={() => void send()} />
     </>,
-  }}>
+  })} />}>
     {state.error ? <View style={{ ...row, padding: 12 }}>{newTopic}</View> : reason ? <Notice theme={theme} tone="warning" message={[reply.error, reason + "。仅可查看历史，请前往原生会话处理。"].filter(Boolean).join(" ")}>
       {open && <Button theme={theme} size="sm" label="前往原生会话" disabled={!connected} onPress={() => open(agentId)} />}
       {endTopic}
@@ -318,12 +333,11 @@ export function Conversation({ display, theme, hostId, bot, agentId, store, laun
       </Modal.Content>
     </Modal>}
     <ChatStream fork={fork} forking={forking} mode={display} hostId={hostId} connected={writable} active={running || waiting} key={JSON.stringify([hostId, agentId])} scope={JSON.stringify([hostId, bot.id, agentId])}
-      empty={<EmptyChat theme={theme} bot={bot} />} canInsert={editable}
+      empty={empty} canInsert={editable}
       bookmarks={launcher.bookmarks} agentId={agentId} workspaceId={state.agent?.workspaceId ?? ""}
       theme={theme} botName={bot.name} messages={messages} loading={state.loading} error={state.error}
-      onRetry={() => retry(n => n + 1)} onLoadOlder={state.onLoadOlder} loadingOlder={state.loadingOlder}
-      insert={text => change(appendDraftText(reply.text, text))}
-      onError={message => { reply.error = message; reply.publish(); }} />
+      onRetry={onRetry} onLoadOlder={state.onLoadOlder} loadingOlder={state.loadingOlder}
+      insert={insert} onError={onError} />
     {connected && <DispatchProgress theme={theme} agents={children} open={open} />}
   </ChatPane>;
-}
+});

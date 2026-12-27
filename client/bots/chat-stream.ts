@@ -62,24 +62,41 @@ export function reconcileOutgoing(state: ChatState, outgoing: Outgoing[]) {
   return { pending, visible, consumed };
 }
 
-function project(entries: Entry[], epoch: string, running: boolean) {
-  return entries.flatMap<Message>(({ item, seqStart }, index) => {
-    const id = epoch + ":" + seqStart;
-    switch (item.type) {
-      case "user_message": return [{ id, role: "user", text: item.text,
-        ...(item.messageId ? { messageId: item.messageId } : {}),
-        ...("clientMessageId" in item && typeof item.clientMessageId === "string" ? { clientMessageId: item.clientMessageId } : {}),
-        ...(item.images?.length ? { imageCount: item.images.length } : {}) }];
-      case "assistant_message": return [{ id, role: "assistant", text: item.text, messageId: item.messageId, pending: running && index === entries.length - 1 }];
-      case "tool_call": {
-        const detail = item.detail;
-        return [toolMessage(id, item.name, item.status, detail?.type, detail?.type === "shell" ? detail.exitCode : undefined)];
-      }
-      case "error":
-      case "notification": return [{ id, role: "system", text: item.message }];
-      default: return [];
+function projectEntry(item: Entry["item"], id: string, pending: boolean): Message | undefined {
+  switch (item.type) {
+    case "user_message": return { id, role: "user", text: item.text,
+      ...(item.messageId ? { messageId: item.messageId } : {}),
+      ...("clientMessageId" in item && typeof item.clientMessageId === "string" ? { clientMessageId: item.clientMessageId } : {}),
+      ...(item.images?.length ? { imageCount: item.images.length } : {}) };
+    case "assistant_message": return { id, role: "assistant", text: item.text, messageId: item.messageId, pending };
+    case "tool_call": {
+      const detail = item.detail;
+      return toolMessage(id, item.name, item.status, detail?.type, detail?.type === "shell" ? detail.exitCode : undefined);
     }
-  });
+    case "error":
+    case "notification": return { id, role: "system", text: item.message };
+  }
+}
+
+function project(entries: Entry[], epoch: string, running: boolean, previous: Message[] = [], previousEntries?: Entry[]) {
+  const rows: Message[] = [];
+  const byId = new Map(previous.map(row => [row.id, row]));
+  for (const [index, { item, seqStart }] of entries.entries()) {
+    const id = epoch + ":" + seqStart;
+    const old = byId.get(id);
+    const pending = running && index === entries.length - 1;
+    if (old && entries[index] === previousEntries?.[index] && (old.role !== "assistant" || old.pending === pending)) {
+      rows.push(old);
+      continue;
+    }
+    const next = projectEntry(item, id, pending);
+    if (!next) continue;
+    rows.push(old && old.role === next.role && old.text === next.text && old.pending === next.pending &&
+      old.imageCount === next.imageCount && old.messageId === next.messageId && old.clientMessageId === next.clientMessageId &&
+      old.tool?.name === next.tool?.name && old.tool?.label === next.tool?.label && old.tool?.status === next.tool?.status
+      ? old : next);
+  }
+  return previous.length === rows.length && rows.every((row, index) => row === previous[index]) ? previous : rows;
 }
 
 export type ForkContext = { quote: string; count: number; shortened: boolean };
@@ -166,8 +183,18 @@ export function observeChat(handle: BotHandle, chat: Bots["chat"], hostId: strin
   let listening = false;
   let updates = 0;
   let loadingOlder = false;
+  let lastEntries: Entry[] | undefined;
+  let lastRunning = false;
+  let messages: Message[] = [];
   const emit = () => {
-    if (!closed && ready) publish({ messages: project(entries, end?.epoch ?? "", agent?.status === "running"),
+    if (closed || !ready) return;
+    const running = agent?.status === "running";
+    if (lastEntries !== entries || lastRunning !== running) {
+      messages = project(entries, end?.epoch ?? "", running, messages, lastEntries);
+      lastEntries = entries;
+      lastRunning = running;
+    }
+    publish({ messages,
       agent, readOnlyReason: readOnlyReason(), queue, queuedIds: queue ? queuedIds : [], queuedTexts: queue ? queuedTexts : [], loading: false, loadingOlder, onLoadOlder: older && start ? loadOlder : undefined });
   };
   function loadOlder() {

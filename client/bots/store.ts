@@ -1,5 +1,6 @@
 import { usePaseo, useRpc, type PluginClientContext } from "@getpaseo/plugin/client";
 import { createContext, createElement, useContext, useMemo, useSyncExternalStore, type ReactNode } from "react";
+import { botHosts, registerBotHost } from "./host-registry";
 import { createBotListFeed } from "./list-feed";
 import {
   adoptBotAgentRpc, botChatRpc, closeBotThreadRpc, commitBotDraftRpc, createBotRpc, deleteBotRpc, findBotAgentRpc,
@@ -18,7 +19,12 @@ export function createBotListScope(client: PluginClientContext) {
   function Provider({ children }: { children: ReactNode }) {
     return createElement(ListContext.Provider, { value: feed }, children);
   }
-  return { Provider, dispose: feed.dispose };
+  const unregister = registerBotHost(client, feed);
+  return { Provider, dispose() { unregister(); feed.dispose(); } };
+}
+
+export function useBotHosts() {
+  return useSyncExternalStore(botHosts.subscribe, botHosts.read);
 }
 
 export function useBotList() {

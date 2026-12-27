@@ -18,6 +18,9 @@ import { Button, Notice } from "../ui/primitives";
 import { createUiTokens, font, radius, space } from "../ui/tokens";
 import type { ChatMessage as ChatTranscriptMessage } from "./chat-display";
 
+import { CONTENT_MAX_WIDTH } from "./native";
+import { COMPACT_WIDTH_BREAKPOINT, UserBubble } from "./UserBubble";
+
 export type { ChatTranscriptMessage };
 
 export type ChatTranscriptProps = {
@@ -67,8 +70,6 @@ const EMPTY_OLDER_ANCHOR: OlderAnchorState = {
 
 const WEB_NEAR_BOTTOM_PX = 64;
 const NATIVE_NEAR_BOTTOM_PX = 32;
-const CONTENT_MAX_WIDTH = 820;
-const COMPACT_WIDTH_BREAKPOINT = 520;
 const TOOL_SUMMARY_EXPAND_LENGTH = 72;
 const CODE_FONT_SIZE = 13;
 const MONO_FONT = Platform.OS === "ios" ? "Menlo" : "monospace";
@@ -181,60 +182,10 @@ const TranscriptRow = memo(function TranscriptRow({
   const t = createUiTokens(context.theme);
 
   if (message.role === "user") {
-    return (
-      <View
-        style={{
-          marginTop: gapAbove,
-          width: "100%",
-          maxWidth: CONTENT_MAX_WIDTH,
-          alignSelf: "center",
-          alignItems: "flex-end",
-          minWidth: 0,
-          gap: space.xs,
-        }}
-      >
-        <View
-          accessibilityLabel="你的消息"
-          style={{
-            maxWidth: context.compact ? "88%" : "78%",
-            minWidth: 0,
-            backgroundColor: t.surface2,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: t.border,
-            borderRadius: radius.large,
-            borderBottomRightRadius: radius.small,
-            paddingHorizontal: space.md,
-            paddingVertical: space.sm,
-            gap: space.xs,
-            opacity: message.pending ? 0.72 : 1,
-          }}
-        >
-          {message.imageCount ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-              <Icon name="Image" size={16} color={t.muted} />
-              <Text style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
-                {`${message.imageCount} 张图片 · 当前会话记录不提供预览`}
-              </Text>
-            </View>
-          ) : null}
-          {message.text.trim() ? <Text
-            selectable
-            style={{
-              color: t.foreground,
-              fontSize: font.body,
-              lineHeight: Math.round(font.body * 1.48),
-              flexShrink: 1,
-            }}
-          >
-            {message.text}
-          </Text> : null}
-        </View>
-        {context.actions?.(message)}
-        {message.pending ? (
-          <Text style={{ color: t.muted, fontSize: font.small }}>{message.delivery ?? "发送中…"}</Text>
-        ) : null}
-      </View>
-    );
+    return <UserBubble theme={context.theme} compact={context.compact} gapAbove={gapAbove}
+      text={message.text} imageCount={message.imageCount} pending={message.pending} delivery={message.delivery}>
+      {context.actions?.(message)}
+    </UserBubble>;
   }
 
   if (message.role === "assistant") {
@@ -687,8 +638,8 @@ export function ChatTranscript({
           maintainVisibleContentPosition={
             Platform.OS === "ios" ? { minIndexForVisible: 0, autoscrollToTopThreshold: 0 } : undefined
           }
-          initialNumToRender={inverted ? 16 : Math.min(200, Math.max(20, data.length))}
-          maxToRenderPerBatch={inverted ? 16 : 30}
+          initialNumToRender={inverted ? 16 : 24}
+          maxToRenderPerBatch={16}
           windowSize={10}
           removeClippedSubviews={false}
           keyboardShouldPersistTaps="handled"

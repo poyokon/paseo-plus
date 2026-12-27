@@ -11,8 +11,8 @@ import { isTouchLayout } from "./columns";
 import type { BotRecord } from "../../shared/bots";
 import type { aggregateBotSignals, BotThreadSignal } from "./model";
 
-export function BotSidebar({ theme, query, setQuery, children, footer }: {
-  theme: PluginTheme; query: string; setQuery(text: string): void; children: ReactNode; footer: ReactNode;
+export function BotSidebar({ title, theme, query, setQuery, children, footer }: {
+  title: string; theme: PluginTheme; query: string; setQuery(text: string): void; children: ReactNode; footer: ReactNode;
 }) {
   const { colors } = theme;
   const tokens = nativeTokens(colors);
@@ -24,7 +24,7 @@ export function BotSidebar({ theme, query, setQuery, children, footer }: {
       <ScrollView testID="bots-chat-list" style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 8, paddingTop: 2, paddingBottom: 16 }}>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingLeft: 8, paddingRight: 4, paddingTop: 4, paddingBottom: 4 }}>
-          <Text accessibilityRole="header" style={{ fontSize: 12, color: colors.foregroundMuted }}>Bots</Text>
+          <Text accessibilityRole="header" style={{ fontSize: 12, color: colors.foregroundMuted }}>{title}</Text>
         </View>
         {children}
       </ScrollView>
