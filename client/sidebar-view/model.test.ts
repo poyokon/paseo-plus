@@ -17,11 +17,15 @@ const loader = registerHooks({
   },
 });
 
-const [model, shared, factoryShared, botModel] = await Promise.all([
+const [model, shared, factoryShared, botModel, upstream, bots, supervisor, renderer] = await Promise.all([
   import("./model"),
   import("../../shared/sidebar-view"),
   import("../../shared/factory"),
   import("../bots/model"),
+  import("./upstream"),
+  import("../../shared/bots"),
+  import("../../shared/supervisor-workspaces"),
+  import("../../test-support/tsx-renderer"),
 ]).finally(() => loader.deregister());
 
 const {
@@ -2010,4 +2014,147 @@ test("foreground unread and subagent archive eligibility are independent", () =>
     { ...slot, backgroundWork: { count: 1 } }, { ...child, background: true },
     { ...child, metadata: { "paseo-plus.bot-id": "bot" } }] as const)
     assert.equal(model.canArchiveFinishedSubagent(agent), false);
+});
+
+type ChatAgent = Parameters<typeof upstream.upstreamGroup>[0];
+function chatGroups(id: string, day: number, overrides: Partial<ChatAgent> = {}) {
+  const ref = { kind: "agent" as const, hostId: "h", key: JSON.stringify(["h", id]), id };
+  const date = new Date(2026, 1, day).toISOString();
+  const agent: ChatAgent = {
+    workspace: { kind: "workspace", id: "shared", hostId: "h", key: "h/shared" },
+    parentAgentId: null, parentAgent: null, provider: "codex", backgroundWork: { count: 0 },
+    requiresAttention: false, attentionReason: null, metadata: {}, cwd: "", currentModeId: null,
+    model: null, thinkingOptionId: null,
+    id, ref, hostId: "h", workspaceId: "shared", title: id, status: "idle", background: false,
+    createdAt: date, updatedAt: date, lastActivityAt: date, labels: { "paseo-bots.bot": "b" },
+    ...overrides,
+  };
+  return upstream.upstreamGroup(agent)
+    .map(group => ({ ...group, color: null, items: [ref] }));
+}
+
+test("upstream rows share activity order and recent cap with workspaces, independent of workspace visibility", () => {
+  const groups = [
+    ...chatGroups("read", 6), ...chatGroups("older", 4),
+    ...chatGroups("alert", 2, { requiresAttention: true, status: "running" }),
+    ...chatGroups("decision", 1, { status: "running" }), ...chatGroups("busy", 5, { status: "initializing" }),
+  ];
+  const sections = upstream.upstreamSections(groups, "h", ["alert", "decision"].map(agentId =>
+    ({ agentId, workspaceId: "shared", turnId: "t", kind: "decision" })));
+  assert.deepEqual(sections.unread.map(row => row.title), ["alert"]);
+  assert.deepEqual(sections.pending.map(row => row.title), ["decision"]);
+  assert.deepEqual(sections.running.map(row => row.title), ["busy"]);
+  const ws = { ...sections.recent[0], lastPromptAt: new Date(2026, 1, 5).toISOString(), statusEnteredAt: null, createdAt: null };
+  const refs = Array.from({ length: 12 }, (_, i) => ({ kind: "workspace" as const, hostId: "h", id: String(i), key: String(i) }));
+  const key = upstream.activityGroup("recent", sections.recent, ws);
+  const mixed = upstream.mergeActivity("recent", sections.recent, [{ key, title: null, color: null, items: refs }]);
+  assert.deepEqual(mixed, [sections.recent[0], ...refs.slice(0, DEFAULT_RECENT_WORKSPACE_LIMIT - 1)]);
+});
+
+test("upstream activity rejects hidden agents without suppressing routines", () => {
+  for (const override of [{ background: true }, { internal: true }, { archivedAt: "now" }, { status: "closed" as const },
+    { parentAgentId: "owner" }, { labels: {} }, ...["paseo-bots.helper", "paseo.parent-agent-id", FACTORY_RUN_LABEL,
+      "paseo-plus.factory-v2-run"].map(key => ({ labels: { "paseo-bots.bot": "b", [key]: "x" } }))]) {
+    assert.deepEqual(chatGroups("hidden", 1, override), []);
+  }
+  assert.equal(chatGroups("routine", 1, { labels: { "paseo-bots.bot": "b", "paseo-bots.routine": "r" } }).length, 1);
+});
+
+test("upstream search combines bot, title, status and pending labels before the shared cap", () => {
+  const groups = [...chatGroups("first", 1, { status: "error", title: "  " }), ...chatGroups("second", 2)];
+  const hosts = new Map([["h", { upstream: new Map([["b", { name: "助手", id: "b" }]]) }]]);
+  const search = (term: string) => upstream.upstreamSections(groups, "h",
+    [{ kind: "decision", agentId: "first", workspaceId: "shared", turnId: "t" }], hosts, tokenizeSearchQuery(term));
+  assert.equal(search("助手 未命名 出错 待决策").pending[0].ref.id, "first");
+  assert.equal(search("待处理").recent.length, 0);
+  assert.equal(search("SECOND 助手").recent[0].ref.id, "second");
+});
+
+test("only marked upstream shells and their dedicated Bots project qualify for hiding", () => {
+  const shell = { ref: { key: "h/shared" }, metadata: { "paseo-bots.bot": "b" } };
+  assert.ok(model.isUpstreamShell(shell, new Set()));
+  assert.ok(!model.isUpstreamShell(shell, new Set(["h/shared"])));
+  assert.ok(!model.isUpstreamShell({ ...shell, metadata: { "paseo-bots.bot": "  " } }, new Set()));
+  assert.ok(!model.isUpstreamShell({ ...shell, metadata: { "paseo-plus.bot-id": "b" } }, new Set()));
+  const project = { ref: { key: "h/project" }, rootPath: "/code/Bots", displayName: "Bots" };
+  assert.ok(!model.isUpstreamProject(project, new Set()));
+  assert.ok(model.isUpstreamProject(project, new Set(["h/project"])));
+  assert.ok(model.isUpstreamProject({ ...project, rootPath: "/plugin-data/paseo-bots/shared/Bots/" }, new Set()));
+  assert.ok(!model.isUpstreamProject({ ...project, displayName: "code" }, new Set(["h/project"])));
+});
+
+test("pending signals stay with their upstream agent and host through ignore and unread transitions", () => {
+  const groups = [...chatGroups("one", 1), ...chatGroups("two", 2)];
+  const decisions = ["one", "two"].map(agentId => ({ kind: "decision" as const, agentId, workspaceId: "shared", turnId: agentId }));
+  const both = upstream.upstreamSections(groups, "h", decisions);
+  assert.deepEqual(both.pending.map(r => r.decision?.turnId), ["two", "one"]);
+  assert.equal(upstream.upstreamSections(groups, "other", decisions).pending.length, 0);
+  const after = upstream.upstreamSections(groups, "h", decisions.slice(1));
+  assert.deepEqual(after.pending.map(r => r.ref.id), ["two"]);
+  assert.deepEqual(after.recent.map(r => r.ref.id), ["one"]);
+  const alert = upstream.upstreamSections(chatGroups("one", 1, { requiresAttention: true }), "h", decisions);
+  assert.equal(alert.unread[0].decision?.turnId, "one");
+  assert.equal(alert.pending.length, 0);
+});
+
+test("sidebar SDK projection follows background and visible chats, mixed workspaces and shell visibility", async () => {
+  const { createCollectionQuery } = await import(new URL("./query.js", import.meta.resolve("@getpaseo/plugin/client")).href);
+  const hostId = "h";
+  const ref = (kind: string, id: string) => ({ kind, hostId, id, key: JSON.stringify([hostId, id]) });
+  const project = { hostId, ref: ref("project", "bots"), displayName: "Bots", rootPath: "/data/paseo-bots/shared/Bots" };
+  const workspace = (id: string, background: boolean) => ({
+    ref: ref("workspace", id), hostId, project: project.ref, background, name: id, pinnedAt: null,
+    indicator: "attention", metadata: { "paseo-bots.bot": "demo" },
+  });
+  const visible = workspace("visible", false);
+  const hidden = workspace("background", true);
+  const agent = (id: string, workspace: typeof visible, labels: Record<string, string> = { "paseo-bots.bot": "demo" }) =>
+    ({ id, hostId, ref: ref("agent", id), workspace: workspace.ref, workspaceId: workspace.ref.id,
+      labels, status: "idle", requiresAttention: false, background: false, title: id, metadata: {} });
+  const agents = [agent("a", hidden), agent("b", visible), agent("c", visible)];
+  const decisions = [{ kind: "decision", workspaceId: "visible", agentId: "c", turnId: "t" }];
+  const modules: Record<string, unknown> = {
+    react: { useMemo: (fn: () => unknown) => fn() },
+    "@getpaseo/plugin/client": {
+      useHosts: () => [{ serverId: hostId, status: "online" }], useSettings: () => ({ status: "loading" }),
+      useAgents: (query: unknown) => createCollectionQuery()(agents, query),
+      useWorkspaces: (query: unknown) => createCollectionQuery()([visible, hidden], query),
+      useProjects: (query: unknown) => createCollectionQuery()([project], query),
+    },
+    "../../shared/bots": bots, "../../shared/supervisor-workspaces": supervisor,
+    "./model": model, "./upstream": upstream, "../bots/model": botModel,
+    "../bots/store": { useBotList: () => ({}), useBotHosts: () => new Map() },
+    "../factory/store": { useFactoryFeed: () => ({ snapshot: null }) },
+    "../bots/use-task-owner": { useTaskOwner: () => () => null },
+    "./use-pending": { useSidebarPending: () => ({ hostId, decisions }) },
+  };
+  const exports: Record<string, unknown> = {};
+  renderer.compileTsx(new URL("./use-sidebar-data.ts", import.meta.url))(exports, id => modules[id]);
+  const useData = exports.useSidebarData as typeof import("./use-sidebar-data").useSidebarData;
+  const read = (hideBotThreads = true) => useData({
+    groupingMode: "prefix", collapsedGroups: [], collapsedProjects: [], hideEmptyProjects: true,
+    emptySectionExpanded: true, hideBotThreads, query: "", selectedHostId: null, activeWorkspaceKey: null,
+    optimistic: { pinOverrides: new Map(), pendingArchives: new Map(), hitstopKeys: new Set() },
+  });
+  const ids = (rows: ReturnType<typeof read>["recentWorkspaces"]) =>
+    rows.map(row => row.kind === "upstream" ? row.ref.id : row.id);
+  const first = read();
+  assert.deepEqual(ids(first.recentWorkspaces), ["a", "b"]);
+  assert.deepEqual(ids(first.pendingWorkspaces), ["c"]);
+  assert.deepEqual(ids(first.unreadWorkspaces), []);
+  assert.equal(first.projection.emptyProjectCount, 0);
+  assert.equal(first.projection.mainGroups.length, 0);
+  assert.equal(read(false).projection.totalVisibleWorkspaces, 1);
+  agents[0].status = "running";
+  agents[1].requiresAttention = true;
+  const next = read();
+  assert.deepEqual(ids(next.standardRunningWorkspaces), ["a"]);
+  assert.deepEqual(ids(next.unreadWorkspaces), ["b"]);
+  assert.deepEqual(ids(next.recentWorkspaces), []);
+  agents.push(agent("ordinary", visible, {}));
+  assert.equal(read().projection.totalVisibleWorkspaces, 1);
+  agents.pop();
+  agents.splice(1);
+  assert.equal(read().projection.emptyProjectCount, 0);
+  assert.deepEqual(ids(read().unreadWorkspaces), []);
 });

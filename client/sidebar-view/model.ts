@@ -4,7 +4,7 @@ import type {
   PluginWorkspaceSnapshot,
   WorkspaceIndicator,
 } from "@getpaseo/plugin";
-import { BOT_ID_METADATA_KEY } from "../../shared/bots";
+import { BOT_ID_METADATA_KEY, UPSTREAM_BOT_LABEL } from "../../shared/bots";
 import {
   FACTORY_RUN_LABEL,
   isFactoryPermissionWaiting,
@@ -1574,6 +1574,26 @@ export function botWorkspaceThreadGroup(
   if (!countsForBotWorkspaceVisibility(agent)) return null;
   if (agent.hostId === botHostId && botAgentIds.has(agent.id)) return "bot-thread";
   return isBotSubagent(agent, botAgentIds, botHostId) ? null : "non-bot-thread";
+}
+
+export function isUpstreamWorkspace(ws: { metadata?: Readonly<Record<string, unknown>> | null }) {
+  const id = ws.metadata?.[UPSTREAM_BOT_LABEL];
+  return typeof id === "string" && id.trim().length > 0;
+}
+
+export function isUpstreamShell(
+  ws: { ref: { key: string }; metadata?: Readonly<Record<string, unknown>> | null },
+  ordinaryKeys: ReadonlySet<string>,
+) {
+  return isUpstreamWorkspace(ws) && !ordinaryKeys.has(ws.ref.key);
+}
+
+export function isUpstreamProject(
+  project: { ref: { key: string }; rootPath: string; displayName: string },
+  shellProjects: ReadonlySet<string>,
+) {
+  return /(?:^|\/)paseo-bots?\/shared\/Bots$/i.test(normalizePath(project.rootPath)) ||
+    (project.displayName === "Bots" && shellProjects.has(project.ref.key));
 }
 
 export function shouldHideBotWorkspace(

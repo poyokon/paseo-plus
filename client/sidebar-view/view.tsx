@@ -409,6 +409,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
   }, []);
 
   const sharedRowProps: SidebarRowSharedProps = {
+    activeAgentKey: active.agent?.key ?? null,
     activeWorkspaceKey: active.workspace?.key ?? null,
     effectivePinnedKeys: data.effectivePinnedKeys,
     runningAgentWorkspaceKeys: data.runningAgentWorkspaceKeys,
@@ -422,6 +423,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     onTogglePin: handleTogglePin,
     onRequestArchive: handleRequestArchive,
     onCapture,
+    onCaptureAgent: setCapture,
     navigation,
     theme,
     compact,

@@ -2,14 +2,32 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { botAutonomySchema, botIdSchema, botScopeSchema } from "./bots";
 
+export const upstreamAvatarSchema = z.object({
+  style: z.enum(["blob", "sprout", "gem", "jelly", "visor", "patch", "pixel", "modern", "orbital"]).optional(),
+  palette: z.number().int().min(0).max(255).nullable().optional(),
+  shape: z.enum(["circle", "rounded", "square"]).default("circle"),
+  imageId: z.string().regex(/^[a-f0-9]{32}$/).optional(),
+});
 export const upstreamBotSchema = z.object({
   id: botIdSchema,
   name: z.string().trim().min(1),
   provider: z.string(),
+  avatar: upstreamAvatarSchema.optional(),
   chatWorkspace: z.enum(["visible", "background"]).default("background"),
   cwd: z.string().nullable().default(null),
 });
 export type UpstreamBot = z.infer<typeof upstreamBotSchema>;
+
+const sidebarBot = upstreamBotSchema.pick({ id: true, name: true, avatar: true });
+export type SidebarBot = z.infer<typeof sidebarBot>;
+export const sidebarBotsRpc = defineRpc({
+  name: "bots.upstream.sidebar", input: z.object({}), output: z.array(sidebarBot),
+});
+export const upstreamImage = z.string().max(700_000).regex(/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/);
+export const upstreamAvatarRpc = defineRpc({
+  name: "bots.upstream.avatar", input: z.object({ botId: botIdSchema, imageId: upstreamAvatarSchema.shape.imageId.unwrap() }),
+  output: upstreamImage.nullable(),
+});
 
 export const upstreamBindingSchema = z.object({
   botId: botIdSchema,
