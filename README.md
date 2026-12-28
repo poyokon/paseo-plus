@@ -91,7 +91,7 @@ Fallback is on by default. The plugin checks support during the request. An expl
 
 ## ACP providers
 
-Open **Settings → Plugins → ACP 提供商** on the target host. The built-in DeepSeek Harness preset uses `dsh --profile acp` with Flash and Pro models. Install and configure the CLI separately. An existing host provider with the same ID and an `extends` field takes precedence. Plus leaves it untouched, including when you disable the preset.
+Open **Settings → Plugins → ACP Providers** on the target host. The built-in DeepSeek Harness preset uses `dsh --profile acp` with Flash and Pro models. Install and configure the CLI separately. An existing host provider with the same ID and an `extends` field takes precedence. Plus leaves it untouched, including when you disable the preset.
 
 Use a unique ID, an executable and one argument per line. Enable only trusted commands, as discovery can run the executable. Leave models empty for ACP discovery or enter a JSON array such as `[{"id":"fast","label":"Fast","isDefault":true}]` using IDs supported by the CLI. Bundled icons use native registration. Custom monochrome SVG path data uses a 24 × 24 view box and replaces the fallback robot in the desktop and web model picker only.
 
