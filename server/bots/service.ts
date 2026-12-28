@@ -1,3 +1,4 @@
+import { UpstreamBots } from "./upstream";
 import { messageIds } from "../../shared/bot-messages";
 import { assertHome, assertNewHome, backgroundWorkspace, boundWorkspaceId, canRegisterHome, checkFactoryHome, isWorkspacePermitted, readWorkspace, verifyBoundHome, verifyHomeAgent } from "./background";
 import { AvatarGenerator, AvatarKeyStore } from "./avatar";
@@ -233,6 +234,7 @@ async function archiveTopicWorkspaceIfUnused(
 export { ensureProviderConfigured };
 
 interface BotServiceOptions extends HandoffOptions {
+  upstream?: UpstreamBots;
   readSettings?(): Promise<BotsSettingsValues>;
   claimFactoryRuns?(agentId: string, botId: string): Promise<void>;
   clearAutomatedTurn?(agentId: string): void;
@@ -1368,14 +1370,17 @@ export class BotService {
 
 export function registerBots(server: PluginServerContext, store = new BotStore(), options: BotServiceOptions = {}) {
   const hostIdFor = (paseo: Paseo) => paseo.hosts.list().then(({ self }) => self.serverId, () => null);
+  const upstream = options.upstream ?? new UpstreamBots();
+  upstream.register(server);
   const autonomy = createBotAutonomy();
   const service = new BotService(store, {
     ...options,
     clearAutomatedTurn: (agentId) => autonomy.clearAutomatedTurn(agentId),
   });
   const removePrompt = registerBotPrompt(server, () => store.read(), (id, file) => store.readHandoff(id, file),
-    (id) => store.readMemory(id));
+    (id) => store.readMemory(id), id => upstream.policy(id));
   const bridge: FactoryBotsBridge = {
+    resolveUpstream: id => upstream.policy(id),
     checkWorkspace: (bot, agentId, workspaceId, paseo) => checkFactoryHome(store, bot, agentId, workspaceId, paseo),
     resolveBotById: async (botId) => (await store.read()).find((bot) => bot.id === botId),
     resolveBotForAgent: async (agentId) => (await store.read()).find((bot) => isActiveBotAgent(bot, agentId)),

@@ -4,7 +4,8 @@ import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Switch, Text, View } from "react-native";
 import type { BotRecord } from "../../shared/bots";
-import { priorities, states } from "./model";
+import { useUpstreamBots } from "../bots/use-upstream";
+import { assigneeChoices, priorities, states } from "./model";
 import { todoAttributes, captureTodo, createTodo, updateTodo, type Todo } from "../../shared/todos";
 import { Button, Notice, SegmentedControl, row } from "../ui/primitives";
 import { fieldStyle, font, space } from "../ui/tokens";
@@ -123,12 +124,13 @@ function LinkChoices({ theme, hostId, bots, field, value, choose, busy }: {
   value?: string | null; choose(id: string | null): void; busy?: boolean;
 }) {
   const projects = useProjects({ hosts: [hostId] });
+  const upstream = useUpstreamBots(hostId, field === "assigneeBotId");
   return <View style={row}>
     <Button disabled={busy} theme={theme} size="sm" label={field === "projectId" ? "无项目" : "未分配"}
       selected={!value} onPress={() => choose(null)} />
     {field === "projectId" ? projects.map(p =>
       <ProjectChoice disabled={!!busy} theme={theme} key={p.key} reference={p} selected={value === p.id} choose={() => choose(p.id)} />)
-      : bots.map(b => <Button disabled={busy} theme={theme} key={b.id} size="sm" selected={value === b.id}
+      : assigneeChoices(bots, upstream.data?.bots ?? []).map(b => <Button disabled={busy} theme={theme} key={b.id} size="sm" selected={value === b.id}
         label={b.name} onPress={() => choose(b.id)} />)}
   </View>;
 }

@@ -1,4 +1,7 @@
-import { checkMvp, effectivePlan, projectScope, scopeDirective } from "./scope";
+import { upstreamOwnerKey } from "../../shared/upstream-bots";
+import { upstreamBotId, isUpstreamRoutine, boundBotId } from "../../shared/bots";
+import { evaluateBotToolAction } from "../bots/autonomy";
+import { allowsBotRun, checkMvp, effectivePlan, projectScope, scopeDirective } from "./scope";
 import { setTimeout as setPrPollTimeout, clearTimeout as clearPrPollTimeout } from "node:timers";
 import { BOT_ID_METADATA_KEY, botBindingIssue, allowsBotProject, isActiveBotAgent, isExcludedBotSession, type BotRecord } from "../../shared/bots";
 import type { FactoryBotsBridge } from "../bots/autonomy";
@@ -1298,10 +1301,11 @@ export class FactoryRunner {
     for (const item of items) {
       const run = this.runs.get(item.runId);
       const botId = this.bots && run?.originBotId ? run.originBotId : undefined;
-      const target = botId
+      const target = botId && !upstreamOwnerKey(botId)
         ? await this.resolveBotNotificationTarget(botId, run?.originAgentId ?? item.originAgentId)
         : undefined;
-      const key = botId ? `bot:${botId}:${target?.agentId ?? "none"}` : `agent:${item.originAgentId}`;
+      const key = upstreamOwnerKey(botId) ? `upstream:${botId}:${item.originAgentId}`
+        : botId ? `bot:${botId}:${target?.agentId ?? "none"}` : `agent:${item.originAgentId}`;
       const group = groups.get(key) ?? { items: [], botId, target };
       if (!group.target && target) group.target = target;
       group.items.push(item);
@@ -1352,7 +1356,8 @@ export class FactoryRunner {
     });
     if (candidates.length === 0) return outcomes;
 
-    if (botId && !target) return outcomes;
+    const upstreamId = upstreamOwnerKey(botId);
+    if (botId && !target && !upstreamId) return outcomes;
     const originAgentId = target?.agentId ?? candidates[0].item.originAgentId;
     if (this.notificationHostCalls.has(originAgentId)) return outcomes;
     const handle = paseo.agents.ref(originAgentId);
@@ -1372,12 +1377,17 @@ export class FactoryRunner {
         })
       | undefined;
     const afterRefresh = this.now();
-    const latestTarget = botId ? await this.resolveBotNotificationTarget(botId, originAgentId) : undefined;
+    const upstream = upstreamId ? await this.bots?.resolveUpstream?.(upstreamId) : undefined;
+    if (upstreamId && (!upstream || !agent || upstreamBotId(agent) !== upstreamId || boundBotId(agent) ||
+        isExcludedBotSession(agent) || isUpstreamRoutine(agent))) return outcomes;
+    const latestTarget = botId && !upstreamId ? await this.resolveBotNotificationTarget(botId, originAgentId) : undefined;
     const latestBot = botId ? latestTarget?.bot : await this.bots?.resolveBotForAgent(originAgentId);
-    if (botId && (!latestTarget || latestTarget.agentId !== originAgentId || latestTarget.workspaceId !== target?.workspaceId)) return outcomes;
+    if (botId && !upstreamId && (!latestTarget || latestTarget.agentId !== originAgentId || latestTarget.workspaceId !== target?.workspaceId)) return outcomes;
     const ready = candidates.flatMap(({ item, workspaceId }) => {
       const currentWorkspaceId = validate(item, afterRefresh);
       if (!currentWorkspaceId) return [];
+      const run = this.runs.get(item.runId);
+      if (upstream && (!run || run.originBotId !== upstream.id || !allowsBotRun(upstream, run))) return [];
       let error: string | undefined;
       if (!agent || agent.archivedAt || agent.status === "closed") {
         error = "目标主管会话已关闭或归档，无法送达通知";
@@ -1418,10 +1428,11 @@ export class FactoryRunner {
     const messageId = grouped
       ? buildConversationNotificationMessageId(`completed-group:${JSON.stringify(ready.map(({ key }) => key).sort())}`)
       : first.messageId;
-    if (latestBot?.autonomy.mode === "internal_autonomous" || latestBot?.autonomy.mode === "custom") {
-      message = autonomousNotification(message, latestBot.autonomy.allowedActions);
+    const recipient = latestBot ?? upstream;
+    if (recipient?.autonomy.mode === "internal_autonomous" || recipient?.autonomy.mode === "custom") {
+      message = autonomousNotification(message, recipient.autonomy.allowedActions);
     }
-    if (latestBot) this.bots?.autonomy.markAutomatedTurn(originAgentId, { botId: latestBot.id, messageId });
+    if (recipient) this.bots?.autonomy.markAutomatedTurn(originAgentId, { botId: recipient.id, messageId });
     try {
       const send = handle.send(message, {
         activeTurnBehavior: "queue",
@@ -1430,12 +1441,12 @@ export class FactoryRunner {
       const sent = await this.waitForNotificationHost(originAgentId, send, "发送主管会话通知超时");
       if (!sent.aborted) {
         this.notificationCounts.sends++;
-        if (latestBot) this.notificationCounts.botSends++;
+        if (recipient) this.notificationCounts.botSends++;
         if (first.event === "blocked") this.notificationCounts.blockedSends++;
         for (const { key } of ready) outcomes.set(key, undefined);
       }
     } catch (error) {
-      if (latestBot) this.bots?.autonomy.clearAutomatedTurn(originAgentId, messageId);
+      if (recipient) this.bots?.autonomy.clearAutomatedTurn(originAgentId, messageId);
       for (const { key } of ready) outcomes.set(key, { error });
     }
     return outcomes;
@@ -2330,6 +2341,22 @@ export class FactoryRunner {
     );
   }
 
+  private async upstreamWriter(paseo: PaseoApi, id: string, agentId: string | null, workspaceId: string | null,
+    tool: string, input: Parameters<typeof evaluateBotToolAction>[2]) {
+    const agent = agentId ? (await paseo.agents.ref(agentId).refresh())?.agent : undefined;
+    const policy = await this.bots?.resolveUpstream?.(id);
+    if (!policy || !agent || agent.id !== agentId || !workspaceId || agent.workspaceId !== workspaceId ||
+        agent.archivedAt || agent.status === "closed" || isExcludedBotSession(agent) || boundBotId(agent) ||
+        upstreamBotId(agent) !== id || isUpstreamRoutine(agent)) throw new Error("无法核实原版 Bot 工厂授权。");
+    const mark = this.bots?.autonomy.getAutomatedTurn(agent.id);
+    if (mark) {
+      if (mark.botId !== policy.id) throw new Error("自动化轮次的 Bot 归属已变更。");
+      const denied = evaluateBotToolAction(policy, tool, input, mark.kind);
+      if (denied) throw new Error(denied);
+    }
+    return policy;
+  }
+
   private async startRunInternal(
     input: FactoryStartRunInput,
     paseo: PaseoApi,
@@ -2445,7 +2472,10 @@ export class FactoryRunner {
     }
 
     const scopeBotId = input.originBotId?.trim() || scopeBotHint?.id;
-    const scopeBot = scopeBotId ? await this.bots?.resolveActiveAgentForBot(scopeBotId) : undefined;
+    const upstreamId = upstreamOwnerKey(scopeBotId);
+    const scopeBot = upstreamId
+      ? await this.upstreamWriter(paseo, upstreamId, originAgentId, originWorkspaceId, "factory_launch_autopilot", input)
+      : scopeBotId ? await this.bots?.resolveActiveAgentForBot(scopeBotId) : undefined;
     if (scopeBotId && !scopeBot) {
       throw new Error("无法确认当前 Bot 会话的归属或项目范围，请通过该 Bot 的最新会话重试。");
     }
@@ -2466,7 +2496,7 @@ export class FactoryRunner {
           throw new Error("无法确认当前会话所属工作区，无法发起工厂任务。");
         }
         if (
-          workspace.metadata?.[BOT_ID_METADATA_KEY] !== scopeBot.id &&
+          (upstreamId || workspace.metadata?.[BOT_ID_METADATA_KEY] !== scopeBot.id) &&
           !allowsBotProject(scopeBot.scope, workspace.projectId?.trim() || null)
         ) {
           throw new Error(BOT_SCOPE_DENIED);
@@ -2715,12 +2745,17 @@ export class FactoryRunner {
       throw new Error("当前会话缺少有效的 originAgentId 或 originWorkspaceId，拒绝执行控制操作");
     }
     const current = this.requireRun(input.runId);
+    const upstreamId = upstreamOwnerKey(current.originBotId);
     if (input.crossSessionSupervisor) {
       if (this.bots && (await this.bots.resolveBotForAgent(input.originAgentId) ||
           await this.bots.isKnownBotAgent?.(input.originAgentId) ||
           this.bots.autonomy.getAutomatedTurn(input.originAgentId))) {
         throw new Error("跨会话控制仅限普通人工主管会话，Bot 会话仅可控制本 Bot 归属任务");
       }
+    } else if (upstreamId) {
+      assertConversationOrigin(current, input.originAgentId, input.originWorkspaceId);
+      const policy = await this.upstreamWriter(paseo, upstreamId, input.originAgentId, input.originWorkspaceId, "factory_control", input);
+      if (!allowsBotRun(policy, current)) throw new Error(BOT_SCOPE_DENIED);
     } else if (current.originBotId && this.bots) {
       const owner = await this.bots.resolveActiveAgentForBot(current.originBotId);
       if (!owner || !isActiveBotAgent(owner, input.originAgentId)) {
@@ -2730,7 +2765,8 @@ export class FactoryRunner {
     } else {
       assertConversationOrigin(current, input.originAgentId, input.originWorkspaceId);
     }
-    if (this.bots?.autonomy.getAutomatedTurn(input.originAgentId) &&
+    const restricted = this.bots?.autonomy.getAutomatedTurn(input.originAgentId);
+    if (restricted &&
         (current.stopAt !== "preview" || current.autoMergePr || current.remoteDelivery?.length || current.remoteActivity)) {
       throw new Error("自动化轮次只能推进停在预览且未进入远端交付的任务");
     }
@@ -2740,7 +2776,7 @@ export class FactoryRunner {
       );
     }
 
-    if (input.action === "change" && this.bots?.autonomy.getAutomatedTurn(input.originAgentId) &&
+    if (input.action === "change" && restricted &&
         scopeDirective.test(input.feedback ?? "")) {
       throw new Error("自动轮次不能变更批准范围，请用户明确授权");
     }

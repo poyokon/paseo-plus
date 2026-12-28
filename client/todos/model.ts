@@ -1,10 +1,15 @@
 import type { Todo, TodoSource } from "../../shared/todos";
 import { todoExcerpt } from "../../shared/todo-text";
+import { upstreamOwnerId, upstreamOwnerKey, type UpstreamBot } from "../../shared/upstream-bots";
 import type { BotRecord } from "../../shared/bots";
 import type { BotLauncher, TopicRuntime } from "../bots/launch";
 
 import { origin } from "../../shared/todo-query";
 export * from "../../shared/todo-query";
+
+export function assigneeChoices(plus: Pick<BotRecord, "id" | "name">[], upstream: Pick<UpstreamBot, "id" | "name">[]) {
+  return [...plus, ...upstream.map(bot => ({ id: upstreamOwnerId(bot.id), name: bot.name + " · 原版" }))];
+}
 
 export function resumeAction(source: TodoSource, bots: BotRecord[], active: ReadonlySet<string>, canNavigate: boolean) {
   if (source.kind === "workspace" && source.workspaceId) {
@@ -13,6 +18,7 @@ export function resumeAction(source: TodoSource, bots: BotRecord[], active: Read
     return { kind: "choose", notice: "当前宿主不支持打开工作区" } as const;
   }
   if (source.kind === "bot") {
+    if (upstreamOwnerKey(source.botId)) return { kind: "choose", notice: "可复制续接提示词，回到原版 Bot 继续处理。" } as const;
     const bot = bots.find(b => b.id === source.botId);
     if (bot) return { kind: "bot", bot } as const;
     return { kind: "choose", notice: "原 Bot 不可用" } as const;

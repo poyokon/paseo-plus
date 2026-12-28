@@ -1,4 +1,5 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import type { UpstreamPolicy } from "../../shared/upstream-bots";
 import type { BotRecord } from "../../shared/bots";
 
 export interface AutomatedTurn {
@@ -87,7 +88,7 @@ export function createBotAutonomy(now = Date.now, ttlMs = 600_000) {
   };
 }
 
-export function evaluateBotToolAction(bot: Pick<BotRecord, "autonomy">, toolName: string,
+export function evaluateBotToolAction(bot: Pick<UpstreamPolicy, "autonomy">, toolName: string,
   input: { stopAt?: unknown; autoMergePr?: unknown; action?: unknown },
   turnKind?: AutomatedTurn["kind"]): string | undefined {
   if (toolName === "factory_autopilot_status" || toolName === "factory_list_docker_envs") return;
@@ -114,6 +115,7 @@ export function evaluateBotToolAction(bot: Pick<BotRecord, "autonomy">, toolName
 }
 
 export interface FactoryBotsBridge {
+  resolveUpstream?(botId: string): Promise<UpstreamPolicy | undefined>;
   checkWorkspace?(bot: BotRecord, agentId: string, workspaceId: string, paseo: PluginHandlerContext["paseo"]): Promise<void>;
   resolveBotById?(botId: string): Promise<BotRecord | undefined>;
   resolveBotForAgent(agentId: string): Promise<BotRecord | undefined>;

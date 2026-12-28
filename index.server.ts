@@ -4,6 +4,7 @@ import { registerInsights } from "./server/insights/service";
 import { registerObservatoryStats } from "./server/observatory-stats/service";
 import { botsSettings, DEFAULT_BOTS_SETTINGS } from "./shared/bots";
 import { registerBots } from "./server/bots/service";
+import { UpstreamBots } from "./server/bots/upstream";
 import { registerTodos } from "./server/todos/service";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { registerAutoReview } from "./server/auto-review/feature";
@@ -53,7 +54,9 @@ export default function contribute(server: PluginServerContext) {
   const cleanupInsights = registerInsights(server);
   const cleanupQuota = registerQuota(server);
   const botSettings = server.registerSettings(botsSettings);
+  const upstream = new UpstreamBots();
   const cleanupBots = registerBots(server, undefined, {
+    upstream,
     readSettings: async () => {
       const state = await botSettings.read();
       return state.status === "ready" ? state.values : DEFAULT_BOTS_SETTINGS;
@@ -63,7 +66,7 @@ export default function contribute(server: PluginServerContext) {
   });
   const cleanupTodos = registerTodos(server, {
     settings: () => readNextPromptSettings(),
-    findBot: async id => cleanupBots.bridge.resolveBotById?.(id),
+    findBot: async id => (await cleanupBots.bridge.resolveBotById?.(id)) ?? upstream.findOwner(id),
     owner: cleanupBots.bridge.resolveBotForAgent,
     closeTopic: cleanupBots.closeTopic,
   });

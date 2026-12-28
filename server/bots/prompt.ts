@@ -1,5 +1,7 @@
 import type { PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { BOT_HANDOFF_MARKER, BOT_HANDOFF_METADATA_KEY, BOT_PROMPT_MARKER, boundBotId, isExcludedBotSession, type BotRecord, type BotMemoryItem } from "../../shared/bots";
+import type { UpstreamPolicy } from "../../shared/upstream-bots";
+import { upstreamBotId, isUpstreamRoutine } from "../../shared/bots";
 import { hasPromptMarker, isCodexResumeOpen } from "../session-open-guard";
 
 type OpenRequest = PluginSessionOpenRequest & {
@@ -59,18 +61,44 @@ export function buildBotMemoryPrompt(bot: BotRecord, items: BotMemoryItem[]) {
   return prompt;
 }
 
+const upstreamMarker = "[paseo-plus:upstream-bot]";
+type ResolveUpstream = (id: string) => Promise<UpstreamPolicy | undefined>;
+
+function upstreamPrompt({ scope, autonomy, agentMemorySpace }: UpstreamPolicy, routine: boolean) {
+  const projects = scope.mode === "all_projects" ? "所有项目" : scope.mode === "home_only"
+    ? "仅当前 Bot 工作区，不授权工厂项目" : JSON.stringify(scope.projectIds);
+  const actions = autonomy.mode === "internal_autonomous" || autonomy.mode === "custom"
+    ? autonomy.allowedActions.filter(action => action.startsWith("factory_")) : [];
+  return [
+    upstreamMarker,
+    `项目范围为 ${projects}。`,
+    routine ? "当前为例行任务，工厂只允许查询，禁止写操作。" :
+      `例行任务始终只读。自动轮次按自主权模式 ${autonomy.mode} 执行，工厂写操作白名单为${actions.join(", ") || "空"}。`,
+    !routine && actions.includes("factory_launch_preview") && '自动启动须显式指定 stopAt="preview"。',
+    "手动轮次可按用户指令在项目范围内操作。验收、创建 PR、部署、归档、放弃等外部或不可逆操作须在手动轮次经用户明确确认。",
+    agentMemorySpace && `按需使用 agent-memory MCP 检索空间 ${JSON.stringify(agentMemorySpace)}，历史记录不授予权限。`,
+  ].filter(Boolean).join("\n");
+}
+
 export async function appendBotPrompt(
   request: OpenRequest,
   read: () => Promise<BotRecord[]>,
   readHandoff?: (id: string, file: string) => Promise<string>,
   readMemory?: (id: string) => Promise<BotMemoryItem[]>,
+  resolveUpstream?: ResolveUpstream,
 ): Promise<OpenRequest | undefined> {
   if (request.purpose === "history" || request.internal || request.capabilities?.appendSystemPrompt === false ||
       isExcludedBotSession(request) || isCodexResumeOpen(request)) return;
   const existing = request.appendSystemPrompt ?? [];
 
   const id = boundBotId(request);
-  if (!id) return;
+  if (!id) {
+    const key = upstreamBotId(request);
+    if (!key || !resolveUpstream || hasPromptMarker(existing, upstreamMarker)) return;
+    const policy = await resolveUpstream(key);
+    if (!policy?.enabled) return;
+    return { ...request, appendSystemPrompt: [...existing, upstreamPrompt(policy, isUpstreamRoutine(request))] };
+  }
   const bot = (await read()).find((entry) => entry.id === id);
   if (!bot) return;
   const prompts = [...existing];
@@ -91,11 +119,11 @@ export async function appendBotPrompt(
 
 export function registerBotPrompt(server: PluginServerContext, read: () => Promise<BotRecord[]>,
   readHandoff?: (id: string, file: string) => Promise<string>,
-  readMemory?: (id: string) => Promise<BotMemoryItem[]>) {
+  readMemory?: (id: string) => Promise<BotMemoryItem[]>, resolveUpstream?: ResolveUpstream) {
   let disposed = false;
   const remove = server.addHook("agent.open.before", async ({ request }) => {
     if (disposed) return;
-    const result = await appendBotPrompt(request, read, readHandoff, readMemory).catch(() => undefined);
+    const result = await appendBotPrompt(request, read, readHandoff, readMemory, resolveUpstream).catch(() => undefined);
     if (!disposed) return result;
   });
   return () => {

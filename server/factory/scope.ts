@@ -1,9 +1,15 @@
+import { allowsBotProject, type BotRecord } from "../../shared/bots";
 import {
   FactoryPlanSchema,
   type FactoryPlan, type FactoryProjectMvp, type FactoryRun, type FactoryReviewReport,
 } from "../../shared/factory";
 
 const key = (value: string) => value.normalize("NFKC").toLowerCase().replace(/\s+/gu, "");
+
+export function allowsBotRun(bot: Pick<BotRecord, "scope">, run: FactoryRun) {
+  return allowsBotProject(bot.scope, run.projectId) &&
+    (run.repos ?? []).every(repo => allowsBotProject(bot.scope, repo.projectId));
+}
 
 export function projectScope(entries: FactoryProjectMvp[] = [], projectIds: string[]) {
   return entries.filter(entry => projectIds.includes(entry.projectId));

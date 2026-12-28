@@ -158,7 +158,7 @@ function renderTodos(compact: boolean, night: boolean, device = todoDevice()) {
         Object.assign(todo, patch.changes);
         const { projectId, assigneeBotId } = patch.changes;
         if (projectId !== undefined) todo.projectName = projectId && (projectId === "p" ? "项目甲" : "项目乙");
-        if (assigneeBotId !== undefined) todo.assigneeBotName = assigneeBotId && (assigneeBotId === "b" ? "助手甲" : "助手乙");
+        if (assigneeBotId !== undefined) todo.assigneeBotName = assigneeBotId && (assigneeBotId === "b" ? "助手甲" : assigneeBotId === "paseo-bots:b" ? "原版助手甲" : "助手乙");
         return todo;
       }
       if (contract === todoContracts.createTodo) return {};
@@ -175,6 +175,7 @@ function renderTodos(compact: boolean, night: boolean, device = todoDevice()) {
   Object.assign(modules, {
     "../../shared/bots": bots, "../../shared/todos": todoContracts, "../../shared/todo-text": todoText,
     "../observatory/preview": examples, "../ui/primitives": load("ui/primitives"), "./model": todoModel,
+    "../bots/use-upstream": { useUpstreamBots: () => ({ data: { bots: [{ id: "b", name: "助手甲" }] } }) },
     "../bots/store": { useBotList: () => ({ snapshot: { hostId: host.id, bots: [{ id: "b", name: "助手甲", runtime: {} }, { id: "c", name: "助手乙", runtime: {} }] } }) },
   });
   const dialogs = load("todos/dialogs");
@@ -262,7 +263,8 @@ test("inline project and Bot choices replace and clear independently, preserving
   await choose("项目 · 项目甲", "项目乙", { projectId: "q" });
   await choose("负责 Bot · 助手甲", "助手乙", { assigneeBotId: "c" });
   await choose("项目 · 项目乙", "无项目", { projectId: null });
-  await choose("负责 Bot · 助手乙", "未分配", { assigneeBotId: null });
+  await choose("负责 Bot · 助手乙", "助手甲 · 原版", { assigneeBotId: "paseo-bots:b" });
+  await choose("负责 Bot · 原版助手甲", "未分配", { assigneeBotId: null });
   button("项目 · 无项目");
   button("负责 Bot · 未分配");
   assert.equal(todo.source.workspaceId, "w");
