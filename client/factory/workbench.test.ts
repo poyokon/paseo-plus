@@ -1736,6 +1736,9 @@ test("Workbench surfaces the conversation action and /factory slash command star
     return () => botEntries.delete(id);
   };
   const entryModules: Record<string, unknown> = {
+    "react-native": { Platform: { OS: "web" } },
+    "./client/web": { installDeepSeekPickerIcon: () => () => {} },
+    "./client/provider-settings": { ProviderSettings: () => null },
     "react/jsx-runtime": h.renderer.reactRuntime,
     "./shared/todos": { TODOS_SCREEN_ID: "todos" },
     "./client/bots/panel-header": { BotsSidebarItem: () => null },
@@ -1794,6 +1797,7 @@ test("Workbench surfaces the conversation action and /factory slash command star
     addSidebarHeaderItem: ({ id }: { id: string }) => { headerIds.push(id); return () => {}; },
     addWorkspaceRowBadgeItem: noop,
     addSettingsScreen: ({ id, Component }: { id: string; Component: (props: unknown) => VNode }) => {
+      if (id === "acp-providers") assert.equal(Component, (entryModules["./client/provider-settings"] as { ProviderSettings: unknown }).ProviderSettings);
       if (id === "supervisor-workspaces") workspaceSettings = Component;
       return noop();
     },

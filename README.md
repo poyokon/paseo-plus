@@ -89,6 +89,14 @@ The plugin calls the experimental `thread/guardianReview` method on Codex App Se
 
 Fallback is on by default. The plugin checks support during the request. An explicit missing method or a supported Paseo list operation without a native mapping can trigger one separate model review within the same 18-second deadline. With fallback disabled these requests stay manual. A Guardian denial is final for that request. Timeouts, invalid replies and connection errors never trigger a second review. Disabling review restores normal handling for new requests. Sent replies cannot be recalled.
 
+## ACP providers
+
+Open **Settings → Plugins → ACP 提供商** on the target host. The built-in DeepSeek Harness preset uses `dsh --profile acp` with Flash and Pro models. Install and configure the CLI separately. An existing host provider with the same ID and an `extends` field takes precedence. Plus leaves it untouched, including when you disable the preset.
+
+Use a unique ID, an executable and one argument per line. Enable only trusted commands, as discovery can run the executable. Leave models empty for ACP discovery or enter a JSON array such as `[{"id":"fast","label":"Fast","isDefault":true}]` using IDs supported by the CLI. Bundled icons use native registration. Custom monochrome SVG path data uses a 24 × 24 view box and replaces the fallback robot in the desktop and web model picker only.
+
+Run `paseo plugin reload paseo-plus` when sessions are idle to apply changes. Plus stores settings and optional keys in plaintext in `acp-providers.json` (mode 0600) in its data directory. Protect the directory and backups. The configured environment variable passes the key to the CLI. The settings page never returns saved keys. Keep secrets out of commands, arguments and model data.
+
 ## Installation
 
 Install from GitHub on a Paseo daemon with plugins enabled:
