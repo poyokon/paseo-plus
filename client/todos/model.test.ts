@@ -112,3 +112,9 @@ test("combined filters distinguish no assignment from all and group by id after 
     assert.deepEqual(groupTodos(result, "status").map(g => g.items), [[c, b, a]]);
   }
 });
+
+test("assignee selector distinguishes matching Plus and original Bot ids", async () => {
+  const { assigneeChoices } = await import("./model");
+  const item = { id: "same", name: "Helper" };
+  assert.deepEqual(assigneeChoices([item], [item]), [item, { id: "paseo-bots:same", name: "Helper · 原版" }]);
+});

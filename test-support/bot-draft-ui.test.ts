@@ -16,6 +16,7 @@ const { mockBotHost } = await import("./bot-host");
 const { BotService, registerBots } = await import("../server/bots/service");
 const { BotStore } = await import("../server/bots/store");
 const shared = await import("../shared/bots");
+const upstreamContracts = await import("../shared/upstream-bots");
 const botMessages = await import("../shared/bot-messages");
 const factory = await import("../shared/factory");
 const cards = await import("../shared/factory-card");
@@ -331,7 +332,9 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     }
     return handles.get(id);
   }
+  const bindings = new Map<string, import("../shared/upstream-bots").UpstreamBinding>();
   const mods: Record<string, unknown> = {
+    "../../shared/upstream-bots": upstreamContracts,
     react: { ...renderer.react, memo: <T,>(component: T) => component }, "react/jsx-runtime": renderer.reactRuntime,
     "react-native": { ...widgets(["Modal", "Image", "ScrollView", "Text", "View", "Pressable", "ActivityIndicator", "KeyboardAvoidingView", "Switch"]),
       StyleSheet: { hairlineWidth: 1 }, TextInput: widget("TextInput"),
@@ -341,7 +344,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       useWindowDimensions: () => ({ width, height: 812 }) },
     "@getpaseo/plugin/client/ui": {
       ...(nativeChat ? widgets(["AgentChat"]) : {}),
-      ...widgets(["Combobox", "Icon", "ProviderIcon", "TextInput", "ScrollView", "SettingsCard", "SettingsSelect", "SettingsSection", "SettingsInput"]),
+      ...widgets(["Combobox", "Icon", "ProviderIcon", "TextInput", "ScrollView", "SettingsCard", "SettingsSelect", "SettingsSection", "SettingsInput", "SettingsSwitch"]),
       SidebarRow: ({ id, icon, label, onPress, active, trailing }: VNode["props"]) => ({
         type: "SidebarRow", key: null, props: { id, icon, label, active, children: [
           { type: "Pressable", key: null, props: { onPress, accessibilityLabel: label, children: label } }, trailing,
@@ -362,7 +365,14 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
         }).filter(a => query.where(a));
         return matches.map(agent => query.groupBy(agent));
       },
-      useRpc: (contract: { name: string }) => async () => {
+      useRpc: (contract: { name: string }) => async (input: unknown) => {
+        if (contract.name === "bots.upstream.list") return { bots: [{ id: "original", name: "原版助手", provider: "codex" }], bindings: [...bindings.values()] };
+        if (contract.name === "bots.upstream.save") {
+          const binding = upstreamContracts.upstreamBindingSchema.parse(input);
+          bindings.set(binding.botId, binding);
+          return binding;
+        }
+        if (contract.name === "bots.upstream.delete") return bindings.delete((input as { botId: string }).botId);
         if (contract.name === "bots.avatar.generate") return { id: "b".repeat(32) };
         if (contract.name === "bots.avatar.preview") return { state: "ready", image: "fixture" };
         if (contract.name === "bots.avatar.apply") return { id: "b".repeat(32) };
@@ -453,6 +463,8 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   load("./chat-pane", "../client/bots/chat-pane.tsx");
   for (const name of ["BotPanel", "BotSidebar", "BotsSurface"]) load("./" + name, "../client/bots/" + name + ".tsx");
   load("./panel", "../client/bots/panel.tsx");
+  load("./use-upstream", "../client/bots/use-upstream.ts");
+  load("./upstream-settings", "../client/bots/upstream-settings.tsx");
   const { BotsSettingsScreen } = load("./settings-screen", "../client/bots/settings-screen.tsx");
   const { BotsScreen } = load("./screen", "../client/bots/screen.tsx");
   load("../web", "../client/web.ts");
@@ -509,7 +521,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       emit({ held: false, items });
     },
     pointers, watchedStarts: () => watchedStarts, withMessages() { richMessages = true; }, withFailure() { failedTool = true; },
-    prefs, displayPrefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
+    bindings, prefs, displayPrefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
     showSidebar() { sidebar = true; },
     submitEditor: (value: typeof bot) => submitEditor(value),
     delayTopics() { delayTopics = true; },
@@ -699,7 +711,7 @@ test("compact Bot editor uses a tall sheet, clear placeholders and explicit conf
   h.press("取消");
 });
 
-test("Bots settings omit sidebar controls and preserve legacy values when saving", async t => {
+test("Bots settings omit legacy sidebar controls and preserve legacy values when saving", async t => {
   const h = await setup(t);
   h.settings();
   const legacy = { companionLimit: 4, companionOrder: [h.bot.id], companionsCollapsed: true };
@@ -2937,4 +2949,37 @@ test("native display can fork across providers, send the masked history and retu
   assert.equal(h.provider.sent[0].text, text);
   assert.equal(h.provider.sent.length, 2);
   assert.equal(findAll(h.render(), n => n.type === "AgentChat").length, 1);
+});
+
+test("sidebar toggle hides only the Plus row and upstream settings save and remove a private binding", async t => {
+  const h = await setup(t);
+  h.settings();
+  h.showSidebar();
+  const switchOn = (label: string) => {
+    const toggle = findAll(h.render(), node => node.type === "SettingsSwitch" && node.props.label === label)[0];
+    assert.equal(toggle.props.value, false);
+    (toggle.props.onValueChange as Action)(true);
+  };
+  assert.ok(h.button("Bots"));
+  switchOn("隐藏 Plus 侧栏 Bots 入口");
+  h.press("保存 Bot 设置");
+  await tick(0);
+  assert.equal(h.prefs.values.hideSidebarEntry, true);
+  assert.equal(h.button("Bots"), undefined);
+  h.press("原版助手 · codex");
+  switchOn("启用外挂适配");
+  h.press("所有项目");
+  h.press("自定义");
+  h.press("重试工厂任务");
+  h.press("保存绑定");
+  await tick(0);
+  const binding = h.bindings.get("original")!;
+  assert.equal(binding.enabled, true);
+  assert.equal(binding.scope.mode, "all_projects");
+  assert.equal(binding.autonomy.mode, "custom");
+  assert.ok(!binding.autonomy.allowedActions.includes("factory_control_retry"));
+  h.press("移除绑定");
+  h.press("确认移除绑定");
+  await tick(0);
+  assert.equal(h.bindings.size, 0);
 });

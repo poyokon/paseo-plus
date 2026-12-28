@@ -631,7 +631,7 @@ function BotRuntimeAdvancedFields({
   </View>;
 }
 
-function ProjectChoice({ reference, selected, onPress, theme }: Theme & {
+export function ProjectChoice({ reference, selected, onPress, theme }: Theme & {
   reference: ProjectRef; selected: boolean; onPress: () => void;
 }) {
   const project = useProject(reference);

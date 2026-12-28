@@ -17,6 +17,7 @@ export const botsSettings = defineSettings({
   scope: "host",
   version: 1,
   schema: z.object({
+    hideSidebarEntry: z.boolean().default(false),
     companionLimit: z.number().int().min(1).max(6).optional(),
     companionsCollapsed: z.boolean().optional(),
     companionOrder: z.array(z.string()).optional(),
@@ -352,7 +353,25 @@ export const runBotScheduleRpc = defineRpc({
   name: "bots.schedule.run-now", input: botScheduleId, output: botScheduleSchema,
 });
 
+export const UPSTREAM_BOT_LABEL = "paseo-bots.bot";
+export const UPSTREAM_ROUTINE_LABEL = "paseo-bots.routine";
+export const UPSTREAM_HELPER_LABEL = "paseo-bots.helper";
+
+export function upstreamBotId(session: SessionIdentity) {
+  const parsed = botIdSchema.safeParse(session.labels?.[UPSTREAM_BOT_LABEL]);
+  return parsed.success ? parsed.data : null;
+}
+
+export function isUpstreamRoutine(session: SessionIdentity) {
+  return Object.hasOwn(session.labels ?? {}, UPSTREAM_ROUTINE_LABEL);
+}
+
+export function isUpstreamHelper(session: SessionIdentity) {
+  return Object.hasOwn(session.labels ?? {}, UPSTREAM_HELPER_LABEL);
+}
+
 const excludedKeys = [
+  UPSTREAM_HELPER_LABEL,
   "paseo.parent-agent-id",
   "paseo.parent-server-id",
   "paseo-team-manager.role",

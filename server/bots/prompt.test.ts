@@ -177,3 +177,82 @@ test("skips Codex non-create opens while keeping Codex create and non-Codex resu
     undefined,
   );
 });
+
+test("upstream prompt preserves persona, excludes Plus memory and obeys binding and routine state", async () => {
+  const origin = { ...request, metadata: {}, labels: { "paseo-bots.bot": "demo" }, appendSystemPrompt: ["original"] };
+  const policy = { id: "paseo-bots:demo", botId: "demo", enabled: true, agentMemorySpace: "related",
+    scope: bot.scope, autonomy: bot.autonomy };
+  const noRead = async () => assert.fail("must not read Plus persona or memory");
+  const append = (input: PluginSessionOpenRequest, enabled = true) =>
+    appendBotPrompt(input, noRead, noRead, noRead, async () => ({ ...policy, enabled }));
+  assert.equal(await append(origin, false), undefined);
+  const result = await append(origin);
+  assert.ok(result);
+  assert.equal(result.appendSystemPrompt?.length, 2);
+  assert.equal(result.appendSystemPrompt?.[0], "original");
+  assert.match(result.appendSystemPrompt![1], /\[paseo-plus:upstream-bot\][\s\S]*project-one[\s\S]*factory_launch_preview[\s\S]*agent-memory.*related/);
+  assert.equal(await append(result), undefined);
+  assert.equal(await append({ ...origin, labels: { ...origin.labels, "paseo-bots.helper": "title" } }), undefined);
+  const routine = await append({ ...origin, labels: { ...origin.labels, "paseo-bots.routine": "job" } });
+  assert.match(routine!.appendSystemPrompt![1], /只允许查询/);
+});
+
+test("upstream opens preserve shared prompts and factory cards while excluding helpers", async t => {
+  const { registerQuickChoices } = await import("../quick-choices/feature");
+  const { registerRichReply } = await import("../rich-reply/feature");
+  const { registerSecretInput } = await import("../secret-input/service");
+  const { createFactoryOpenHook } = await import("../factory/tools");
+  const { FactoryRunner } = await import("../factory/runner");
+  const { DEFAULT_FACTORY_SETTINGS } = await import("../../shared/factory");
+  const { createBotAutonomy } = await import("./autonomy");
+  const hooks: ReturnType<typeof createFactoryOpenHook>[] = [];
+  const server = {
+    addHook(name: string, hook: typeof hooks[number]) {
+      if (name === "agent.open.before") hooks.push(hook);
+      return () => {};
+    },
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: { enabled: true, autoInstructions: true } }) }),
+    handle() {},
+  } as unknown as PluginServerContext;
+  t.after(registerQuickChoices(server));
+  t.after(registerRichReply(server));
+  t.after(registerSecretInput(server, { sweepIntervalMs: 0 }));
+  let enabled = false;
+  const resolveUpstream = async (botId: string) => enabled ? {
+    id: "paseo-bots:" + botId, botId, enabled, scope: bot.scope, agentMemorySpace: null,
+    autonomy: { ...bot.autonomy, mode: "confirm_each_action" as const },
+  } : undefined;
+  t.after(registerBotPrompt(server, async () => assert.fail("no Plus persona"), undefined, undefined, resolveUpstream));
+  const runner = new FactoryRunner({ settings: async () => DEFAULT_FACTORY_SETTINGS, bots: {
+    resolveUpstream, autonomy: createBotAutonomy(), resolveBotForAgent: async () => undefined,
+    resolveActiveAgentForBot: async () => undefined,
+  } });
+  t.after(() => runner.close());
+  hooks.push(createFactoryOpenHook(runner.getToolHandlers()));
+  async function open(input: PluginSessionOpenRequest) {
+    for (const hook of hooks) {
+      const result = await hook({ request: input }, {} as never);
+      if (result) input = { ...input, ...result };
+    }
+    return input;
+  }
+  const origin = { ...request, metadata: {}, labels: { "paseo-bots.bot": "demo" }, appendSystemPrompt: ["original"] };
+  for (enabled of [false, true]) {
+    const result = await open(origin);
+    const prompts = result.appendSystemPrompt!;
+    assert.equal(prompts[0], "original");
+    for (const marker of ["quick-choices", "rich-reply", "secret-input", "factory:autopilot"]) {
+      assert.equal(prompts.filter(chunk => chunk.includes("[paseo-plus:" + marker + "]")).length, 1, marker);
+    }
+    const factory = prompts.find(chunk => chunk.includes("[paseo-plus:factory:autopilot]"))!;
+    assert.ok(factory.includes('```factory\n{"runId":"<runId>"}\n```'));
+    assert.equal(factory.includes("Bot-specific internal authorization"), enabled);
+    assert.equal(factory.includes("NEVER treat such automated notifications"), !enabled);
+    const policy = prompts.find(chunk => chunk.includes("[paseo-plus:upstream-bot]"));
+    assert.equal(Boolean(policy), enabled);
+    if (enabled) assert.match(policy!, /例行任务始终只读.*confirm_each_action.*白名单为空[\s\S]*手动轮次经用户明确确认/);
+    assert.deepEqual(await open(result), result);
+    const helper = { ...origin, labels: { ...origin.labels, "paseo-bots.helper": "" } };
+    assert.deepEqual(await open(helper), helper);
+  }
+});

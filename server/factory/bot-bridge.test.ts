@@ -963,3 +963,137 @@ test("status, Docker and project MVP reads require a live Bot binding before que
   await expectReads({ ...h.agents.get(visible.agentId), workspaceId }, false);
   assert.equal(h.sent.length, 0);
 });
+
+test("upstream routine blocks every factory write before dispatch, including without bindings or tool labels", async t => {
+  const runner = new FactoryRunner({ settings: async () => DEFAULT_FACTORY_SETTINGS });
+  t.after(() => runner.close());
+  const handlers = runner.getToolHandlers();
+  handlers.autopilot!.onGetStatus = async () => [];
+  handlers.autopilot!.onListDockerEnvs = async () => [];
+  const labels = { "paseo-bots.routine": "", "paseo-bots.bot": "demo" };
+  const agent = { id: "lead", workspaceId: "ws-lead" };
+  const context = { agent, paseo: { agents: { ref: () => ({ refresh: async () => ({ agent: { ...agent, labels } }) }) } } } as unknown as AgentToolContext;
+  for (const enabled of [false, true]) {
+    handlers.bots = {
+      autonomy: createBotAutonomy(), resolveBotForAgent: async () => undefined,
+      resolveActiveAgentForBot: async () => undefined,
+      resolveUpstream: async () => enabled ? { id: "paseo-bots:demo", botId: "demo", enabled, agentMemorySpace: null,
+        autonomy: draft.autonomy, scope: { mode: "all_projects", projectIds: [] } } : undefined,
+    };
+    const tools = createFactoryTools(handlers);
+    for (const tool of [...tools.all, ...tools.autopilotTools]) {
+      const result = await tool.execute({}, context);
+      if (["factory_autopilot_status", "factory_list_docker_envs"].includes(tool.name)) assert.ok(!result.isError, tool.name);
+      else assert.match(result.text!, /定时巡检轮次仅允许只读/, tool.name);
+    }
+  }
+  handlers.bots = undefined;
+  const tools = createFactoryTools(handlers, { labels, agentId: agent.id } as never);
+  for (const tool of tools.all) assert.match((await tool.execute({}, context)).text!, /定时巡检/);
+});
+
+test("upstream notifications route to the original agent and enforce its automatic action allowlist", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "upstream-factory-"));
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const storage = createFileConversationNotificationStorage(join(dir, "notifications.json"));
+  const policy = { id: "paseo-bots:demo", botId: "demo", enabled: true, agentMemorySpace: null,
+    autonomy: { mode: "custom" as const, allowedActions: ["factory_launch_preview" as const] },
+    scope: { mode: "selected_projects" as const, projectIds: ["project"] } };
+  const run = { ...makeRun("new-run", "lead"), originBotId: policy.id };
+  await store.save([run]);
+  const queue = new ConversationNotificationQueue({ storage, now, send: async () => "deferred" });
+  await queue.enqueue({ originAgentId: "lead", runId: run.id, revision: run.revision, event: "needs_decision" }, { deliverNow: false });
+  await queue.close();
+  const bots = {
+    autonomy: createBotAutonomy(), resolveBotForAgent: async () => undefined,
+    resolveActiveAgentForBot: async () => undefined, resolveUpstream: async (id: string) => id === "demo" ? policy : undefined,
+  };
+  const runner = new FactoryRunner({ store, now, bots, conversationNotificationStorage: storage, settings: async () => DEFAULT_FACTORY_SETTINGS });
+  t.after(async () => { await runner.close(); await rm(dir, { recursive: true, force: true }); });
+  const handlers = runner.getToolHandlers();
+  const calls: string[] = [];
+  handlers.autopilot!.onLaunchAutopilot = async input => { calls.push(input.originBotId!); return run; };
+  const agent = { id: "lead", workspaceId: "ws-lead", status: "idle" };
+  const sent: string[] = [];
+  const context = { agent, paseo: { agents: { ref: (id: string) => ({
+    refresh: async () => ({ agent: { ...agent, id, labels: { "paseo-bots.bot": "demo" } } }),
+    send: async (message: string) => { sent.push(message); },
+  }) } } } as unknown as AgentToolContext;
+  const tools = createFactoryTools(handlers).autopilotTools;
+  const invoke = (name: string, input: unknown) => tools.find(tool => tool.name === name)!.execute(input, context);
+  const launch = { title: "Build", requirement: "Build", planSummary: "Plan", steps: ["Work"], acceptance: ["Check"], stopAt: "preview" };
+  assert.match((await invoke("factory_launch_autopilot", { ...launch, projectIds: ["project", "outside"] })).text!, /允许范围/);
+  assert.ok(!(await invoke("factory_launch_autopilot", { ...launch, projectId: "project" })).isError);
+  assert.deepEqual(calls, [policy.id]);
+  await runner.flushConversationNotifications(context.paseo);
+  assert.equal(sent.length, 1);
+  assert.ok(!sent[0].includes(CONVERSATION_NOTIFICATION_REPORT_ONLY_FOOTER));
+  assert.equal(bots.autonomy.getAutomatedTurn("lead")?.botId, policy.id);
+  assert.match((await invoke("factory_control", { action: "retry" })).text!, /未获/);
+  assert.match((await invoke("factory_control", { action: "accept" })).text!, /自动化轮次禁止/);
+  for (const tool of ["factory_deploy_staging", "factory_archive_runs", "factory_discard_runs"]) {
+    assert.match((await invoke(tool, { runId: run.id, runIds: [run.id] })).text!, /自动化轮次/);
+  }
+  for (const stopAt of [undefined, "pr", "merge"]) {
+    assert.ok((await invoke("factory_launch_autopilot", { ...launch, projectId: "project", stopAt })).isError);
+  }
+  assert.ok(!(await invoke("factory_launch_autopilot", { ...launch, projectId: "project" })).isError);
+  assert.deepEqual(calls, [policy.id, policy.id]);
+});
+
+for (const mode of ["confirm_each_action", "report_only", "internal_autonomous"] as const) {
+  test(`upstream ${mode} separates scoped manual launch and accept from automation`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "upstream-turns-"));
+    const store = new FactoryStore(join(dir, "runs.json"));
+    const policy = { id: "paseo-bots:demo", botId: "demo", enabled: true, agentMemorySpace: null,
+      autonomy: { mode, allowedActions: draft.autonomy.allowedActions },
+      scope: { mode: "selected_projects" as const, projectIds: ["project"] } };
+    const run = { ...makeRun("own", "lead"), originBotId: policy.id, stopAt: "pr" as const };
+    await store.save([run, { ...run, id: "outside", projectId: "outside" },
+      { ...run, id: "foreign", originAgentId: "other" }, makeRun("unowned", "lead")]);
+    const autonomy = createBotAutonomy();
+    const bots = { autonomy, resolveBotForAgent: async () => undefined, resolveActiveAgentForBot: async () => undefined,
+      resolveUpstream: async () => policy.enabled ? policy : undefined };
+    const runner = new FactoryRunner({ store, now, bots, settings: async () => DEFAULT_FACTORY_SETTINGS,
+      probeTarget: async () => { throw new Error("reached project probe"); } });
+    t.after(async () => { await runner.close(); await rm(dir, { recursive: true, force: true }); });
+    const handlers = runner.getToolHandlers();
+    const calls: string[] = [];
+    runner.acceptRun = async input => { calls.push(input.mode); return run; };
+    const agent = { id: "lead", workspaceId: "ws-lead", labels: { "paseo-bots.bot": "demo" } };
+    let text = "请验收";
+    const context = { agent, paseo: { agents: { ref: () => ({
+      refresh: async () => ({ agent }),
+      timeline: { refetch: async () => ({ entries: [{ item: { type: "user_message", text } }] }) },
+    }) } } } as unknown as AgentToolContext;
+    const tools = createFactoryTools(handlers).autopilotTools;
+    const invoke = (name: string, input: unknown) => tools.find(tool => tool.name === name)!.execute(input, context);
+    const launch = { title: "Build", requirement: "Build", planSummary: "Plan", steps: ["Work"],
+      acceptance: ["Check"], projectId: "project", stopAt: "preview" };
+    const accept = { runId: run.id, expectedRevision: run.revision, action: "accept", acceptMode: "push-pr" };
+    policy.enabled = false;
+    assert.match((await invoke("factory_launch_autopilot", launch)).text!, /尚未启用工厂绑定/);
+    policy.enabled = true;
+    assert.match((await invoke("factory_launch_autopilot", { ...launch, stopAt: "pr" })).text!, /reached project probe/);
+    handlers.autopilot!.onLaunchAutopilot = async input => { calls.push(input.originBotId!); return run; };
+    assert.match((await invoke("factory_launch_autopilot", { ...launch, projectId: "outside" })).text!, /允许范围/);
+    assert.ok(!(await invoke("factory_launch_autopilot", launch)).isError);
+    assert.ok(!(await invoke("factory_control", accept)).isError);
+    assert.deepEqual(calls, [policy.id, "push-pr"]);
+    for (const runId of ["outside", "foreign", "unowned"]) {
+      assert.ok((await invoke("factory_control", { ...accept, runId })).isError);
+      assert.match((await invoke("factory_deploy_staging", { runId })).text!, /拒绝发布/);
+      for (const name of ["factory_archive_runs", "factory_discard_runs"]) {
+        assert.match((await invoke(name, { runIds: [run.id, runId] })).text!, /拒绝/);
+      }
+    }
+    text = " [软件工厂｜通知]";
+    assert.match((await invoke("factory_archive_runs", { runIds: [run.id] })).text!, /手动用户轮次/);
+    autonomy.markAutomatedTurn(agent.id, { botId: policy.id, messageId: "notice" });
+    assert.match((await invoke("factory_control", accept)).text!, /自动化轮次禁止/);
+    const automated = await invoke("factory_launch_autopilot", launch);
+    if (mode === "internal_autonomous") assert.ok(!automated.isError);
+    else assert.match(automated.text!, /自主权设置/);
+    assert.deepEqual(calls, [policy.id, "push-pr", ...(mode === "internal_autonomous" ? [policy.id] : [])]);
+  });
+}

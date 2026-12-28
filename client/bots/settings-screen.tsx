@@ -1,5 +1,5 @@
 import { useRpc, useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { SettingsCard, SettingsInput, SettingsSection, useToast, type SettingsInputHandle } from "@getpaseo/plugin/client/ui";
+import { SettingsCard, SettingsSwitch, SettingsInput, SettingsSection, useToast, type SettingsInputHandle } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useRef, useState } from "react";
 import { Text, View } from "react-native";
@@ -7,6 +7,7 @@ import { avatarKeyStatusRpc, saveAvatarKeyRpc, botsSettings, type BotsSettingsVa
 import { Button, Notice, SegmentedControl, row } from "../ui/primitives";
 import { SettingsFeedback } from "../ui/settings-page";
 import { font, space } from "../ui/tokens";
+import { UpstreamSettings } from "./upstream-settings";
 import { formatBotRpcError } from "./model";
 
 function AvatarKeySettings({ theme }: Pick<PluginSurfaceProps, "theme">) {
@@ -75,13 +76,14 @@ function AvatarKeySettings({ theme }: Pick<PluginSurfaceProps, "theme">) {
   </SettingsSection>;
 }
 
-export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
+export function BotsSettingsScreen({ theme, host }: PluginSurfaceProps) {
   const settings = useSettings(botsSettings);
   const toast = useToast();
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState<{
     revision: string;
     workspaceRoot: string;
+    hideSidebarEntry: boolean;
     projectMode: BotsSettingsValues["projectMode"];
   }>();
   const saving = useRef(false);
@@ -95,7 +97,8 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
   const isDirty = Boolean(
     draft &&
     settings.status === "ready" &&
-    (draft.workspaceRoot !== readyWorkspaceRoot || draft.projectMode !== readyProjectMode),
+    (draft.workspaceRoot !== readyWorkspaceRoot || draft.projectMode !== readyProjectMode ||
+      draft.hideSidebarEntry !== settings.values.hideSidebarEntry),
   );
 
   const syncWorkspaceInput = useCallback((handle: SettingsInputHandle | null, text: string, revision: string | null) => {
@@ -126,22 +129,25 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
   const activeDraft = isDirty ? draft : undefined;
   const workspaceRoot = activeDraft ? activeDraft.workspaceRoot : settings.values.workspaceRoot;
   const projectMode = activeDraft ? activeDraft.projectMode : settings.values.projectMode;
+  const hideSidebarEntry = activeDraft?.hideSidebarEntry ?? settings.values.hideSidebarEntry;
   const hasExternalUpdate = Boolean(activeDraft && activeDraft.revision !== settings.revision);
 
-  const updateDraft = (patch: Partial<{ workspaceRoot: string; projectMode: BotsSettingsValues["projectMode"] }>) => {
+  const updateDraft = (patch: Partial<Pick<BotsSettingsValues, "workspaceRoot" | "projectMode" | "hideSidebarEntry">>) => {
     setError(null);
     const baseRevision = activeDraft?.revision ?? settings.revision;
     const nextWorkspaceRoot = patch.workspaceRoot ?? workspaceRoot;
+    const nextHidden = patch.hideSidebarEntry ?? hideSidebarEntry;
     const nextProjectMode = patch.projectMode ?? projectMode;
     if (
       baseRevision === settings.revision &&
       nextWorkspaceRoot === settings.values.workspaceRoot &&
+      nextHidden === settings.values.hideSidebarEntry &&
       nextProjectMode === settings.values.projectMode
     ) {
       setDraft(undefined);
       return;
     }
-    setDraft({ revision: baseRevision, workspaceRoot: nextWorkspaceRoot, projectMode: nextProjectMode });
+    setDraft({ revision: baseRevision, hideSidebarEntry: nextHidden, workspaceRoot: nextWorkspaceRoot, projectMode: nextProjectMode });
   };
 
   function reload() {
@@ -155,7 +161,7 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
     if (settings.status !== "ready" || settings.saving || saving.current) return;
     const payload: BotsSettingsValues = {
       ...settings.values,
-      openMode: "native",
+      hideSidebarEntry,
       projectMode,
       workspaceRoot,
       projectId: settings.values.projectId,
@@ -199,6 +205,8 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
     </Notice>}
     <SettingsSection title="Bot 设置">
       <SettingsCard>
+        <SettingsSwitch label="隐藏 Plus 侧栏 Bots 入口" hint="保留原版入口，仍可从命令中心打开「管理 Bots」。"
+          value={hideSidebarEntry} disabled={settings.saving} onValueChange={value => updateDraft({ hideSidebarEntry: value })} />
         <View style={{ paddingHorizontal: space.lg, paddingTop: space.md, paddingBottom: space.xs }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small, lineHeight: 18 }}>
             在 Bots 面板内选择话题即可聊天，也可以按需切换到原生会话。
@@ -244,5 +252,6 @@ export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
         </View>
       </SettingsCard>
     </SettingsSection>
+    <UpstreamSettings theme={theme} hostId={host.id} />
   </View>;
 }

@@ -18,7 +18,7 @@ const filters = todoFilters.extend({
 const editable = todoAttributes.extend({ title, note, summary }).partial();
 type Fields = z.infer<typeof editable>;
 type SaveFromSession = (
-  fields: Fields, caller: AgentToolContext, withExcerpt: boolean,
+  fields: Fields & { archiveSource?: boolean }, caller: AgentToolContext, withExcerpt: boolean,
 ) => Promise<unknown>;
 
 export function registerTodoTools(server: PluginServerContext, store: TodoStore, save: SaveFromSession,
@@ -53,7 +53,8 @@ export function registerTodoTools(server: PluginServerContext, store: TodoStore,
       async ({ id }) => ({ todo: await store.get(id) })),
     tool("todo_create", "新建待办，来源为当前会话。默认关联当前项目，分配负责 Bot 不触发执行。",
       editable.extend({ title }), (fields, context) => save(fields, context, false)),
-    tool("todo_capture", "从当前会话提炼待办，保留原会话。", editable.omit({ summary: true }),
+    tool("todo_capture", "从当前会话提炼待办。仅原版 paseo-bots 会话可传 archiveSource=true 在本轮完成后归档当前会话。",
+      editable.omit({ summary: true }).extend({ archiveSource: z.boolean().optional() }),
       (fields, context) => save(fields, context, true)),
     tool("todo_update", "编辑任意来源待办。项目、负责 Bot、优先级和截止日期传 null 清空，标签传 [] 清空。",
       target.extend(editable.shape), async ({ id, ...changes }, context) => {

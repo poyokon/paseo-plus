@@ -1,6 +1,7 @@
 import type { RpcInput } from "@getpaseo/plugin";
 import type { AgentToolContext, PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { boundBotId, type BotRecord } from "../../shared/bots";
+import { upstreamOwnerId, upstreamOwnerKey } from "../../shared/upstream-bots";
+import { upstreamBotId, isUpstreamHelper, UPSTREAM_BOT_LABEL, boundBotId, type BotRecord } from "../../shared/bots";
 import type { NextPromptSettingsValues } from "../../shared/next-prompt";
 import { captureTodo, createTodo, deleteTodo, listTodos, updateTodo, watchTodos, type Todo, type TodoSource } from "../../shared/todos";
 import { isBusyBotThread } from "../bots/handoff";
@@ -19,11 +20,17 @@ interface Options {
   closeTopic(id: string, agentId: string, paseo: Paseo): Promise<{ closed: boolean }>;
 }
 
-async function archive(paseo: Paseo, input: Capture, source: TodoSource, options: Options, updatedAt: string) {
+function sourceBotId(agent: Parameters<typeof boundBotId>[0], owner?: { id: string }) {
+  const key = upstreamBotId(agent);
+  return boundBotId(agent) ?? owner?.id ?? (key ? upstreamOwnerId(key) : undefined);
+}
+
+async function archive(paseo: Paseo, input: Capture, source: TodoSource, options: Options, expected?: { updatedAt: string }) {
   const { agentId, workspaceId } = input;
   const workspace = await paseo.workspaces.ref(workspaceId).refresh();
   if (!workspace || workspace.id !== workspaceId || workspace.archivingAt ||
     workspace.projectId !== source.projectId) return "工作区状态已变化，未归档。";
+  if (!source.botId && Object.hasOwn(workspace.metadata ?? {}, UPSTREAM_BOT_LABEL)) return "已保留原版 Bot 共享工作区。";
   if (!source.botId && await hasOtherUnarchivedAgents(paseo, workspaceId, agentId)) {
     return "工作区还有其他会话或无法核实，未归档。";
   }
@@ -33,12 +40,17 @@ async function archive(paseo: Paseo, input: Capture, source: TodoSource, options
   if (queue.items.length) return "会话有排队中的消息，未归档。";
   const agent = (await ref.refresh())?.agent;
   if (!agent || agent.id !== agentId || agent.archivedAt || agent.workspaceId !== workspaceId ||
-    (boundBotId(agent) ?? owner?.id) !== source.botId || owner?.id !== source.botId) {
+    isUpstreamHelper(agent) || sourceBotId(agent, owner) !== source.botId ||
+    (upstreamOwnerKey(source.botId) ? !!owner : owner?.id !== source.botId) ||
+    (Object.hasOwn(agent.labels ?? {}, UPSTREAM_BOT_LABEL) && !upstreamOwnerKey(source.botId))) {
     return "会话归属或状态已变化，未归档。";
   }
   if (isBusyBotThread(agent)) return "会话正在运行或等待审批，未归档。";
-  if (agent.updatedAt !== updatedAt) return "提炼断点期间会话已变化，未归档。";
-  if (source.botId) {
+  if (expected && agent.updatedAt !== expected.updatedAt) return "提炼断点期间会话已变化，未归档。";
+  if (upstreamOwnerKey(source.botId)) {
+    await ref.archive();
+    if (!(await ref.refresh())?.agent.archivedAt) return "原版 Bot 会话归档未确认。";
+  } else if (source.botId) {
     const result = await options.closeTopic(source.botId, agentId, paseo);
     if (!result.closed) return "未能关闭 Bot 话题，请检查话题状态。";
     if (!(await ref.refresh())?.agent.archivedAt) return "Bot 话题已关闭，原会话归档未确认。";
@@ -61,15 +73,20 @@ async function resolveSource(paseo: Paseo, input: Capture, options: Options, cal
     throw new Error("无法确认会话所属工作区。");
   }
   const clean = (text: string) => redactTodo(text, settings?.apiKey);
-  const botId = boundBotId(agent) ?? owner?.id;
+  const botId = sourceBotId(agent, owner);
+  const upstream = upstreamOwnerKey(botId);
+  if (isUpstreamHelper(agent) || (Object.hasOwn(agent.labels ?? {}, UPSTREAM_BOT_LABEL) && !upstreamBotId(agent))) {
+    throw new Error("无法确认原版 Bot 会话。");
+  }
+  if (caller && input.archiveSource && !upstream) throw new Error("仅原版 Bot 会话可请求归档。");
   if (caller && (agent.archivedAt || agent.status === "closed" || workspace.archivingAt ||
-    (boundBotId(caller.agent) ?? botId) !== botId || botId !== owner?.id)) {
+    (sourceBotId(caller.agent) ?? botId) !== botId || (!upstream && botId !== owner?.id))) {
     throw new Error("无法核实当前会话状态或 Bot 归属。");
   }
   const bot = botId && (owner?.id === botId ? owner : await options.findBot(botId));
   const workspaceTitle = clean(workspace.title || workspace.name || "");
   const source: TodoSource = {
-    kind: botId ? "bot" : "workspace", botId, botName: bot ? clean(bot.name) : undefined,
+    kind: botId ? "bot" : "workspace", botId, botName: bot ? clean(bot.name) : upstream,
     agentId, workspaceId, workspaceTitle, projectId: workspace.projectId,
     projectName: clean(workspace.projectCustomName || workspace.projectDisplayName || workspace.projectId),
     branch: clean(workspace.gitRuntime?.currentBranch || "") || undefined,
@@ -100,7 +117,10 @@ async function attributes(paseo: Paseo, options: Options, input: Attributes) {
   return fields;
 }
 
-export async function capture(store: TodoStore, paseo: Paseo, input: Capture, options: Options, caller?: AgentToolContext) {
+type PendingArchive = { turnId: string; input: Capture; source: TodoSource };
+
+export async function capture(store: TodoStore, paseo: Paseo, input: Capture, options: Options,
+  caller?: AgentToolContext, pending?: Map<string, PendingArchive>) {
   const { agent, source, settings, clean, workspaceTitle } = await resolveSource(paseo, input, options, caller);
   const extra = await attributes(paseo, options, input);
   const busy = isBusyBotThread(agent);
@@ -111,10 +131,15 @@ export async function capture(store: TodoStore, paseo: Paseo, input: Capture, op
     title: clean(input.title || agent.title || workspaceTitle || "未命名会话").slice(0, 240),
     note: clean(input.note ?? "").slice(0, 4000), source, ...context, ...extra,
   });
+  if (input.archiveSource && caller && pending && context.excerpt && upstreamOwnerKey(source.botId) &&
+      agent.activeTurn?.turnId && !agent.pendingPermissions?.length && !caller.signal.aborted) {
+    pending.set(agent.id, { turnId: agent.activeTurn.turnId, input, source });
+    return { todo, archived: false, warning: "本轮成功结束后将核实状态，仅归档当前原版 Bot 会话。" };
+  }
   if (input.archiveSource && busy) return { todo, archived: false, warning: "会话正在运行或等待审批，未归档。" };
   if (!context.excerpt) return { todo, archived: false, warning: "未读取到对话，仅保存待办信息，已保留原会话。" };
   if (!input.archiveSource) return { todo, archived: false };
-  const warning = await archive(paseo, input, source, options, updatedAt).catch(() => "无法确认归档结果，请检查原会话。");
+  const warning = await archive(paseo, input, source, options, { updatedAt }).catch(() => "无法确认归档结果，请检查原会话。");
   return { todo, archived: !warning, warning };
 }
 
@@ -136,11 +161,24 @@ export function registerTodos(server: PluginServerContext, options: Options, sto
   server.handle(updateTodo, ({ id, changes }, context) => update(id, changes, context));
   server.handle(deleteTodo, ({ id }) => store.remove(id));
   server.handle(captureTodo, (input, { paseo }) => capture(store, paseo, input, options));
-  return registerTodoTools(server, store, async (fields, caller, withExcerpt) => {
+  const pending = new Map<string, PendingArchive>();
+  const removeHooks = [
+    server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo }) => {
+      const request = pending.get(agent.id);
+      if (!request || request.turnId !== turnId) return;
+      pending.delete(agent.id);
+      if (outcome.kind === "completed") {
+        await archive(paseo, request.input, request.source, options).catch(() => {});
+      }
+    }),
+    server.addHook("agent.close.after", async ({ agent }) => { pending.delete(agent.id); }),
+    server.addHook("agent.archive.after", async ({ agent }) => { pending.delete(agent.id); }),
+  ];
+  const removeTools = registerTodoTools(server, store, async (fields, caller, withExcerpt) => {
     const { agent, paseo, signal } = caller;
     if (!agent.workspaceId) throw new Error("当前会话未关联工作区。");
     const input = { ...fields, agentId: agent.id, workspaceId: agent.workspaceId };
-    if (withExcerpt) return capture(store, paseo, input, options, caller);
+    if (withExcerpt) return capture(store, paseo, input, options, caller, pending);
     const { source, clean } = await resolveSource(paseo, input, options, caller);
     const extra = await attributes(paseo, options, fields);
     signal.throwIfAborted();
@@ -150,4 +188,9 @@ export function registerTodos(server: PluginServerContext, options: Options, sto
     });
     return { todo };
   }, update);
+  return () => {
+    removeTools();
+    for (const remove of removeHooks) remove();
+    pending.clear();
+  };
 }

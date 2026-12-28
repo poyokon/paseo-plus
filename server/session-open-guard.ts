@@ -1,6 +1,9 @@
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 
+import { UPSTREAM_HELPER_LABEL, isUpstreamHelper } from "../shared/bots";
+
 export const EXCLUDED_SESSION_LABELS = [
+  UPSTREAM_HELPER_LABEL,
   "paseo.parent-agent-id",
   "paseo.parent-server-id",
   "paseo-team-manager.role",
@@ -47,7 +50,7 @@ export function shouldSkipPromptAppend(
 }
 
 export function isExcludedInteractiveSession(request: OpenRequestWithOptionalMeta): boolean {
-  if (request.purpose === "history" || request.background || request.internal) {
+  if (isUpstreamHelper(request) || request.purpose === "history" || request.background || request.internal) {
     return true;
   }
   if (typeof request.parentAgentId === "string" && request.parentAgentId.trim().length > 0) {
