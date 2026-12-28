@@ -9,13 +9,14 @@ import {
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useState } from "react";
+import { memo, useCallback, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { SidebarGroupingMode } from "../../shared/sidebar-view";
 import { alphaHex, font, radius, space, statusInfoColor, stroke, readableTextColor } from "../ui/tokens";
 import {
   formatWorkspaceDiffStat,
   formatWorkspaceRowLabels,
+  isUpstreamWorkspace,
   pendingLabel,
   parseProjectGroup,
   resolveEffectiveWorkspaceIndicator,
@@ -595,14 +596,6 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
     hasRunningAgent,
   );
 
-  const isUrgentFailed = effectiveIndicator === "failed";
-  const isUrgentInput = effectiveIndicator === "needs_input";
-  const impactRailColor = isUrgentFailed
-    ? colors.statusDanger
-    : isUrgentInput
-      ? colors.statusWarning
-      : null;
-
   const botBadge = botContext ? botContext.resolveBot(workspace) : null;
   const projectDisplayNameOverride = showProjectName && botContext && workspace.project?.key
     ? botContext.projectDisplayNameByKey.get(workspace.project.key) ?? null
@@ -629,13 +622,61 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   const metaText = metaParts.join(" · ");
   const visibleDiffStat = showDiffStat ? formatWorkspaceDiffStat(workspace.diffStat) : null;
   const labelSummary = formatWorkspaceRowLabels(workspace.labels);
+  return renderActivityRow({
+    colors, compact, nested, active, effectivePinned, hitstopActive, isArchiving, title,
+    rowHovered, setRowHovered, effectiveIndicator, metaText, visibleDiffStat, labelSummary,
+    botName: botBadge?.name, avatar: botBadge && <BotLeadAvatar bot={botBadge} hostId={workspace.hostId} />,
+    pendingStatus, onIgnorePending, onOpen: openWorkspace, onTogglePin: onTogglePin && handleTogglePin,
+    onArchive: isUpstreamWorkspace(workspace) ? undefined : onRequestArchive && handleRequestArchive,
+    onCapture: onCapture && (() => onCapture(reference, title)),
+  });
+});
+
+export function renderActivityRow({
+  colors, compact, nested = false, active, effectivePinned = false, hitstopActive = false,
+  isArchiving = false, title, rowHovered, setRowHovered, effectiveIndicator, metaText, visibleDiffStat,
+  labelSummary = formatWorkspaceRowLabels([]), botName, avatar, pendingStatus, onIgnorePending,
+  onOpen, onTogglePin, onArchive, onCapture, target = "工作区",
+}: {
+  colors: PluginSidebarViewProps["theme"]["colors"];
+  compact: boolean;
+  nested?: boolean;
+  active: boolean;
+  effectivePinned?: boolean;
+  hitstopActive?: boolean;
+  isArchiving?: boolean;
+  title: string;
+  rowHovered: boolean;
+  setRowHovered(value: boolean): void;
+  effectiveIndicator: WorkspaceIndicator;
+  metaText: string;
+  visibleDiffStat?: WorkspaceDiffStatDisplay | null;
+  labelSummary?: ReturnType<typeof formatWorkspaceRowLabels>;
+  botName?: string;
+  avatar?: ReactNode;
+  pendingStatus?: SidebarPendingSignal;
+  onIgnorePending?: () => void;
+  onOpen(): void;
+  onTogglePin?: () => void;
+  onArchive?: () => void;
+  onCapture?: () => void;
+  target?: "会话" | "工作区";
+}) {
+  const isUrgentFailed = effectiveIndicator === "failed";
+  const isUrgentInput = effectiveIndicator === "needs_input";
+  const impactRailColor = isUrgentFailed
+    ? colors.statusDanger
+    : isUrgentInput
+      ? colors.statusWarning
+      : null;
+
   const statusBadge = pendingStatus ? pendingLabel(pendingStatus) :
     isUrgentFailed ? "出错" : isUrgentInput ? "待确认" : null;
   const badgeColor = isUrgentFailed || statusBadge === "待介入" || statusBadge === "预览失败"
     ? colors.statusDanger : colors.statusWarning;
   const accessibilityLabel = [
-    `打开工作区 ${title}`,
-    botBadge ? `Bot ${botBadge.name}` : null,
+    `打开${target} ${title}`,
+    botName ? `Bot ${botName}` : null,
     labelSummary.visible.length > 0 ? `标签 ${labelSummary.visible.join("、")}` : null,
     labelSummary.overflowCount > 0 ? `另有 ${labelSummary.overflowCount} 个标签` : null,
     statusBadge ? `状态 ${statusBadge}` : null,
@@ -689,8 +730,8 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={accessibilityLabel}
-        onPress={openWorkspace}
-        onLongPress={handleTogglePin}
+        onPress={onOpen}
+        onLongPress={onTogglePin}
         onHoverIn={() => setRowHovered(true)}
         onHoverOut={() => setRowHovered(false)}
         style={({ pressed }) => ({
@@ -707,7 +748,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
         })}
       >
         <IndicatorDot indicator={effectiveIndicator} colors={colors} size={8} />
-        {botBadge ? <BotLeadAvatar bot={botBadge} hostId={workspace.hostId} /> : null}
+        {avatar}
         <View style={{ flex: 1, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Text
@@ -798,7 +839,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
               </View>
             ) : null}
           </View>
-          {botBadge || metaText.length > 0 || visibleDiffStat ? (
+          {botName || metaText.length > 0 || visibleDiffStat ? (
             <View
               style={{
                 flexDirection: "row",
@@ -807,7 +848,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
                 minWidth: 0,
               }}
             >
-              {botBadge ? (
+              {botName ? (
                 <Text
                   numberOfLines={1}
                   style={{
@@ -818,7 +859,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
                     flexShrink: 0,
                   }}
                 >
-                  {botBadge.name}
+                  {botName}
                 </Text>
               ) : null}
               {metaText.length > 0 ? (
@@ -836,7 +877,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
                     lineHeight: 16,
                   }}
                 >
-                  {botBadge ? `· ${metaText}` : metaText}
+                  {botName ? `· ${metaText}` : metaText}
                 </Text>
               ) : null}
               {visibleDiffStat ? (
@@ -877,7 +918,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
           accessibilityRole="button"
           accessibilityLabel={effectivePinned ? `取消置顶 ${title}` : `置顶 ${title}`}
           disabled={isArchiving}
-          onPress={handleTogglePin}
+          onPress={onTogglePin}
           onHoverIn={() => setRowHovered(true)}
           onHoverOut={() => setRowHovered(false)}
           hitSlop={4}
@@ -905,7 +946,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
         </Pressable> : null}
 
         {onCapture && <Pressable accessibilityRole="button" accessibilityLabel={`转入待办 ${title}`}
-          disabled={isArchiving} onPress={() => onCapture(reference, title)}
+          disabled={isArchiving} onPress={onCapture}
           onHoverIn={() => setRowHovered(true)} onHoverOut={() => setRowHovered(false)}
           style={({ pressed }) => ({
             width: actionButtonSize, height: actionButtonSize, borderRadius: radius.medium,
@@ -915,11 +956,11 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
           })}>
           <Icon name="ListChecks" size={14} color={colors.foregroundMuted} />
         </Pressable>}
-        {onRequestArchive ? <Pressable
+        {onArchive ? <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`归档工作区 ${title}`}
+          accessibilityLabel={`归档${target} ${title}`}
           disabled={isArchiving}
-          onPress={handleRequestArchive}
+          onPress={onArchive}
           onHoverIn={() => setRowHovered(true)}
           onHoverOut={() => setRowHovered(false)}
           hitSlop={4}
@@ -938,4 +979,4 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
       </View>
     </View>
   );
-});
+}

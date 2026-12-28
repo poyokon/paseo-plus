@@ -58,3 +58,24 @@ test("upstream helper is excluded even with an empty label", () => {
   assert.equal(isExcludedBotSession(session), true);
   assert.equal(isExcludedInteractiveSession(session as never), true);
 });
+
+test("upstream avatar is projected by digest, bounded and invalidated without exposing image bytes in lists", async t => {
+  const { adapter, source } = await fixture(t);
+  const image = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+  const set = (imageUrl: string) => writeFile(source, JSON.stringify({ bots: [{ ...identity,
+    avatar: { imageUrl, seed: "secret", style: "blob", palette: 3, shape: "rounded", imageId: "injected" } }] }));
+  await set(image);
+  const list = await adapter.discover();
+  const id = list[0].avatar?.imageId;
+  assert.ok(id);
+  assert.deepEqual(list[0].avatar, { imageId: id, style: "blob", palette: 3, shape: "rounded" });
+  assert.doesNotMatch(JSON.stringify(list), /secret|base64|injected/);
+  assert.equal(await adapter.avatar(identity.id, id), image);
+  assert.equal(await adapter.avatar("other", id), null);
+  for (const invalid of ["file:///private", "https://example.com", "data:image/svg+xml;base64,AAAA",
+    "data:image/png;base64,AAAA", image + "!", image.slice(0, -2) + "A".repeat(700000)]) {
+    await set(invalid);
+    assert.equal(await adapter.avatar(identity.id, id), null);
+    assert.equal((await adapter.discover())[0].avatar?.imageId, undefined);
+  }
+});

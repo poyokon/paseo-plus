@@ -1,3 +1,4 @@
+import { sidebarBotsRpc, upstreamAvatarRpc, type SidebarBot } from "../../shared/upstream-bots";
 import { settingsRpc } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { botsSettings, readAvatarRpc, type BotRecord, type BotsSettingsValues } from "../../shared/bots";
@@ -6,6 +7,8 @@ import type { createBotListFeed } from "./list-feed";
 type Directory = Pick<BotsSettingsValues, "workspaceRoot" | "projectId">;
 export type BotHost = {
   bots: readonly BotRecord[];
+  upstream: ReadonlyMap<string, SidebarBot>;
+  readUpstreamAvatar(botId: string, imageId: string): Promise<string | null>;
   directory?: Directory;
   readAvatar(id: string): Promise<{ image: string }>;
 };
@@ -49,13 +52,25 @@ export const botHosts = runtime[key] ??= createRegistry();
 export function registerBotHost(client: PluginClientContext, feed: ReturnType<typeof createBotListFeed>) {
   const source = botHosts.register();
   const readAvatar = (id: string) => client.rpc(readAvatarRpc, { id });
+  const readUpstreamAvatar = (botId: string, imageId: string) => client.rpc(upstreamAvatarRpc, { botId, imageId });
+  let upstream = new Map<string, SidebarBot>();
+  let request = 0;
+  async function refreshUpstream() {
+    const current = ++request;
+    try {
+      const bots = await client.rpc(sidebarBotsRpc, {});
+      if (disposed || current !== request) return;
+      upstream = new Map(bots.map(bot => [bot.id, bot]));
+      update();
+    } catch {}
+  }
   let directory: Directory | undefined;
   let generation = 0;
   let disposed = false;
   function update() {
     const { snapshot } = feed.read();
     source.update(snapshot?.hostId ? {
-      hostId: snapshot.hostId, host: { bots: snapshot.bots, directory, readAvatar },
+      hostId: snapshot.hostId, host: { bots: snapshot.bots, directory, readAvatar, upstream, readUpstreamAvatar },
     } : null);
   }
   const stopList = feed.subscribe(update);
@@ -76,13 +91,16 @@ export function registerBotHost(client: PluginClientContext, feed: ReturnType<ty
   const events = client.paseo.observeEvents(["status.plugin_settings_changed"]);
   void events.ready.catch(() => {});
   const stopSettings = events.subscribe({
-    snapshot: () => void refresh(),
+    snapshot: () => { void refresh(); void refreshUpstream(); },
     update(message) {
       if (message.type === "status" && message.payload.status === "plugin_settings_changed" &&
           message.payload.settingsId === botsSettings.id) void refresh();
+      if (message.type === "status" && message.payload.status === "plugin_settings_changed" &&
+          message.payload.settingsId === "bots") void refreshUpstream();
     },
   });
   void refresh();
+  void refreshUpstream();
   return () => {
     if (disposed) return;
     disposed = true;

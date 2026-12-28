@@ -1,0 +1,100 @@
+import type { SidebarBot } from "../../shared/upstream-bots";
+import type { PluginAgentSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
+import type { AgentRef, Group, WorkspaceRef } from "@getpaseo/plugin/client";
+import { upstreamBotId } from "../../shared/bots";
+import { isSidebarSession, type SidebarDecision } from "../../shared/sidebar-pending";
+import {
+  compareRecentWorkspaces, compareRunningWorkspaces, compareUnreadWorkspaces,
+  DEFAULT_RECENT_WORKSPACE_LIMIT, isAgentRunningForSidebar, matchesSearchTerms, pendingLabel,
+  type WorkspaceSortInput,
+} from "./model";
+
+type Agent = PluginAgentSnapshot & { internal?: boolean; archivedAt?: string | null };
+type Conversation = WorkspaceSortInput & {
+  botId: string;
+  workspaceId: string;
+  title: string;
+  unread: boolean;
+  running: boolean;
+};
+
+export type UpstreamRow = Conversation & {
+  kind: "upstream";
+  ref: AgentRef;
+  decision?: SidebarDecision;
+  avatar?: SidebarBot["avatar"];
+  statusLabel: string;
+};
+export type ActivityRow = WorkspaceRef | UpstreamRow;
+
+export function upstreamGroup(agent: Agent) {
+  const botId = upstreamBotId(agent);
+  if (!botId || !isSidebarSession(agent)) return [];
+  const running = isAgentRunningForSidebar(agent);
+  const indicator: WorkspaceIndicator = agent.attentionReason === "permission" ? "needs_input"
+    : agent.status === "error" || agent.attentionReason === "error" ? "failed"
+    : agent.requiresAttention ? "attention" : running ? "running" : "done";
+  const conversation: Conversation = {
+    botId, workspaceId: agent.workspaceId, title: agent.title?.trim() || "未命名会话",
+    name: botId, pinnedAt: null, indicator, running, unread: agent.requiresAttention,
+    createdAt: agent.createdAt, lastPromptAt: agent.lastActivityAt, statusEnteredAt: agent.updatedAt,
+  };
+  return [{ key: "upstream:" + agent.ref.key, title: JSON.stringify(conversation) }];
+}
+
+const comparators = {
+  unread: compareUnreadWorkspaces, pending: compareRecentWorkspaces,
+  running: compareRunningWorkspaces, recent: compareRecentWorkspaces,
+};
+type Section = keyof typeof comparators;
+
+export function upstreamSections(groups: readonly Group<AgentRef>[], hostId: string | null,
+  decisions: readonly SidebarDecision[],
+  hosts?: ReadonlyMap<string, { upstream: ReadonlyMap<string, SidebarBot> }>,
+  terms: readonly string[] = []) {
+  const byAgent = new Map(decisions.map(d => [d.agentId, d]));
+  const rows: Record<Section, UpstreamRow[]> = { unread: [], pending: [], running: [], recent: [] };
+  for (const { key, title, items } of groups) {
+    if (!key.startsWith("upstream:") || !title) continue;
+    const ref = items[0];
+    const chat: Conversation = JSON.parse(title);
+    const signal = ref.hostId === hostId ? byAgent.get(ref.id) : undefined;
+    const decision = signal?.workspaceId === chat.workspaceId ? signal : undefined;
+    const section = chat.unread ? "unread" : decision ? "pending" : chat.running ? "running" : "recent";
+    const bot = hosts?.get(ref.hostId)?.upstream?.get(chat.botId);
+    const statusLabel = chat.indicator === "needs_input" ? "待确认" : chat.indicator === "failed" ? "出错"
+      : chat.running ? "运行中" : chat.unread ? "未读" : "";
+    const name = bot?.name ?? chat.botId;
+    if (!matchesSearchTerms([chat.title, name, statusLabel || "空闲", chat.unread ? "未读" : "",
+      decision && pendingLabel(decision), decision && "待处理"], terms)) continue;
+    rows[section].push({ ...chat, name, avatar: bot?.avatar, ref, kind: "upstream", decision, statusLabel });
+  }
+  for (const section of Object.keys(comparators) as Section[]) rows[section].sort(comparators[section]);
+  return rows;
+}
+
+export function activityGroup(section: Section, rows: readonly UpstreamRow[], ws: WorkspaceSortInput) {
+  let low = 0;
+  let high = rows.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (comparators[section](rows[mid], ws) < 0) low = mid + 1;
+    else high = mid;
+  }
+  return section + ":" + low;
+}
+
+export function mergeActivity(section: Section, rows: readonly UpstreamRow[], groups: readonly Group<WorkspaceRef>[]) {
+  const workspaces = new Map(groups.map(group => [group.key, group.items]));
+  const result: ActivityRow[] = [];
+  const limit = section === "recent" ? DEFAULT_RECENT_WORKSPACE_LIMIT : Infinity;
+  for (let i = 0; i <= rows.length; i++) {
+    for (const ref of workspaces.get(section + ":" + i) ?? []) {
+      result.push(ref);
+      if (result.length === limit) return result;
+    }
+    if (i < rows.length) result.push(rows[i]);
+    if (result.length === limit) break;
+  }
+  return result;
+}
