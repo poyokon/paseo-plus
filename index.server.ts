@@ -1,3 +1,4 @@
+import { registerProviders } from "./server/providers/service";
 import { registerDispatchMode } from "./server/dispatch-mode";
 import { registerInsights } from "./server/insights/service";
 import { registerObservatoryStats } from "./server/observatory-stats/service";
@@ -31,6 +32,7 @@ import {
 import { DEFAULT_NEXT_PROMPT_SETTINGS, type NextPromptSettingsValues } from "./shared/next-prompt";
 
 export default function contribute(server: PluginServerContext) {
+  registerProviders(server);
   let readNextPromptSettings: () => Promise<NextPromptSettingsValues> = async () => DEFAULT_NEXT_PROMPT_SETTINGS;
   const cleanupNextPrompt = registerNextPrompt(server, {
     onSettingsReader: (reader) => {

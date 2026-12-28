@@ -1,3 +1,7 @@
+import { providerGlyphs } from "./shared/providers";
+import { ProviderSettings } from "./client/provider-settings";
+import { Platform } from "react-native";
+import { installDeepSeekPickerIcon } from "./client/web";
 import { BOTS_SCREEN_ID, createBotLauncher } from "./client/bots/launch";
 import { BotProjectPickerFilter } from "./client/bots/project-picker-filter";
 import { BotComposer, BotShortcuts } from "./client/bots/quick-start";
@@ -283,6 +287,9 @@ export default function contribute(client: PluginClientContext) {
     title: "Next Prompt",
     icon: "Sparkles",
     Component: NextPromptSettingsScreen,
+  });
+  const removeProviderSettings = client.addSettingsScreen({
+    id: "acp-providers", title: "ACP 提供商", icon: "Plug", Component: ProviderSettings,
   });
   const removeAutoTitleSettings = client.addSettingsScreen({
     id: AUTO_TITLE_SETTINGS_ID,
@@ -582,7 +589,9 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
+  const removeDeepSeekIcon = installDeepSeekPickerIcon(Platform.OS, () => client.rpc(providerGlyphs, {}));
   return () => {
+    removeDeepSeekIcon?.();
     removeChoicesSlashCommand();
     for (const remove of removeTodos) remove();
     removeReplySlashCommand();
@@ -639,6 +648,7 @@ export default function contribute(client: PluginClientContext) {
     stopNextPromptStore();
     removeBookmarkPills();
     removeNextPromptSettings();
+    removeProviderSettings();
     removeAutoTitleSettings();
     removeAutoReviewSettings();
     removeBookmarkSettings();
