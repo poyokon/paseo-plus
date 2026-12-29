@@ -6,7 +6,10 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { MergeTarget } from "../factory/local-checks";
-import { analyzeLocalCommand, containsCredential, factorySensitive, featureBranch, readOnlyFileTool, sensitive, type Operation } from "./policy";
+import {
+  analyzeLocalCommand, BLOCKED_PATH_PART, containsCredential, factorySensitive, featureBranch,
+  readOnlyFileTool, SAFE_BASENAME, SAFE_FILE_EXT, sensitive, type Operation,
+} from "./policy";
 
 const runFile = promisify(execFile);
 
@@ -162,6 +165,21 @@ async function tempReadRoot(root: string, path: string, target: string) {
   }
 }
 
+async function tempWriteRoot(root: string, requested: string, target: string) {
+  const temp = await tempReadRoot(root, requested, target);
+  if (!temp) return;
+  const rel = relative(temp.root, temp.resolved);
+  const parts = rel.split(sep);
+  if (parts.length < 1 || parts.length > 6) return;
+  if (parts.some((part) => !part || part.startsWith(".") || part.toLowerCase() === ".git" || part === ".." || BLOCKED_PATH_PART.test(part))) {
+    return;
+  }
+  if (sensitive(temp.resolved, false) || factorySensitive(temp.resolved)) return;
+  const fileName = parts[parts.length - 1];
+  if (!SAFE_FILE_EXT.test(fileName) && !SAFE_BASENAME.test(fileName)) return;
+  return temp;
+}
+
 function guidanceRoot(path: string, target: string) {
   const parent = join(homedir(), ".agents");
   if (!inside(parent, target)) return;
@@ -253,7 +271,12 @@ async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, 
       }
     }
     let base = root;
+    let baseInfo = rootInfo;
+    let isTempWrite = false;
     const read = key === "filePath" && !op.mcp && !op.oldPath && !op.newPath && readOnlyFileTool(op.toolName, op.detailType);
+    const canTempWrite = !stageReview && !op.mcp && key === "filePath" && !op.oldPath && !op.newPath &&
+      (op.detailType === "write" || op.detailType === "edit" ||
+        /^(?:write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content)$/.test(op.toolName));
     const stageRead = stageReview && read;
     const requested = stageRead && !isAbsolute(path) ? target : path;
     const guidance = guidanceRoot(requested, target);
@@ -264,13 +287,17 @@ async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, 
         continue;
       }
       if (stageRead ? factorySensitive(target) : sensitive(target, false)) throw new Error("Sensitive target");
-      const temp = read && !guidance ? await tempReadRoot(root, requested, target) : undefined;
+      const tempRead = read && !guidance ? await tempReadRoot(root, requested, target) : undefined;
+      const tempWrite = !tempRead && canTempWrite && !guidance ? await tempWriteRoot(root, requested, target) : undefined;
+      const temp = tempRead ?? tempWrite;
+      isTempWrite = Boolean(tempWrite);
       const related = guidance ?? temp?.root ?? (read ? await relatedReadRoot(root, target, signal) : undefined);
       if (temp) target = temp.resolved;
       if (!related || !inside(related, target) || await realpath(related) !== related) throw new Error("Unrelated target");
       const info = await lstat(related);
       if (!info.isDirectory()) throw new Error("Invalid related root");
       base = related;
+      baseInfo = info;
       entries.push({ base, device: info.dev, inode: info.ino });
     }
     const parts = relative(base, target).split(sep);
@@ -280,6 +307,9 @@ async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, 
     const create = key === "newPath" || (key === "filePath" &&
       (op.detailType === "write" || /^(?:write_to_file|write_file)$/.test(op.toolName)));
     let current = base;
+    let existingParent = baseInfo;
+    let existingParentPath = base;
+    let missing = false;
     for (const [index, part] of parts.entries()) {
       signal.throwIfAborted();
       current = join(current, part);
@@ -287,15 +317,41 @@ async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, 
         if ((create || (stageRead && !guidance)) && error.code === "ENOENT") return null;
         throw error;
       });
-      if (!info) break;
+      if (!info) {
+        missing = true;
+        break;
+      }
       const directory = index < parts.length - 1 || op.toolName === "list_dir";
       if (info.isSymbolicLink() || await realpath(current) !== current ||
           (directory ? !info.isDirectory() : !info.isFile() || info.nlink !== 1)) {
         throw new Error("Indirect local target");
       }
+      if (isTempWrite && typeof process.getuid === "function" && info.uid !== process.getuid()) {
+        throw new Error("Foreign temp target");
+      }
       if (guidance && !directory) await verifyGuidance(current, info, signal);
       const identity = { key, index, device: info.dev, inode: info.ino, mode: info.mode, uid: info.uid, gid: info.gid };
       entries.push(stageRead && directory ? identity : { ...identity, modified: info.ctimeMs, size: info.size });
+      if (directory) {
+        existingParent = info;
+        existingParentPath = current;
+      }
+    }
+    if (isTempWrite && missing) {
+      const parentIdentity = {
+        key,
+        missingParent: existingParentPath,
+        device: existingParent.dev,
+        inode: existingParent.ino,
+        mode: existingParent.mode,
+        uid: existingParent.uid,
+        gid: existingParent.gid,
+      };
+      entries.push(
+        existingParentPath === base
+          ? parentIdentity
+          : { ...parentIdentity, modified: existingParent.ctimeMs },
+      );
     }
   }
   return { root, device: rootInfo.dev, inode: rootInfo.ino, entries };

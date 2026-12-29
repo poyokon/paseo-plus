@@ -19,6 +19,7 @@ const factoryEvidence = await import("../../shared/factory-evidence");
 const inbox = await import("../../shared/design-inbox");
 const columns = await import("../bots/columns");
 const sharedFactory = await import("../../shared/factory");
+const sharedOutline = await import("../../shared/outline");
 const factoryModel = await import("./model");
 const factoryHostRegistry = await import("./host-registry");
 const factoryStore = await import("./store");
@@ -1723,7 +1724,7 @@ test("3-slot Settings Screen distinguishes adaptive routing from fixed dual-mode
   assert.equal(h.calls.settingsSave.length, 4);
 });
 
-test("Workbench surfaces the conversation action and /factory slash command starts investigation + opens sidecar panel", async () => {
+test("Workbench surfaces the conversation action and /factory slash command starts investigation + opens sidecar panel", async t => {
   const needsDecision = makeRun("run-inbox-1", {
     title: "等待决策的收件箱任务",
     phase: "prepare",
@@ -1830,6 +1831,7 @@ test("Workbench surfaces the conversation action and /factory slash command star
     "./shared/supervisor-workspaces": { supervisorSettings: { id: "supervisor-workspaces" } },
     "./shared/auto-review": { autoReviewSettings: { id: "auto-review" } },
     "./shared/factory": sharedFactory,
+    "./shared/outline": sharedOutline,
     "./shared/fingerprint": { FINGERPRINT_PANEL_ID: "fp-panel", FINGERPRINT_SETTINGS_ID: "fp-settings" },
     "./shared/live-speed": { LIVE_SPEED_SCREEN_ID: "live-speed" },
     "./shared/next-prompt": { SETTINGS_ID: "next-prompt", refreshNextPromptRpc: {} },
@@ -1841,6 +1843,20 @@ test("Workbench surfaces the conversation action and /factory slash command star
 
   const headerIds: string[] = [];
   const designRoutes: unknown[] = [];
+  type Header = import("@getpaseo/plugin/client").PluginHeaderButtonContribution;
+  const headers: Header[] = [];
+  const removed: Header[] = [];
+  let workspaces!: {
+    snapshot(data: { entries: { id: string }[] }): void;
+    update(data: { type: "workspace_update"; payload: { kind: "upsert"; workspace: { id: string } } | { kind: "remove"; id: string } }): void;
+  };
+  const layout = {
+    focusedTabId: "focused",
+    panes: [{ activeTabId: "visible" }],
+    tabs: ["hidden", "visible", "focused"].map(id => ({ id, panelId: "paseo/agent", params: { agentId: "agent-" + id } })),
+  };
+  const panels: unknown[] = [];
+  let releases = 0;
   const dispose = contribute({
     addWorkspacePanel: noop,
     addScreen: ({ id, Component }: { id: string; Component: (props: unknown) => VNode }) => {
@@ -1874,16 +1890,22 @@ test("Workbench surfaces the conversation action and /factory slash command star
     addSidebarView: noop,
     addTimelineTransformer: noop,
     addTimelineRenderer: noop,
-    addHeaderButton: () => ({ remove() {} }),
-    workspaceLayout: () => ({ open() {} }),
+    addHeaderButton: (header: Header) => {
+      headers.push(header);
+      return { remove: () => removed.push(header) };
+    },
+    workspaceLayout: (id: string) => ({
+      get: () => layout,
+      open: (...args: unknown[]) => panels.push([id, ...args]),
+    }),
     rpc: async () => ({ enabled: false }),
     paseo: {
       workspaces: {
         list: async () => ({
           subscription: {
             ready: Promise.resolve(),
-            subscribe: () => () => {},
-            release: async () => {},
+            subscribe: (observer: typeof workspaces) => { workspaces = observer; return () => {}; },
+            release: async () => { releases++; },
           },
         }),
       },
@@ -1898,6 +1920,34 @@ test("Workbench surfaces the conversation action and /factory slash command star
   const designRoute = designRoutes[0] as { screenId: string; params: { tab: string } };
   assert.equal(designRoute.screenId, sharedFactory.FACTORY_SCREEN_ID);
   assert.equal(designRoute.params.tab, "design");
+  await t.test("outline header resolves focused, visible, then other open agents at click time", async () => {
+    await yieldToEventLoop();
+    workspaces.snapshot({ entries: [{ id: "ws" }] });
+    workspaces.update({ type: "workspace_update", payload: { kind: "upsert", workspace: { id: "ws" } } });
+    const buttons = headers.filter(header => header.id === "open-session-outline");
+    assert.equal(buttons.length, 1);
+    const { button } = buttons[0];
+    assert.equal(button.title, "打开会话大纲");
+    assert.equal(button.icon, "ListTree");
+    assert.equal(button.behavior.kind, "action");
+    const { onPress } = button.behavior;
+    await onPress();
+    layout.tabs[2].panelId = "paseo/file";
+    await onPress();
+    layout.panes[0].activeTabId = "focused";
+    await onPress();
+    layout.tabs = layout.tabs.filter(tab => tab.panelId === "paseo/file");
+    await onPress();
+    layout.tabs = [];
+    await onPress();
+    assert.deepEqual(panels, ["focused", "visible", "hidden"].map(id => [
+      "ws", { panelId: sharedOutline.OUTLINE_ID, params: { agentId: "agent-" + id } }, { placement: { type: "beside" } },
+    ]));
+    workspaces.update({ type: "workspace_update", payload: { kind: "remove", id: "ws" } });
+    assert.deepEqual(removed, headers);
+    workspaces.update({ type: "workspace_update", payload: { kind: "upsert", workspace: { id: "new" } } });
+    assert.ok(headers.some(header => header.workspaceId === "new" && header.id === "open-session-outline"));
+  });
   assert.ok(workspaceSettings);
   assert.equal(workspaceSettings({}).type, "BotList");
   assert.deepEqual(headerIds.slice(headerIds.indexOf("live-speed"), headerIds.indexOf("live-speed") + 2), ["live-speed", "bots"]);
@@ -1972,6 +2022,8 @@ test("Workbench surfaces the conversation action and /factory slash command star
   assert.deepEqual(lifecycle, ["timeline", "pill"]);
   assert.deepEqual([...botEntries].sort(), ["bot-composer", "bot-project-filter", "bot-shortcuts"]);
   dispose();
+  assert.deepEqual(removed, headers);
+  assert.equal(releases, 1);
   assert.equal(botEntries.size, 0);
   assert.deepEqual(lifecycle, ["timeline", "pill", "remove pill", "remove timeline", "stop store", "stop pending"]);
 });
