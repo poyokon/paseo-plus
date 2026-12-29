@@ -32,7 +32,7 @@ import { readTokenStatsRpc, tokenTotal, type TokenStatsRange } from "../../share
 import { FingerprintOverviewTab } from "../fingerprint/overview-tab";
 
 import { formatClock } from "./format";
-import { createMultiHostLiveSpeedFeed, useLiveSpeedHosts } from "./host-registry";
+import { createMultiHostLiveSpeedFeed, useLiveClock, useLiveSpeedHosts } from "./host-registry";
 import { LiveRateCard } from "./live-rate";
 import {
   buildHostLabels,
@@ -418,9 +418,10 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
 
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [windowMinutes, setWindowMinutes] = useState<LiveSpeedWindow>(30);
-  const [localSnapshot, setLocalSnapshot] = useState<LiveSpeedSnapshot | null>(null);
+  const [localSnapshot, setLocalSnapshot] = useState<(LiveSpeedSnapshot & { receivedAt: number }) | null>(null);
   const localSubInput = useMemo(() => ({ windowMinutes }), [windowMinutes]);
-  const localSubState = useSubscription(watchLiveSpeedSubscription, localSubInput, setLocalSnapshot);
+  const receive = useCallback((event: LiveSpeedSnapshot) => setLocalSnapshot({ ...event, receivedAt: Date.now() }), []);
+  const localSubState = useSubscription(watchLiveSpeedSubscription, localSubInput, receive);
   const localSubError =
     localSubState.status === "error"
       ? localSubState.error.message.trim() || "实时订阅异常"
@@ -445,6 +446,7 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
     remoteLiveFeed.read,
   );
 
+  const liveNow = useLiveClock([localSnapshot?.receivedAt, ...remoteLiveState.receivedAt.values()]);
   const { snapshot, liveSubFailures, liveSubAllError } = useMemo(() => {
     const activeSnapshots: HostLiveSpeedSnapshot[] = [];
     const failures: HostFailure[] = [];
@@ -458,6 +460,7 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
             hostId: target.hostId,
             hostLabel: isAllHosts ? target.label : undefined,
             snapshot: localSnapshot,
+            receivedAt: localSnapshot.receivedAt,
           });
         }
         continue;
@@ -468,6 +471,7 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
           hostId: target.hostId,
           hostLabel: isAllHosts ? target.label : undefined,
           snapshot: hostSnap,
+          receivedAt: remoteLiveState.receivedAt.get(target.hostId),
         });
       }
       const hostErr = remoteLiveState.errors.get(target.hostId);
@@ -476,7 +480,7 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
       }
     }
 
-    const merged = mergeLiveSpeedSnapshots(activeSnapshots, { multiHost: isAllHosts });
+    const merged = mergeLiveSpeedSnapshots(activeSnapshots, { multiHost: isAllHosts, now: liveNow });
     const allErr =
       activeSnapshots.length === 0 && failures.length > 0
         ? failures.map((item) => (isAllHosts ? `${item.hostLabel}：${item.error}` : item.error)).join("；")
@@ -486,7 +490,7 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
       liveSubFailures: activeSnapshots.length > 0 ? failures : [],
       liveSubAllError: allErr,
     };
-  }, [targets, host.id, localSnapshot, localSubError, remoteLiveState.snapshots, remoteLiveState.errors, isAllHosts]);
+  }, [targets, host.id, localSnapshot, localSubError, remoteLiveState, isAllHosts, liveNow]);
 
   const tokenCacheRef = useRef<TokenRangeCache>({});
   const [tokenCache, setTokenCache] = useState(tokenCacheRef.current);

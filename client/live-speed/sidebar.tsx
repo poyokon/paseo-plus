@@ -6,7 +6,7 @@ import {
   useSubscription,
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import {
   LIVE_SPEED_SCREEN_ID,
@@ -18,6 +18,7 @@ import { formatRate } from "./format";
 import {
   type LiveSpeedHostEntry,
   useLiveSpeedHosts,
+  useLiveClock,
 } from "./host-registry";
 import {
   aggregateSidebarSummary,
@@ -214,13 +215,15 @@ function LiveSpeedSidebarFallback({
   rateMode: SidebarRateMode;
   isMultiHost: boolean;
 }) {
-  const [fallbackSummary, setFallbackSummary] = useState<LiveSpeedSummary>({
+  const [fallbackSummary, setFallbackSummary] = useState<LiveSpeedSummary & { receivedAt?: number }>({
     liveRate: 0,
     runningCount: 0,
     waiting: false,
   });
   const subInput = useMemo(() => ({}), []);
-  const subState = useSubscription(watchLiveSpeedSummary, subInput, setFallbackSummary);
+  const receive = useCallback((event: LiveSpeedSummary) => setFallbackSummary({ ...event, receivedAt: Date.now() }), []);
+  const subState = useSubscription(watchLiveSpeedSummary, subInput, receive);
+  const now = useLiveClock([fallbackSummary.receivedAt]);
   const summary = useMemo(
     () =>
       aggregateSidebarSummary({
@@ -228,9 +231,11 @@ function LiveSpeedSidebarFallback({
         registry,
         currentHostId: host.id,
         fallbackSummary,
+        fallbackReceivedAt: fallbackSummary.receivedAt,
+        now,
         fallbackStatus: subState.status,
       }),
-    [hosts, registry, host.id, fallbackSummary, subState.status],
+    [hosts, registry, host.id, fallbackSummary, subState.status, now],
   );
   return (
     <LiveSpeedSidebarRow
@@ -247,6 +252,7 @@ function LiveSpeedSidebarFallback({
 export function LiveSpeedSidebarItem(props: PluginSidebarItemProps) {
   const hosts = useHosts();
   const registry = useLiveSpeedHosts();
+  const now = useLiveClock(Array.from(registry.values(), entry => entry.summaryReceivedAt));
   const { mode: rateMode } = useSidebarRateMode();
   const isMultiHost = hosts.length > 1;
   if (!registry.has(props.host.id)) {
@@ -264,6 +270,7 @@ export function LiveSpeedSidebarItem(props: PluginSidebarItemProps) {
     hosts,
     registry,
     currentHostId: props.host.id,
+    now,
   });
   return (
     <LiveSpeedSidebarRow

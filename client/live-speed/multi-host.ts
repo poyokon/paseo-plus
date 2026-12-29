@@ -1,6 +1,11 @@
 import type { PluginClientContext, PluginHostSummary } from "@getpaseo/plugin/client";
 import {
   LIVE_SPEED_BUCKET_MS,
+  LIVE_HOST_STALE_MS,
+  LIVE_RATE_WINDOW_MS,
+  LIVE_RATE_SECONDARY_MS,
+  liveRateFor,
+  resolveHeadlineRate,
   resolveAgentDisplayRate,
   type LiveSpeedAgent,
   type LiveSpeedBucket,
@@ -253,21 +258,31 @@ export function buildHostShortTags(
   return result;
 }
 
+function isStale(receivedAt: number | undefined, now: number): boolean {
+  return receivedAt !== undefined && now - receivedAt > LIVE_HOST_STALE_MS;
+}
+
 export function aggregateSidebarSummary(input: {
   hosts: readonly PluginHostSummary[];
   registry: ReadonlyMap<string, LiveSpeedHostEntry>;
   currentHostId: string;
   fallbackSummary?: LiveSpeedSummary | null;
   fallbackStatus?: LiveSpeedSummaryStatus;
+  fallbackReceivedAt?: number;
+  now?: number;
 }): AggregatedSidebarSummary {
-  const { hosts, registry, currentHostId, fallbackSummary = null, fallbackStatus = "connecting" } = input;
+  const { registry, currentHostId, fallbackStatus = "connecting", now = Date.now() } = input;
+  const hosts = [...new Map(input.hosts.map(host => [host.serverId, host])).values()];
+  const fallbackSummary = fallbackStatus === "closed" || isStale(input.fallbackReceivedAt, now)
+    ? null : input.fallbackSummary;
 
   if (hosts.length <= 1) {
     const entry = registry.get(currentHostId);
     const singleHost = hosts[0];
     const singleLabel = singleHost?.label?.trim() || entry?.label?.trim() || currentHostId;
     const singleTag = firstChars(singleLabel, 1);
-    if (entry && entry.summaryStatus === "live" && entry.summary) {
+    const online = !singleHost || singleHost.status === "online";
+    if (online && entry && entry.summaryStatus === "live" && entry.summary && !isStale(entry.summaryReceivedAt, now)) {
       const liveRate = Number(entry.summary.liveRate.toFixed(1));
       return {
         liveRate,
@@ -285,7 +300,7 @@ export function aggregateSidebarSummary(input: {
         }],
       };
     }
-    if (!entry && fallbackSummary && fallbackStatus !== "error") {
+    if (online && !entry && fallbackSummary && fallbackStatus !== "error") {
       const liveRate = Number(fallbackSummary.liveRate.toFixed(1));
       return {
         liveRate,
@@ -331,7 +346,7 @@ export function aggregateSidebarSummary(input: {
     const shortTag = shortTags[host.serverId] || firstChars(label, 1);
     const entry = registry.get(host.serverId);
     if (entry) {
-      if (entry.summaryStatus === "live" && entry.summary) {
+      if (entry.summaryStatus === "live" && entry.summary && !isStale(entry.summaryReceivedAt, now)) {
         const hostRate = Number(entry.summary.liveRate.toFixed(1));
         liveRate += entry.summary.liveRate;
         runningCount += entry.summary.runningCount;
@@ -1113,6 +1128,7 @@ export function mergeTokenStats(inputs: readonly HostTokenStats[]): MergedTokenS
 
 export type HostLiveSpeedSnapshot = {
   readonly hostId: string;
+  readonly receivedAt?: number;
   readonly hostLabel?: string;
   readonly snapshot: LiveSpeedSnapshot;
 };
@@ -1130,12 +1146,37 @@ function alignBucketAt(at: number, bucketMs: number): number {
   return Math.floor(at / bucketMs) * bucketMs;
 }
 
+function expireLiveRates(snapshot: LiveSpeedSnapshot): LiveSpeedSnapshot {
+  const zero = { output10s: 0, output60s: 0, liveTokPerSec: 0, throughput60s: 0, activeAgents: 0,
+    inputPerMin: 0, callsPerMin: 0 };
+  return {
+    ...snapshot,
+    now: { ...zero, waitingAgents: 0 },
+    providers: snapshot.providers.map(provider => ({ ...provider, ...zero })),
+    agents: snapshot.agents.map(agent => ({ ...agent, output10s: 0, output60s: 0, liveTokPerSec: null,
+      status: "idle", waiting: null })),
+  };
+}
+
 export function mergeLiveSpeedSnapshots(
-  inputs: readonly HostLiveSpeedSnapshot[],
-  options: { multiHost?: boolean } = {},
+  events: readonly HostLiveSpeedSnapshot[],
+  options: { multiHost?: boolean; now?: number } = {},
 ): MergedLiveSpeedSnapshot | null {
+  const clock = options.now ?? Date.now();
+  const latest = new Map<string, HostLiveSpeedSnapshot>();
+  for (const event of events) {
+    const previous = latest.get(event.hostId);
+    if (!previous || (event.receivedAt ?? clock) >= (previous.receivedAt ?? clock)) latest.set(event.hostId, event);
+  }
+  const inputs = Array.from(latest.values(), event => isStale(event.receivedAt, clock)
+    ? { ...event, snapshot: expireLiveRates(event.snapshot) } : event);
   if (inputs.length === 0) return null;
 
+  const rolling = inputs.some(({ snapshot }) => snapshot.now.output10s !== undefined);
+  const seconds = LIVE_RATE_WINDOW_MS / 1_000;
+  const minute = LIVE_RATE_SECONDARY_MS / 1_000;
+  let output10s = 0;
+  let output60s = 0;
   const first = inputs[0]!.snapshot;
   const bucketMs = LIVE_SPEED_BUCKET_MS;
   const windowMinutes = first.windowMinutes;
@@ -1172,6 +1213,10 @@ export function mergeLiveSpeedSnapshots(
 
     now.throughput60s += snapshot.now.throughput60s;
     now.liveTokPerSec += snapshot.now.liveTokPerSec;
+    if (rolling) {
+      output10s += snapshot.now.output10s ?? Math.round(resolveHeadlineRate(snapshot).rate * seconds);
+      output60s += snapshot.now.output60s ?? Math.round(snapshot.now.throughput60s * minute);
+    }
     now.inputPerMin += snapshot.now.inputPerMin;
     now.activeAgents += snapshot.now.activeAgents;
     now.waitingAgents += snapshot.now.waitingAgents;
@@ -1233,6 +1278,12 @@ export function mergeLiveSpeedSnapshots(
       if (provider.source === "live-stream") existing.summary.source = "live-stream";
       existing.summary.throughput60s += provider.throughput60s;
       existing.summary.liveTokPerSec += provider.liveTokPerSec;
+      if (rolling) {
+        existing.summary.output10s = (existing.summary.output10s ?? 0) +
+          (provider.output10s ?? Math.round(provider.liveTokPerSec * seconds));
+        existing.summary.output60s = (existing.summary.output60s ?? 0) +
+          (provider.output60s ?? Math.round(provider.throughput60s * minute));
+      }
       existing.summary.inputPerMin += provider.inputPerMin;
       existing.summary.callsPerMin += provider.callsPerMin;
       existing.summary.outputWindow += provider.outputWindow;
@@ -1304,8 +1355,8 @@ export function mergeLiveSpeedSnapshots(
   const providers: LiveSpeedProviderSummary[] = [...providersByName.values()]
     .map(({ summary, decodeWeighted, decodeWeight }) => ({
       ...summary,
-      throughput60s: Number(summary.throughput60s.toFixed(1)),
-      liveTokPerSec: Number(summary.liveTokPerSec.toFixed(1)),
+      throughput60s: Number((summary.output60s === undefined ? summary.throughput60s : summary.output60s / minute).toFixed(1)),
+      liveTokPerSec: summary.output10s === undefined ? Number(summary.liveTokPerSec.toFixed(1)) : liveRateFor(summary.output10s),
       avgDecodeTokPerSec: decodeWeight > 0 ? Number((decodeWeighted / decodeWeight).toFixed(1)) : null,
     }))
     .sort((a, b) => b.liveTokPerSec - a.liveTokPerSec || b.throughput60s - a.throughput60s || b.outputWindow - a.outputWindow);
@@ -1326,8 +1377,9 @@ export function mergeLiveSpeedSnapshots(
     startAt,
     buckets,
     now: {
-      throughput60s: Number(now.throughput60s.toFixed(1)),
-      liveTokPerSec: Number(now.liveTokPerSec.toFixed(1)),
+      ...(rolling ? { output10s, output60s } : {}),
+      throughput60s: Number((rolling ? output60s / minute : now.throughput60s).toFixed(1)),
+      liveTokPerSec: rolling ? liveRateFor(output10s) : Number(now.liveTokPerSec.toFixed(1)),
       inputPerMin: now.inputPerMin,
       activeAgents: now.activeAgents,
       waitingAgents: now.waitingAgents,
