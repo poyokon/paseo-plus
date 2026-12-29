@@ -25,7 +25,7 @@ export function registerObservatoryStats(server: PluginServerContext) {
         }), AbortSignal.any([lifetime.signal, AbortSignal.timeout(10_000)]));
         if (page.error || lifetime.signal.aborted) return;
         store.recordContent(agentId, at, page.entries.filter(entry => entry.turnId === turnId).map(entry => entry.item),
-          page.agent ? statsAgentMetadata(page.agent) : undefined);
+          page.agent ? statsAgentMetadata(page.agent) : undefined, recorded);
       }).catch(() => {}).finally(() => pending.delete(task));
       pending.add(task);
     }),
