@@ -38,6 +38,130 @@ function permitsScheduledTurn(
   return modes.some(item => item.id === mode && item.isUnattended === false) || safeBotMode([{ id: mode }]) === mode;
 }
 
+export interface DispatchAuthorizedBotMessageInput {
+  botId: string;
+  agentId: string;
+  prompt: string;
+  paseo: Paseo;
+  resolveBot: () => Promise<BotRecord | undefined>;
+  autonomy?: ReturnType<typeof createBotAutonomy>;
+  messageId?: string;
+  signal?: AbortSignal;
+  deadlineMs?: number;
+  now?: () => number;
+  verifyLease?: () => boolean;
+  onBeforeSend?: () => void;
+}
+
+export type DispatchAuthorizedBotMessageResult =
+  | { status: "queued"; agentId: string; messageId: string }
+  | { status: "skipped_no_agent" }
+  | { status: "aborted" }
+  | { status: "failed" };
+
+export async function dispatchAuthorizedBotScheduledMessage(
+  input: DispatchAuthorizedBotMessageInput,
+): Promise<DispatchAuthorizedBotMessageResult> {
+  const {
+    botId,
+    agentId,
+    prompt,
+    paseo,
+    resolveBot,
+    autonomy,
+    signal,
+    deadlineMs,
+    verifyLease,
+    onBeforeSend,
+  } = input;
+  const clock = input.now ?? Date.now;
+  const messageId = input.messageId ?? randomUUID();
+  const isAborted = () =>
+    Boolean(signal?.aborted) ||
+    (deadlineMs !== undefined && clock() >= deadlineMs) ||
+    (verifyLease !== undefined && !verifyLease());
+
+  let marked = false;
+  try {
+    if (isAborted()) {
+      return { status: "aborted" };
+    }
+    const bot = await resolveBot();
+    if (isAborted()) {
+      return { status: "aborted" };
+    }
+    if (!bot || bot.id !== botId) {
+      return { status: "skipped_no_agent" };
+    }
+    const target = boundWorkspaceId(bot, agentId);
+    if (!target) {
+      return { status: "skipped_no_agent" };
+    }
+    const workspace = await readWorkspace(bot, target, paseo);
+    if (isAborted()) {
+      return { status: "aborted" };
+    }
+    if (!workspace) {
+      return { status: "skipped_no_agent" };
+    }
+    try {
+      assertHome(bot, workspace);
+    } catch {
+      return { status: "skipped_no_agent" };
+    }
+    const handle = paseo.agents.ref(agentId);
+    const agent = (await handle.refresh())?.agent;
+    if (isAborted()) {
+      return { status: "aborted" };
+    }
+    const latestBot = await resolveBot();
+    if (isAborted()) {
+      return { status: "aborted" };
+    }
+    if (!latestBot || latestBot.id !== botId) {
+      return { status: "skipped_no_agent" };
+    }
+    try {
+      assertHome(latestBot, workspace);
+    } catch {
+      return { status: "skipped_no_agent" };
+    }
+    const activeMatch =
+      latestBot.activeAgentId === agentId ||
+      latestBot.threads.some((thread) => thread.agentId === agentId && !thread.endedAt);
+    if (
+      !activeMatch ||
+      boundWorkspaceId(latestBot, agentId) !== target ||
+      !isWorkspacePermitted(latestBot, workspace) ||
+      !agent ||
+      agent.id !== agentId ||
+      agent.workspaceId !== target ||
+      agent.internal ||
+      agent.archivedAt ||
+      agent.status === "closed" ||
+      botBindingIssue(latestBot, agent) ||
+      isExcludedBotSession(agent) ||
+      !permitsScheduledTurn(latestBot, agent) ||
+      agent.metadata?.[BOT_ID_METADATA_KEY] !== botId
+    ) {
+      return { status: "skipped_no_agent" };
+    }
+    if (isAborted()) {
+      return { status: "aborted" };
+    }
+    onBeforeSend?.();
+    autonomy?.markAutomatedTurn(agentId, { botId, messageId, kind: "schedule" });
+    marked = true;
+    await handle.send(prompt, { activeTurnBehavior: "queue", messageId });
+    return { status: "queued", agentId, messageId };
+  } catch {
+    if (marked) {
+      autonomy?.clearAutomatedTurn(agentId, messageId);
+    }
+    return { status: "failed" };
+  }
+}
+
 function nextTime(rule: Rule, now: number, anchor = now) {
   if (rule.kind === "cron") return new Date(nextBotCron(rule.cron!, now)!).toISOString();
   const interval = rule.intervalMs!;

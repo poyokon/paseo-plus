@@ -565,9 +565,11 @@ test("B3 + #9: blocks 3-stage terminal regression and terminal-to-terminal tampe
   );
 
   let clock = Date.parse("2026-12-28T12:06:00Z");
+  const scriptStoreDir = await createTempDir(t, "script-store-");
   const mock = createMockServer();
   const cleanup = registerSchedules(mock.server, {
     schedulesDir: dir,
+    scriptStorePath: join(scriptStoreDir, "script-schedules.json"),
     now: () => clock,
     enableWatch: false,
   });
@@ -727,9 +729,11 @@ test("registerSchedules watchSchedules pushes live updates, respects generation 
   );
 
   let clock = Date.parse("2026-12-28T13:00:00Z");
+  const scriptStoreDir = await createTempDir(t, "script-store-");
   const mock = createMockServer();
   const cleanup = registerSchedules(mock.server, {
     schedulesDir: dir,
+    scriptStorePath: join(scriptStoreDir, "script-schedules.json"),
     now: () => {
       clock += 1000;
       return clock;

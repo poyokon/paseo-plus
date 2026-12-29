@@ -159,6 +159,9 @@ function AccountCard({ account, theme, compact, now, showHostBadge = false }: {
   const summary = account.windows.filter(q => q.summary || (q.alarm && currentReading(account,q,now)));
   const fold = compact && summary.length > 0 && summary.length < account.windows.length;
   const shown = fold && !expanded ? summary : account.windows;
+  const hostLabels = account.hostLabels ?? (account.hostLabel ? [account.hostLabel] : []);
+  const hostBadge = hostLabels.slice(0, 2).join(" · ")
+    + (hostLabels.length > 2 ? ` +${hostLabels.length - 2}` : "");
   return (
     <View style={{ gap: 8 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
@@ -167,7 +170,7 @@ function AccountCard({ account, theme, compact, now, showHostBadge = false }: {
           <Text style={{fontWeight:"800",fontSize:12,color:"#ffffff"}}>{account.source.charAt(0).toUpperCase()}</Text>
         </View>
         <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700", flexShrink: 1 }}>{account.source}</Text>
-        {showHostBadge && account.hostLabel && <Badge theme={theme} tone="blue" icon="Server" label={account.hostLabel} />}
+        {showHostBadge && hostBadge && <Badge theme={theme} tone="blue" icon="Server" label={hostBadge} />}
         {account.maskedAccount && (
           <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{account.maskedAccount}</Text>
         )}
