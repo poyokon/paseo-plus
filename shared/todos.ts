@@ -53,8 +53,8 @@ export const captureTodo = defineRpc({
   name: "todos.capture", input: z.strictObject({
     ...todoAttributes.partial().shape,
     agentId: id, workspaceId: id, hostId: id.optional(), title: title.optional(), note: note.optional(),
-    archiveSource: z.boolean().optional(),
-  }),
+    archiveSource: z.boolean().optional(), outlineExcerpt: z.string().trim().min(1).max(6000).optional(),
+  }).refine(input => !input.outlineExcerpt || !input.archiveSource),
   output: z.object({ todo: todoSchema, archived: z.boolean(), warning: z.string().optional() }),
 });
 

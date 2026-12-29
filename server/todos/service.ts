@@ -125,7 +125,8 @@ export async function capture(store: TodoStore, paseo: Paseo, input: Capture, op
   const extra = await attributes(paseo, options, input);
   const busy = isBusyBotThread(agent);
   const updatedAt = agent.updatedAt;
-  const context = await checkpoint(paseo, agent.id, settings);
+  const excerpt = input.outlineExcerpt && clean(input.outlineExcerpt).slice(0, 6000);
+  const context = excerpt ? { excerpt, summary: excerpt } : await checkpoint(paseo, agent.id, settings);
   caller?.signal.throwIfAborted();
   const todo = await store.add({
     title: clean(input.title || agent.title || workspaceTitle || "未命名会话").slice(0, 240),

@@ -425,3 +425,16 @@ test("running upstream capture waits for its own completed turn and revalidates 
     assert.deepEqual(f.archivedWorkspaces, []);
   }
 });
+
+test("outline captures the chosen turn locally without summarizing the latest turn or archiving", async t => {
+  const f = await fixture(t);
+  const { captureTodo } = await import("../../shared/todos");
+  const outlineExcerpt = "用户：早先的问题\n助手：已处理 fakeConfiguredKey";
+  assert.equal(captureTodo.input.safeParse({ ...input, outlineExcerpt }).success, false);
+  const result = await capture(f.store, f.paseo, { ...input, archiveSource: false, outlineExcerpt }, f.options);
+  assert.equal(result.archived, false);
+  assert.equal(result.todo.source.agentId, "a");
+  assert.match(result.todo.excerpt, /早先的问题/);
+  assert.doesNotMatch(result.todo.excerpt, /fakeConfiguredKey|继续检查/);
+  assert.equal(result.todo.summary, result.todo.excerpt);
+});
