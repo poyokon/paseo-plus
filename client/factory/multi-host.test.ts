@@ -519,11 +519,6 @@ function mountMultiHostFactoryScreen(options: {
     "./store": storeStub,
     "./settings": { FactorySettingsScreen: () => null },
     "./conversation-sample": { ConversationSample: () => null },
-    "../design-inbox/screen": {
-      DesignInbox: () => null,
-      inboxSelectionTheme: (theme: unknown) => theme,
-      useDesignInbox: () => ({ count: 0, clear() {} }),
-    },
   };
 
   function loadMod(fn: (exports: Record<string, unknown>, require: (id: string) => unknown) => unknown) {

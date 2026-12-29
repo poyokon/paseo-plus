@@ -65,6 +65,8 @@ export const inboxFile = inboxSnapshot.extend({
     (item.status !== "discarded" || suppressed.includes(item.fingerprint))));
 export type InboxFile = z.infer<typeof inboxFile>;
 
+export const DESIGN_INBOX_SCREEN_ID = "design-inbox";
+
 export const designInbox = {
   list: listInbox, watch: watchInbox, apply: applyProposal, refine: refineProposal, discard: discardProposal,
   scanNow: scanInbox, updateSettings: updateInbox,

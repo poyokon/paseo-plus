@@ -17,7 +17,6 @@ import {
   type FactoryRun,
   type FactoryRunSafety,
 } from "../../shared/factory";
-import { DesignInbox, inboxSelectionTheme, useDesignInbox } from "../design-inbox/screen";
 import { Button, ConfirmBar, Notice, SearchField, StatusDot, row } from "../ui/primitives";
 import { createUiTokens, font, radius, readableSurfaceTheme, readableTextColor, space, stroke } from "../ui/tokens";
 import { FactoryArtifactBench } from "./artifact-bench";
@@ -182,18 +181,33 @@ export function FactorySidebarItem({
   );
 }
 
-type FactoryView = "split" | "board" | "design";
-
-function ViewModeToggle({ theme, value, onChange, board, count }: {
-  theme: PluginTheme; value: FactoryView; onChange(next: FactoryView): void; board: boolean; count: number;
+function ViewModeToggle({
+  theme,
+  value,
+  onChange,
+}: {
+  theme: PluginTheme;
+  value: "split" | "board";
+  onChange(next: "split" | "board"): void;
 }) {
-  return <View style={{ ...row, gap: space.xs }}>
-    <Button theme={theme} label="工作台" variant="ghost" selected={value === "split" || (!board && value === "board")}
-      onPress={() => onChange("split")} />
-    {board && <Button theme={theme} label="看板" variant="ghost" selected={value === "board"} onPress={() => onChange("board")} />}
-    <Button theme={inboxSelectionTheme(theme)} label={count > 0 ? `设计学习 (${count})` : "设计学习"} variant="ghost" selected={value === "design"}
-      accessibilityLabel={`设计学习，${count} 条待审`} onPress={() => onChange("design")} />
-  </View>;
+  return (
+    <View style={{ ...row, gap: space.xs }}>
+      <Button
+        theme={theme}
+        label="工作台"
+        variant="ghost"
+        selected={value === "split"}
+        onPress={() => onChange("split")}
+      />
+      <Button
+        theme={theme}
+        label="看板"
+        variant="ghost"
+        selected={value === "board"}
+        onPress={() => onChange("board")}
+      />
+    </View>
+  );
 }
 
 function HostFilterBar({
@@ -952,7 +966,6 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
 
 function FactoryWorkspace(props: PluginScreenProps & { staticPreview?: boolean }) {
   const { layout, host, params, navigation } = props;
-  const inbox = useDesignInbox();
   const theme = readableSurfaceTheme(props.theme);
   const t = createUiTokens(theme);
   const currentFeed = useFactoryFeed();
@@ -972,7 +985,7 @@ function FactoryWorkspace(props: PluginScreenProps & { staticPreview?: boolean }
   const [hostFilter, setHostFilter] = useState<string>(() => params.hostId ?? "all");
   const [selectedId, setSelectedId] = useState<string | null>(params.runId ?? null);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(params.hostId ?? (params.runId ? host.id : null));
-  const [viewMode, setViewMode] = useState<FactoryView>(params.tab === "design" ? "design" : "split");
+  const [viewMode, setViewMode] = useState<"split" | "board">("split");
   const [narrowDetailOpen, setNarrowDetailOpen] = useState(Boolean(params.runId));
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [collapsedCols, setCollapsedCols] = useState<Partial<Record<KanbanColumnKey, boolean>>>({});
@@ -982,12 +995,6 @@ function FactoryWorkspace(props: PluginScreenProps & { staticPreview?: boolean }
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [sampleOpen, setSampleOpen] = useState(false);
 
-  const destination = params.openId ?? params.tab;
-  const [lastTab, setLastTab] = useState(destination);
-  if (destination !== lastTab) {
-    setLastTab(destination);
-    setViewMode(params.tab === "design" ? "design" : "split");
-  }
   if (params.runId !== lastParamRunId || params.hostId !== lastParamHostId) {
     setLastParamRunId(params.runId);
     setLastParamHostId(params.hostId);
@@ -1459,13 +1466,6 @@ function FactoryWorkspace(props: PluginScreenProps & { staticPreview?: boolean }
     .filter(Boolean)
     .join(" · ");
 
-  const tabs = <ViewModeToggle theme={theme} value={viewMode} board={canShowBoard} count={inbox.count}
-    onChange={mode => { setViewMode(mode); setNarrowDetailOpen(false); setQuery(""); inbox.clear(); }} />;
-  if (viewMode === "design") return <View onLayout={handleLayout} style={{ flex: 1, backgroundColor: t.surface0 }}>
-    <View style={{ paddingHorizontal: space.lg, paddingVertical: space.sm, borderBottomWidth: stroke.thin, borderColor: t.border }}>{tabs}</View>
-    <DesignInbox theme={theme} feed={inbox} width={containerWidth} />
-  </View>;
-
   const resolvedStartHostId = startOpen
     ? startTargetHostId
     : writableHosts.some((option) => option.id === startTargetHostId)
@@ -1500,23 +1500,27 @@ function FactoryWorkspace(props: PluginScreenProps & { staticPreview?: boolean }
           flexWrap: "wrap",
         }}
       >
-        <View style={{ ...row, maxWidth: "100%" }}>
-          {!dualPane && narrowDetailOpen ? (
-            <Button
-              theme={theme}
-              variant="ghost"
-              icon="ChevronLeft"
-              label="任务列表"
-              onPress={() => setNarrowDetailOpen(false)}
-            />
-          ) : null}
-          {tabs}
-          {canShowBoard && viewMode === "board" && toolbarSummary ? (
-            <Text style={{ color: t.muted, fontSize: font.small, fontVariant: ["tabular-nums"] }}>
-              {toolbarSummary}
-            </Text>
-          ) : null}
-        </View>
+        {canShowBoard || (!dualPane && narrowDetailOpen) ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, flexShrink: 0 }}>
+            {!dualPane && narrowDetailOpen ? (
+              <Button
+                theme={theme}
+                variant="ghost"
+                icon="ChevronLeft"
+                label="任务列表"
+                onPress={() => setNarrowDetailOpen(false)}
+              />
+            ) : null}
+            {canShowBoard ? (
+              <ViewModeToggle theme={theme} value={viewMode} onChange={setViewMode} />
+            ) : null}
+            {canShowBoard && viewMode === "board" && toolbarSummary ? (
+              <Text style={{ color: t.muted, fontSize: font.small, fontVariant: ["tabular-nums"] }}>
+                {toolbarSummary}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
 
         {dualPane || !narrowDetailOpen || !selectedEntry ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: dualPane ? undefined : 1, flexShrink: 1, minWidth: 0 }}>
