@@ -31,7 +31,8 @@ import { FactoryWorkspaceBadge } from "./client/factory/workspace-badge";
 import { FingerprintAgentPanel } from "./client/fingerprint/panel";
 import { mountFingerprintPills } from "./client/fingerprint/pills";
 import { FingerprintSettingsScreen } from "./client/fingerprint/settings-screen";
-import { connectFingerprintStore } from "./client/fingerprint/store";
+import { connectFingerprintStore, withFingerprintStore } from "./client/fingerprint/store";
+import { connectLiveSpeedHost } from "./client/live-speed/host-registry";
 import { LiveSpeedScreen } from "./client/live-speed/screen";
 import { LiveSpeedSidebarItem } from "./client/live-speed/sidebar";
 import { mountNextPromptPills } from "./client/next-prompt/pills";
@@ -53,6 +54,7 @@ import { supervisorSettings } from "./shared/supervisor-workspaces";
 import { WORKTREES_SCREEN_ID } from "./shared/worktrees";
 import { connectSidebarPending } from "./client/sidebar-view/use-pending";
 import { GroupedSidebarView } from "./client/sidebar-view/view";
+import { connectTodoHost } from "./client/todos/host-registry";
 import { TodosScreen, TodosSidebarItem } from "./client/todos/screen";
 import { CaptureAnchor, type CaptureOpeners, type CaptureTarget } from "./client/todos/dialogs";
 import { TODOS_SCREEN_ID } from "./shared/todos";
@@ -314,7 +316,7 @@ export default function contribute(client: PluginClientContext) {
     id: FINGERPRINT_PANEL_ID,
     title: "会话指纹",
     icon: "Fingerprint",
-    Component: FingerprintAgentPanel,
+    Component: withFingerprintStore(client, FingerprintAgentPanel),
   });
   const removeSecretInputPanel = client.addAgentPanel({
     id: SECRET_INPUT_PANEL_ID,
@@ -346,6 +348,7 @@ export default function contribute(client: PluginClientContext) {
       );
     },
   });
+  const stopLiveSpeedHost = connectLiveSpeedHost(client);
   const removeLiveSpeedScreen = client.addScreen({
     id: LIVE_SPEED_SCREEN_ID,
     title: "Token 与速度",
@@ -376,6 +379,7 @@ export default function contribute(client: PluginClientContext) {
       openScreen({ screenId: WORKTREES_SCREEN_ID });
     },
   });
+  const stopTodoHost = connectTodoHost(client, { openDraft: launcher.openDraft });
   const captureOpeners: CaptureOpeners = new Map();
   let pendingCapture: CaptureTarget | undefined;
   let request = 0;
@@ -596,6 +600,7 @@ export default function contribute(client: PluginClientContext) {
     removeDeepSeekIcon?.();
     removeChoicesSlashCommand();
     for (const remove of removeTodos) remove();
+    stopTodoHost();
     removeReplySlashCommand();
     removeRichReplySettings();
     removeQuickChoicesSettings();
@@ -636,6 +641,7 @@ export default function contribute(client: PluginClientContext) {
     removeSupervisorSettings();
     removeLiveSpeedSidebar();
     removeLiveSpeedScreen();
+    stopLiveSpeedHost();
     removeNextSlashCommand();
     removeTitleSlashCommand();
     removeSecretSlashCommand();

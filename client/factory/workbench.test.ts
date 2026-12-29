@@ -18,7 +18,8 @@ const loader = registerLocalTs();
 const factoryEvidence = await import("../../shared/factory-evidence");
 const sharedFactory = await import("../../shared/factory");
 const factoryModel = await import("./model");
-const hostRegistry = await import("../host-registry");
+const factoryHostRegistry = await import("./host-registry");
+const factoryStore = await import("./store");
 const botModel = await import("../bots/model");
 const uiTokens = await import("../ui/tokens");
 const componentRenderer = await import("../../test-support/component-renderer");
@@ -545,6 +546,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       const id = typeof ref === "string" ? ref : ref?.id ?? "";
       return options.liveAgents?.[id] ?? null;
     },
+    useHosts: () => [],
     useWorkspace: () => ({ id: "ws-1", projectId: "proj-alpha", name: "ws-1" }),
     useWorkspaceLayout: () => ({
       open() {},
@@ -580,7 +582,11 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       calls.openPanel.push({ runId });
     },
     factoryPanelRunId: () => null,
+    disconnectedFactoryStore: factoryStore.disconnectedFactoryStore,
+    FactoryStoreProvider: ({ children }: { children: unknown }) => children,
     useFactoryFeed: () => feed,
+    useFactoryStore: () => null,
+    useFactoryHosts: () => new Map(),
     useWorkspaceFactoryRun: (workspaceId: string) =>
       factoryModel.pickWorkspaceRun(feedState.runs, workspaceId),
     useFactoryClock: () => currentClockMs,
@@ -609,6 +615,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     "../ui/tokens": uiTokens,
     "./tokens": uiTokens,
     "./model": factoryModel,
+    "./host-registry": factoryHostRegistry,
     "./store": storeStub,
   };
 
@@ -1765,9 +1772,14 @@ test("Workbench surfaces the conversation action and /factory slash command star
     "./client/fingerprint/panel": { FingerprintAgentPanel: () => null },
     "./client/fingerprint/pills": { mountFingerprintPills: () => () => {} },
     "./client/fingerprint/settings-screen": { FingerprintSettingsScreen: () => null },
-    "./client/fingerprint/store": { connectFingerprintStore: () => () => {} },
+    "./client/fingerprint/store": {
+      connectFingerprintStore: () => () => {},
+      withFingerprintStore: (_c: unknown, Comp: unknown) => Comp,
+    },
+    "./client/live-speed/host-registry": { connectLiveSpeedHost: () => () => {} },
     "./client/live-speed/screen": { LiveSpeedScreen: () => null },
     "./client/live-speed/sidebar": { LiveSpeedSidebarItem: () => null },
+    "./client/todos/host-registry": { connectTodoHost: () => () => {} },
     "./client/next-prompt/pills": { mountNextPromptPills: () => () => {} },
     "./client/next-prompt/settings-screen": { NextPromptSettingsScreen: () => null },
     "./client/next-prompt/store": { connectNextPromptStore: () => () => {} },
@@ -2977,7 +2989,7 @@ test("session detail channels reuse recent idle data and release evicted, expire
       case "@getpaseo/plugin": return { settingsRpc: () => ({}) };
       case "../../shared/factory": return sharedFactory;
       case "./model": return factoryModel;
-      case "../host-registry": return hostRegistry;
+      case "./host-registry": return factoryHostRegistry;
       case "react": return {
         createContext: () => ({}),
         useContext: () => store,

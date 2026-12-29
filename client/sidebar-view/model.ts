@@ -23,7 +23,7 @@ import {
   type BotWorkspaceLookup,
 } from "../bots/model";
 import { deliveryPresentation, isArchivedRun, isTerminalRun, newestCreatedRunsFirst, reviewReadyPresentation } from "../factory/model";
-import type { FactoryConnectionState, FactoryHost } from "../factory/store";
+import type { FactoryConnectionState, FactoryHostFeed } from "../factory/store";
 
 export const UNGROUPED_KEY = "prefix:__ungrouped__";
 export const UNGROUPED_TITLE = "未分组";
@@ -843,10 +843,10 @@ export function buildFactoryTaskWorkspaceKeys(
 }
 
 export function buildFactoryActivity(
-  feeds: ReadonlyMap<string, FactoryHost>,
+  feeds: ReadonlyMap<string, FactoryHostFeed>,
   hosts: readonly { serverId: string; status: HostConnectionStatus }[],
   hostFilter?: readonly string[],
-  local?: FactoryHost,
+  local?: FactoryHostFeed,
   conversations?: ReadonlyMap<string, { chat: { workspaceId: string } }>,
 ) {
   const taskKeys = new Set<string>();

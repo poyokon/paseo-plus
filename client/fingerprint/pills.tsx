@@ -23,7 +23,11 @@ import {
   getDeclarativeComposerPillApi,
 } from "../ui/composer-pill-compat";
 import { FingerprintTargetCard, fingerprintStatusLabels } from "./overview-tab";
-import { fingerprintRetryDelay, getFingerprintOverview, subscribeFingerprintStore, useFingerprintOverview } from "./store";
+import {
+  fingerprintRetryDelay,
+  getFingerprintClientStore,
+  type FingerprintClientStore,
+} from "./store";
 
 type PillMode = FingerprintSettingsValues["pillMode"];
 
@@ -55,41 +59,42 @@ function visiblePillState(item: FingerprintTargetSummary | undefined, mode: Pill
 function FingerprintAgentPopoverBody({
   agentId,
   theme,
+  store,
 }: {
   agentId: string;
   theme: PluginButtonContentProps["theme"];
+  store: FingerprintClientStore;
 }) {
   const agent = useAgent(agentId);
-  const overview = useFingerprintOverview();
+  const overview = useSyncExternalStore(store.subscribe, store.read, store.read);
   const current = agent && overview ? matchFingerprintTarget(overview.items, agent) : undefined;
   return current ? (
     <ScrollView style={{ width: 350, maxWidth: "100%", maxHeight: 420 }}>
-      <FingerprintTargetCard theme={theme} item={current} />
+      <FingerprintTargetCard theme={theme} item={current} executor={store.run} />
     </ScrollView>
   ) : null;
-}
-
-function FingerprintDeclarativePopover({ agentId, theme }: ComposerPillPopoverProps) {
-  if (!agentId) return null;
-  return <FingerprintAgentPopoverBody agentId={agentId} theme={theme} />;
 }
 
 function FingerprintAgentPillItem({
   agentId,
   openPopover,
   ComposerPill,
+  PopoverContent,
+  store,
   subscribeMode,
   getMode,
 }: {
   agentId: string;
   openPopover: ComposerPillItemProps["openPopover"];
   ComposerPill: ComponentType<DeclarativeComposerPillProps>;
+  PopoverContent: ComponentType<ComposerPillPopoverProps>;
+  store: FingerprintClientStore;
   subscribeMode: (listener: () => void) => () => void;
   getMode: () => PillMode | null;
 }) {
   const mode = useSyncExternalStore(subscribeMode, getMode, getMode);
   const agent = useAgent(agentId);
-  const overview = useFingerprintOverview();
+  const overview = useSyncExternalStore(store.subscribe, store.read, store.read);
   const item = agent && overview ? matchFingerprintTarget(overview.items, agent) : undefined;
   const visible = visiblePillState(item, mode);
   if (!visible) return null;
@@ -99,12 +104,13 @@ function FingerprintAgentPillItem({
       icon={visible.latestStatus === "drift" ? "TriangleAlert" : "Fingerprint"}
       label={label}
       title={`会话指纹 · ${label}`}
-      onPress={() => openPopover(FingerprintDeclarativePopover)}
+      onPress={() => openPopover(PopoverContent)}
     />
   );
 }
 
 export function mountFingerprintPills(client: PluginClientContext): () => void {
+  const store = getFingerprintClientStore(client);
   const settingsContract = settingsRpc(FINGERPRINT_SETTINGS_ID);
   const modeListeners = new Set<() => void>();
   let pillMode: PillMode | null = null;
@@ -170,6 +176,10 @@ export function mountFingerprintPills(client: PluginClientContext): () => void {
   const declarative = getDeclarativeComposerPillApi(client);
   if (declarative) {
     const { ComposerPill } = declarative;
+    function FingerprintDeclarativePopover({ agentId, theme }: ComposerPillPopoverProps) {
+      if (!agentId) return null;
+      return <FingerprintAgentPopoverBody agentId={agentId} theme={theme} store={store} />;
+    }
     function FingerprintDeclarativePillItem({ agentId, openPopover }: ComposerPillItemProps) {
       if (!agentId) return null;
       return (
@@ -177,6 +187,8 @@ export function mountFingerprintPills(client: PluginClientContext): () => void {
           agentId={agentId}
           openPopover={openPopover}
           ComposerPill={ComposerPill}
+          PopoverContent={FingerprintDeclarativePopover}
+          store={store}
           subscribeMode={subscribeMode}
           getMode={getMode}
         />
@@ -206,11 +218,11 @@ export function mountFingerprintPills(client: PluginClientContext): () => void {
 
   function createLegacyPopover(id: string, fallback: Agent): ComponentType<PluginButtonContentProps> {
     return function FingerprintPopover({ theme }: PluginButtonContentProps) {
-      const overview = useFingerprintOverview();
+      const overview = useSyncExternalStore(store.subscribe, store.read, store.read);
       const current = matchFingerprintTarget(overview?.items ?? [], agents.get(id) ?? fallback);
       return current ? (
         <ScrollView style={{ width: 350, maxWidth: "100%", maxHeight: 420 }}>
-          <FingerprintTargetCard theme={theme} item={current} />
+          <FingerprintTargetCard theme={theme} item={current} executor={store.run} />
         </ScrollView>
       ) : null;
     };
@@ -218,7 +230,7 @@ export function mountFingerprintPills(client: PluginClientContext): () => void {
 
   function syncAll() {
     if (disposed) return;
-    const items = getFingerprintOverview()?.items ?? [];
+    const items = store.read()?.items ?? [];
     for (const id of entries.keys()) if (!agents.has(id)) remove(id);
     for (const [id, agent] of agents) {
       const workspaceId = agent.workspaceId;
@@ -310,7 +322,7 @@ export function mountFingerprintPills(client: PluginClientContext): () => void {
   }
 
   const stopMode = subscribeMode(syncAll);
-  const stopStore = subscribeFingerprintStore(syncAll);
+  const stopStore = store.subscribe(syncAll);
   void connectAgents();
 
   return () => {

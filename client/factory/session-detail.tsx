@@ -21,8 +21,12 @@ import { useFactorySessionDetail } from "./store";
 
 const MONO_FONT = Platform.OS === "ios" ? "Menlo" : Platform.OS === "android" ? "monospace" : "monospace";
 
-export function useLiveSession(session: RunSessionItem): RunSessionItem {
-  const liveAgent = useAgent(session.agentId);
+export function useLiveSession(session: RunSessionItem, hostId?: string): RunSessionItem {
+  const liveAgent = useAgent(
+    hostId && session.agentId
+      ? { kind: "agent", id: session.agentId, hostId, key: JSON.stringify([hostId, session.agentId]) }
+      : session.agentId,
+  );
   return useMemo(() => applyLiveAgentToSession(session, liveAgent), [session, liveAgent]);
 }
 
@@ -177,16 +181,18 @@ export function RunProgressTrack({
 function LiveSessionPill({
   theme,
   session,
+  hostId,
   selected,
   onPress,
 }: {
   theme: PluginTheme;
   session: RunSessionItem;
+  hostId?: string;
   selected: boolean;
   onPress(): void;
 }) {
   const t = createUiTokens(theme);
-  const live = useLiveSession(session);
+  const live = useLiveSession(session, hostId);
   return (
     <Pressable
       accessibilityRole="button"
@@ -229,12 +235,14 @@ function LiveSessionPill({
 export function RunSessionSwitcherBar({
   theme,
   sessions,
+  hostId,
   selectedAgentId,
   onSelectOverview,
   onSelectSession,
 }: {
   theme: PluginTheme;
   sessions: readonly RunSessionItem[];
+  hostId?: string;
   selectedAgentId: string | null;
   onSelectOverview(): void;
   onSelectSession(agentId: string): void;
@@ -276,6 +284,7 @@ export function RunSessionSwitcherBar({
           key={session.agentId}
           theme={theme}
           session={session}
+          hostId={hostId}
           selected={selectedAgentId === session.agentId}
           onPress={() => onSelectSession(session.agentId)}
         />
@@ -526,6 +535,7 @@ export function FactorySessionDetailView({
   run,
   session: baseSession,
   allSessions,
+  hostId,
   readOnly,
   onBackToRun,
   onSelectSession,
@@ -535,13 +545,14 @@ export function FactorySessionDetailView({
   run: FactoryRun;
   session: RunSessionItem;
   allSessions: readonly RunSessionItem[];
+  hostId?: string;
   readOnly: boolean;
   onBackToRun(): void;
   onSelectSession(agentId: string): void;
   onOpenAgent(agentId: string): void;
 }) {
   const t = createUiTokens(theme);
-  const session = useLiveSession(baseSession);
+  const session = useLiveSession(baseSession, hostId);
 
   const [filter, setFilter] = useState<TimelineFilter>("all");
   const [newestFirst, setNewestFirst] = useState(true);
@@ -592,6 +603,7 @@ export function FactorySessionDetailView({
           <RunSessionSwitcherBar
             theme={theme}
             sessions={allSessions}
+            hostId={hostId}
             selectedAgentId={session.agentId}
             onSelectOverview={onBackToRun}
             onSelectSession={onSelectSession}

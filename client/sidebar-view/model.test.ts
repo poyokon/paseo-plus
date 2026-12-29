@@ -2153,7 +2153,7 @@ test("sidebar SDK projection follows background and visible chats, mixed workspa
       labels, status: "idle", requiresAttention: false, background: false, title: id, metadata: {} });
   const hosts = [{ serverId: hostId, status: "online" }];
   const workspaces = [visible, hidden];
-  const feeds = new Map<string, import("../factory/store").FactoryHost>();
+  const feeds = new Map<string, import("../factory/store").FactoryHostFeed>();
   const agents = [agent("a", hidden), agent("b", visible), agent("c", visible)];
   const decisions = [{ hostId, kind: "decision", workspaceId: "visible", agentId: "c", turnId: "t" }];
   const modules: Record<string, unknown> = {
@@ -2247,7 +2247,7 @@ test("factory sidebar combines online hosts and isolates failed, filtered and re
   const hosts = ["h", "remote"].map(serverId => ({ serverId, status: "online" as const }));
   const local = factoryFrame("h", [{}]);
   const remote = factoryFrame("remote", [{ status: "needs_input" }]);
-  const feeds = new Map<string, import("../factory/store").FactoryHost>([["h", local], ["remote", remote]]);
+  const feeds = new Map<string, import("../factory/store").FactoryHostFeed>([["h", local], ["remote", remote]]);
   const all = model.buildFactoryActivity(feeds, hosts);
   assert.deepEqual([...all.taskKeys], ['["h","shared"]', '["remote","shared"]']);
   assert.deepEqual([...all.runningKeys], ['["h","worker"]']);

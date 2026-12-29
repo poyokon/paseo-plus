@@ -1,7 +1,13 @@
-import { createHostRegistry } from "../host-registry";
 import { settingsRpc } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginWorkspaceLayout } from "@getpaseo/plugin/client";
 import { createContext, createElement, useContext, useMemo, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
+import {
+  factoryHosts,
+  useFactoryHosts,
+  type FactoryHost,
+  type FactoryHostFeed,
+  type FactoryHostRegistry,
+} from "./host-registry";
 import {
   DEFAULT_FACTORY_SETTINGS,
   FACTORY_PANEL_ID,
@@ -205,6 +211,21 @@ const emptyFeed: FactoryFeed = {
 
 const readEmpty = () => emptyFeed;
 const subscribeEmpty = () => () => {};
+
+const disconnectedFeed: FactoryFeed = {
+  ...emptyFeed,
+  connectionState: "error",
+  error: "软件工厂尚未连接到主机",
+};
+
+export const disconnectedFactoryStore: FactoryStore = {
+  read: () => disconnectedFeed,
+  subscribe: subscribeEmpty,
+  dispose() {},
+  applyRun() {},
+  removeRuns() {},
+  actions: emptyActions,
+};
 
 export function conversationSampleStore(run: FactoryRun, onSampleAction: () => void): FactoryStore {
   const feed: FactoryFeed = {
@@ -919,30 +940,71 @@ export function withFactoryStore<Props extends object>(
   };
 }
 
-export type FactoryHost = Pick<FactoryFeed, "snapshot" | "connectionState" | "error">;
-const hostsKey = Symbol.for("paseo-plus.factory-hosts.v1");
-const runtime = globalThis as typeof globalThis & { [hostsKey]?: ReturnType<typeof createHostRegistry<FactoryHost>> };
-export const factoryHosts = runtime[hostsKey] ??= createHostRegistry<FactoryHost>();
+export { factoryHosts, useFactoryHosts, type FactoryHost, type FactoryHostFeed };
 
-export function useFactoryHosts() {
-  return useSyncExternalStore(factoryHosts.subscribe, factoryHosts.read);
+export function useFactoryStore(): FactoryStore | null {
+  return useContext(StoreContext);
 }
 
-export function connectFactoryStore(client: PluginClientContext): () => void {
+export function connectFactoryStore(
+  client: PluginClientContext,
+  registry: FactoryHostRegistry = factoryHosts,
+): () => void {
   const store = installationStore(client);
-  const source = factoryHosts.register();
+  const source = registry.register();
+  let disposed = false;
+  let fallbackHostId: string | null = null;
   let previous: FactoryHost | undefined;
+
   function update() {
-    const { snapshot, connectionState, error } = store.read();
-    if (previous && previous.snapshot === snapshot && previous.connectionState === connectionState &&
-        previous.error === error) return;
-    previous = { snapshot, connectionState, error };
-    source.update(snapshot?.hostId && connectionState === "connected" && error === null
-      ? { hostId: snapshot.hostId, value: previous } : null);
+    if (disposed) return;
+    const feed = store.read();
+    const { snapshot, connectionState, error } = feed;
+    const hostId = snapshot?.hostId || fallbackHostId;
+    if (hostId && connectionState === "connected" && error === null) {
+      if (previous && previous.hostId === hostId && previous.feed === feed) return;
+      previous = {
+        hostId,
+        snapshot,
+        connectionState,
+        error,
+        store,
+        feed,
+        actions: store.actions,
+      };
+      source.update({ hostId, value: previous });
+      return;
+    }
+    if (previous !== undefined) {
+      previous = undefined;
+      source.update(null);
+    }
   }
+
   const stop = store.subscribe(update);
   update();
-  return () => { stop(); source.dispose(); };
+
+  const listHosts = client.paseo?.hosts?.list;
+  if (typeof listHosts === "function") {
+    void listHosts().then(
+      (result) => {
+        if (disposed) return;
+        const id = result?.self?.serverId?.trim();
+        if (id && id !== fallbackHostId) {
+          fallbackHostId = id;
+          update();
+        }
+      },
+      () => {},
+    );
+  }
+
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    stop();
+    source.dispose();
+  };
 }
 
 export function useFactoryFeed(): FactoryFeed {

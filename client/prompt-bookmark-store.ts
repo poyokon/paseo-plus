@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
+import { useMemo } from "react";
 import {
   bookmarkFields,
   type PromptBookmark,
@@ -9,8 +10,11 @@ import {
   writePromptBookmarks,
 } from "../shared/prompt-bookmarks";
 
-const QUERY_KEY = ["paseo-plus", "prompt-bookmarks"] as const;
 const WATCH_INPUT = {};
+
+export function promptBookmarksQueryKey(hostId: string) {
+  return ["paseo-plus", "prompt-bookmarks", hostId] as const;
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -43,30 +47,34 @@ export type PromptBookmarksStore =
 
 export type ReadyBookmarkStore = Extract<PromptBookmarksStore, { status: "ready" }>;
 
-export function usePromptBookmarks(): PromptBookmarksStore {
+export function usePromptBookmarks(hostId: string): PromptBookmarksStore {
   const queryClient = useQueryClient();
   const read = useRpc(readPromptBookmarks);
   const write = useRpc(writePromptBookmarks);
+  const queryKey = useMemo(() => promptBookmarksQueryKey(hostId), [hostId]);
 
   const query = useQuery<PromptBookmarksSnapshot>({
-    queryKey: QUERY_KEY,
+    queryKey,
     queryFn: () => read({}),
     staleTime: 0,
   });
 
   useSubscription(watchPromptBookmarks, WATCH_INPUT, (snapshot) => {
-    queryClient.setQueryData(QUERY_KEY, snapshot);
+    queryClient.setQueryData(queryKey, snapshot);
   });
 
   const mutation = useMutation({
-    mutationFn: (input: { bookmarks: PromptBookmark[]; revision: string }) => write(input),
-    onSuccess: (snapshot) => {
-      queryClient.setQueryData(QUERY_KEY, snapshot);
+    mutationKey: queryKey,
+    mutationFn: (input: { bookmarks: PromptBookmark[]; revision: string; targetHostId: string }) =>
+      write({ bookmarks: input.bookmarks, revision: input.revision }),
+    onSuccess: (snapshot, variables) => {
+      queryClient.setQueryData(promptBookmarksQueryKey(variables.targetHostId), snapshot);
     },
   });
 
-  const saving = mutation.isPending;
-  const saveError = mutation.error ? errorMessage(mutation.error) : null;
+  const matchesCurrentHost = mutation.variables?.targetHostId === hostId;
+  const saving = mutation.isPending && matchesCurrentHost;
+  const saveError = matchesCurrentHost && mutation.error ? errorMessage(mutation.error) : null;
 
   async function reload(): Promise<void> {
     mutation.reset();
@@ -91,7 +99,11 @@ export function usePromptBookmarks(): PromptBookmarksStore {
 
   async function save(nextBookmarks: PromptBookmark[], expectedRevision: string): Promise<boolean> {
     try {
-      await mutation.mutateAsync({ bookmarks: nextBookmarks, revision: expectedRevision });
+      await mutation.mutateAsync({
+        bookmarks: nextBookmarks,
+        revision: expectedRevision,
+        targetHostId: hostId,
+      });
       return true;
     } catch {
       return false;

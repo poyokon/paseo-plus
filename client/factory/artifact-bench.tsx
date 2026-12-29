@@ -660,18 +660,20 @@ function calloutMetaForRun(
 function ArtifactBenchSessionRow({
   theme,
   session: baseSession,
+  hostId,
   showSummary,
   onSelectSession,
   onOpenAgent,
 }: {
   theme: PluginTheme;
   session: RunSessionItem;
+  hostId?: string;
   showSummary: boolean;
   onSelectSession?: (agentId: string) => void;
   onOpenAgent(agentId: string): void;
 }) {
   const t = createUiTokens(theme);
-  const sessionItem = useLiveSession(baseSession);
+  const sessionItem = useLiveSession(baseSession, hostId);
   return (
     <View
       style={{
@@ -761,6 +763,7 @@ function ArtifactBenchSessionRow({
 export function FactoryArtifactBench({
   theme: inputTheme,
   run,
+  hostId,
   readOnly,
   showTitle = false,
   workbench = false,
@@ -772,6 +775,7 @@ export function FactoryArtifactBench({
 }: {
   theme: PluginTheme;
   run: FactoryRun;
+  hostId?: string;
   readOnly: boolean;
   showTitle?: boolean;
   workbench?: boolean;
@@ -1371,6 +1375,7 @@ export function FactoryArtifactBench({
               key={sessionItem.agentId}
               theme={theme}
               session={sessionItem}
+              hostId={hostId}
               showSummary={run.phase !== "prepare"}
               onSelectSession={onSelectSession}
               onOpenAgent={onOpenAgent}
