@@ -1,3 +1,4 @@
+import { createHostRegistry } from "../host-registry";
 import { settingsRpc } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginWorkspaceLayout } from "@getpaseo/plugin/client";
 import { createContext, createElement, useContext, useMemo, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
@@ -918,8 +919,30 @@ export function withFactoryStore<Props extends object>(
   };
 }
 
+export type FactoryHost = Pick<FactoryFeed, "snapshot" | "connectionState" | "error">;
+const hostsKey = Symbol.for("paseo-plus.factory-hosts.v1");
+const runtime = globalThis as typeof globalThis & { [hostsKey]?: ReturnType<typeof createHostRegistry<FactoryHost>> };
+export const factoryHosts = runtime[hostsKey] ??= createHostRegistry<FactoryHost>();
+
+export function useFactoryHosts() {
+  return useSyncExternalStore(factoryHosts.subscribe, factoryHosts.read);
+}
+
 export function connectFactoryStore(client: PluginClientContext): () => void {
-  return installationStore(client).subscribe(() => {});
+  const store = installationStore(client);
+  const source = factoryHosts.register();
+  let previous: FactoryHost | undefined;
+  function update() {
+    const { snapshot, connectionState, error } = store.read();
+    if (previous && previous.snapshot === snapshot && previous.connectionState === connectionState &&
+        previous.error === error) return;
+    previous = { snapshot, connectionState, error };
+    source.update(snapshot?.hostId && connectionState === "connected" && error === null
+      ? { hostId: snapshot.hostId, value: previous } : null);
+  }
+  const stop = store.subscribe(update);
+  update();
+  return () => { stop(); source.dispose(); };
 }
 
 export function useFactoryFeed(): FactoryFeed {

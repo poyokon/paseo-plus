@@ -23,7 +23,7 @@ import {
   type BotWorkspaceLookup,
 } from "../bots/model";
 import { deliveryPresentation, isArchivedRun, isTerminalRun, newestCreatedRunsFirst, reviewReadyPresentation } from "../factory/model";
-import type { FactoryConnectionState } from "../factory/store";
+import type { FactoryConnectionState, FactoryHost } from "../factory/store";
 
 export const UNGROUPED_KEY = "prefix:__ungrouped__";
 export const UNGROUPED_TITLE = "未分组";
@@ -484,30 +484,34 @@ function latestFactoryConversationRuns<T extends FactoryOrigin>(runs: readonly T
   return [...latest.values()];
 }
 
+type FactorySignal = Extract<SidebarPendingSignal, { kind: "factory" }>;
+
+function factoryPendingSignal(run: FactoryPendingInput): FactorySignal | undefined {
+  switch (run.status) {
+    case "running":
+      return isFactoryPermissionWaiting(run) ? { kind: "factory", label: "需要授权" } : undefined;
+    case "needs_input": return { kind: "factory", label: "待确认" };
+    case "ready": {
+      const delivery = deliveryPresentation(run);
+      if (delivery?.active) return;
+      const label = delivery ? "待核对交付"
+        : ({ blocked: "待介入", "preview-failed": "预览失败", ready: "待验收" } as const)[reviewReadyPresentation(run).kind];
+      return { kind: "factory", label };
+    }
+    case "interrupted":
+    case "failed":
+      return { kind: "factory", label: "待介入" };
+  }
+}
+
 export function factoryPendingByWorkspace(runs: readonly FactoryPendingInput[]) {
-  const result = new Map<string, Extract<SidebarPendingSignal, { kind: "factory" }>>();
+  const result = new Map<string, FactorySignal>();
   for (const run of latestFactoryConversationRuns(runs).sort(newestCreatedRunsFirst)) {
     if (isTerminalRun(run)) continue;
     const workspaceId = factoryOriginWorkspace(run);
     if (!workspaceId || result.has(workspaceId)) continue;
-    switch (run.status) {
-      case "running":
-        if (isFactoryPermissionWaiting(run)) result.set(workspaceId, { kind: "factory", label: "需要授权" });
-        break;
-      case "needs_input": result.set(workspaceId, { kind: "factory", label: "待确认" }); break;
-      case "ready": {
-        const delivery = deliveryPresentation(run);
-        if (delivery?.active) break;
-        const label = delivery ? "待核对交付"
-          : ({ blocked: "待介入", "preview-failed": "预览失败", ready: "待验收" } as const)[reviewReadyPresentation(run).kind];
-        result.set(workspaceId, { kind: "factory", label });
-        break;
-      }
-      case "interrupted":
-      case "failed":
-        result.set(workspaceId, { kind: "factory", label: "待介入" });
-        break;
-    }
+    const signal = factoryPendingSignal(run);
+    if (signal) result.set(workspaceId, signal);
   }
   return result;
 }
@@ -758,6 +762,13 @@ export function isFactoryAgentRunningForSidebar(agent: AgentRunningInput): boole
   return isFactoryRunAgent(agent.labels) && isAgentRunningForSidebar(agent);
 }
 
+function addFactoryWorkers(keys: Set<string>, hostId: string, run: FactoryRun) {
+  if (run.status !== "running") return;
+  for (const id of [run.workspaceId, ...run.repos.map(repo => repo.workspaceId)]) {
+    if (id && id !== run.originWorkspaceId) keys.add(JSON.stringify([hostId, id]));
+  }
+}
+
 export function factoryStoreRunningWorkspaceKeys(
   snapshot: Pick<FactorySnapshot, "hostId" | "runs"> | null,
   connected: boolean,
@@ -766,10 +777,7 @@ export function factoryStoreRunningWorkspaceKeys(
   if (!connected || !snapshot?.hostId) return keys;
   const { hostId } = snapshot;
   for (const run of latestFactoryConversationRuns(snapshot.runs)) {
-    if (run.status !== "running" || isTerminalRun(run)) continue;
-    for (const id of [run.workspaceId, ...run.repos.map((repo) => repo.workspaceId)]) {
-      if (id && id !== run.originWorkspaceId) keys.add(JSON.stringify([hostId, id]));
-    }
+    if (!isTerminalRun(run)) addFactoryWorkers(keys, hostId, run);
   }
   return keys;
 }
@@ -832,6 +840,48 @@ export function buildFactoryTaskWorkspaceKeys(
     }
   }
   return keys;
+}
+
+export function buildFactoryActivity(
+  feeds: ReadonlyMap<string, FactoryHost>,
+  hosts: readonly { serverId: string; status: HostConnectionStatus }[],
+  hostFilter?: readonly string[],
+  local?: FactoryHost,
+  conversations?: ReadonlyMap<string, { chat: { workspaceId: string } }>,
+) {
+  const taskKeys = new Set<string>();
+  const runningKeys = new Set<string>();
+  const pending = new Map<string, FactorySignal>();
+  const agentTasks = new Set<string>();
+  const upstreamWorkspaces = new Set<string>();
+  const agentPending = new Map<string, FactorySignal>();
+  for (const { serverId, status } of hosts) {
+    if (status !== "online" || (hostFilter && !hostFilter.includes(serverId))) continue;
+    const feed = feeds.get(serverId) ??
+      (hosts.length === 1 && local?.snapshot?.hostId === undefined ? local : undefined);
+    if (!feed?.snapshot || factorySidebarHost(feed.snapshot, feed.connectionState, feed.error, hosts) !== serverId) continue;
+    for (const run of latestFactoryConversationRuns(feed.snapshot.runs).sort(newestCreatedRunsFirst)) {
+      if (isTerminalRun(run)) continue;
+      addFactoryWorkers(runningKeys, serverId, run);
+      const workspaceId = factoryOriginWorkspace(run);
+      if (!workspaceId) continue;
+      const key = JSON.stringify([serverId, workspaceId]);
+      const signal = factoryPendingSignal(run);
+      const agentId = run.originAgentId?.trim();
+      if (run.originWorkspaceId?.trim() && agentId) {
+        const agentKey = JSON.stringify([serverId, workspaceId, agentId]);
+        agentTasks.add(agentKey);
+        if (signal) agentPending.set(agentKey, signal);
+        if (conversations?.get(JSON.stringify([serverId, agentId]))?.chat.workspaceId === workspaceId) {
+          upstreamWorkspaces.add(key);
+          continue;
+        }
+        taskKeys.add(key);
+      }
+      if (signal && !pending.has(key)) pending.set(key, signal);
+    }
+  }
+  return { taskKeys, runningKeys, pending, agentTasks, agentPending, upstreamWorkspaces };
 }
 
 export function isWorkspaceFactoryTask(
