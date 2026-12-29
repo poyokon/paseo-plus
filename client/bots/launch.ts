@@ -146,7 +146,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
   const bookmarks = new Set<string>();
   const receipts = new Map<string, QuickReceipt>();
   let syncing: SyncTarget | undefined;
-  const sidebarViews = new Map<string, { query: string; collapsed: string[]; listWidth: number; panelWidth: number }>();
+  const sidebarViews = new Map<string, { query: string; collapsed: string[]; listWidth: number; panelWidth: number; outlineOpen?: boolean }>();
   const replies = new Map<string, ReturnType<typeof createReply>>();
   let version = 0;
   let navigation = 0;

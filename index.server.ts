@@ -1,3 +1,4 @@
+import { registerOutline } from "./server/outline/service";
 import { registerProviders } from "./server/providers/service";
 import { pluginDataFile } from "./server/data-dir";
 import { registerDispatchMode } from "./server/dispatch-mode";
@@ -41,12 +42,13 @@ import { DEFAULT_NEXT_PROMPT_SETTINGS, type NextPromptSettingsValues } from "./s
 
 export default function contribute(server: PluginServerContext) {
   registerProviders(server);
-  let readNextPromptSettings: () => Promise<NextPromptSettingsValues> = async () => DEFAULT_NEXT_PROMPT_SETTINGS;
+  let readNextPromptSettings: (strict?: boolean) => Promise<NextPromptSettingsValues> = async () => DEFAULT_NEXT_PROMPT_SETTINGS;
   const cleanupNextPrompt = registerNextPrompt(server, {
     onSettingsReader: (reader) => {
       readNextPromptSettings = reader;
     },
   });
+  const cleanupOutline = registerOutline(server, () => readNextPromptSettings(true));
   const cleanupDispatchMode = registerDispatchMode(server);
   const cleanupAutoTitle = registerAutoTitle(server, {
     readBackendSettings: () => readNextPromptSettings(),
@@ -122,6 +124,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(writeLocation, ({ root }) => setLocation(root));
 
   return async () => {
+    cleanupOutline();
     cleanupTodos();
     await radar.close();
     stopTokenRefresh();
