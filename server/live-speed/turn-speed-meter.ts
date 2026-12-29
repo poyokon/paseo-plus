@@ -1,14 +1,19 @@
 // Adapted from paseo-turn-speed (MIT License, Copyright (c) 2026 Bogdan Yanysh).
 
-import type { LiveSpeedWaiting } from "../../shared/live-speed";
+import { MAX_AGENT_TOK_PER_SEC, type LiveSpeedWaiting } from "../../shared/live-speed";
 
 export const DEFAULT_CHARS_PER_TOKEN = 3.6;
-export const DEFAULT_MAX_TOK_PER_SEC = 2_000;
+export const DEFAULT_MAX_TOK_PER_SEC = MAX_AGENT_TOK_PER_SEC;
+const MAX_ACCOUNTING_TOK_PER_SEC = 2_000;
+const MIN_STREAM_SPAN_MS = 500;
+export const MAX_POINT_SPAN_TOKENS = 100;
 export const PER_TURN_USAGE_PROVIDERS = new Set(["antigravity"]);
 export const MIN_MEASURABLE_WINDOW_MS = 100;
 export const CAL_MIN = 2;
 export const CAL_MAX = 8;
 export const CAL_MIN_CHARS = 40;
+export const HIDDEN_OUTPUT_RATIO = 1.5;
+const MIN_CALIBRATION_RATIO = DEFAULT_CHARS_PER_TOKEN / HIDDEN_OUTPUT_RATIO;
 export const EXCLUDED_EVIDENCE_RATIO = 8;
 export const EXCLUDED_MIN_CHARS = 200;
 export const REASONING_CHARS_PER_TOKEN = 3.7;
@@ -86,11 +91,12 @@ export interface TurnMeterState {
   firstTextAt: number | null;
   lastTextAt: number | null;
   stepFirstTextAt: number | null;
+  lastStepStreamed: boolean;
+  stepHasBurst: boolean;
   stepFirstVisibleAt: number | null;
   stepFirstReasoningAt: number | null;
   prevStepEndAt: number | null;
   textLens: Readonly<Record<string, number>>;
-  textTails: Readonly<Record<string, string>>;
   usageOut: number | null;
   usageIn: number | null;
   usageCached: number | null;
@@ -128,7 +134,7 @@ export interface TurnMeterState {
 
 export type MeterAction =
   | { t: "turn_started"; at: number; turnId?: string | null; observedFrom?: number | null; resetUsage?: boolean }
-  | { t: "text"; at: number; key: string; text: string; kind?: "visible" | "reasoning" }
+  | { t: "text"; at: number; key: string; text: string; kind?: "visible" | "reasoning"; charsPerToken?: number }
   | { t: "usage"; at: number; usage: UsageSnapshot; maxTokPerSec?: number }
   | { t: "user_wait_started"; at: number }
   | { t: "user_wait_ended"; at: number }
@@ -173,11 +179,12 @@ export function initialMeterState(): TurnMeterState {
     firstTextAt: null,
     lastTextAt: null,
     stepFirstTextAt: null,
+    lastStepStreamed: false,
+    stepHasBurst: false,
     stepFirstVisibleAt: null,
     stepFirstReasoningAt: null,
     prevStepEndAt: null,
     textLens: {},
-    textTails: {},
     usageOut: null,
     usageIn: null,
     usageCached: null,
@@ -295,33 +302,19 @@ function closeTool(state: TurnMeterState, at: number): TurnMeterState {
       };
 }
 
-function growText(
-  state: TurnMeterState,
-  key: string,
-  text: string,
-): { lens: Record<string, number>; tails: Record<string, string>; growth: number } {
-  const prevLen = state.textLens[key] ?? 0;
-  const prevText = state.textTails[key] ?? "";
-  let growth: number;
-  let nextLen: number;
-  if (prevText !== "" && text.startsWith(prevText)) {
-    growth = Math.max(0, text.length - prevLen);
-    nextLen = text.length;
-  } else if (prevText === "") {
-    growth = text.length;
-    nextLen = text.length;
-  } else {
-    growth = text.length;
-    nextLen = prevLen + text.length;
-  }
-  const lens: Record<string, number> = { ...state.textLens, [key]: nextLen };
-  const tails: Record<string, string> = { ...state.textTails, [key]: text };
+function growText(state: TurnMeterState, key: string, text: string) {
+  const previous = Object.hasOwn(state.textLens, key) ? state.textLens[key]! : 0;
+  if (text.length <= previous) return null;
+  const lens = { ...state.textLens, [key]: text.length };
   const keys = Object.keys(lens);
-  for (const stale of keys.slice(0, Math.max(0, keys.length - MAX_TEXT_KEYS))) {
-    delete lens[stale];
-    delete tails[stale];
-  }
-  return { lens, tails, growth };
+  if (keys.length > MAX_TEXT_KEYS) delete lens[keys[0]!];
+  return { lens, growth: text.length - previous };
+}
+
+function isBurst(state: TurnMeterState, at: number, tokens: number): boolean {
+  if (state.stepFirstTextAt === null || state.lastTextAt === null) return false;
+  const gap = at - state.lastTextAt - waitOverlap(state, state.lastTextAt, at);
+  return tokens > Math.max(MAX_POINT_SPAN_TOKENS, gap * DEFAULT_MAX_TOK_PER_SEC / 1000);
 }
 
 function applyText(
@@ -330,14 +323,16 @@ function applyText(
   key: string,
   text: string,
   isReasoning: boolean,
+  charsPerToken = DEFAULT_CHARS_PER_TOKEN,
 ): TurnMeterState {
   if (state.phase !== "running" || text.length === 0) return state;
-  const { lens, tails, growth } = growText(state, key, text);
-  if (growth <= 0) return state;
+  const update = growText(state, key, text);
+  if (!update) return state;
+  const { lens, growth } = update;
   return {
     ...state,
     textLens: lens,
-    textTails: tails,
+    stepHasBurst: state.stepHasBurst || isBurst(state, at, growth / (isReasoning ? REASONING_CHARS_PER_TOKEN : charsPerToken)),
     firstTextAt: state.firstTextAt === null ? at : state.firstTextAt,
     stepFirstTextAt: state.stepFirstTextAt === null ? at : state.stepFirstTextAt,
     stepFirstVisibleAt: !isReasoning && state.stepFirstVisibleAt === null ? at : state.stepFirstVisibleAt,
@@ -349,6 +344,12 @@ function applyText(
     totalReasoningChars: isReasoning ? state.totalReasoningChars + growth : state.totalReasoningChars,
     calibInput: null,
   };
+}
+
+function streamedMs(state: TurnMeterState): number {
+  const from = state.stepFirstTextAt;
+  const to = state.lastTextAt;
+  return from === null || to === null ? 0 : Math.max(0, to - from - waitOverlap(state, from, to));
 }
 
 function applyUsage(
@@ -400,6 +401,8 @@ function applyUsage(
     pendingCached: 0,
     pendingCacheWrite: 0,
     stepFirstTextAt: null,
+    lastStepStreamed: false,
+    stepHasBurst: false,
     stepFirstVisibleAt: null,
     stepFirstReasoningAt: null,
     prevStepEndAt: state.prevStepEndAt === null ? at : Math.max(state.prevStepEndAt, at),
@@ -413,7 +416,7 @@ function applyUsage(
   const stepStart = includesPreTextTime ? boundary : Math.max(boundary, firstText ?? boundary);
   const stepDecodeMs = Math.max(0, at - stepStart - waitOverlap(state, stepStart, at));
 
-  const threshold = maxTokPerSec ?? DEFAULT_MAX_TOK_PER_SEC;
+  const threshold = maxTokPerSec ?? MAX_ACCOUNTING_TOK_PER_SEC;
   const impliedRate = (outDelta.amount * 1_000) / stepDecodeMs;
   if (
     state.seededFrom !== null ||
@@ -453,7 +456,8 @@ function applyUsage(
     includesPreTextTime,
   };
 
-  if (includesPreTextTime) return { ...accounted, steps: [...state.steps, step] };
+  const lastStepStreamed = !state.stepHasBurst && streamedMs(state) >= MIN_STREAM_SPAN_MS;
+  if (includesPreTextTime) return { ...accounted, lastStepStreamed, steps: [...state.steps, step] };
 
   const thinkingEvidence =
     state.liveReasoningChars >= EXCLUDED_MIN_CHARS &&
@@ -465,13 +469,18 @@ function applyUsage(
     state.liveReasoningChars <= outDelta.amount * INCLUSION_EVIDENCE_RATIO;
   const inclusionStreak = inclusionEvidence ? state.inclusionStreak + 1 : 0;
   const revoked = inclusionStreak >= INCLUSION_EVIDENCE_STEPS;
+  const hasToolOutput = state.toolAt !== null || state.delegatedAt !== null ||
+    state.toolWaits.some(wait => wait.end > boundary) || state.delegatedWaits.some(wait => wait.end > boundary);
+  const canCalibrate = lastStepStreamed && !hasToolOutput && state.liveReasoningChars === 0 &&
+    validCalibrationSample(state.liveChars, outDelta.amount);
 
   return {
     ...accounted,
+    lastStepStreamed,
     steps: [...state.steps, step],
     thinkingExcluded: revoked ? false : state.thinkingExcluded || thinkingEvidence,
     inclusionStreak: revoked ? 0 : inclusionStreak,
-    calibInput: { stepIndex, chars: state.liveChars - state.liveReasoningChars, tokens: outDelta.amount },
+    calibInput: canCalibrate ? { stepIndex, chars: state.liveChars, tokens: outDelta.amount } : null,
   };
 }
 
@@ -514,8 +523,6 @@ export function reduceMeter(state: TurnMeterState, action: MeterAction): TurnMet
       const resetUsage = action.resetUsage === true;
       return {
         ...initialMeterState(),
-        textLens: state.textLens,
-        textTails: state.textTails,
         prevUsageOut: resetUsage ? 0 : state.prevUsageOut,
         prevUsageIn: resetUsage ? 0 : state.prevUsageIn,
         prevUsageCached: resetUsage ? 0 : state.prevUsageCached,
@@ -529,7 +536,7 @@ export function reduceMeter(state: TurnMeterState, action: MeterAction): TurnMet
       };
     }
     case "text":
-      return applyText(state, action.at, action.key, action.text, action.kind === "reasoning");
+      return applyText(state, action.at, action.key, action.text, action.kind === "reasoning", action.charsPerToken);
     case "usage": {
       const effectiveAt = state.provisional && state.endedAt !== null ? Math.min(action.at, state.endedAt) : action.at;
       const base = state.provisional ? { ...state, phase: "running" as const } : state;
@@ -580,12 +587,15 @@ export function reduceMeter(state: TurnMeterState, action: MeterAction): TurnMet
   }
 }
 
-export function calibrate(previous: number | undefined, chars: number, tokens: number): number | null {
-  if (chars < CAL_MIN_CHARS || tokens <= 0) return null;
+function validCalibrationSample(chars: number, tokens: number): boolean {
   const ratio = chars / tokens;
-  if (!Number.isFinite(ratio) || ratio < 1.5 || ratio > 12) return null;
+  return chars >= CAL_MIN_CHARS && tokens > 0 && ratio >= MIN_CALIBRATION_RATIO && ratio <= 12;
+}
+
+export function calibrate(previous: number | undefined, chars: number, tokens: number): number | null {
+  if (!validCalibrationSample(chars, tokens)) return null;
   const prior = previous ?? DEFAULT_CHARS_PER_TOKEN;
-  const next = prior * 0.7 + ratio * 0.3;
+  const next = prior * 0.7 + (chars / tokens) * 0.3;
   return Math.min(CAL_MAX, Math.max(CAL_MIN, next));
 }
 
@@ -605,11 +615,12 @@ export function summarizeTurn(state: TurnMeterState, charsPerToken: number, now:
     state.phase === "running" && state.stepFirstTextAt !== null && state.liveChars > 0
       ? Math.max(0, now - state.stepFirstTextAt - waitOverlap(state, state.stepFirstTextAt, now))
       : 0;
+  const decodeEnd = state.phase === "running" ? now : state.lastTextAt;
   const decodeMs =
     state.steps.length > 0
       ? state.steps.reduce((sum, s) => sum + s.decodeMs, 0) + openWindowMs
-      : state.firstTextAt !== null && state.lastTextAt !== null
-        ? Math.max(0, state.lastTextAt - state.firstTextAt - waitOverlap(state, state.firstTextAt, state.lastTextAt))
+      : state.firstTextAt !== null && decodeEnd !== null
+        ? Math.max(0, decodeEnd - state.firstTextAt - waitOverlap(state, state.firstTextAt, decodeEnd))
         : 0;
 
   const earlyThinking = state.thinkingExcluded
@@ -651,8 +662,13 @@ export function summarizeTurn(state: TurnMeterState, charsPerToken: number, now:
         : wholeEst;
   const rawDecodeRate =
     decodeMs >= MIN_MEASURABLE_WINDOW_MS && decodeNumerator > 0 ? decodeNumerator / (decodeMs / 1000) : null;
+  const observedMs = streamedMs(state);
+  const hasStream = state.liveChars > 0
+    ? !state.stepHasBurst && observedMs >= MIN_STREAM_SPAN_MS && tailEst <= observedMs * DEFAULT_MAX_TOK_PER_SEC / 1000
+    : state.lastStepStreamed;
   const decodeTokPerSec =
-    rawDecodeRate !== null && rawDecodeRate <= DEFAULT_MAX_TOK_PER_SEC ? rawDecodeRate : null;
+    (state.phase !== "running" || hasStream) && rawDecodeRate !== null && rawDecodeRate <= DEFAULT_MAX_TOK_PER_SEC
+      ? rawDecodeRate : null;
 
   const partial = state.seededFrom !== null;
   const rawWholeRate =
@@ -757,7 +773,9 @@ export class AgentTurnTracker {
       action.t === "turn_started" && action.resetUsage === undefined && PER_TURN_USAGE_PROVIDERS.has(this.provider)
         ? { ...action, resetUsage: true }
         : action;
-    const next = reduceMeter(prev, effectiveAction);
+    const next = reduceMeter(prev, effectiveAction.t === "text"
+      ? { ...effectiveAction, charsPerToken: this.callbacks.charsPerToken(this.model) }
+      : effectiveAction);
     if (next === prev) return false;
     this.state = next;
 
@@ -869,8 +887,8 @@ export class AgentTurnTracker {
     if (action.t === "usage" && accountedUsage) {
       this.samples = [];
     }
-    if (action.t === "text" || (action.t === "usage" && accountedUsage)) {
-      this.pushSample();
+    if (action.t === "text") {
+      this.pushSample(action.at, prev);
     }
 
     if (next.phase !== "running" && (
@@ -1048,7 +1066,7 @@ export class AgentTurnTracker {
     }
   }
 
-  private pushSample(): void {
+  private pushSample(timestamp: number, prev: TurnMeterState): void {
     if (
       this.state.phase !== "running" ||
       this.state.pausedAt !== null ||
@@ -1059,11 +1077,13 @@ export class AgentTurnTracker {
       return;
     }
     const newest = this.samples[this.samples.length - 1];
-    const at = newest ? Math.max(newest.at, this.now()) : this.now();
+    const at = newest ? Math.max(newest.at, timestamp) : timestamp;
     if (newest && at - newest.at > MAX_SAMPLES_MS) this.samples = [];
     const est = this.summary(at).estTokens;
+    if (newest && isBurst(prev, at, est - newest.est)) this.samples = [];
     const last = this.samples[this.samples.length - 1];
-    if (last && at - last.at < SAMPLE_COALESCE_MS) {
+    if (last && (at === last.at || (this.samples.length > 1 &&
+      Math.floor(at / SAMPLE_COALESCE_MS) === Math.floor(last.at / SAMPLE_COALESCE_MS)))) {
       this.samples[this.samples.length - 1] = { at, est };
     } else {
       this.samples.push({ at, est });
@@ -1119,11 +1139,11 @@ export class AgentTurnTracker {
       last = this.samples[this.samples.length - 1]!;
     }
     const spanMs = last.at - first.at;
-    if (spanMs < 250) return null;
+    if (spanMs < MIN_STREAM_SPAN_MS) return null;
     const tokens = last.est - first.est;
     if (tokens <= 0) return null;
     const rate = tokens / (spanMs / 1000);
-    if (rate > maxTokPerSec) return null;
+    if (rate > DEFAULT_MAX_TOK_PER_SEC || rate > maxTokPerSec) return null;
     return rate;
   }
 }

@@ -25,6 +25,7 @@ import {
   CAL_MIN,
   DEFAULT_CHARS_PER_TOKEN,
   DEFAULT_MAX_TOK_PER_SEC,
+  MAX_POINT_SPAN_TOKENS,
   type AgentTurnTracker,
 } from "./turn-speed-meter";
 
@@ -32,7 +33,6 @@ const RETENTION_MS = 65 * 60_000;
 const MAX_CALLS = 15_000;
 const MAX_AGENTS = 32;
 const MINI_BUCKETS = 12;
-export const MAX_POINT_SPAN_TOKENS = 100;
 export const NATIVE_LOG_PROVIDERS = new Set(["codex", "pi", "omp"]);
 
 export interface LedgerOutputSpan {
@@ -481,8 +481,8 @@ export class UnifiedSpeedLedger {
   hydrateFromDisk(state: PersistedLiveSpeed, now = Date.now()): void {
     if (!state || state.version !== 1) return;
     for (const [model, value] of Object.entries(state.calibrations ?? {})) {
-      if (typeof value === "number" && Number.isFinite(value) && !this.calibrations.has(model)) {
-        this.calibrations.set(model, Math.min(CAL_MAX, Math.max(CAL_MIN, value)));
+      if (typeof value === "number" && Number.isFinite(value) && value > CAL_MIN && !this.calibrations.has(model)) {
+        this.calibrations.set(model, Math.min(CAL_MAX, value));
       }
     }
     const cutoff = now - RETENTION_MS;
@@ -843,6 +843,7 @@ export class UnifiedSpeedLedger {
 
     interface AgentAccum {
       row: LiveSpeedAgent;
+      hasCurrentOutput: boolean;
       output120s: number;
       childOutput60s: number;
       genTokens: number;
@@ -865,6 +866,7 @@ export class UnifiedSpeedLedger {
       let acc = agentMap.get(key);
       if (!acc) {
         acc = {
+          hasCurrentOutput: false,
           row: {
             key,
             agentId: init.agentId,
@@ -1085,6 +1087,7 @@ export class UnifiedSpeedLedger {
               acc.output120s += portion(timedSpan, min120, now);
               if (
                 call.source === "native-log" &&
+                genQualified &&
                 call.at > min60 &&
                 (call.parentSessionId !== null || (dir?.sessionId && call.sessionId !== dir.sessionId))
               ) {
@@ -1169,6 +1172,7 @@ export class UnifiedSpeedLedger {
       acc.row.title = tracker.title ?? acc.row.title;
       acc.row.workspaceId = tracker.workspaceId ?? acc.row.workspaceId;
       acc.row.status = isRunning ? "running" : "idle";
+      acc.hasCurrentOutput = isRunning && trackerOutputAt !== null;
       acc.row.waiting = summary.waiting;
       acc.row.partial = summary.partial;
       acc.row.approx = summary.approx;
@@ -1291,7 +1295,7 @@ export class UnifiedSpeedLedger {
       if (acc.row.waiting === "delegated" || (acc.row.waiting === "tool" && acc.childOutput60s > 0)) {
         acc.row.waiting = null;
       }
-      const childRate60s = acc.childOutput60s / 60;
+      const childRate60s = Math.min(acc.childOutput60s / 60, DEFAULT_MAX_TOK_PER_SEC - (acc.row.liveTokPerSec ?? 0));
       if (childRate60s > 0 && acc.row.waiting !== "permission") {
         acc.row.liveTokPerSec = round1((acc.row.liveTokPerSec ?? 0) + childRate60s);
         acc.row.lastOutputAt = now;
@@ -1321,7 +1325,7 @@ export class UnifiedSpeedLedger {
         const decode =
           acc.row.decodeTokPerSec !== null
             ? acc.row.decodeTokPerSec
-            : acc.genMs >= 500 && acc.genTokens > 0
+            : !acc.hasCurrentOutput && acc.genMs >= 500 && acc.genTokens > 0
               ? round1(acc.genTokens / (acc.genMs / 1000))
               : null;
         return {
