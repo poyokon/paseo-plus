@@ -1,4 +1,4 @@
-import { normalizeProviderId, safeBotMode, type BotDraft } from "../../shared/bots";
+import { normalizeProviderId, safeBotMode, type BotDraft, type BotRecord } from "../../shared/bots";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -57,6 +57,110 @@ export function isUnattendedBotMode(agent: {
 }) {
   return agent.currentModeId === "full-access" ||
     agent.availableModes?.some(mode => mode.id === agent.currentModeId && mode.isUnattended === true) === true;
+}
+
+export type ScheduledModeDescriptor = {
+  id: string;
+  isUnattended?: boolean;
+  permissionTier?: string;
+};
+
+function isConfirmedSafeMode(mode: ScheduledModeDescriptor): boolean {
+  if (mode.id === "full-access" || mode.isUnattended === true) return false;
+  if (mode.isUnattended === false) return true;
+  if (mode.permissionTier === "safe" || mode.permissionTier === "moderate") return true;
+  return safeBotMode([mode]) === mode.id;
+}
+
+function isConfirmedSafeModeInList(
+  modes: readonly ScheduledModeDescriptor[],
+  modeId: string,
+): boolean {
+  if (modeId === "full-access") return false;
+  const matches = modes.filter((item) => item.id === modeId);
+  if (matches.length === 0) return false;
+  if (matches.some((item) => item.isUnattended === true)) return false;
+  return matches.every((item) => isConfirmedSafeMode(item));
+}
+
+export async function resolveScheduledProviderModes(
+  paseo: Paseo,
+  rawProvider: string,
+): Promise<{
+  entry: ProviderEntries[number] | undefined;
+  modes: readonly ScheduledModeDescriptor[] | undefined;
+}> {
+  const provider = normalizeProviderId(rawProvider);
+  const entry = await ensureProviderConfigured(paseo, provider, true).catch(() => undefined);
+  const listed = await paseo.providers?.listModes?.(provider).catch(() => undefined);
+  const listedModes =
+    listed && !listed.error && listed.modes?.length
+      ? (listed.modes as readonly ScheduledModeDescriptor[])
+      : undefined;
+  const entryModes = entry?.modes?.length
+    ? (entry.modes as readonly ScheduledModeDescriptor[])
+    : undefined;
+  const modes =
+    listedModes && entryModes
+      ? [...listedModes, ...entryModes]
+      : (listedModes ?? entryModes);
+  return { entry, modes };
+}
+
+export function isSafeScheduledAgentMode(
+  bot: Pick<BotRecord, "runtime" | "threads">,
+  agent: Parameters<typeof isUnattendedBotMode>[0] & {
+    id: string;
+    provider?: string | null;
+    availableModes?: readonly ScheduledModeDescriptor[] | null;
+  },
+  fallbackModes?: readonly ScheduledModeDescriptor[],
+): boolean {
+  if (bot.runtime.modeId === "full-access") return false;
+  if (isUnattendedBotMode(agent)) return false;
+  const mode = agent.currentModeId?.trim();
+  const agentModes = agent.availableModes?.length ? agent.availableModes : undefined;
+  const modes =
+    agentModes && fallbackModes?.length
+      ? [...agentModes, ...fallbackModes]
+      : (agentModes ?? fallbackModes ?? []);
+  if (!mode) {
+    if (bot.runtime.modeId || bot.threads.find((thread) => thread.agentId === agent.id)?.modeId) {
+      return false;
+    }
+    return modes.length > 0 && modes.every((item) => isConfirmedSafeMode(item));
+  }
+  if (modes.length > 0) {
+    return isConfirmedSafeModeInList(modes, mode);
+  }
+  return safeBotMode([{ id: mode }]) === mode;
+}
+
+export async function isSafeScheduledRuntime(
+  paseo: Paseo,
+  runtime: BotDraft["runtime"],
+): Promise<{ safe: boolean; modes?: readonly ScheduledModeDescriptor[] }> {
+  const modeId = runtime.modeId?.trim() || undefined;
+  if (modeId === "full-access") return { safe: false };
+  const { entry, modes } = await resolveScheduledProviderModes(paseo, runtime.provider);
+  if (modeId) {
+    if (modes?.length) {
+      return { safe: isConfirmedSafeModeInList(modes, modeId), modes };
+    }
+    return { safe: safeBotMode([{ id: modeId }]) === modeId, modes };
+  }
+  const defaultModeId = entry?.defaultModeId?.trim() || undefined;
+  if (defaultModeId) {
+    if (defaultModeId === "full-access") return { safe: false, modes };
+    if (modes?.length) {
+      return { safe: isConfirmedSafeModeInList(modes, defaultModeId), modes };
+    }
+    return { safe: safeBotMode([{ id: defaultModeId }]) === defaultModeId, modes };
+  }
+  if (modes?.length) {
+    return { safe: modes.every((item) => isConfirmedSafeMode(item)), modes };
+  }
+  return { safe: false, modes };
 }
 
 export async function crossProviderRuntime(paseo: Paseo, selection: BotDraft["runtime"]) {

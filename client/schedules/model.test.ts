@@ -549,6 +549,24 @@ test("script schedule form presets, config round-trip, validation, and recoveryT
   assert.equal(withBot.ok, true);
   assert.equal(withBot.value?.escalation.kind, "bot");
   assert.equal(withBot.value?.escalation.botId, "bot-ops");
+  assert.equal(
+    withBot.value?.escalation.sessionMode,
+    "new_thread_per_incident",
+    "New script bot escalation should default to new_thread_per_incident",
+  );
+
+  const dedicatedBot = validateScriptForm({
+    ...jsonForm,
+    escalationKind: "bot",
+    escalationSessionMode: "dedicated_thread",
+    botId: "bot-ops",
+  });
+  assert.equal(dedicatedBot.ok, true);
+  assert.equal(dedicatedBot.value?.escalation.sessionMode, "dedicated_thread");
+
+  const noneEsc = validateScriptForm(jsonForm);
+  assert.equal(noneEsc.ok, true);
+  assert.equal(noneEsc.value?.escalation.sessionMode, undefined);
 
   let argForm = createScriptFormState("custom");
   argForm = { ...argForm, command: "node" };
@@ -598,6 +616,54 @@ test("script schedule form presets, config round-trip, validation, and recoveryT
   });
   assert.equal(roundTrip.editingId, "script.health");
   assert.deepEqual(roundTrip.args, ["", "a\nb"]);
+  assert.equal(roundTrip.escalationSessionMode, "reuse_active", "Legacy config without sessionMode maps to reuse_active");
+
+  const roundTripDedicated = scriptFormStateFromConfig({
+    id: "script.dedicated",
+    title: "专属会话巡检",
+    owner: "值班组",
+    revision: 1,
+    plan: "active",
+    trigger: { type: "interval", value: "PT1M", tz: "Asia/Singapore" },
+    command: "python3",
+    args: ["check.py"],
+    cwd: ".",
+    outputMode: "json",
+    policy: validRes.value!.policy,
+    recoveryThreshold: 2,
+    escalation: {
+      kind: "bot",
+      botId: "bot-ops",
+      sessionMode: "dedicated_thread",
+      notifyDesktop: true,
+    },
+    createdAt: "2026-12-29T08:00:00Z",
+    updatedAt: "2026-12-29T08:30:00Z",
+  });
+  assert.equal(roundTripDedicated.escalationSessionMode, "dedicated_thread");
+
+  const roundTripLegacyNone = scriptFormStateFromConfig({
+    id: "script.legacy-none",
+    title: "旧版仅记录任务",
+    owner: "值班组",
+    revision: 1,
+    plan: "paused",
+    trigger: { type: "interval", value: "PT5M", tz: "Asia/Singapore" },
+    command: "python3",
+    args: ["check.py"],
+    cwd: ".",
+    outputMode: "json",
+    policy: validRes.value!.policy,
+    recoveryThreshold: 2,
+    escalation: { kind: "none", notifyDesktop: true },
+    createdAt: "2026-12-29T08:00:00Z",
+    updatedAt: "2026-12-29T08:00:00Z",
+  });
+  assert.equal(
+    roundTripLegacyNone.escalationSessionMode,
+    "new_thread_per_incident",
+    "Legacy kind:none config without sessionMode should default to new_thread_per_incident when switching to bot",
+  );
   assert.equal(roundTrip.recoveryThreshold, "3");
 
   const scriptFeed: ScheduleFeedPayload = {

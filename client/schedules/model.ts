@@ -5,6 +5,7 @@ import type {
   ScheduleRun,
   ScheduleTriggerType,
   ScriptEscalationKind,
+  ScriptEscalationSessionMode,
   ScriptOutputMode,
   ScriptRunMeta,
   ScriptScheduleConfig,
@@ -24,6 +25,7 @@ import {
   fmtSmartTime,
   getDemoScheduleSnapshot,
   lookupLabel,
+  resolveScriptEscalationSessionMode,
   validateScriptScheduleInput,
   type NextTriggersResult,
   type ScheduleDotTone,
@@ -95,6 +97,7 @@ export interface ScriptScheduleFormState {
   recoveryThreshold: string;
   notify: ScheduleNotify;
   escalationKind: ScriptEscalationKind;
+  escalationSessionMode: ScriptEscalationSessionMode;
   botId: string;
   triagePrompt: string;
   notifyDesktop: boolean;
@@ -325,6 +328,7 @@ export const SCRIPT_FORM_PRESETS: Readonly<
       recoveryThreshold: "2",
       notify: "changes",
       escalationKind: "none",
+      escalationSessionMode: "new_thread_per_incident",
       botId: "",
       triagePrompt: "",
       notifyDesktop: true,
@@ -351,6 +355,7 @@ export const SCRIPT_FORM_PRESETS: Readonly<
       recoveryThreshold: "2",
       notify: "changes",
       escalationKind: "none",
+      escalationSessionMode: "new_thread_per_incident",
       botId: "",
       triagePrompt: "",
       notifyDesktop: true,
@@ -377,6 +382,7 @@ export const SCRIPT_FORM_PRESETS: Readonly<
       recoveryThreshold: "2",
       notify: "changes",
       escalationKind: "none",
+      escalationSessionMode: "new_thread_per_incident",
       botId: "",
       triagePrompt: "",
       notifyDesktop: true,
@@ -425,6 +431,10 @@ export function scriptFormStateFromConfig(
     recoveryThreshold: String(config.recoveryThreshold),
     notify: config.policy.notify,
     escalationKind: config.escalation.kind,
+    escalationSessionMode:
+      config.escalation.kind === "bot"
+        ? resolveScriptEscalationSessionMode(config.escalation)
+        : config.escalation.sessionMode ?? "new_thread_per_incident",
     botId: config.escalation.botId ?? "",
     triagePrompt: config.escalation.triagePrompt ?? "",
     notifyDesktop: config.escalation.notifyDesktop,
@@ -528,6 +538,7 @@ export function validateScriptForm(
     escalation: {
       kind: form.escalationKind,
       ...(form.escalationKind === "bot" && trimmedBotId ? { botId: trimmedBotId } : {}),
+      ...(form.escalationKind === "bot" ? { sessionMode: form.escalationSessionMode } : {}),
       ...(trimmedPrompt ? { triagePrompt: trimmedPrompt } : {}),
       notifyDesktop: form.notifyDesktop,
     },

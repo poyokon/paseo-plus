@@ -19,6 +19,7 @@ import {
   OVERLAP_LABELS,
   PLAN_LABELS,
   SCRIPT_ESCALATION_EVENT_LABELS,
+  SCRIPT_ESCALATION_SESSION_MODE_LABELS,
   SCRIPT_ESCALATION_STATUS_LABELS,
   SCRIPT_OUTPUT_MODE_LABELS,
   STATE_LABELS,
@@ -31,6 +32,7 @@ import {
   fmtSmartTime,
   fmtSpanMin,
   lookupLabel,
+  resolveScriptEscalationSessionMode,
   type ScheduleIncident,
   type ScheduleSlotEntry,
   type ScheduleTaskViewModel,
@@ -438,7 +440,7 @@ export function ScheduleInspector({
         [
           "异常唤醒",
           scriptMeta.config.escalation.kind === "bot"
-            ? `${scriptBotLabel} · 冷却 ${fmtSecShort(scriptMeta.config.policy.cooldown_s)}${scriptMeta.config.escalation.notifyDesktop ? " · 桌面通知" : ""}`
+            ? `${scriptBotLabel} · ${lookupLabel(SCRIPT_ESCALATION_SESSION_MODE_LABELS, resolveScriptEscalationSessionMode(scriptMeta.config.escalation))} · 冷却 ${fmtSecShort(scriptMeta.config.policy.cooldown_s)}${scriptMeta.config.escalation.notifyDesktop ? " · 桌面通知" : ""}`
             : `仅记录不唤醒${scriptMeta.config.escalation.notifyDesktop ? " · 桌面通知" : ""}`,
         ],
       ]
