@@ -127,10 +127,31 @@ interface TextField {
   focus(): void;
 }
 
-type CompositionListener = (event: { target: TextField }) => void;
+interface PromptEditorNode {
+  readonly nodeType?: number;
+  readonly nodeValue?: string | null;
+  readonly textContent?: string | null;
+  readonly childNodes?: ArrayLike<PromptEditorNode>;
+  getAttribute?(name: string): string | null;
+}
+
+interface PromptEditorField extends PromptEditorNode {
+  readonly isConnected: boolean;
+  readonly isContentEditable?: boolean;
+  readonly children?: ArrayLike<PromptEditorNode>;
+  hasAttribute?(name: string): boolean;
+  getClientRects(): { length: number };
+  focus?(): void;
+}
+
+type EditableField =
+  | { kind: "textarea"; element: TextField }
+  | { kind: "prompt-editor"; element: PromptEditorField };
+
+type CompositionListener = (event: { target: unknown }) => void;
 
 interface InputRoot {
-  querySelectorAll(selector: string): ArrayLike<TextField>;
+  querySelectorAll(selector: string): ArrayLike<unknown>;
   addEventListener(name: string, listener: CompositionListener, capture: boolean): void;
   removeEventListener(name: string, listener: CompositionListener, capture: boolean): void;
 }
@@ -139,18 +160,65 @@ interface Anchor {
   closest?(selector: string): InputRoot | null;
 }
 
+function resolveCompositionTarget(target: unknown): object | null {
+  if (!target || typeof target !== "object") return null;
+  const candidate = target as {
+    closest?: (selector: string) => object | null;
+    parentElement?: { closest?: (selector: string) => object | null } | null;
+  };
+  return candidate.closest?.("[data-prompt-editor]")
+    ?? candidate.parentElement?.closest?.("[data-prompt-editor]")
+    ?? candidate;
+}
+
+function isPromptEditorEditable(editor: PromptEditorField): boolean {
+  if (!editor.isConnected) return false;
+  if (editor.getAttribute?.("aria-readonly") === "true") return false;
+  const contentEditable = editor.getAttribute?.("contenteditable");
+  if (contentEditable === "false") return false;
+  if (typeof editor.isContentEditable === "boolean") return editor.isContentEditable;
+  return contentEditable === "true" || contentEditable === "";
+}
+
+function readPromptNodeText(node: PromptEditorNode): string {
+  if (node.nodeType === 3) return node.nodeValue ?? "";
+  if (node.nodeType !== undefined && node.nodeType !== 1) return "";
+  const tokenSource = node.getAttribute?.("data-token-source");
+  if (tokenSource != null) return tokenSource;
+  if (node.childNodes) {
+    let text = "";
+    for (const child of Array.from(node.childNodes)) text += readPromptNodeText(child);
+    return text;
+  }
+  return node.textContent ?? "";
+}
+
+function readPromptEditorText(editor: PromptEditorField): string {
+  if (editor.hasAttribute?.("data-empty")) return "";
+  if (editor.children && editor.children.length > 0) {
+    return Array.from(editor.children, (child) => readPromptNodeText(child)).join("\n");
+  }
+  return (editor.textContent ?? "").replace(/\r\n?/g, "\n");
+}
+
 export function createComposerInputs(Platform: { OS: string }) {
   if (Platform.OS !== "web") return undefined;
 
   const bindings = new Map<AgentId, Map<Anchor, InputRoot>>();
-  const composing = new WeakSet<TextField>();
+  const composing = new WeakSet<object>();
 
   function bind(agentId: AgentId, node: unknown) {
     const anchor = node as Anchor;
     const root = anchor.closest?.('[data-testid="message-input-root"]');
     if (!root) return;
-    const start: CompositionListener = ({ target }) => composing.add(target);
-    const end: CompositionListener = ({ target }) => composing.delete(target);
+    const start: CompositionListener = ({ target }) => {
+      const owner = resolveCompositionTarget(target);
+      if (owner) composing.add(owner);
+    };
+    const end: CompositionListener = ({ target }) => {
+      const owner = resolveCompositionTarget(target);
+      if (owner) composing.delete(owner);
+    };
     root.addEventListener("compositionstart", start, true);
     root.addEventListener("compositionend", end, true);
     const anchors = bindings.get(agentId) ?? new Map<Anchor, InputRoot>();
@@ -167,14 +235,30 @@ export function createComposerInputs(Platform: { OS: string }) {
   function get(agentId: AgentId): ComposerInput | undefined {
     const anchors = bindings.get(agentId);
     if (!anchors) return;
-    const fields = new Set<TextField>();
+    const fields = new Map<object, EditableField>();
     for (const root of anchors.values()) {
-      for (const field of Array.from(root.querySelectorAll("textarea[data-composer-input]"))) {
-        if (field.isConnected && field.getClientRects().length) fields.add(field);
+      for (const candidate of Array.from(root.querySelectorAll("textarea[data-composer-input]"))) {
+        const field = candidate as TextField;
+        if (field.isConnected && field.getClientRects().length) {
+          fields.set(field, { kind: "textarea", element: field });
+        }
+      }
+      for (const candidate of Array.from(root.querySelectorAll("[data-prompt-editor]"))) {
+        const editor = candidate as PromptEditorField;
+        if (editor.isConnected && editor.getClientRects().length) {
+          fields.set(editor, { kind: "prompt-editor", element: editor });
+        }
       }
     }
     if (fields.size !== 1) return;
-    const [field] = fields;
+    const [matched] = fields.values();
+    if (matched.kind === "prompt-editor") {
+      const editor = matched.element;
+      const read = () => isPromptEditorEditable(editor) && !composing.has(editor)
+        ? readPromptEditorText(editor) : undefined;
+      return { read };
+    }
+    const field = matched.element;
     const read = () => field.isConnected && !field.disabled && !field.readOnly && !composing.has(field)
       ? field.value : undefined;
     return {

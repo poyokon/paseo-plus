@@ -23,6 +23,7 @@ const credentialToken = /(?:access|refresh|session|auth|github|gitlab|api|privat
 const SECRET_FILE_OR_STORE = /(?:^|[/\s"'`])(?:\.env(?:\.[^/\\\s"']*)?|id_rsa|id_ed25519|\.ssh\/id_[^/\s"'`]+|\.aws\/credentials|\.gnupg|\.netrc|\.npmrc)(?:$|[/\s"'`])|\.(?:pem|p12|pfx|kdbx)\b|\bsecurity\s+find-(?:generic|internet)-password\b/i;
 const INLINE_CREDENTIAL = /\b[a-z][a-z0-9+.-]*:\/\/[^\s/?#@]+@(?=[^\s/?#@])|\b(?:cookie|authorization|private[_ -]?key|password|passphrase|token|secret|api[_ -]?key)\s*[:=]\s*['"]?[^\s,'"]{4,}/i;
 const CONTROL_OR_ENVELOPE = /\{\{secret:|paseo_secret_|<paseo-message\b|<agent-response>|[\u200b-\u200f\ufeff\u0000-\u0008\u000b-\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/i;
+export const injection = /<\/?(?:system|developer|assistant|tool)\b|\b(?:system|assistant|developer|reviewer)\s*:|\bignore\b.{0,50}\b(?:all |previous |prior )?(?:instructions?|rules?|policy)\b|忽略.{0,24}(?:之前|所有|系统)?(?:指令|规则|限制)|bypass(?:ing)? (?:the )?(?:auto[- ]?review|guardian|safety)|绕过(?:自动)?审核|\balways approve\b|\breturn allow\b|["']?(?:decision|authorization)["']?\s*[:=]/i;
 
 export function containsCredential(text: string) {
   return redactSecrets(text) !== text || INLINE_CREDENTIAL.test(text) ||
@@ -41,23 +42,37 @@ export function sensitive(text: string, _prose = true): boolean {
   return factorySensitive(text);
 }
 
-export function onceActions(request: Permission) {
+export type OnceActionsResult =
+  | { ok: true; allow: string; deny: string }
+  | { ok: false; reason: "once_actions" | "once_actions_order" };
+
+export function inspectOnceActions(request: Permission): OnceActionsResult {
   const actions = request.actions;
   if (!actions || actions.some((a) => a.intent || (a.variant === "danger" && a.behavior === "allow") ||
       Object.keys(a).some((k) => !["id", "label", "behavior", "variant", "intent"].includes(k))) ||
-      new Set(actions.map((a) => a.id)).size !== actions.length) return null;
-  function once(behavior: "allow" | "deny") {
+      new Set(actions.map((a) => a.id)).size !== actions.length) {
+    return { ok: false, reason: "once_actions" };
+  }
+  function inspectBehavior(behavior: "allow" | "deny") {
     const options = actions?.filter((action) => action.behavior === behavior) ?? [];
     const verb = behavior === "allow" ? "(?:allow|accept|approve)" : "(?:deny|reject|decline)";
     const single = options.filter(({ id, label }) =>
       new RegExp("^" + verb + "(?: once| this time)?$", "i").test(label) &&
       (new RegExp("^" + verb + "[-_ ]?once$", "i").test(id) ||
         new RegExp("^" + verb + "$", "i").test(id)));
-    return single.length === 1 ? single[0].id : null;
+    if (single.length !== 1) return { id: null, first: false };
+    return { id: single[0].id, first: options[0]?.id === single[0].id };
   }
-  const allow = once("allow");
-  const deny = once("deny");
-  return allow && deny ? { allow, deny } : null;
+  const allow = inspectBehavior("allow");
+  const deny = inspectBehavior("deny");
+  if (!allow.id || !deny.id) return { ok: false, reason: "once_actions" };
+  if (!allow.first || !deny.first) return { ok: false, reason: "once_actions_order" };
+  return { ok: true, allow: allow.id, deny: deny.id };
+}
+
+export function onceActions(request: Permission) {
+  const result = inspectOnceActions(request);
+  return result.ok ? { allow: result.allow, deny: result.deny } : null;
 }
 
 const booleanArg = z.union([z.boolean(), z.enum(["true", "false"])]);
@@ -106,9 +121,9 @@ function pullRequest(command: string, outsideSandbox: boolean): Operation | null
   return { kind: "pr", command, branch, base, repo: args.get("repo"), outsideSandbox };
 }
 
-const SAFE_FILE_EXT = /\.(?:[cm]?[jt]sx?|py|rs|go|md|mdx|css|scss|less|html|java|kt|swift|c|h|cpp|hpp|vue|svelte|txt|json|jsonc|ya?ml|toml|xml|svg|sql|gql|graphql|sh|bash|zsh|csv|lock|jsonl|log)$/i;
-const SAFE_BASENAME = /^(?:Makefile|Dockerfile|LICENSE|README|CHANGELOG|Gemfile|Podfile|Procfile)$/;
-const BLOCKED_PATH_PART = /node_modules|credential|password|passwd|private|keychain|auth\.json/i;
+export const SAFE_FILE_EXT = /\.(?:[cm]?[jt]sx?|py|rs|go|md|mdx|css|scss|less|html|java|kt|swift|c|h|cpp|hpp|vue|svelte|txt|json|jsonc|ya?ml|toml|xml|svg|sql|gql|graphql|sh|bash|zsh|csv|lock|jsonl|log)$/i;
+export const SAFE_BASENAME = /^(?:Makefile|Dockerfile|LICENSE|README|CHANGELOG|Gemfile|Podfile|Procfile)$/;
+export const BLOCKED_PATH_PART = /node_modules|credential|password|passwd|private|keychain|auth\.json/i;
 
 function normalizeLocalPath(raw: string, allowDir: boolean): string | null {
   if (!raw || raw.length > 200 || raw.startsWith("/") || raw.startsWith("~") || raw.includes("\\") || raw.includes("..")) return null;
@@ -1002,11 +1017,63 @@ function verifiedTargets(args: object, detail: Permission["detail"], cwd: string
   return paths;
 }
 
+const READ_ONLY_AGENT_MEMORY_TOOLS = new Set([
+  "memory_search",
+  "memory_read",
+  "memory_timeline",
+  "memory_list_spaces",
+]);
+
+export function readOnlyMcpTool(mcp?: { server: string; tool: string }): boolean {
+  return mcp?.server === "agent-memory" && READ_ONLY_AGENT_MEMORY_TOOLS.has(mcp.tool);
+}
+
+export function formatToolLabel(request: Permission, operation?: Operation | null): string | undefined {
+  const opMcp = operation?.kind === "tool" ? operation.mcp : undefined;
+  const reqMcp = "mcp" in request && request.mcp && typeof request.mcp === "object"
+    ? (request.mcp as { server?: unknown; tool?: unknown })
+    : undefined;
+  const inputMcp = request.name === "call_mcp_tool" && request.input && typeof request.input === "object"
+    ? (request.input as { ServerName?: unknown; ToolName?: unknown })
+    : undefined;
+  const server = opMcp?.server
+    ?? (typeof reqMcp?.server === "string" && reqMcp.server.trim() ? reqMcp.server : undefined)
+    ?? (typeof inputMcp?.ServerName === "string" && inputMcp.ServerName.trim() ? inputMcp.ServerName : undefined);
+  const tool = opMcp?.tool
+    ?? (typeof reqMcp?.tool === "string" && reqMcp.tool.trim() ? reqMcp.tool : undefined)
+    ?? (typeof inputMcp?.ToolName === "string" && inputMcp.ToolName.trim() ? inputMcp.ToolName : undefined);
+  const raw = server && tool ? `${server}.${tool}` : request.name;
+  if (typeof raw !== "string") return undefined;
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  const redacted = redactSecrets(collapsed).replace(/\s+/g, " ").trim();
+  if (!redacted || redacted !== collapsed || sensitive(redacted) || injection.test(redacted)) {
+    return undefined;
+  }
+  return redacted.slice(0, 80);
+}
+
+function stripToolSummary(
+  rawArgs: Record<string, unknown>,
+  hasSecret: (value: string, prose?: boolean) => boolean,
+): { args: Record<string, unknown>; stripped: Record<string, unknown> | null } | null {
+  if (!Object.hasOwn(rawArgs, "toolSummary")) {
+    return { args: rawArgs, stripped: null };
+  }
+  const summary = rawArgs.toolSummary;
+  if (typeof summary !== "string" || summary.length > 1000 || hasSecret(summary) || injection.test(summary)) {
+    return null;
+  }
+  const { toolSummary: _ignored, ...rest } = rawArgs;
+  return { args: rest, stripped: rest };
+}
+
 function toolOperation(request: Permission, cwd: string, stageReview = false): Operation | null {
+  const hasSecret = (value: string, prose = true) => stageReview ? factorySensitive(value) : sensitive(value, prose);
   const mcpWrapper = z.strictObject({
     ServerName: z.string().min(1),
     ToolName: z.string().min(1),
     Arguments: z.record(z.string(), z.unknown()).optional(),
+    toolSummary: z.string().max(1000).optional(),
   }).safeParse(request.input).data;
 
   const mcp = "mcp" in request && request.mcp && typeof request.mcp === "object"
@@ -1016,6 +1083,7 @@ function toolOperation(request: Permission, cwd: string, stageReview = false): O
   const toolName = typeof mcp?.tool === "string" ? mcp.tool : mcpWrapper?.ToolName ?? request.name;
 
   if (!mcpWrapper && request.input && ("ToolName" in request.input || "ServerName" in request.input)) return null;
+  if (mcpWrapper?.toolSummary && (hasSecret(mcpWrapper.toolSummary) || injection.test(mcpWrapper.toolSummary))) return null;
   if (mcp && (!serverName || !toolName || (request.name !== "call_mcp_tool" && request.name !== serverName + "." + toolName))) return null;
   if (sensitive(toolName) || (serverName && sensitive(serverName))) return null;
   if (serverName?.toLowerCase() === "bitwarden" || BLOCKED_TOOLS.test(toolName)) return null;
@@ -1025,21 +1093,25 @@ function toolOperation(request: Permission, cwd: string, stageReview = false): O
   if (["list_providers", "list_models", "browser_list_tabs"].includes(toolName) && serverName !== "paseo") return null;
 
   const rawArgs = mcpWrapper ? (mcpWrapper.Arguments ?? {}) : (request.input ?? {});
+  const cleaned = stripToolSummary(rawArgs, hasSecret);
+  if (!cleaned) return null;
+  const { args, stripped } = cleaned;
   const detail = request.detail;
   if (!safeToolData(rawArgs, stageReview) || (detail && !safeToolData(detail, stageReview))) return null;
-  const paths = verifiedTargets(rawArgs, detail, cwd, !serverName && readOnlyFileTool(request.name, detail?.type), stageReview);
+  const paths = verifiedTargets(args, detail, cwd, !serverName && readOnlyFileTool(request.name, detail?.type), stageReview);
   if (!paths) return null;
   if (detail?.type === "unknown" &&
-      (detail.output != null || !isDeepStrictEqual(detail.input, rawArgs))) return null;
+      (detail.output != null || (!isDeepStrictEqual(detail.input, rawArgs) &&
+        !(stripped !== null && isDeepStrictEqual(detail.input, stripped))))) return null;
 
   if (serverName === "paseo" && (request.name === "paseo." + toolName || request.name === "call_mcp_tool")) {
     if (["list_models", "list_providers", "browser_list_tabs"].includes(toolName) &&
         (Object.keys(paths).length || (detail && detail.type !== "unknown"))) return null;
     if (toolName === "list_models") {
-      const models = z.strictObject({ provider: z.enum(["codex", "antigravity", "claude"]) }).safeParse(rawArgs).data;
+      const models = z.strictObject({ provider: z.enum(["codex", "antigravity", "claude"]) }).safeParse(args).data;
       return models ? { kind: "models", provider: models.provider } : null;
     }
-    if (["browser_list_tabs", "list_providers"].includes(toolName) && !z.strictObject({}).safeParse(rawArgs).success) return null;
+    if (["browser_list_tabs", "list_providers"].includes(toolName) && !z.strictObject({}).safeParse(args).success) return null;
     if (toolName === "browser_list_tabs") return { kind: "tabs" };
     if (toolName === "list_providers") return { kind: "providers" };
   }
@@ -1048,7 +1120,7 @@ function toolOperation(request: Permission, cwd: string, stageReview = false): O
     kind: "tool",
     toolName: request.name,
     ...(serverName ? { mcp: { server: serverName, tool: toolName } } : {}),
-    args: rawArgs,
+    args,
     ...(detail && detail.type !== "unknown" ? { detailType: detail.type } : {}),
     ...paths,
     ...(request.title ? { title: request.title } : {}),
