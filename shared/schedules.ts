@@ -229,6 +229,13 @@ export type ScriptOutputMode = z.infer<typeof ScriptOutputModeSchema>;
 export const ScriptEscalationKindSchema = z.enum(["none", "bot"]);
 export type ScriptEscalationKind = z.infer<typeof ScriptEscalationKindSchema>;
 
+export const ScriptEscalationSessionModeSchema = z.enum([
+  "reuse_active",
+  "dedicated_thread",
+  "new_thread_per_incident",
+]);
+export type ScriptEscalationSessionMode = z.infer<typeof ScriptEscalationSessionModeSchema>;
+
 export const ScriptEscalationEventKindSchema = z.enum(["opened", "escalated", "recovered"]);
 export type ScriptEscalationEventKind = z.infer<typeof ScriptEscalationEventKindSchema>;
 
@@ -286,6 +293,7 @@ export const ScriptEscalationConfigSchema = z
   .strictObject({
     kind: ScriptEscalationKindSchema,
     botId: nonBlankString(1, 128).optional(),
+    sessionMode: ScriptEscalationSessionModeSchema.optional(),
     triagePrompt: z.string().max(1000).optional(),
     notifyDesktop: z.boolean(),
   })
@@ -364,6 +372,8 @@ export const ScriptPendingDeliverySchema = z.strictObject({
   runKey: z.string().min(1).max(200).optional(),
   messageId: z.string().min(1).max(128).optional(),
   desktopNotified: z.boolean().optional(),
+  targetBotId: nonBlankString(1, 128).optional(),
+  sessionMode: ScriptEscalationSessionModeSchema.optional(),
 });
 export type ScriptPendingDelivery = z.infer<typeof ScriptPendingDeliverySchema>;
 
@@ -374,6 +384,8 @@ export const ScriptEscalationTrackerStateSchema = z.strictObject({
   lastAlertAt: UtcDateTimeSchema.nullable(),
   lastEscalatedAgentId: nonBlankString(1, 128).nullable(),
   lastEscalatedBotId: nonBlankString(1, 128).nullable(),
+  dedicatedAgentId: nonBlankString(1, 128).nullable().optional(),
+  incidentAgentId: nonBlankString(1, 128).nullable().optional(),
   pendingDelivery: ScriptPendingDeliverySchema.nullable().optional(),
 });
 export type ScriptEscalationTrackerState = z.infer<typeof ScriptEscalationTrackerStateSchema>;

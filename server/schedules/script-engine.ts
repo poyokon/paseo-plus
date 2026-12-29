@@ -28,6 +28,7 @@ import {
   parseCron,
   parseSafeIntervalMs,
   parseScriptRunOutput,
+  resolveScriptEscalationSessionMode,
   validateScriptScheduleInput,
 } from "../../shared/schedules-model";
 import type { FactoryBotsBridge } from "../bots/autonomy";
@@ -65,7 +66,7 @@ export type ScriptEscalationBotsBridge = Pick<
   FactoryBotsBridge,
   "resolveBotById" | "resolveActiveAgentForBot" | "resolveTargetAgentForRun"
 > &
-  Partial<Pick<FactoryBotsBridge, "autonomy">>;
+  Partial<Pick<FactoryBotsBridge, "autonomy" | "createScheduledThread" | "rollbackScheduledThread">>;
 
 export interface ScriptEngineTimers {
   setTimeout: (fn: () => void, delayMs: number) => TimerHandle;
@@ -312,11 +313,33 @@ function ensureUniqueSlotTimestamp(runs: readonly ScheduleRun[], desiredIso: str
   return formatUtcIso(candidateMs);
 }
 
-function escalationSignature(config: Pick<ScriptScheduleConfig, "escalation" | "policy">): string {
+function taskExecutionLeaseSignature(
+  config: Pick<
+    ScriptScheduleConfig,
+    "title" | "command" | "args" | "cwd" | "outputMode" | "escalation" | "policy"
+  >,
+): string {
   return JSON.stringify({
+    title: config.title,
+    command: config.command,
+    args: config.args,
+    cwd: config.cwd,
+    outputMode: config.outputMode,
     escalation: config.escalation,
     notify: config.policy.notify,
   });
+}
+
+function isSameEscalationTarget(
+  a: Pick<ScriptScheduleConfig, "escalation">,
+  b: Pick<ScriptScheduleConfig, "escalation">,
+): boolean {
+  return (
+    a.escalation.kind === b.escalation.kind &&
+    a.escalation.botId === b.escalation.botId &&
+    resolveScriptEscalationSessionMode(a.escalation) ===
+      resolveScriptEscalationSessionMode(b.escalation)
+  );
 }
 
 export class ScriptEngine {
@@ -457,6 +480,7 @@ export class ScriptEngine {
             kind: clean.escalation.kind,
             notifyDesktop: clean.escalation.notifyDesktop,
             ...(clean.escalation.botId ? { botId: clean.escalation.botId.trim() } : {}),
+            ...(clean.escalation.sessionMode ? { sessionMode: clean.escalation.sessionMode } : {}),
             ...(clean.escalation.triagePrompt !== undefined ? { triagePrompt: clean.escalation.triagePrompt } : {}),
           },
           createdAt: existing.config.createdAt,
@@ -464,10 +488,40 @@ export class ScriptEngine {
         };
         const nextAt =
           nextConfig.plan === "active" ? computeNextScriptRunAt(nextConfig.trigger, nowMs) : null;
+        const prevSessionMode = resolveScriptEscalationSessionMode(existing.config.escalation);
+        const nextSessionMode = resolveScriptEscalationSessionMode(nextConfig.escalation);
+        const botTargetChanged =
+          existing.config.escalation.kind !== nextConfig.escalation.kind ||
+          existing.config.escalation.botId !== nextConfig.escalation.botId;
+        const sessionModeChanged = prevSessionMode !== nextSessionMode;
+        let nextEscalationState = existing.escalationState;
+        if (botTargetChanged) {
+          const {
+            dedicatedAgentId: _dropDedicated,
+            incidentAgentId: _dropIncident,
+            ...restState
+          } = existing.escalationState;
+          nextEscalationState = {
+            ...restState,
+            activeIncidentCode: null,
+            activeSeverity: null,
+            consecutiveOkCount: 0,
+            lastEscalatedAgentId: null,
+            lastEscalatedBotId: null,
+            pendingDelivery: null,
+          };
+        } else if (sessionModeChanged) {
+          const { incidentAgentId: _dropIncident, ...restState } = existing.escalationState;
+          nextEscalationState = {
+            ...restState,
+            pendingDelivery: null,
+          };
+        }
         records[existingIndex] = normalizeStoredRecord({
           ...existing,
           instanceToken: existing.instanceToken,
           config: nextConfig,
+          escalationState: nextEscalationState,
           nextAt,
         });
         return nextConfig;
@@ -500,6 +554,7 @@ export class ScriptEngine {
           kind: clean.escalation.kind,
           notifyDesktop: clean.escalation.notifyDesktop,
           ...(clean.escalation.botId ? { botId: clean.escalation.botId.trim() } : {}),
+          ...(clean.escalation.sessionMode ? { sessionMode: clean.escalation.sessionMode } : {}),
           ...(clean.escalation.triagePrompt !== undefined ? { triagePrompt: clean.escalation.triagePrompt } : {}),
         },
         createdAt: nowIso,
@@ -654,14 +709,14 @@ export class ScriptEngine {
   private isLeaseValid(
     taskId: string,
     leaseToken: string,
-    expectedEscalationSig: string,
+    expectedLeaseSig: string,
     requireActive: boolean,
   ): boolean {
     if (this.closed) return false;
     const current = this.records.find((item) => item.config.id === taskId);
     if (!current || current.instanceToken !== leaseToken) return false;
     if (requireActive && current.config.plan !== "active") return false;
-    if (escalationSignature(current.config) !== expectedEscalationSig) return false;
+    if (taskExecutionLeaseSignature(current.config) !== expectedLeaseSig) return false;
     return true;
   }
 
@@ -1087,7 +1142,8 @@ export class ScriptEngine {
     );
     if (!current || current.config.plan !== "active") return;
 
-    const startSig = escalationSignature(current.config);
+    const startedConfig = structuredClone(current.config);
+    const startSig = taskExecutionLeaseSignature(startedConfig);
     const runKey = scriptRunMetaKey(review.run);
     this.runningTasks.add(review.taskId);
 
@@ -1096,15 +1152,16 @@ export class ScriptEngine {
       const decision = decideScriptEscalation({
         prev: current.escalationState,
         run: review.run,
-        recoveryThreshold: current.config.recoveryThreshold,
-        cooldownSeconds: current.config.policy.cooldown_s,
+        recoveryThreshold: startedConfig.recoveryThreshold,
+        cooldownSeconds: startedConfig.policy.cooldown_s,
         nowMs,
-        notifyPolicy: current.config.policy.notify,
+        notifyPolicy: startedConfig.policy.notify,
       });
 
       const updatedMeta: ScriptRunMeta = { ...review.meta };
       let nextState = { ...decision.nextState };
       let sendCommitted = false;
+      let committedMessageId: string | undefined;
 
       if (decision.decision === "suppressed_cooldown") {
         updatedMeta.escalationStatus = "suppressed";
@@ -1116,10 +1173,12 @@ export class ScriptEngine {
       ) {
         const messageId =
           current.escalationState.pendingDelivery?.messageId ?? randomUUID();
+        committedMessageId = messageId;
         const deliveredResult = await this.deliverEscalation({
-          config: current.config,
+          config: startedConfig,
           run: review.run,
           meta: updatedMeta,
+          trackerState: decision.nextState,
           eventKind: decision.eventKind,
           previousCode: current.escalationState.activeIncidentCode,
           messageId,
@@ -1137,9 +1196,13 @@ export class ScriptEngine {
           nowIso: formatUtcIso(this.now()),
           agentId: deliveredResult.agentId,
           botId: deliveredResult.botId,
+          dedicatedAgentId: deliveredResult.dedicatedAgentId,
+          incidentAgentId: deliveredResult.incidentAgentId,
           runKey,
           messageId,
           desktopNotified: deliveredResult.desktopNotified,
+          targetBotId: startedConfig.escalation.botId,
+          sessionMode: resolveScriptEscalationSessionMode(startedConfig.escalation),
         });
       }
 
@@ -1148,19 +1211,32 @@ export class ScriptEngine {
         const idx = records.findIndex(
           (item) =>
             item.config.id === review.taskId &&
-            item.instanceToken === review.instanceToken &&
-            item.config.plan === "active" &&
-            escalationSignature(item.config) === startSig,
+            item.instanceToken === review.instanceToken,
         );
         if (idx < 0) return false;
         const rec = records[idx]!;
+        const sameLease =
+          rec.config.plan === "active" &&
+          taskExecutionLeaseSignature(rec.config) === startSig;
+        if (!sameLease && !sendCommitted) return false;
+        const sameTarget = isSameEscalationTarget(rec.config, startedConfig);
+        let settledState = rec.escalationState;
+        if (sameLease || (sendCommitted && sameTarget)) {
+          settledState = nextState;
+        } else if (
+          sendCommitted &&
+          committedMessageId &&
+          rec.escalationState.pendingDelivery?.messageId === committedMessageId
+        ) {
+          settledState = { ...rec.escalationState, pendingDelivery: null };
+        }
         records[idx] = normalizeStoredRecord({
           ...rec,
           runMetaByKey: {
             ...rec.runMetaByKey,
             [runKey]: updatedMeta,
           },
-          escalationState: nextState,
+          escalationState: settledState,
         });
         return true;
       });
@@ -1263,7 +1339,7 @@ export class ScriptEngine {
 
     const config = structuredClone(snapshot.config);
     const leaseToken = snapshot.instanceToken;
-    const startedEscalationSig = escalationSignature(config);
+    const startedLeaseSig = taskExecutionLeaseSignature(config);
     const requireActive = origin === "scheduled";
     const runId = `scr-${randomUUID().slice(0, 8)}`;
     const controller = new AbortController();
@@ -1340,10 +1416,11 @@ export class ScriptEngine {
       );
       let escalationAttempted = false;
       let sendCommitted = false;
+      let committedMessageId: string | undefined;
 
       const escalationStillValid =
         !suppressEscalation &&
-        this.isLeaseValid(taskId, leaseToken, startedEscalationSig, requireActive);
+        this.isLeaseValid(taskId, leaseToken, startedLeaseSig, requireActive);
 
       if (escalationStillValid) {
         const decision = decideScriptEscalation({
@@ -1372,18 +1449,20 @@ export class ScriptEngine {
             prevPending.anomalyCode === decision.anomalyCode;
           const messageId =
             reusePending && prevPending.messageId ? prevPending.messageId : randomUUID();
+          committedMessageId = messageId;
           const alreadyDesktopNotified = reusePending && prevPending.desktopNotified === true;
 
           const deliveredResult = await this.deliverEscalation({
             config: currentAfterRun.config,
             run,
             meta,
+            trackerState: decision.nextState,
             eventKind: decision.eventKind,
             previousCode: currentAfterRun.escalationState.activeIncidentCode,
             messageId,
             alreadyDesktopNotified,
             verifyLease: () =>
-              this.isLeaseValid(taskId, leaseToken, startedEscalationSig, requireActive),
+              this.isLeaseValid(taskId, leaseToken, startedLeaseSig, requireActive),
           });
           sendCommitted = deliveredResult.sendCommitted;
           if (deliveredResult.leaseLost && !sendCommitted) {
@@ -1397,9 +1476,13 @@ export class ScriptEngine {
               nowIso: formatUtcIso(this.now()),
               agentId: deliveredResult.agentId,
               botId: deliveredResult.botId,
+              dedicatedAgentId: deliveredResult.dedicatedAgentId,
+              incidentAgentId: deliveredResult.incidentAgentId,
               runKey,
               messageId,
               desktopNotified: deliveredResult.desktopNotified,
+              targetBotId: currentAfterRun.config.escalation.botId,
+              sessionMode: resolveScriptEscalationSessionMode(currentAfterRun.config.escalation),
             });
           }
         }
@@ -1413,10 +1496,20 @@ export class ScriptEngine {
         );
         if (index < 0) return false;
         const current = records[index]!;
-        const canCommitEscalation =
-          escalationAttempted &&
+        const sameLease =
           (!requireActive || current.config.plan === "active") &&
-          escalationSignature(current.config) === startedEscalationSig;
+          taskExecutionLeaseSignature(current.config) === startedLeaseSig;
+        const sameTarget = isSameEscalationTarget(current.config, config);
+        let settledEscalationState = current.escalationState;
+        if (escalationAttempted && (sameLease || (sendCommitted && sameTarget))) {
+          settledEscalationState = nextEscalationState;
+        } else if (
+          sendCommitted &&
+          committedMessageId &&
+          current.escalationState.pendingDelivery?.messageId === committedMessageId
+        ) {
+          settledEscalationState = { ...current.escalationState, pendingDelivery: null };
+        }
         records[index] = normalizeStoredRecord({
           ...current,
           runs: [run, ...current.runs],
@@ -1424,7 +1517,7 @@ export class ScriptEngine {
             ...current.runMetaByKey,
             [runKey]: meta,
           },
-          escalationState: canCommitEscalation ? nextEscalationState : current.escalationState,
+          escalationState: settledEscalationState,
         });
         return true;
       });
@@ -1448,6 +1541,7 @@ export class ScriptEngine {
     config: ScriptScheduleConfig;
     run: ScheduleRun;
     meta: ScriptRunMeta;
+    trackerState: ScriptEscalationTrackerState;
     eventKind: ScriptEscalationEventKind;
     previousCode: string | null;
     messageId: string;
@@ -1460,11 +1554,14 @@ export class ScriptEngine {
     sendCommitted: boolean;
     agentId?: string;
     botId?: string;
+    dedicatedAgentId?: string | null;
+    incidentAgentId?: string | null;
   }> {
     const {
       config,
       run,
       meta,
+      trackerState,
       eventKind,
       previousCode,
       messageId,
@@ -1504,111 +1601,285 @@ export class ScriptEngine {
     unrefTimer(deadlineTimer);
 
     let botDelivered = false;
+    let botTerminalSkip = false;
     let sendCommitted = false;
     let deliveredAgentId: string | undefined;
     let deliveredBotId: string | undefined;
+    let nextDedicatedAgentId: string | null | undefined;
+    let nextIncidentAgentId: string | null | undefined;
     let desktopNotified = alreadyDesktopNotified;
+
+    type DispatchOutcome =
+      | { status: "queued" | "sent" | "failed" | "lease_lost" }
+      | { status: "skipped_no_agent"; reason: "thread_gone" | "unauthorized" };
+
+    const tryDispatchToAgent = async (
+      botId: string,
+      agentId: string,
+    ): Promise<DispatchOutcome> => {
+      if (!verifyLease() || this.closed) return { status: "lease_lost" };
+      if (dispatchController.signal.aborted) return { status: "failed" };
+      if (!this.paseo || !this.bots?.resolveBotById) {
+        return { status: "skipped_no_agent", reason: "unauthorized" };
+      }
+      try {
+        const raced = await raceWithAbort(
+          dispatchAuthorizedBotScheduledMessage({
+            botId,
+            agentId,
+            prompt,
+            paseo: this.paseo,
+            resolveBot: () => this.bots!.resolveBotById!(botId),
+            autonomy: this.bots.autonomy,
+            messageId,
+            signal: dispatchController.signal,
+            deadlineMs,
+            now: Date.now,
+            verifyLease,
+            requireNonUnattended: true,
+            onBeforeSend: () => {
+              sendCommitted = true;
+            },
+          }),
+          dispatchController.signal,
+        );
+        if (raced.aborted) {
+          if (sendCommitted) return { status: "sent" };
+          if (!verifyLease() || this.closed) return { status: "lease_lost" };
+          return { status: "failed" };
+        }
+        if (raced.value.status === "queued") {
+          return { status: "queued" };
+        }
+        if (raced.value.status === "aborted") {
+          if (sendCommitted) return { status: "sent" };
+          if (!verifyLease() || this.closed) return { status: "lease_lost" };
+          return { status: "failed" };
+        }
+        if (raced.value.status === "skipped_no_agent") {
+          return {
+            status: "skipped_no_agent",
+            reason: raced.value.reason ?? "unauthorized",
+          };
+        }
+        return { status: "failed" };
+      } catch {
+        return { status: sendCommitted ? "sent" : "failed" };
+      }
+    };
+
+    const tryCreateThread = async (
+      botId: string,
+      titlePrefix: string,
+    ): Promise<{ kind: "created"; agentId: string } | { kind: "skipped_no_agent" | "failed" | "lease_lost" }> => {
+      if (!verifyLease() || this.closed) return { kind: "lease_lost" };
+      if (dispatchController.signal.aborted) return { kind: "failed" };
+      const paseoApi = this.paseo;
+      const botsApi = this.bots;
+      const createThreadFn = botsApi?.createScheduledThread;
+      if (!paseoApi || !botsApi || !createThreadFn) {
+        return { kind: "skipped_no_agent" };
+      }
+      const title = `${titlePrefix}｜${config.title}`.slice(0, 56);
+      try {
+        const createPromise = createThreadFn(botId, title, paseoApi, {
+          agentId: randomUUID(),
+          signal: dispatchController.signal,
+          verifyLease,
+        });
+        const raced = await raceWithAbort(createPromise, dispatchController.signal);
+        if (raced.aborted) {
+          void createPromise
+            .then((late) => {
+              if (late?.agentId) {
+                return botsApi.rollbackScheduledThread?.(botId, late.agentId, paseoApi);
+              }
+              return undefined;
+            })
+            .catch(() => undefined);
+          if (!verifyLease() || this.closed) return { kind: "lease_lost" };
+          return { kind: "failed" };
+        }
+        if (!verifyLease() || this.closed) {
+          if (raced.value?.agentId) {
+            await botsApi.rollbackScheduledThread?.(botId, raced.value.agentId, paseoApi).catch(() => undefined);
+          }
+          return { kind: "lease_lost" };
+        }
+        if (!raced.value?.agentId) return { kind: "skipped_no_agent" };
+        return { kind: "created", agentId: raced.value.agentId };
+      } catch {
+        if (!verifyLease() || this.closed) return { kind: "lease_lost" };
+        return { kind: "failed" };
+      }
+    };
+
+    const recordAttemptOutcome = (
+      botId: string,
+      agentId: string,
+      outcome: DispatchOutcome,
+    ): boolean => {
+      if (outcome.status === "queued" || outcome.status === "sent") {
+        meta.escalatedAgentId = agentId;
+        meta.escalatedAt = formatUtcIso(this.now());
+        meta.escalationStatus = outcome.status;
+        botDelivered = true;
+        deliveredAgentId = agentId;
+        deliveredBotId = botId;
+        return true;
+      }
+      if (outcome.status === "skipped_no_agent" || outcome.status === "failed") {
+        meta.escalationStatus = outcome.status;
+      }
+      return false;
+    };
 
     try {
       if (config.escalation.kind === "bot" && config.escalation.botId) {
         const botId = config.escalation.botId;
+        const sessionMode = resolveScriptEscalationSessionMode(config.escalation);
         meta.escalatedBotId = botId;
-        const agentId = await this.resolveBotAgentIdGuarded(botId, dispatchController.signal);
-        if (!verifyLease() || this.closed) {
-          return { delivered: false, desktopNotified, leaseLost: true, sendCommitted: false };
-        }
-        if (dispatchController.signal.aborted) {
-          meta.escalationStatus = "failed";
-        } else if (agentId && this.paseo && this.bots?.resolveBotById) {
-          try {
-            const raced = await raceWithAbort(
-              dispatchAuthorizedBotScheduledMessage({
-                botId,
-                agentId,
-                prompt,
-                paseo: this.paseo,
-                resolveBot: () => this.bots!.resolveBotById!(botId),
-                autonomy: this.bots.autonomy,
-                messageId,
-                signal: dispatchController.signal,
-                deadlineMs,
-                now: Date.now,
-                verifyLease,
-                onBeforeSend: () => {
-                  sendCommitted = true;
-                },
-              }),
-              dispatchController.signal,
-            );
-            if (raced.aborted) {
-              if (sendCommitted) {
-                meta.escalatedAgentId = agentId;
-                meta.escalatedAt = formatUtcIso(this.now());
-                meta.escalationStatus = "sent";
-                botDelivered = true;
-                deliveredAgentId = agentId;
-                deliveredBotId = botId;
-              } else if (!verifyLease() || this.closed) {
-                return {
-                  delivered: false,
-                  desktopNotified,
-                  leaseLost: true,
-                  sendCommitted: false,
-                };
-              } else {
-                meta.escalationStatus = "failed";
-              }
-            } else if (raced.value.status === "queued") {
-              meta.escalatedAgentId = raced.value.agentId;
-              meta.escalatedAt = formatUtcIso(this.now());
-              meta.escalationStatus = "queued";
-              botDelivered = true;
-              deliveredAgentId = raced.value.agentId;
-              deliveredBotId = botId;
-            } else if (raced.value.status === "aborted") {
-              if (sendCommitted) {
-                meta.escalatedAgentId = agentId;
-                meta.escalatedAt = formatUtcIso(this.now());
-                meta.escalationStatus = "sent";
-                botDelivered = true;
-                deliveredAgentId = agentId;
-                deliveredBotId = botId;
-              } else if (!verifyLease() || this.closed) {
-                return {
-                  delivered: false,
-                  desktopNotified,
-                  leaseLost: true,
-                  sendCommitted: false,
-                };
-              } else {
-                meta.escalationStatus = "failed";
-              }
-            } else if (raced.value.status === "skipped_no_agent") {
-              meta.escalationStatus = "skipped_no_agent";
-            } else {
-              meta.escalationStatus = "failed";
+
+        if (!this.paseo || !this.bots?.resolveBotById) {
+          meta.escalationStatus = "skipped_no_agent";
+        } else if (sessionMode === "reuse_active") {
+          const agentId = await this.resolveBotAgentIdGuarded(botId, dispatchController.signal);
+          if (!verifyLease() || this.closed) {
+            return { delivered: false, desktopNotified, leaseLost: true, sendCommitted: false };
+          }
+          if (dispatchController.signal.aborted) {
+            meta.escalationStatus = "failed";
+          } else if (agentId) {
+            const outcome = await tryDispatchToAgent(botId, agentId);
+            if (outcome.status === "lease_lost") {
+              return { delivered: false, desktopNotified, leaseLost: true, sendCommitted: false };
             }
-          } catch {
-            meta.escalationStatus = sendCommitted ? "sent" : "failed";
-            if (sendCommitted) {
-              botDelivered = true;
-              deliveredAgentId = agentId;
-              deliveredBotId = botId;
+            recordAttemptOutcome(botId, agentId, outcome);
+          } else {
+            meta.escalationStatus = "skipped_no_agent";
+          }
+        } else if (sessionMode === "dedicated_thread") {
+          let targetAgentId = trackerState.dedicatedAgentId ?? null;
+          let handled = false;
+          if (targetAgentId) {
+            const outcome = await tryDispatchToAgent(botId, targetAgentId);
+            if (outcome.status === "lease_lost") {
+              return { delivered: false, desktopNotified, leaseLost: true, sendCommitted: false };
+            }
+            if (outcome.status === "skipped_no_agent" && outcome.reason === "thread_gone") {
+              nextDedicatedAgentId = null;
+              targetAgentId = null;
+            } else {
+              recordAttemptOutcome(botId, targetAgentId, outcome);
+              handled = true;
+            }
+          }
+          if (!handled) {
+            const created = await tryCreateThread(botId, "定时巡检");
+            if (created.kind === "lease_lost") {
+              return { delivered: false, desktopNotified, leaseLost: true, sendCommitted: false };
+            }
+            if (created.kind === "created") {
+              nextDedicatedAgentId = created.agentId;
+              const outcome = await tryDispatchToAgent(botId, created.agentId);
+              if (outcome.status === "lease_lost") {
+                await this.bots?.rollbackScheduledThread
+                  ?.(botId, created.agentId, this.paseo)
+                  .catch(() => undefined);
+                return {
+                  delivered: false,
+                  desktopNotified,
+                  leaseLost: true,
+                  sendCommitted: false,
+                };
+              }
+              recordAttemptOutcome(botId, created.agentId, outcome);
+            } else {
+              meta.escalationStatus = created.kind;
             }
           }
         } else {
-          meta.escalationStatus = "skipped_no_agent";
+          if (eventKind === "recovered") {
+            const recoveryTargetId = trackerState.incidentAgentId ?? null;
+            if (!recoveryTargetId) {
+              meta.escalationStatus = "skipped_no_agent";
+              nextIncidentAgentId = null;
+              botTerminalSkip = true;
+            } else {
+              const outcome = await tryDispatchToAgent(botId, recoveryTargetId);
+              if (outcome.status === "lease_lost") {
+                return { delivered: false, desktopNotified, leaseLost: true, sendCommitted: false };
+              }
+              recordAttemptOutcome(botId, recoveryTargetId, outcome);
+              if (outcome.status === "skipped_no_agent" && outcome.reason === "thread_gone") {
+                nextIncidentAgentId = null;
+                botTerminalSkip = true;
+              }
+            }
+          } else {
+            let targetAgentId = trackerState.incidentAgentId ?? null;
+            let handled = false;
+            if (targetAgentId) {
+              const outcome = await tryDispatchToAgent(botId, targetAgentId);
+              if (outcome.status === "lease_lost") {
+                return { delivered: false, desktopNotified, leaseLost: true, sendCommitted: false };
+              }
+              if (outcome.status === "skipped_no_agent" && outcome.reason === "thread_gone") {
+                nextIncidentAgentId = null;
+                targetAgentId = null;
+              } else {
+                recordAttemptOutcome(botId, targetAgentId, outcome);
+                handled = true;
+              }
+            }
+            if (!handled) {
+              const created = await tryCreateThread(botId, "定时异常");
+              if (created.kind === "lease_lost") {
+                return { delivered: false, desktopNotified, leaseLost: true, sendCommitted: false };
+              }
+              if (created.kind === "created") {
+                nextIncidentAgentId = created.agentId;
+                const outcome = await tryDispatchToAgent(botId, created.agentId);
+                if (outcome.status === "lease_lost") {
+                  await this.bots?.rollbackScheduledThread
+                    ?.(botId, created.agentId, this.paseo)
+                    .catch(() => undefined);
+                  return {
+                    delivered: false,
+                    desktopNotified,
+                    leaseLost: true,
+                    sendCommitted: false,
+                  };
+                }
+                recordAttemptOutcome(botId, created.agentId, outcome);
+              } else {
+                meta.escalationStatus = created.kind;
+              }
+            }
+          }
         }
       }
 
       if (sendCommitted && (this.closed || !verifyLease())) {
+        if (botDelivered) {
+          return {
+            delivered: true,
+            desktopNotified,
+            leaseLost: false,
+            sendCommitted: true,
+            agentId: deliveredAgentId,
+            botId: deliveredBotId,
+            dedicatedAgentId: nextDedicatedAgentId,
+            incidentAgentId: nextIncidentAgentId,
+          };
+        }
         return {
-          delivered: true,
+          delivered: false,
           desktopNotified,
           leaseLost: false,
           sendCommitted: true,
-          agentId: deliveredAgentId,
-          botId: deliveredBotId,
+          dedicatedAgentId: nextDedicatedAgentId,
+          incidentAgentId: nextIncidentAgentId,
         };
       }
 
@@ -1648,7 +1919,7 @@ export class ScriptEngine {
 
       const delivered =
         config.escalation.kind === "bot"
-          ? botDelivered
+          ? botDelivered || botTerminalSkip
           : config.escalation.notifyDesktop
             ? desktopNotified
             : true;
@@ -1660,6 +1931,8 @@ export class ScriptEngine {
         sendCommitted,
         agentId: deliveredAgentId,
         botId: deliveredBotId,
+        dedicatedAgentId: nextDedicatedAgentId,
+        incidentAgentId: nextIncidentAgentId,
       };
     } finally {
       clearTimeout(deadlineTimer);
@@ -1705,20 +1978,34 @@ export class ScriptEngine {
         const pending = candidate?.escalationState.pendingDelivery;
         if (!candidate || !pending) continue;
 
+        const startedConfig = structuredClone(candidate.config);
         const leaseToken = candidate.instanceToken;
-        const startSig = escalationSignature(candidate.config);
-        const needsClearOnly =
-          candidate.config.plan !== "active" ||
-          candidate.config.policy.notify === "silent" ||
-          candidate.config.escalation.kind !== "bot" ||
-          !candidate.config.escalation.botId;
-
+        const startSig = taskExecutionLeaseSignature(startedConfig);
+        const currentSessionMode = resolveScriptEscalationSessionMode(startedConfig.escalation);
         const targetRun = pending.runKey
           ? candidate.runs.find((item) => scriptRunMetaKey(item) === pending.runKey)
           : undefined;
+        const targetRunMeta = targetRun
+          ? candidate.runMetaByKey[scriptRunMetaKey(targetRun)]
+          : undefined;
+        const effectivePendingBotId = pending.targetBotId ?? targetRunMeta?.escalatedBotId;
+        const targetMismatch =
+          effectivePendingBotId !== startedConfig.escalation.botId ||
+          (pending.sessionMode !== undefined && pending.sessionMode !== currentSessionMode);
+        const needsClearOnly =
+          startedConfig.plan !== "active" ||
+          startedConfig.policy.notify === "silent" ||
+          startedConfig.escalation.kind !== "bot" ||
+          !startedConfig.escalation.botId ||
+          targetMismatch;
 
         if (needsClearOnly || !targetRun) {
-          await this.clearStalePendingDelivery(taskId, leaseToken, pending.runKey);
+          await this.clearStalePendingDelivery(
+            taskId,
+            leaseToken,
+            pending.runKey,
+            targetMismatch && Boolean(startedConfig.escalation.botId),
+          );
           continue;
         }
 
@@ -1729,9 +2016,10 @@ export class ScriptEngine {
         const messageId = pending.messageId ?? randomUUID();
 
         const deliveredResult = await this.deliverEscalation({
-          config: candidate.config,
+          config: startedConfig,
           run: targetRun,
           meta: baseMeta,
+          trackerState: candidate.escalationState,
           eventKind: pending.eventKind,
           previousCode: candidate.escalationState.activeIncidentCode,
           messageId,
@@ -1755,11 +2043,7 @@ export class ScriptEngine {
 
         const committed = await this.store.transaction((records) => {
           const idx = records.findIndex(
-            (item) =>
-              item.config.id === taskId &&
-              item.instanceToken === leaseToken &&
-              item.config.plan === "active" &&
-              escalationSignature(item.config) === startSig,
+            (item) => item.config.id === taskId && item.instanceToken === leaseToken,
           );
           if (idx < 0) return false;
           const current = records[idx]!;
@@ -1767,18 +2051,31 @@ export class ScriptEngine {
           if (!curPending || curPending.runKey !== runKey) return false;
           if (curPending.messageId !== undefined && curPending.messageId !== messageId) return false;
 
-          const nextState = commitScriptEscalationDelivery(current.escalationState, {
-            eventKind: pending.eventKind,
-            severity: pending.severity,
-            anomalyCode: pending.anomalyCode,
-            delivered: deliveredResult.delivered,
-            nowIso: formatUtcIso(this.now()),
-            agentId: deliveredResult.agentId,
-            botId: deliveredResult.botId,
-            runKey,
-            messageId,
-            desktopNotified: deliveredResult.desktopNotified,
-          });
+          const sameLease =
+            current.config.plan === "active" &&
+            taskExecutionLeaseSignature(current.config) === startSig;
+          if (!sameLease && !deliveredResult.sendCommitted) return false;
+
+          const sameTarget = isSameEscalationTarget(current.config, startedConfig);
+          const nextState =
+            sameLease || (deliveredResult.sendCommitted && sameTarget)
+              ? commitScriptEscalationDelivery(current.escalationState, {
+                  eventKind: pending.eventKind,
+                  severity: pending.severity,
+                  anomalyCode: pending.anomalyCode,
+                  delivered: deliveredResult.delivered,
+                  nowIso: formatUtcIso(this.now()),
+                  agentId: deliveredResult.agentId,
+                  botId: deliveredResult.botId,
+                  dedicatedAgentId: deliveredResult.dedicatedAgentId,
+                  incidentAgentId: deliveredResult.incidentAgentId,
+                  runKey,
+                  messageId,
+                  desktopNotified: deliveredResult.desktopNotified,
+                  targetBotId: startedConfig.escalation.botId,
+                  sessionMode: currentSessionMode,
+                })
+              : { ...current.escalationState, pendingDelivery: null };
           records[idx] = normalizeStoredRecord({
             ...current,
             runMetaByKey: {
@@ -1803,6 +2100,7 @@ export class ScriptEngine {
     taskId: string,
     leaseToken: string,
     expectedRunKey: string | undefined,
+    resetIncidentOnMismatch = false,
   ): Promise<void> {
     if (this.closed) return;
     const committed = await this.store.transaction((records) => {
@@ -1818,12 +2116,30 @@ export class ScriptEngine {
       ) {
         return false;
       }
+      const nextState = resetIncidentOnMismatch
+        ? (() => {
+            const {
+              dedicatedAgentId: _dropDedicated,
+              incidentAgentId: _dropIncident,
+              ...restState
+            } = current.escalationState;
+            return {
+              ...restState,
+              activeIncidentCode: null,
+              activeSeverity: null,
+              consecutiveOkCount: 0,
+              lastEscalatedAgentId: null,
+              lastEscalatedBotId: null,
+              pendingDelivery: null,
+            };
+          })()
+        : {
+            ...current.escalationState,
+            pendingDelivery: null,
+          };
       records[idx] = normalizeStoredRecord({
         ...current,
-        escalationState: {
-          ...current.escalationState,
-          pendingDelivery: null,
-        },
+        escalationState: nextState,
       });
       return true;
     });

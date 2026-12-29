@@ -114,6 +114,12 @@ export function evaluateBotToolAction(bot: Pick<UpstreamPolicy, "autonomy">, too
   }
 }
 
+export interface CreateScheduledThreadOptions {
+  agentId?: string;
+  signal?: AbortSignal;
+  verifyLease?: () => boolean;
+}
+
 export interface FactoryBotsBridge {
   resolveUpstream?(botId: string): Promise<UpstreamPolicy | undefined>;
   checkWorkspace?(bot: BotRecord, agentId: string, workspaceId: string, paseo: PluginHandlerContext["paseo"]): Promise<void>;
@@ -122,5 +128,16 @@ export interface FactoryBotsBridge {
   isKnownBotAgent?(agentId: string): Promise<boolean>;
   resolveActiveAgentForBot(botId: string): Promise<BotRecord | undefined>;
   resolveTargetAgentForRun?(botId: string, originAgentId?: string | null): Promise<{ bot: BotRecord; agentId: string } | undefined>;
+  createScheduledThread?(
+    botId: string,
+    title: string,
+    paseo: PluginHandlerContext["paseo"],
+    options?: CreateScheduledThreadOptions,
+  ): Promise<{ bot: BotRecord; agentId: string; workspaceId: string } | undefined>;
+  rollbackScheduledThread?(
+    botId: string,
+    agentId: string,
+    paseo: PluginHandlerContext["paseo"],
+  ): Promise<void>;
   autonomy: ReturnType<typeof createBotAutonomy>;
 }

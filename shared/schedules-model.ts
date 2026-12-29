@@ -28,6 +28,7 @@ import {
   type ScheduleTriggerType,
   type ScriptEscalationEventKind,
   type ScriptEscalationKind,
+  type ScriptEscalationSessionMode,
   type ScriptEscalationSeverity,
   type ScriptEscalationStatus,
   type ScriptEscalationTrackerState,
@@ -92,6 +93,20 @@ export const SCRIPT_ESCALATION_KIND_LABELS: Readonly<Record<ScriptEscalationKind
   none: "仅记录",
   bot: "唤醒 Bot 会话",
 };
+
+export const SCRIPT_ESCALATION_SESSION_MODE_LABELS: Readonly<
+  Record<ScriptEscalationSessionMode, string>
+> = {
+  new_thread_per_incident: "每次新异常开新会话",
+  dedicated_thread: "固定任务专属会话",
+  reuse_active: "复用 Bot 当前活跃话题",
+};
+
+export function resolveScriptEscalationSessionMode(
+  escalation: Pick<ScriptScheduleConfig["escalation"], "sessionMode">,
+): ScriptEscalationSessionMode {
+  return escalation.sessionMode ?? "reuse_active";
+}
 
 export const SCRIPT_ESCALATION_EVENT_LABELS: Readonly<Record<ScriptEscalationEventKind, string>> = {
   opened: "新发现异常",
@@ -3133,9 +3148,13 @@ export interface CommitScriptEscalationDeliveryInput {
   nowIso: string;
   agentId?: string | null;
   botId?: string | null;
+  dedicatedAgentId?: string | null;
+  incidentAgentId?: string | null;
   runKey?: string;
   messageId?: string;
   desktopNotified?: boolean;
+  targetBotId?: string;
+  sessionMode?: ScriptEscalationSessionMode;
 }
 
 export function isScriptProtocolAnomaly(
@@ -3158,11 +3177,43 @@ export function commitScriptEscalationDelivery(
   state: ScriptEscalationTrackerState,
   input: CommitScriptEscalationDeliveryInput,
 ): ScriptEscalationTrackerState {
-  const { eventKind, severity, anomalyCode, delivered, nowIso, agentId, botId, runKey, messageId, desktopNotified } =
-    input;
+  const {
+    eventKind,
+    severity,
+    anomalyCode,
+    delivered,
+    nowIso,
+    agentId,
+    botId,
+    dedicatedAgentId,
+    incidentAgentId,
+    runKey,
+    messageId,
+    desktopNotified,
+    targetBotId,
+    sessionMode,
+  } = input;
+  const {
+    dedicatedAgentId: prevDedicated,
+    incidentAgentId: prevIncident,
+    ...restState
+  } = state;
+  const resolvedDedicated =
+    dedicatedAgentId !== undefined ? dedicatedAgentId : prevDedicated ?? null;
+  const resolvedIncident =
+    delivered && eventKind === "recovered"
+      ? null
+      : incidentAgentId !== undefined
+        ? incidentAgentId
+        : prevIncident ?? null;
+  const threadFields = {
+    ...(resolvedDedicated ? { dedicatedAgentId: resolvedDedicated } : {}),
+    ...(resolvedIncident ? { incidentAgentId: resolvedIncident } : {}),
+  };
   if (delivered) {
     return {
-      ...state,
+      ...restState,
+      ...threadFields,
       lastAlertAt: nowIso,
       pendingDelivery: null,
       lastEscalatedAgentId: agentId !== undefined ? agentId : state.lastEscalatedAgentId,
@@ -3178,8 +3229,13 @@ export function commitScriptEscalationDelivery(
   const resolvedMessageId = messageId !== undefined ? messageId : samePending ? prevPending.messageId : undefined;
   const resolvedDesktopNotified =
     desktopNotified !== undefined ? desktopNotified : samePending ? prevPending.desktopNotified : undefined;
+  const resolvedTargetBotId =
+    targetBotId !== undefined ? targetBotId : samePending ? prevPending.targetBotId : undefined;
+  const resolvedSessionMode =
+    sessionMode !== undefined ? sessionMode : samePending ? prevPending.sessionMode : undefined;
   return {
-    ...state,
+    ...restState,
+    ...threadFields,
     pendingDelivery: {
       eventKind,
       severity,
@@ -3189,6 +3245,8 @@ export function commitScriptEscalationDelivery(
       ...(resolvedRunKey !== undefined ? { runKey: resolvedRunKey } : {}),
       ...(resolvedMessageId !== undefined ? { messageId: resolvedMessageId } : {}),
       ...(resolvedDesktopNotified !== undefined ? { desktopNotified: resolvedDesktopNotified } : {}),
+      ...(resolvedTargetBotId !== undefined ? { targetBotId: resolvedTargetBotId } : {}),
+      ...(resolvedSessionMode !== undefined ? { sessionMode: resolvedSessionMode } : {}),
     },
   };
 }
@@ -3252,12 +3310,13 @@ export function decideScriptEscalation(input: DecideScriptEscalationInput): Scri
       };
     }
 
+    const { incidentAgentId: _clearedIncident, ...prevWithoutIncident } = prev;
     if (notifyPolicy === "silent") {
       return {
         decision: "none",
         eventKind: null,
         nextState: {
-          ...prev,
+          ...prevWithoutIncident,
           activeIncidentCode: anomalyCode,
           activeSeverity: severity,
           consecutiveOkCount: 0,
@@ -3272,7 +3331,7 @@ export function decideScriptEscalation(input: DecideScriptEscalationInput): Scri
       decision: "opened",
       eventKind: "opened",
       nextState: {
-        ...prev,
+        ...prevWithoutIncident,
         activeIncidentCode: anomalyCode,
         activeSeverity: severity,
         consecutiveOkCount: 0,
@@ -3387,11 +3446,12 @@ export function decideScriptEscalation(input: DecideScriptEscalationInput): Scri
     const nextOkCount = prev.consecutiveOkCount + 1;
     if (nextOkCount >= threshold) {
       const silent = notifyPolicy === "silent";
+      const { incidentAgentId: _clearedSilentIncident, ...prevWithoutIncident } = prev;
       return {
         decision: silent ? "none" : "recovered",
         eventKind: silent ? null : "recovered",
         nextState: {
-          ...prev,
+          ...(silent ? prevWithoutIncident : prev),
           activeIncidentCode: null,
           activeSeverity: null,
           consecutiveOkCount: 0,

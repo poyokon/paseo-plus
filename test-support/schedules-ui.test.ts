@@ -1515,3 +1515,108 @@ test("I3 + R3-P2-1 SchedulesSidebarItem keeps badge 1 after two suppressed dry-r
     "Sidebar must show broken AlertCircle icon when feed.scriptError is present",
   );
 });
+
+test("script schedule sessionMode UI submits selected mode, passes compact >=44px touch audit, and displays in inspector", async () => {
+  const baseFeed = makeManagedScriptFeed();
+  baseFeed.scriptTasks!["script.probe"]!.config.escalation.sessionMode = "new_thread_per_incident";
+  const fx = mountSchedulesFixture({
+    compact: true,
+    initialFeed: baseFeed,
+    bots: [{ id: "bot-ops", name: "值班 Bot" }],
+  });
+
+  let t = fx.tree();
+  const scriptRow = findAll(
+    t,
+    (n) => n.type === "Pressable" && String(n.props.accessibilityLabel ?? "").includes("本地巡检脚本"),
+  )[0]!;
+  (scriptRow.props.onPress as () => void)();
+  t = fx.tree();
+  assert.ok(
+    collectText(t).includes("每次新异常开新会话"),
+    "Inspector must show configured sessionMode label in escalation config row",
+  );
+
+  const editBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "编辑")[0]!;
+  (editBtn.props.onPress as () => void)();
+  t = fx.tree();
+  assert.ok(collectText(t).includes("会话方式"));
+  assertCompactTouchTargets(t, "compact-script-modal-session-mode");
+
+  const dedicatedChip = findAll(
+    t,
+    (n) => n.type === "Pressable" && n.props.accessibilityLabel === "固定任务专属会话",
+  )[0]!;
+  (dedicatedChip.props.onPress as () => void)();
+  t = fx.tree();
+
+  const saveBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "保存修改")[0]!;
+  (saveBtn.props.onPress as () => void)();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  const upsertCall = fx.scriptRpcCalls.find((c) => c.name === "upsert");
+  assert.ok(upsertCall, "Saving edited script modal must invoke upsertScriptSchedule");
+  const payload = upsertCall.input as { escalation?: { sessionMode?: string } };
+  assert.equal(payload.escalation?.sessionMode, "dedicated_thread");
+});
+
+test("UI1-UI3 create modal none<->bot toggle defaults to new_thread_per_incident, strips on none, passes compact audit, and inspector renders all escalation mode labels", async () => {
+  const fx = mountSchedulesFixture({
+    compact: true,
+    initialFeed: makeManagedScriptFeed(),
+    bots: [{ id: "bot-ops", name: "值班 Bot" }],
+  });
+
+  let t = fx.tree();
+  const openCreateBtn = findAll(
+    t,
+    (n) => n.type === "Pressable" && n.props.accessibilityLabel === "新建脚本定时或规范草稿",
+  )[0]!;
+  (openCreateBtn.props.onPress as () => void)();
+  t = fx.tree();
+
+  const botKindBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "唤醒 Bot 会话")[0]!;
+  (botKindBtn.props.onPress as () => void)();
+  t = fx.tree();
+  const defaultNewChip = findAll(
+    t,
+    (n) => n.type === "Pressable" && n.props.accessibilityLabel === "每次新异常开新会话",
+  )[0]!;
+  assert.equal((defaultNewChip.props.accessibilityState as { selected?: boolean })?.selected, true);
+  assertCompactTouchTargets(t, "compact-create-modal-bot-session-mode");
+
+  const noneKindBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "仅记录")[0]!;
+  (noneKindBtn.props.onPress as () => void)();
+  t = fx.tree();
+  const saveCreateBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "保存脚本定时")[0]!;
+  (saveCreateBtn.props.onPress as () => void)();
+  await Promise.resolve();
+  await Promise.resolve();
+  const createCall = fx.scriptRpcCalls.find((c) => c.name === "upsert");
+  assert.ok(createCall);
+  const esc = (createCall.input as { escalation?: Record<string, unknown> }).escalation;
+  assert.equal(esc?.kind, "none");
+  assert.equal(esc?.sessionMode, undefined);
+  assert.equal(esc?.botId, undefined);
+
+  const modes: Array<[undefined | "reuse_active" | "dedicated_thread" | "new_thread_per_incident", string]> = [
+    [undefined, "复用 Bot 当前活跃话题"],
+    ["reuse_active", "复用 Bot 当前活跃话题"],
+    ["dedicated_thread", "固定任务专属会话"],
+    ["new_thread_per_incident", "每次新异常开新会话"],
+  ];
+  for (const [mode, expectedLabel] of modes) {
+    const feed = makeManagedScriptFeed();
+    if (mode !== undefined) {
+      feed.scriptTasks!["script.probe"]!.config.escalation.sessionMode = mode;
+    }
+    const inspFx = mountSchedulesFixture({
+      compact: false,
+      initialFeed: feed,
+      bots: [{ id: "bot-ops", name: "值班 Bot" }],
+    });
+    const text = collectText(inspFx.tree());
+    assert.ok(text.includes(expectedLabel), `Inspector must display ${expectedLabel} for mode=${String(mode)}`);
+  }
+});
