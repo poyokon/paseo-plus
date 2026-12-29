@@ -192,7 +192,7 @@ test("native-logs parses Codex paired token_usage_record + token_count and Pi as
   assert.equal(piCalls[0]!.model, "gemini-3.8-flash-high");
 });
 
-test("turn-speed state machine protects turnId race, subtracts overlapping waits, and calibrates once per step", () => {
+test("turn-speed state machine protects turnId race, subtracts overlapping waits, and excludes tool steps from calibration", () => {
   let clock = Date.parse("2026-12-06T12:10:00.000Z");
   const calibrations: Array<{ model: string; value: number }> = [];
   const tracker = new turnSpeedMod.AgentTurnTracker(
@@ -232,12 +232,12 @@ test("turn-speed state machine protects turnId race, subtracts overlapping waits
   assert.equal(tracker.state.steps.length, 1);
   assert.equal(tracker.state.steps[0]!.outTokens, 200);
   assert.equal(tracker.state.steps[0]!.decodeMs, 4_000);
-  assert.equal(calibrations.length, 1);
+  assert.equal(calibrations.length, 0);
 
   // Subsequent wait/text events must NOT re-trigger calibration for the same closed step
   clock += 500;
   tracker.dispatch({ t: "tool_started", at: clock });
-  assert.equal(calibrations.length, 1);
+  assert.equal(calibrations.length, 0);
 
   // Turn 2 starts immediately (2ms later) while Turn 1's late turn_ended arrives afterwards
   clock += 100;
@@ -1222,14 +1222,16 @@ test("silent running agent waiting on background command decays display rate to 
   assert.equal(sharedMod.resolveAgentDisplayRate(freshRow, snapFresh.generatedAt).mode, "live");
   assert.ok(sharedMod.resolveAgentDisplayRate(freshRow, snapFresh.generatedAt).rate > 40);
   assert.ok(sharedMod.resolveHeadlineRate(snapFresh).rate > 40);
-  assert.ok((freshRow.decodeTokPerSec ?? 0) > 85);
+  assert.equal(freshRow.lastDecodeMs, 1_550);
+  assert.equal(freshRow.decodeTokPerSec, 32.3);
 
   // After 10s of silence with waiting === null: live & decode bridge both expire -> 0 tok/s
   const snapSilent10s = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(lastTextAt + 10_000, 30, [tracker]));
   const silentRow10s = snapSilent10s.agents[0]!;
   assert.equal(silentRow10s.status, "running");
   assert.equal(silentRow10s.waiting, null);
-  assert.ok((silentRow10s.decodeTokPerSec ?? 0) > 80, "turn decodeTokPerSec is preserved on the record");
+  assert.equal(silentRow10s.lastDecodeMs, 10_550);
+  assert.equal(silentRow10s.decodeTokPerSec, 4.7);
   assert.deepEqual(sharedMod.resolveAgentDisplayRate(silentRow10s, snapSilent10s.generatedAt), {
     rate: 0,
     mode: "idle",
@@ -1919,6 +1921,27 @@ test("seeded turns, mixed unattributed usage, >65m expired spans, and single-spa
       await rm(dir, { recursive: true, force: true });
     }
   }
+
+  await t.test("reasoning blocks stay distinct across interleaved ids, tools and usage boundaries", async () => {
+    await runCollectorScenario("reasoning", async ({ base, setClock, emit, pushAgent, snapFor }) => {
+      const thought = (text: string, id?: string) => emit({ type: "timeline", item: { type: "reasoning", text, id } });
+      emit({ type: "turn_started", turnId: "thought" });
+      thought("a".repeat(37), "a");
+      thought("b".repeat(37), "b");
+      thought("a".repeat(74), "a");
+      thought("a".repeat(73) + "!", "a");
+      thought("c".repeat(37));
+      emit({ type: "timeline", item: { type: "tool_call", callId: "x", status: "running" } });
+      setClock(base + 1_000);
+      emit({ type: "timeline", item: { type: "tool_call", callId: "x", status: "completed" } });
+      thought("d".repeat(37));
+      assert.equal((await snapFor(30)).agents[0]!.lastOutputTokens, 50);
+      setClock(base + 2_000);
+      pushAgent({ lastUsage: { outputTokens: 50 } });
+      thought("e".repeat(37));
+      assert.equal((await snapFor(30)).agents[0]!.lastOutputTokens, 60);
+    });
+  });
 
   for (const count of [1, 1440]) {
     await t.test(`seeded usage preserves visible output across settlement and disk reload (${count} bursts)`, async () => {
@@ -3734,4 +3757,110 @@ test("native arrivals preserve accounting but cannot inflate chart scale or peak
   check();
   ledger.upsertCall({ ...call, start: now - 6000, output: 60 }, now);
   assert.equal(ledger.buildSnapshot(now, 30, []).peak?.outputPerSec, 16);
+});
+
+test("concurrent block deliveries cannot enter the sidebar through live, tool, usage or historical bridges", () => {
+  const base = Date.parse("2026-12-09T10:00:00Z");
+  const ledger = new ledgerMod.UnifiedSpeedLedger(base);
+  const trackers = [0, 100, 249, 250, 300].map((span) => {
+    const agentId = "burst-" + span;
+    ledger.updateDirectory({ agentId, sessionId: agentId, provider: "antigravity", model: "neon",
+      workspaceId: null, title: null, status: "running" });
+    ledger.upsertCall({
+      key: agentId, provider: "antigravity", agentId, source: "live-stream", sessionId: agentId,
+      parentSessionId: null, model: "neon", start: base - 10_000, at: base - 1_000,
+      input: 0, cacheRead: 0, cacheWrite: 0, output: 3_600,
+    }, base);
+    const tracker = new turnSpeedMod.AgentTurnTracker({ agentId, provider: "antigravity", model: "neon" }, {
+      charsPerToken: () => 2, learnedCharsPerToken: () => 2,
+      onCalibration: () => assert.fail("block calibrated"),
+    });
+    tracker.dispatch({ t: "turn_started", at: base });
+    tracker.dispatch({ t: "text", at: base, key: "m", text: "x".repeat(200) });
+    if (span) tracker.dispatch({ t: "text", at: base + span, key: "m", text: "x".repeat(700) });
+    return tracker;
+  });
+  const check = (offset: number) => {
+    const now = base + offset;
+    const snap = ledger.buildSnapshot(now, 30, trackers);
+    assert.equal(snap.agents.length, trackers.length);
+    assert.equal(snap.now.liveTokPerSec, 0);
+    assert.equal(sharedMod.resolveHeadlineRate(snap).rate, 0);
+    assert.equal(ledger.buildSummary(now, trackers).liveRate, 0);
+    for (const row of snap.agents) {
+      assert.equal(row.liveTokPerSec, null);
+      assert.equal(row.decodeTokPerSec, null);
+    }
+  };
+  check(300);
+  check(1_000);
+  for (const tracker of trackers) tracker.dispatch({ t: "tool_started", at: base + 1_100 });
+  check(4_900);
+  for (const tracker of trackers) {
+    tracker.dispatch({ t: "usage", at: base + 5_000, usage: { output: 300 } });
+    assert.equal(tracker.summary(base + 5_000).realOutTokens, 300);
+  }
+  check(5_100);
+});
+
+test("500 tok/s is inclusive per session and cannot be raised by a caller", () => {
+  const rates = [500, 501, 1_399].map(rate => {
+    const tracker = new turnSpeedMod.AgentTurnTracker({ agentId: String(rate), provider: "acp" }, {
+      charsPerToken: () => 4, learnedCharsPerToken: () => undefined, onCalibration: () => {},
+    });
+    tracker.dispatch({ t: "turn_started", at: 0 });
+    for (let i = 0; i <= 20; i++) {
+      tracker.dispatch({ t: "text", at: i * 50, key: "x", text: "a".repeat(4 + Math.round(i * rate / 5)) });
+    }
+    assert.ok((tracker.summary(1_000).decodeTokPerSec ?? 0) <= 500);
+    return tracker.liveTokPerSec(3, 2_000, 1_000);
+  });
+  assert.deepEqual(rates, [500, null, null]);
+});
+
+test("fast small frames retain rate accuracy, bursts reset samples and clean frames recover", () => {
+  const tracker = new turnSpeedMod.AgentTurnTracker({ agentId: "stream", provider: "acp" }, {
+    charsPerToken: () => 4, learnedCharsPerToken: () => undefined, onCalibration: () => {},
+  });
+  tracker.dispatch({ t: "turn_started", at: 0 });
+  const send = (at: number, length: number) => tracker.dispatch({ t: "text", at, key: "m", text: "x".repeat(length) });
+  for (let i = 0; i <= 25; i++) send(i * 40, 16 * (i + 1));
+  assert.equal(tracker.liveTokPerSec(3, 500, 1_000), 100);
+  send(1_150, 1_216);
+  assert.equal(tracker.liveTokPerSec(3, 2_000, 1_150), null);
+  assert.equal(tracker.summary(3_000).decodeTokPerSec, null);
+  send(1_650, 1_416);
+  assert.equal(tracker.liveTokPerSec(3, 500, 1_650), 100);
+  tracker.dispatch({ t: "tool_started", at: 1_800 });
+  tracker.dispatch({ t: "delegated_started", at: 2_000 });
+  tracker.dispatch({ t: "tool_ended", at: 2_500 });
+  assert.equal(tracker.summary(3_000).decodeMs, 1_800);
+  tracker.dispatch({ t: "delegated_ended", at: 3_000 });
+  assert.equal(tracker.summary(3_200).decodeMs, 2_000);
+});
+
+test("legacy floor falls back to the default and only clean visible streaming steps update it", () => {
+  const ledger = new ledgerMod.UnifiedSpeedLedger(0);
+  const model = "gemini-4-neon";
+  ledger.hydrateFromDisk({ version: 1, liveCalls: [], calibrations: { [model]: 2, other: 4.2 } }, 0);
+  assert.equal(ledger.charsPerTokenFor(model), 3.6);
+  assert.equal(ledger.charsPerTokenFor("other"), 4.2);
+  const values: number[] = [];
+  const tracker = new turnSpeedMod.AgentTurnTracker({ agentId: "a", provider: "antigravity", model }, {
+    charsPerToken: () => ledger.charsPerTokenFor(model),
+    learnedCharsPerToken: () => ledger.learnedCalibration(model),
+    onCalibration: (key, value) => { values.push(value); ledger.setCalibration(key, value); },
+  });
+  for (const turnId of ["single", "hidden", "mixed", "clean"]) {
+    tracker.dispatch({ t: "turn_started", at: 0, turnId });
+    tracker.dispatch({ t: "text", at: 100, key: "m", text: "x".repeat(200) });
+    if (turnId === "mixed") tracker.dispatch({ t: "text", at: 300, key: "r", kind: "reasoning", text: "r".repeat(150) });
+    if (turnId !== "single") tracker.dispatch({ t: "text", at: 900, key: "m", text: "x".repeat(400) });
+    const usage = { output: turnId === "hidden" ? 220 : turnId === "single" ? 50 : 100 };
+    tracker.dispatch({ t: "usage", at: 1_500, usage });
+    tracker.dispatch({ t: "turn_ended", kind: "completed", at: 1_600, usage });
+    assert.equal(tracker.summary().realOutTokens, usage.output);
+    assert.equal(values.length, turnId === "clean" ? 1 : 0);
+  }
+  assert.ok(Math.abs(values[0]! - 3.72) < 1e-10);
 });
