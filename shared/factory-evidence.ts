@@ -67,6 +67,7 @@ export function latestCheckRunsByCommand(checks: readonly FactoryCheckRun[]): Fa
       if (result.repoId !== check.repoId || result.executionId !== check.executionId ||
           !result.passed || getCheckIssue(result) || !parseTimestamp(check.at) ||
           parseTimestamp(result.at) < parseTimestamp(check.at)) continue;
+      if (check.worktreeFingerprint && result.worktreeFingerprint !== check.worktreeFingerprint) continue;
       const part = goScope(result);
       if (part?.flags === scope.flags && part.packages.length === 1) covered.add(part.packages[0]);
     }

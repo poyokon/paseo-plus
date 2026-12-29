@@ -224,22 +224,7 @@ export function filterStaleFingerprintCheckRuns(
   const multiRepo = isMultiRepoRun(run);
   const gitRepoIds = new Set(gitRepos.map((repo) => repo.projectId));
   const primaryRepoId = gitRepos[0]!.projectId;
-  const latest = new Map<string, number>();
-  for (const [index, check] of run.checkRuns.entries()) {
-    const key = JSON.stringify([check.repoId?.trim() ?? "", check.command.trim() || check.id]);
-    const previous = latest.get(key);
-    const currParsed = Date.parse(check.at);
-    const currTs = Number.isFinite(currParsed) ? currParsed : 0;
-    const prevParsed = previous === undefined ? 0 : Date.parse(run.checkRuns[previous]!.at);
-    const prevTs = Number.isFinite(prevParsed) ? prevParsed : 0;
-    if (previous === undefined || currTs >= prevTs) {
-      latest.set(key, index);
-    }
-  }
-  const rawLatest = [...latest.values()]
-    .sort((a, b) => a - b)
-    .map((index) => run.checkRuns[index]!);
-  return rawLatest.filter((check) => {
+  return run.checkRuns.filter((check) => {
     if (getCheckIssue(check) !== null) return true;
     const repoId = multiRepo ? check.repoId : primaryRepoId;
     if (!repoId || !gitRepoIds.has(repoId)) return true;

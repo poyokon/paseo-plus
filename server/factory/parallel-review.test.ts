@@ -35,7 +35,7 @@ const { FactoryRunner: ProductionRunner } = await import("./runner");
 const { applyFingerprintCheckEvidenceGate } = await import("./runner-parallel-review");
 const { HostChecksManager: RealHostChecksManager } = await import("./host-checks");
 const { FactoryStore } = await import("./store");
-const { getVerificationBlockReason } = await import("../../shared/factory-evidence");
+const { getVerificationBlockReason, latestCheckRunsByCommand } = await import("../../shared/factory-evidence");
 const { createRun, failRun, finalizeParallelReview, recordBuild, initParallelReviewShards, startReviewShard, recordReviewShard } = await import("./state-machine");
 loader.deregister();
 
@@ -5509,9 +5509,9 @@ test("applyFingerprintCheckEvidenceGate preserves latest failing checks with nul
     ]);
     const gated = applyFingerprintCheckEvidenceGate(run, { "proj-1": "fp-current" });
     assert.deepEqual(
-      gated.checkRuns.map((c) => c.id),
+      latestCheckRunsByCommand(gated.checkRuns).map((c) => c.id),
       ["chk-test-new-fail"],
-      "must preserve newer failing npm test and never resurrect older passing npm test",
+      "must preserve newer failing npm test as latest and never resurrect older passing npm test",
     );
     const finalized = finalizeParallelReview(gated, now(), ["src/m1.ts", "src/m2.ts"]);
     const blockReason = getVerificationBlockReason(finalized);
@@ -5843,5 +5843,37 @@ test("Go sub-package timeout waiver requires every covering sub-package pass to 
     );
     const finalized = finalizeParallelReview(gated, now(), ["src/m1.ts", "src/m2.ts"]);
     assert.equal(getVerificationBlockReason(finalized), null, "timeout must be waived cleanly when all sub-packages match fp-B");
+  }
+
+  {
+    const run = makeRunWithChecks("fp-B");
+    run.checkRuns.push({
+      id: "chk-go-a-exec2",
+      command: "go test -race ./a",
+      kind: "test",
+      source: "local-host",
+      executionId: "88888888-8888-4888-8888-888888888888",
+      exitCode: 0,
+      passed: 3,
+      failed: 0,
+      skipped: 0,
+      durationMs: 45,
+      summary: "3 passed",
+      logUrl: null,
+      worktreeFingerprint: "fp-B",
+      at: "2026-04-10T10:04:00.000Z",
+    });
+    const gated = applyFingerprintCheckEvidenceGate(run, { "proj-1": "fp-B" });
+    assert.deepEqual(
+      gated.checkRuns.map((c) => c.id),
+      ["chk-go-timeout", "chk-go-a", "chk-go-b", "chk-go-a-exec2"],
+      "earlier matching-fingerprint sub-package pass from exec-1 must stay intact when exec-2 re-runs ./a",
+    );
+    const finalized = finalizeParallelReview(gated, now(), ["src/m1.ts", "src/m2.ts"]);
+    assert.equal(
+      getVerificationBlockReason(finalized),
+      null,
+      "valid same-fingerprint Go timeout waived in exec-1 must remain waived after exec-2 re-runs ./a with fp-B",
+    );
   }
 });

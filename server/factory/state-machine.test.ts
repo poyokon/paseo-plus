@@ -3038,3 +3038,103 @@ test("failRun prevents failed + recoveryPending deadlock and retryRun/resumeRun 
   assert.equal(pausedDuringRecovery.permissionWaitingAgentIds, undefined);
   assert.deepEqual(pausedDuringRecovery.reviewBaselineFingerprints, { "proj-1": "f".repeat(64) });
 });
+
+test("Go sub-package timeout waiver requires matching worktreeFingerprint even across 50/51-item checkRuns pruning", () => {
+  const buildAt50 = (): FactoryRun => {
+    let run = toStage3Ready();
+    run.checkRuns = [];
+    for (let i = 0; i < 48; i += 1) {
+      run = recordCheckRun(
+        run,
+        makeCheck({
+          id: `filler-${i}`,
+          repoId: "repo",
+          executionId: "turn-1",
+          command: `npm run check-${i}`,
+          at: T2,
+          worktreeFingerprint: "fp-B",
+        }),
+        undefined,
+        T2,
+      );
+    }
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-agg-timeout",
+        repoId: "repo",
+        executionId: "turn-1",
+        command: "go test -race ./a ./b",
+        exitCode: 124,
+        passed: 0,
+        at: T3,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T3,
+    );
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-pkg-a",
+        repoId: "repo",
+        executionId: "turn-1",
+        command: "go test -race ./a",
+        exitCode: 0,
+        passed: 3,
+        at: T4,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T4,
+    );
+    assert.equal(run.checkRuns.length, 50);
+    return run;
+  };
+
+  for (const mismatchedFp of [null, "fp-A"] as const) {
+    const base = buildAt50();
+    const after51 = recordCheckRun(
+      base,
+      makeCheck({
+        id: "go-pkg-b-mismatch",
+        repoId: "repo",
+        executionId: "turn-1",
+        command: "go test -race ./b",
+        exitCode: 0,
+        passed: 2,
+        at: T5,
+        worktreeFingerprint: mismatchedFp,
+      }),
+      undefined,
+      T5,
+    );
+    assert.equal(after51.checkRuns.length, 50);
+    assert.equal(
+      after51.checkRuns.some((item) => item.id === "go-agg-timeout"),
+      true,
+      `aggregate Go timeout must be preserved after 51st check when ./b has fingerprint=${String(mismatchedFp)}`,
+    );
+    assert.match(getVerificationBlockReason(after51) ?? "", /go test -race \.\/a \.\/b \(exit 124\)/);
+  }
+
+  const matchingBase = buildAt50();
+  const after51Match = recordCheckRun(
+    matchingBase,
+    makeCheck({
+      id: "go-pkg-b-match",
+      repoId: "repo",
+      executionId: "turn-1",
+      command: "go test -race ./b",
+      exitCode: 0,
+      passed: 2,
+      at: T5,
+      worktreeFingerprint: "fp-B",
+    }),
+    undefined,
+    T5,
+  );
+  assert.equal(after51Match.checkRuns.length, 50);
+  assert.equal(after51Match.checkRuns.some((item) => item.id === "go-agg-timeout"), false);
+  assert.equal(getVerificationBlockReason(after51Match), null);
+});
