@@ -250,16 +250,40 @@ test("a reviewer reads a task index and host log while builder claims remain sep
   t.after(() => reports.close());
   const ready = toStage3Ready({}, { unverified: ["Docker"] });
   ready.build!.proofs = [{ label: "Browser", excerpt: "31 passed" }];
+  ready.preview = {
+    status: "ready",
+    source: "remote-docker",
+    url: "http://run-1.preview.lan",
+    note: "Docker Preview ready",
+    updatedAt: T5,
+    remoteLease: {
+      marker: "11111111-1111-4111-8111-111111111111",
+      composeFile: "docker-compose.preview.yml",
+      binding: "a".repeat(64),
+    },
+  };
   const logUrl = await reports.writeTextReport(ready.id, "chk_a1.txt", "host result");
   ready.checkRuns = [makeCheck({ id: "chk_a1", logUrl })];
   const index = await reports.writeEvidenceIndex(FactoryRunSchema.parse(ready));
   assert.ok(index);
   const data = await (await fetch(index)).json() as {
-    runId: string; builderClaims: unknown; gaps: string[]; checks: { report: string }[];
+    runId: string;
+    builderClaims: unknown;
+    gaps: string[];
+    checks: { report: string }[];
+    preview: { status: string; source: string; url: string | null; note: string | null; updatedAt: string; remoteLease?: unknown } | null;
   };
   assert.equal(data.runId, ready.id);
   assert.deepEqual(data.builderClaims, ready.build!.proofs);
   assert.deepEqual(data.gaps, ["Docker"]);
+  assert.deepEqual(data.preview, {
+    status: "ready",
+    source: "remote-docker",
+    url: "http://run-1.preview.lan",
+    note: "Docker Preview ready",
+    updatedAt: T5,
+  });
+  assert.equal("remoteLease" in (data.preview ?? {}), false);
   assert.equal(await (await fetch(data.checks[0].report)).text(), "host result");
   await assert.rejects(reports.writeTextReport(ready.id, "../bad.txt", "escape"));
   await reports.removeRunReports(ready.id);
@@ -2372,7 +2396,17 @@ test("parallel review shard lifecycle updates item states live, aggregates cover
   assert.deepEqual(started2.plan?.items?.map((item) => item.state), ["reviewing", "reviewing"]);
   assert.equal(started2.activeAgentId, "ag-shard-1");
 
-  const prompt = buildReviewShardPrompt(started2, { id: "shard-1", itemIds: ["M1"] }, ["npm run check"], null, null, {
+  const startedWithPreview = FactoryRunSchema.parse({
+    ...started2,
+    preview: {
+      status: "ready",
+      source: "remote-docker",
+      url: "http://run-1.preview.lan",
+      note: "Docker Preview ready",
+      updatedAt: T5,
+    },
+  });
+  const prompt = buildReviewShardPrompt(startedWithPreview, { id: "shard-1", itemIds: ["M1"] }, ["npm run check"], null, null, {
     observedFiles: ["src/export.ts", "src/export.test.ts"],
     evidenceIndex: "http://127.0.0.1:1234/reports/run-1/evidence.json",
   });
@@ -2380,6 +2414,15 @@ test("parallel review shard lifecycle updates item states live, aggregates cover
   assert.match(prompt, /其他并行分片负责的必做项/);
   assert.match(prompt, /src\/export\.ts/);
   assert.match(prompt, /evidence\.json/);
+  assert.match(prompt, /宿主已记录的隔离预览状态.*status=ready.*URL=http:\/\/run-1\.preview\.lan/);
+  assert.match(
+    buildSlotPrompt(startedWithPreview, "reviewer", ["npm run check"], null, null),
+    /宿主已记录的隔离预览状态.*status=ready.*URL=http:\/\/run-1\.preview\.lan/,
+  );
+  assert.doesNotMatch(
+    buildReviewShardPrompt(started2, { id: "shard-1", itemIds: ["M1"] }, ["npm run check"], null, null),
+    /宿主已记录的隔离预览状态/,
+  );
   assert.match(buildShardReminderPrompt({ id: "shard-1", itemIds: ["M1"] }), /factory_submit_review/);
 
   assert.throws(

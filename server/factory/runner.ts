@@ -6111,7 +6111,12 @@ export class FactoryRunner {
         }
 
         const promptRun = current;
-        const evidence = slot === "reviewer" && (current.checkRuns.length || current.build?.proofs?.length)
+        const evidence = slot === "reviewer" && (
+          current.checkRuns.length ||
+          current.build?.proofs?.length ||
+          current.preview ||
+          current.repos.some((repo) => Boolean(repo.preview))
+        )
           ? await bounded(() => this.hostChecks.reports.writeEvidenceIndex(promptRun)) : null;
         const makePrompt = (readOnly: boolean) =>
           buildSlotPrompt(promptRun, slot, detectedCommands, previewEnv, stagingEnv, repoDetectedCommands, readOnly) +
