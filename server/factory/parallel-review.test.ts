@@ -5683,3 +5683,165 @@ test("handoff-window pause refuses to archive ownership-mismatched shard and kee
     assert.equal(newReviewerSpawns, 0, `${drift}: must not double-dispatch shards`);
   }
 });
+
+
+test("Go sub-package timeout waiver requires every covering sub-package pass to match current worktree fingerprint", () => {
+  const now = makeClock();
+  const executionId = "99999999-9999-4999-8999-999999999999";
+
+  const makeRunWithChecks = (subPkgBFingerprint: string | null): FactoryRun => {
+    let run = createRun(
+      {
+        id: "run-go-waiver-fp",
+        projectId: "proj-1",
+        projectName: "proj-1",
+        workspaceId: "ws-wt-1",
+        workspaceName: "工厂｜wt-1",
+        cwd: "/tmp/factory-wt-1",
+        branch: "factory/go-waiver",
+        baseSha: "a".repeat(40),
+        executionKind: "git-code",
+        worktreeIsolated: true,
+        approvedPlan: makeApprovedPlan(2),
+        title: "go timeout waiver fingerprint",
+        requirement: "M1 and M2",
+      },
+      now(),
+    );
+    run = recordBuild(
+      run,
+      { summary: "built", changedFiles: ["src/m1.ts", "src/m2.ts"], commitSha: null, at: now() },
+      now(),
+    );
+    const e1 = "11111111-1111-4111-8111-111111111111";
+    const e2 = "22222222-2222-4222-8222-222222222222";
+    run = initParallelReviewShards(
+      run,
+      [
+        { id: "shard-1", executionId: e1, itemIds: ["M1"] },
+        { id: "shard-2", executionId: e2, itemIds: ["M2"] },
+      ],
+      now(),
+    );
+    run = startReviewShard(run, { shardId: "shard-1", executionId: e1, agentId: "a1" }, now());
+    run = startReviewShard(run, { shardId: "shard-2", executionId: e2, agentId: "a2" }, now());
+    run = recordReviewShard(
+      run,
+      "shard-1",
+      {
+        verdict: "approved",
+        summary: "M1 ok",
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: null,
+        at: now(),
+        coverage: { items: [{ id: "M1", passed: true, evidence: "ok", files: ["src/m1.ts"] }], outsideScope: [] },
+      },
+      now(),
+    );
+    run = recordReviewShard(
+      run,
+      "shard-2",
+      {
+        verdict: "approved",
+        summary: "M2 ok",
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: null,
+        at: now(),
+        coverage: { items: [{ id: "M2", passed: true, evidence: "ok", files: ["src/m2.ts"] }], outsideScope: [] },
+      },
+      now(),
+    );
+    run.checkRuns = [
+      {
+        id: "chk-go-timeout",
+        command: "go test -race ./a ./b",
+        kind: "test",
+        source: "local-host",
+        executionId,
+        exitCode: 124,
+        passed: 0,
+        failed: 0,
+        skipped: 0,
+        durationMs: 60_000,
+        summary: "timed out",
+        logUrl: null,
+        worktreeFingerprint: "fp-B",
+        at: "2026-04-10T10:01:00.000Z",
+      },
+      {
+        id: "chk-go-a",
+        command: "go test -race ./a",
+        kind: "test",
+        source: "local-host",
+        executionId,
+        exitCode: 0,
+        passed: 3,
+        failed: 0,
+        skipped: 0,
+        durationMs: 50,
+        summary: "3 passed",
+        logUrl: null,
+        worktreeFingerprint: "fp-B",
+        at: "2026-04-10T10:02:00.000Z",
+      },
+      {
+        id: "chk-go-b",
+        command: "go test -race ./b",
+        kind: "test",
+        source: "local-host",
+        executionId,
+        exitCode: 0,
+        passed: 2,
+        failed: 0,
+        skipped: 0,
+        durationMs: 50,
+        summary: "2 passed",
+        logUrl: null,
+        worktreeFingerprint: subPkgBFingerprint,
+        at: "2026-04-10T10:03:00.000Z",
+      },
+    ];
+    return run;
+  };
+
+  {
+    const gated = applyFingerprintCheckEvidenceGate(makeRunWithChecks(null), { "proj-1": "fp-B" });
+    assert.deepEqual(
+      gated.checkRuns.map((c) => c.id),
+      ["chk-go-timeout", "chk-go-a"],
+      "unfingerprinted sub-package pass must be dropped before Go timeout waiver",
+    );
+    const finalized = finalizeParallelReview(gated, now(), ["src/m1.ts", "src/m2.ts"]);
+    const blockReason = getVerificationBlockReason(finalized);
+    assert.ok(blockReason, "missing fingerprint on ./b must preserve timeout and block delivery");
+    assert.match(blockReason, /go test -race \.\/a \.\/b/);
+  }
+
+  {
+    const gated = applyFingerprintCheckEvidenceGate(makeRunWithChecks("fp-A"), { "proj-1": "fp-B" });
+    assert.deepEqual(
+      gated.checkRuns.map((c) => c.id),
+      ["chk-go-timeout", "chk-go-a"],
+      "stale-fingerprint sub-package pass must be dropped before Go timeout waiver",
+    );
+    const finalized = finalizeParallelReview(gated, now(), ["src/m1.ts", "src/m2.ts"]);
+    const blockReason = getVerificationBlockReason(finalized);
+    assert.ok(blockReason, "stale fingerprint on ./b must preserve timeout and block delivery");
+    assert.match(blockReason, /go test -race \.\/a \.\/b/);
+  }
+
+  {
+    const gated = applyFingerprintCheckEvidenceGate(makeRunWithChecks("fp-B"), { "proj-1": "fp-B" });
+    assert.deepEqual(
+      gated.checkRuns.map((c) => c.id),
+      ["chk-go-timeout", "chk-go-a", "chk-go-b"],
+      "matching-fingerprint sub-package passes must all be preserved for Go timeout waiver",
+    );
+    const finalized = finalizeParallelReview(gated, now(), ["src/m1.ts", "src/m2.ts"]);
+    assert.equal(getVerificationBlockReason(finalized), null, "timeout must be waived cleanly when all sub-packages match fp-B");
+  }
+});
