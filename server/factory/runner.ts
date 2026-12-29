@@ -840,7 +840,9 @@ export class FactoryRunner {
       allocateTurnToken: (runId) => this.allocateTurnToken(runId),
       invalidateRunAgents: (run) => this.invalidateRunAgents(run),
       runAgentIds: (run) => this.runAgentIds(run),
-      retireRunAgents: (run, candidateIds, paseo) => this.retireRunAgents(run, candidateIds, paseo),
+      retireRunAgents: async (run, candidateIds, paseo) => {
+        await this.retireRunAgents(run, candidateIds, paseo);
+      },
       collectDiffStatsSafe: (run, observedFiles) => this.collectDiffStatsSafe(run, observedFiles),
       collectWorktreeFingerprints: (run) => this.collectWorktreeFingerprints(run),
       collectCommitEvidence: (run, submittedSha) => this.collectCommitEvidence(run, submittedSha),
@@ -901,7 +903,9 @@ export class FactoryRunner {
         this.ensureSlotWorkspaces(run, paseo, isCurrent, turnOwners, preparation),
       awaitAgentTurn: (run, slot, agent, signal, isCurrent, shardId) =>
         this.awaitAgentTurn(run, slot, agent, signal, isCurrent, shardId),
-      retireRunAgents: (run, candidateIds, paseo) => this.retireRunAgents(run, candidateIds, paseo),
+      retireRunAgents: async (run, candidateIds, paseo) => {
+        await this.retireRunAgents(run, candidateIds, paseo);
+      },
     };
   }
 
@@ -3481,14 +3485,14 @@ export class FactoryRunner {
       }
       if (input.action === "pause") {
         const paused = pauseRun(current, input.expectedRevision, input.note, this.now());
-        const isVerifiedParallelHandoffPause =
+        const isHandoffWindowParallelPause =
           current.activeSlot === "reviewer" &&
           Boolean(current.reviewShards?.length) &&
           !current.slotExecution &&
-          !this.recoveredAgents.has(current.id);
-        if (isVerifiedParallelHandoffPause) {
-          paused.recoveryPending = false;
-          paused.slotExecution = null;
+          !this.recoveredAgents.has(current.id) &&
+          Boolean(current.recoveryPending || this.recoveredShardAgents.has(current.id));
+        if (isHandoffWindowParallelPause) {
+          paused.recoveryPending = true;
           this.recoveredShardAgents.delete(current.id);
         } else if (current.recoveryPending || this.recoveredAgents.has(current.id) || this.recoveredShardAgents.has(current.id)) {
           paused.recoveryPending = true;
@@ -3502,6 +3506,30 @@ export class FactoryRunner {
         this.bumpTurnToken(current.id);
         this.pendingSubmissions.delete(current.id);
         this.reviewShardTrackers.delete(current.id);
+        if (isHandoffWindowParallelPause) {
+          const shardIds = new Set(
+            (current.reviewShards ?? [])
+              .map((shard) => shard.agentId)
+              .filter((id): id is string => Boolean(id)),
+          );
+          if (current.activeAgentId) shardIds.add(current.activeAgentId);
+          const otherIds = [...this.runAgentIds(current)].filter((id) => !shardIds.has(id));
+          const { allRetired } = await this.retireRunAgents(paused, shardIds, paseo, {
+            forceBusyCandidates: true,
+          });
+          if (otherIds.length > 0) {
+            await this.retireRunAgents(paused, otherIds, paseo);
+          }
+          if (allRetired && !this.closed) {
+            const latestPaused = this.runs.get(paused.id);
+            if (latestPaused && latestPaused.revision === paused.revision && latestPaused.recoveryPending) {
+              const cleared = { ...latestPaused, recoveryPending: false, slotExecution: null };
+              await this.persistRun(cleared);
+              return this.publishRunChange(current, cleared);
+            }
+          }
+          return this.publishRunChange(current, paused);
+        }
         await this.retireRunAgents(paused, this.runAgentIds(current), paseo);
         return this.publishRunChange(current, paused);
       }
@@ -5127,8 +5155,13 @@ export class FactoryRunner {
     return ids;
   }
 
-  private async retireRunAgents(run: FactoryRun, candidateIds: Iterable<string> | null, paseo: PaseoApi): Promise<void> {
-    if (this.closed) return;
+  private async retireRunAgents(
+    run: FactoryRun,
+    candidateIds: Iterable<string> | null,
+    paseo: PaseoApi,
+    options?: { forceBusyCandidates?: boolean },
+  ): Promise<{ allRetired: boolean }> {
+    if (this.closed) return { allRetired: false };
     const terminal = isFactoryTerminalPhase(run.phase);
     const waiting = run.phase === "review" && run.status === "ready";
     const boundSlots = Object.values(run.slotAgentIds ?? {});
@@ -5139,6 +5172,7 @@ export class FactoryRunner {
         .map((shard) => shard.agentId!),
     );
     const candidates = new Set(candidateIds ?? this.runAgentIds(run));
+    let allRetired = true;
     if (candidateIds === null) {
       try {
         const cursors = new Set<string>();
@@ -5156,13 +5190,26 @@ export class FactoryRunner {
           cursors.add(cursor);
         } while (!this.closed);
       } catch {
+        allRetired = false;
       }
     }
 
     for (const id of candidates) {
-      if (this.closed || id === run.originAgentId) continue;
-      if (!terminal && (id === run.slotExecution?.agentId || runningShardAgentIds.has(id) ||
-          run.recoveryPending && (id === run.activeAgentId || (!run.slotExecution && !hasTrackedShards)))) continue;
+      if (this.closed) {
+        allRetired = false;
+        break;
+      }
+      if (id === run.originAgentId) continue;
+      if (
+        !terminal &&
+        !options?.forceBusyCandidates &&
+        (id === run.slotExecution?.agentId ||
+          runningShardAgentIds.has(id) ||
+          (run.recoveryPending && (id === run.activeAgentId || (!run.slotExecution && !hasTrackedShards))))
+      ) {
+        allRetired = false;
+        continue;
+      }
       try {
         const handle = paseo.agents.ref(id);
         const agent = (await handle.refresh())?.agent;
@@ -5170,18 +5217,27 @@ export class FactoryRunner {
           await this.retireIndependentReview(run, agent, paseo);
           continue;
         }
-        if (!agent || agent.id !== id || agent.labels?.[FACTORY_RUN_LABEL] !== run.id ||
-            agent.archivedAt || agent.status === "closed") continue;
+        if (!agent || agent.id !== id) {
+          allRetired = false;
+          continue;
+        }
+        if (agent.labels?.[FACTORY_RUN_LABEL] !== run.id) continue;
+        if (agent.archivedAt || agent.status === "closed") continue;
         const slotLabel = agent.labels?.[FACTORY_SLOT_LABEL];
         if (id === run.leadAgentId && !boundSlots.includes(id) &&
             (typeof slotLabel !== "string" || !Object.hasOwn(FACTORY_SLOT_LABELS, slotLabel))) continue;
-        if (!terminal && (run.recoveryPending || waiting) &&
-            (isAgentBusy(agent) || (await handle.queue.list()).items.length)) continue;
+        if (!terminal && !options?.forceBusyCandidates && (run.recoveryPending || waiting) &&
+            (isAgentBusy(agent) || (await handle.queue.list()).items.length)) {
+          allRetired = false;
+          continue;
+        }
         this.invalidatedAgentIds.add(id);
         await handle.archive();
       } catch {
+        allRetired = false;
       }
     }
+    return { allRetired };
   }
 
   private retireWaitingWorkers(runId: string, paseo: PaseoApi): Promise<void> {

@@ -214,6 +214,76 @@ export function areWorktreeFingerprintsMatching(
   return true;
 }
 
+export function filterStaleFingerprintCheckRuns(
+  run: FactoryRun,
+  fingerprints: Readonly<Record<string, string>> | null,
+): FactoryRun["checkRuns"] {
+  if (run.executionKind !== "git-code") return run.checkRuns;
+  const gitRepos = getRunRepos(run).filter((repo) => repo.isGitRepo && !repo.merged);
+  if (gitRepos.length === 0) return run.checkRuns;
+  const multiRepo = isMultiRepoRun(run);
+  const gitRepoIds = new Set(gitRepos.map((repo) => repo.projectId));
+  const primaryRepoId = gitRepos[0]!.projectId;
+  return run.checkRuns.filter((check) => {
+    const repoId = multiRepo ? check.repoId : primaryRepoId;
+    if (!repoId || !gitRepoIds.has(repoId)) return true;
+    const expectedFp = fingerprints?.[repoId];
+    return Boolean(expectedFp && check.worktreeFingerprint === expectedFp);
+  });
+}
+
+export function applyFingerprintCheckEvidenceGate(
+  run: FactoryRun,
+  fingerprints: Readonly<Record<string, string>> | null,
+  diffByRepo?: Record<string, FactoryDiffStats | null>,
+): FactoryRun {
+  if (run.executionKind !== "git-code") return run;
+  const gitRepos = getRunRepos(run).filter((repo) => repo.isGitRepo && !repo.merged);
+  if (gitRepos.length === 0) return run;
+  const allApproved =
+    (run.reviewShards?.length ?? 0) > 0 &&
+    (run.reviewShards ?? []).every((shard) => shard.verdict === "approved");
+  if (!allApproved) return run;
+  const multiRepo = isMultiRepoRun(run);
+  const requiredRepos = !multiRepo
+    ? gitRepos.slice(0, 1)
+    : (() => {
+        const changed = gitRepos.filter(
+          (repo) => (diffByRepo?.[repo.projectId]?.fileCount ?? repo.diffStats?.fileCount ?? 0) > 0,
+        );
+        return changed.length > 0 ? changed : gitRepos.slice(0, 1);
+      })();
+
+  const next = structuredClone(run);
+  next.checkRuns = filterStaleFingerprintCheckRuns(next, fingerprints);
+  const latestChecks = latestCheckRunsByCommand(next.checkRuns);
+  const missingNotes: string[] = [];
+  for (const repo of requiredRepos) {
+    const expectedFp = fingerprints?.[repo.projectId];
+    const repoChecks = multiRepo
+      ? latestChecks.filter((check) => check.repoId === repo.projectId)
+      : latestChecks;
+    const hasMatchedPass = Boolean(
+      expectedFp &&
+        repoChecks.some(
+          (check) => getCheckIssue(check) === null && check.worktreeFingerprint === expectedFp,
+        ),
+    );
+    if (!hasMatchedPass) {
+      missingNotes.push(`仓库 ${repo.projectName} 缺少与当前工作树指纹匹配的验证证据`);
+    }
+  }
+  if (missingNotes.length > 0 && next.reviewShards && next.reviewShards.length > 0) {
+    const targetShard = next.reviewShards[0]!;
+    for (const note of missingNotes) {
+      if (!targetShard.unverified.includes(note)) {
+        targetShard.unverified.push(note);
+      }
+    }
+  }
+  return next;
+}
+
 export function invalidateStaleParallelReviewShards(run: FactoryRun): FactoryRun {
   const next = structuredClone(run);
   delete next.reviewShards;
@@ -297,6 +367,13 @@ async function runPreReviewHostChecks(
         isFreshCheckForBuildRound(check, lastBuilderDispatch?.executionId, buildAtMs, currentShardExecIds),
     );
     if (failingChecks.length === 0 && hasFreshPassingCheck) continue;
+    const stalePassingChecks = !hasFreshPassingCheck
+      ? repoChecks.filter(
+          (check) =>
+            getCheckIssue(check) === null &&
+            (!repoFingerprint || check.worktreeFingerprint !== repoFingerprint),
+        )
+      : [];
     const commands: string[] = [];
     const seen = new Set<string>();
     const addCommand = (cmd: string | null | undefined) => {
@@ -310,7 +387,10 @@ async function runPreReviewHostChecks(
     for (const check of failingChecks) {
       addCommand(check.command);
     }
-    if (!hasFreshPassingCheck) {
+    for (const check of stalePassingChecks) {
+      addCommand(check.command);
+    }
+    if (!hasFreshPassingCheck && stalePassingChecks.length === 0) {
       addCommand(await host.resolveCheckCommand(run, undefined, repo));
     }
     if (commands.length > 0) {
@@ -445,8 +525,9 @@ export async function runParallelReview(
     const baselineObservedFiles = initialObservedFiles.map(normalizeCoveragePath).sort();
     const baselineCommitEvidence = initialCommitEvidence;
 
+    let preCheckFingerprints: Record<string, string> | null = null;
     if (!isRecoveredEntry) {
-      const preCheckFingerprints = await host.collectWorktreeFingerprints(current);
+      preCheckFingerprints = await host.collectWorktreeFingerprints(current);
       if (!isCurrent() || turnAbort.signal.aborted) return;
       current = await runPreReviewHostChecks(
         host,
@@ -474,6 +555,19 @@ export async function runParallelReview(
           await host.commitRun(failed);
         });
         return;
+      }
+      if (!areWorktreeFingerprintsMatching(current, preCheckFingerprints ?? undefined, baselineFingerprints)) {
+        current = await host.enqueue(runId, async () => {
+          if (!isCurrent()) return host.requireRun(runId);
+          const latest = host.requireRun(runId);
+          if (latest.status !== "running") return latest;
+          const filtered = filterStaleFingerprintCheckRuns(latest, baselineFingerprints);
+          if (filtered.length === latest.checkRuns.length) return latest;
+          const cleaned = structuredClone(latest);
+          cleaned.checkRuns = filtered;
+          return host.commitRun(cleaned);
+        });
+        if (!isCurrent() || turnAbort.signal.aborted) return;
       }
     }
 
@@ -981,7 +1075,8 @@ export async function runParallelReview(
       if (!isCurrent()) return;
       const latest = host.requireRun(runId);
       if (latest.status !== "running" || latest.activeSlot !== "reviewer") return;
-      let next = finalizeParallelReview(latest, host.now(), finalObservedFiles, finalCommitEvidence);
+      const gated = applyFingerprintCheckEvidenceGate(latest, finalFingerprints, finalDiff.byRepo);
+      let next = finalizeParallelReview(gated, host.now(), finalObservedFiles, finalCommitEvidence);
       if (finalDiff.aggregate) {
         next = recordDiffStats(next, finalDiff.aggregate, host.now(), finalDiff.byRepo);
       }

@@ -27,6 +27,7 @@ import {
   recordReconcileHold,
 } from "./state-machine";
 import {
+  applyFingerprintCheckEvidenceGate,
   areWorktreeFingerprintsMatching,
   invalidateStaleParallelReviewShards,
 } from "./runner-parallel-review";
@@ -566,7 +567,11 @@ export async function recoverExecution(
           await host.retireRunAgents(held, host.runAgentIds(run), paseo);
           return host.publishRunChange(run, held);
         }
-        const runningBase: FactoryRun = { ...run, status: "running", activeSlot: "reviewer" };
+        const runningBase: FactoryRun = applyFingerprintCheckEvidenceGate(
+          { ...run, status: "running", activeSlot: "reviewer" },
+          currentFingerprints,
+          diff.byRepo,
+        );
         let next = finalizeParallelReview(runningBase, host.now(), observedFiles, commitEvidence);
         if (diff.aggregate) {
           next = recordDiffStats(next, diff.aggregate, host.now(), diff.byRepo);
