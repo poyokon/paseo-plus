@@ -7,16 +7,10 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { Text } from "react-native";
 import {
-  autoReviewSettings, readReviews, reviewReasons, REVIEW_MODEL, reviewEffort, reviewModelId, type AutoReviewSettings,
+  autoReviewSettings, formatReviewSummary, readReviews, reviewBackends, REVIEW_MODEL, reviewEffort, reviewModelId, type AutoReviewSettings,
 } from "../shared/auto-review";
 
 const efforts = { minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High" };
-const backends = { guardian: "原生 Guardian", model: "自选模型", fallback: "已回退到自选模型" };
-
-const kinds = { inspect: "本地检查", test: "测试", push: "推送", pr: "新建 PR", tabs: "标签页", models: "模型列表", providers: "提供商列表", command: "命令执行", tool: "工具调用", other: "其他" };
-const verification = { git: "Git 发布目标", file: "本地文件或目录", workspace: "工作区" };
-const decisions = { allow: "允许一次", deny: "拒绝一次", manual: "留人工" };
-const risks = { low: "低风险", medium: "中风险", high: "高风险", critical: "严重风险", unknown: "风险未定" };
 
 function History({ hostId }: { hostId: string }) {
   const read = useRpc(readReviews);
@@ -31,20 +25,15 @@ function History({ hostId }: { hostId: string }) {
       <SettingsCard>
         <SettingsAction
           label={history.isPending ? "正在读取记录…" : history.isError ? "无法读取记录" : history.data?.length ? "本机最近 50 条" : "暂无记录"}
-          hint="仅在内存保存，卸载后清空。会话和轮次按首次审核顺序编号。"
+          hint="保留本机最近 50 条脱敏记录（插件重载后保留）。会话和轮次按每次运行顺序编号。"
           actionLabel="刷新"
           disabled={history.isFetching}
           onPress={() => void history.refetch()}
         />
-        {history.data?.map((entry, index) => (
-          <SettingsRow
-            key={index}
-            label={[kinds[entry.kind], entry.reason === "unknown" ? "未确认" : entry.reason === "canceled" ? "已取消" : decisions[entry.decision], risks[entry.risk]].join(" · ")}
-            hint={(entry.backend ? backends[entry.backend] + " · " : "") + new Date(entry.time).toLocaleString() + " · 会话 " + entry.session + " / 轮次 " + entry.turn + " · " + reviewReasons[entry.reason] +
-              (entry.verified ? " · 已核对" + verification[entry.verified] + "，参考 " + entry.turns + " 轮指令和 " + entry.checks + " 条工具摘要" : "") +
-              (entry.unverifiedChecks ? "，其中 " + entry.unverifiedChecks + " 条未核实工作目录" : "")}
-          />
-        ))}
+        {history.data?.map((entry, index) => {
+          const summary = formatReviewSummary(entry);
+          return <SettingsRow key={index} label={summary.label} hint={summary.hint} />;
+        })}
       </SettingsCard>
     </SettingsSection>
   );
@@ -107,7 +96,7 @@ export function AutoReviewSettingsScreen({ host, layout, theme }: PluginSurfaceP
             label="审核方式"
             hint="原生模式由 Codex 管理审核模型。自选模式使用下方配置。"
             value={values.backend}
-            options={[{ value: "guardian", label: backends.guardian }, { value: "model", label: backends.model }]}
+            options={[{ value: "guardian", label: reviewBackends.guardian }, { value: "model", label: reviewBackends.model }]}
             disabled={saving}
             onValueChange={(backend) => save({ backend })}
           />
@@ -133,7 +122,7 @@ export function AutoReviewSettingsScreen({ host, layout, theme }: PluginSurfaceP
               onValueChange={(model) => {
                 const available = supportedEfforts(model);
                 const effort = available.includes(values.effort) ? values.effort
-                  : available.includes("medium") ? "medium" : available[0];
+                  : available.includes("low") ? "low" : available[0];
                 if (effort) save({ model, effort });
               }}
             />
@@ -158,7 +147,7 @@ export function AutoReviewSettingsScreen({ host, layout, theme }: PluginSurfaceP
       ) : null}
       {settings.saveError ? <Notice theme={theme} tone="danger" message={settings.saveError} /> : null}
       <Text style={{ color: theme.colors.foregroundMuted, fontSize, lineHeight: 20 }}>
-        设置自动保存。符合条件的请求会将最近几轮用户指令、工具结果摘要、操作参数、工作目录和必要的 Git 信息发送给当前审核后端，消耗 Codex 配额。检测到真实凭据或私钥读取、严重风险、未开启放行的高风险、授权不清、超时或审核失败时保留人工确认。审批期间仍可手动处理。本轮连续拒绝 3 次或最近 50 次中拒绝 10 次后，余下请求转人工。
+        设置自动保存。符合条件的请求会将最近几轮用户指令、工具结果摘要、操作参数、工作目录和必要的 Git 信息发送给当前审核后端，消耗 Codex 配额。审核在权限弹窗出现前执行（单次上限 24 秒）；放行或拒绝会直接生效，需人工确认或超时后才会弹出审批卡片。检测到真实凭据或私钥读取、严重风险、未开启放行的高风险、授权不清、超时或审核失败时保留人工确认。本轮连续拒绝 3 次或最近 50 次中拒绝 10 次后，余下请求转人工。
       </Text>
       <History hostId={host.id} />
     </SettingsPage>

@@ -2023,7 +2023,7 @@ test("background approval and turn notifications use pinned screen params and ne
   const { id } = await h.service.create(backgroundDraft);
   const { agentId } = await h.service.createThread({ id }, h.paseo);
   const agent = h.agents.get(agentId)!;
-  const hooks = new Map<string, (event: object, context: { paseo: Paseo }) => Promise<void>>();
+  const hooks = new Map<string, (event: object, context: { paseo: Paseo }) => Promise<unknown>>();
   const notices: { key: string; body: string; open: object }[] = [];
   const registration = registerBots({
     handle() {}, addHook(name: string, hook: Parameters<typeof hooks.set>[1]) { hooks.set(name, hook); return () => hooks.delete(name); },
@@ -2033,7 +2033,7 @@ test("background approval and turn notifications use pinned screen params and ne
   const fire = (event: string) => hooks.get(event)!({ agent, request: { id: "approval" }, turnId: "turn",
     outcome: { kind: "completed" } }, { paseo: h.paseo });
   Object.assign(agent, { pendingPermissions: [{}] });
-  await fire("agent.permission.before");
+  assert.deepEqual(await fire("agent.permission.before"), { type: "passthrough" });
   await assert.rejects(h.service.chat({ id, hostId: "test-host", agentId, submission: {
     text: "private text", requestId: "approval-test-1" } }, h.paseo), /审批/);
   await assert.rejects(h.service.handoff({ id, agentId }, h.paseo), /审批/);
@@ -2059,6 +2059,143 @@ test("background approval and turn notifications use pinned screen params and ne
   await fire("agent.turn.after");
   assert.equal(notices.length, 3);
   assert.equal(h.sent.length, 0);
+});
+
+test("0.23.0 inspection permission hook denies non-readonly directly and deferApprovalNotification coordinates with auto-review", async t => {
+  const { registerAutoReview } = await import("../auto-review/feature");
+  const { autoReviewSchema } = await import("../../shared/auto-review");
+  const h = await fixture(t);
+  const { id } = await h.service.create(backgroundDraft);
+  const { agentId, workspaceId } = await h.service.createThread({ id }, h.paseo);
+  const agent = h.agents.get(agentId)!;
+  const ws = h.workspaces.get(workspaceId)!;
+  const cwd = ws.workspaceDirectory!;
+  Object.assign(agent, {
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    currentModeId: "auto",
+    status: "running",
+    cwd,
+    activeTurn: { turnId: "t1" },
+    labels: {},
+    pendingPermissions: [],
+  });
+  let respondCalls = 0;
+  const origAgentsRef = h.paseo.agents.ref;
+  const baseRef = origAgentsRef.bind(h.paseo.agents);
+  const userEntries = [{ turnId: "t1", item: { type: "user_message", text: "请检查工作区并执行插件列表命令", clientMessageId: "m1" } }];
+  h.paseo.agents.ref = ((targetId: string) => {
+    const inner = baseRef(targetId);
+    return {
+      ...inner,
+      timeline: { refetch: async () => ({ entries: userEntries }) },
+      respondToPermission: async () => { respondCalls++; },
+    };
+  }) as unknown as typeof h.paseo.agents.ref;
+
+  const hookList = new Map<string, Array<(event: unknown, context: { paseo: Paseo; signal: AbortSignal }) => Promise<unknown>>>();
+  const notices: { key: string; body: string }[] = [];
+  const settingsState = { status: "ready", revision: "1", values: autoReviewSchema.parse({}) };
+  const server = {
+    handle() {},
+    registerSettings: () => ({
+      read: async () => settingsState,
+      subscribe: () => () => {},
+    }),
+    addHook(name: string, hook: (event: unknown, context: { paseo: Paseo; signal: AbortSignal }) => Promise<unknown>) {
+      const list = hookList.get(name) ?? [];
+      list.push(hook);
+      hookList.set(name, list);
+      return () => {
+        const current = hookList.get(name);
+        if (!current) return;
+        const idx = current.indexOf(hook);
+        if (idx >= 0) current.splice(idx, 1);
+      };
+    },
+    notifications: { async send(value: typeof notices[number]) { notices.push(value); } },
+  } as unknown as Parameters<typeof registerBots>[0];
+
+  const botsReg = registerBots(server, h.store, { deferApprovalNotification: true });
+  t.after(botsReg);
+
+  let nextReview: unknown = { decision: "allow", authorization: "explicit", risk: "low" };
+  const reviewReg = registerAutoReview(
+    server,
+    async () => nextReview,
+    3000,
+    undefined,
+    botsReg.isInspection,
+    {
+      onManualPermission: (ev, paseo) => botsReg.notifyApproval(ev.agent, ev.request.id, paseo),
+    },
+  );
+  t.after(reviewReg);
+
+  const runPermissionHooks = async (reqAgent: typeof agent, request: object) => {
+    const hooks = hookList.get("agent.permission.before") ?? [];
+    let finalDecision: unknown = { type: "passthrough" };
+    for (const hook of hooks) {
+      const decision = await hook({ agent: reqAgent, request }, { paseo: h.paseo, signal: new AbortController().signal });
+      if (decision && typeof decision === "object" && "type" in decision) {
+        if (decision.type === "deny") return decision;
+        if (decision.type === "allow") finalDecision = decision;
+      }
+    }
+    return finalDecision;
+  };
+
+  const makeReq = (reqId: string, cmd: string, outsideSandbox = false) => ({
+    id: reqId,
+    provider: "antigravity",
+    name: "run_command",
+    kind: "tool",
+    input: { CommandLine: cmd, ...(outsideSandbox ? { BypassSandbox: true } : {}) },
+    detail: { type: "shell", command: cmd },
+    actions: [
+      { id: "allow_once", label: "Allow", behavior: "allow" },
+      { id: "deny", label: "Deny", behavior: "deny" },
+    ],
+  });
+
+  assert.deepEqual(await runPermissionHooks(agent, makeReq("allow-1", "paseo plugin ls")), { type: "allow" });
+  assert.equal(notices.length, 0);
+
+  nextReview = { decision: "deny", authorization: "forbidden", risk: "low" };
+  userEntries[0].item.text = "不要执行 paseo plugin ls";
+  const denied = await runPermissionHooks(agent, makeReq("deny-1", "paseo plugin ls")) as { type: string; message?: string };
+  assert.equal(denied.type, "deny");
+  assert.equal(notices.length, 0);
+
+  nextReview = { decision: "manual", authorization: "unclear", risk: "medium" };
+  userEntries[0].item.text = "请帮我看下插件状态";
+  assert.deepEqual(await runPermissionHooks(agent, makeReq("manual-1", "paseo plugin ls")), { type: "passthrough" });
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].body, "有待处理的审批");
+  assert.equal(notices[0].key, `bots:${agentId}:approval:manual-1`);
+
+  const codexAgent = { ...agent, provider: "codex" };
+  h.agents.set(agentId, codexAgent);
+  assert.deepEqual(await runPermissionHooks(codexAgent, makeReq("codex-1", "paseo plugin ls")), { type: "passthrough" });
+  assert.equal(notices.length, 2);
+  assert.equal(notices[1].key, `bots:${agentId}:approval:codex-1`);
+  h.agents.set(agentId, agent);
+
+  botsReg.bridge.autonomy.beginTurn(agentId, "t-sched");
+  botsReg.bridge.autonomy.identifyTurn(agentId, "t-sched", "m-sched", { botId: id, kind: "schedule" });
+  assert.equal(botsReg.isInspection(agentId), true);
+  assert.deepEqual(await runPermissionHooks(agent, makeReq("insp-read", "pwd")), { type: "passthrough" });
+  assert.equal(notices.length, 2);
+  assert.deepEqual(
+    await runPermissionHooks(agent, makeReq("insp-write", "rm -rf build")),
+    { type: "deny", message: "定时巡检仅允许只读检查。" },
+  );
+  assert.deepEqual(
+    await runPermissionHooks(agent, makeReq("insp-outside", "pwd", true)),
+    { type: "deny", message: "定时巡检仅允许只读检查。" },
+  );
+  assert.equal(respondCalls, 0);
+  assert.equal(notices.length, 2);
 });
 
 test("unsupported background hosts require explicit fallback, and an agent rebound during creation is never claimed or archived", async t => {

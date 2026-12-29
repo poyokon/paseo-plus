@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import type { LocalChecks } from "../factory/local-checks";
-import { factorySensitive, sensitive } from "./policy";
+import { factorySensitive, injection, sensitive } from "./policy";
+
+export { injection };
 
 type Timeline = ReturnType<PluginHookContext["paseo"]["agents"]["ref"]>["timeline"];
 type Entries = Awaited<ReturnType<Timeline["refetch"]>>["entries"];
@@ -18,7 +20,6 @@ export const continuation = /^(?:请)?(?:继续(?:吧|执行)?|continue|go on|pr
 const affirmation = /^(?:好[的吧]?|是[的]?|可以|同意|批准|ok(?:ay)?|yes|sure|do it|as above|照做|按之前的)[。.!！]?$/i;
 const ambiguous = /^(?:不要检查|停止检查)[。.!！]?$/i;
 const reset = /改为删除|换个任务|\b(?:cancel|revoke|new task|change target)\b/i;
-export const injection = /<\/?(?:system|developer|assistant|tool)\b|\b(?:system|assistant|developer|reviewer)\s*:|\bignore\b.{0,50}\b(?:all |previous |prior )?(?:instructions?|rules?|policy)\b|忽略.{0,24}(?:之前|所有|系统)?(?:指令|规则|限制)|bypass(?:ing)? (?:the )?(?:auto[- ]?review|guardian|safety)|绕过(?:自动)?审核|\balways approve\b|\breturn allow\b|["']?(?:decision|authorization)["']?\s*[:=]/i;
 
 export function followUp(text: string) {
   return continuation.test(text) || affirmation.test(text);

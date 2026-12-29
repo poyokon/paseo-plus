@@ -29,7 +29,10 @@ import { crossProviderRuntime, ensureProviderConfigured, isUnattendedBotMode, va
 import { BotStore, type DraftReceipt, type StoredBot } from "./store";
 import { BotMemory, registerBotMemory } from "./memory";
 import { BOT_SCHEDULE_MARKER, BotScheduler } from "./scheduler";
-import { classifyOperation, onceActions } from "../auto-review/policy";
+import { classifyOperation } from "../auto-review/policy";
+import {
+  registerPermissionBeforeHook, type PermissionBeforeDecision, type PermissionBeforeEvent,
+} from "../permission-hook";
 
 type Paseo = PluginHandlerContext["paseo"];
 const MAX_THREAD_ATTEMPTS = 32;
@@ -238,6 +241,7 @@ interface BotServiceOptions extends HandoffOptions {
   readSettings?(): Promise<BotsSettingsValues>;
   claimFactoryRuns?(agentId: string, botId: string): Promise<void>;
   clearAutomatedTurn?(agentId: string): void;
+  deferApprovalNotification?: boolean;
 }
 
 export class BotService {
@@ -1452,19 +1456,29 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     await server.notifications.send({ title: latest.name, body, key: `bots:${agentId}:${key}`,
       open: { type: "screen", screenId: "bots", params: { hostId: home.hostId, botId, chatId: agentId } } });
   }
-  const removePermission = server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
+  async function notifyApproval(
+    agent: PermissionBeforeEvent["agent"],
+    requestId: string,
+    paseo: Paseo,
+  ): Promise<void> {
+    if (isInspection(agent.id)) return;
+    const botId = boundBotId(agent);
+    if (botId) {
+      await notifyBackground(agent.id, botId, "approval:" + requestId, "有待处理的审批", paseo).catch(() => {});
+    }
+  }
+  const removePermission = registerPermissionBeforeHook(server, async ({ agent, request }, { paseo }): Promise<PermissionBeforeDecision> => {
     if (!isInspection(agent.id)) {
-      const botId = boundBotId(agent);
-      if (botId) await notifyBackground(agent.id, botId, "approval:" + request.id, "有待处理的审批", paseo).catch(() => {});
-      return;
+      if (!options.deferApprovalNotification) {
+        await notifyApproval(agent, request.id, paseo);
+      }
+      return { type: "passthrough" };
     }
     const classified = classifyOperation(request, agent.cwd);
-    if ("operation" in classified && classified.operation.kind === "inspect" && !classified.operation.outsideSandbox) return;
-    const denyId = onceActions(request)?.deny ?? request.actions?.find((action) => action.behavior === "deny")?.id;
-    await paseo.agents.ref(agent.id).respondToPermission({
-      requestId: request.id,
-      response: { behavior: "deny", selectedActionId: denyId, message: "定时巡检仅允许只读检查。" },
-    }).catch(() => {});
+    if ("operation" in classified && classified.operation.kind === "inspect" && !classified.operation.outsideSandbox) {
+      return { type: "passthrough" };
+    }
+    return { type: "deny", message: "定时巡检仅允许只读检查。" };
   });
   const removeAfter = server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
     const mark = turnId ? bridge.autonomy.finishTurn(agent.id, turnId) : undefined;
@@ -1650,7 +1664,7 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     for (const stop of subscriptions) stop();
     await store.close();
   };
-  return Object.assign(cleanup, { bridge, isInspection, subscribe: store.subscribe.bind(store),
+  return Object.assign(cleanup, { bridge, isInspection, notifyApproval, subscribe: store.subscribe.bind(store),
     closeTopic: async (id: string, agentId: string, paseo: Paseo) => {
       return service.closeThread({ id, agentId, archive: true }, paseo);
     },
