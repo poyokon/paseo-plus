@@ -10,6 +10,7 @@ import type {
   ScheduleOverlap,
   ScheduleTriggerType,
   ScriptEscalationKind,
+  ScriptEscalationSessionMode,
   ScriptOutputMode,
   ScriptScheduleConfig,
   ScriptSchedulePlan,
@@ -21,6 +22,7 @@ import {
   OVERLAP_LABELS,
   SCHEDULE_DRAFT_TEMPLATES,
   SCRIPT_ESCALATION_KIND_LABELS,
+  SCRIPT_ESCALATION_SESSION_MODE_LABELS,
   SCRIPT_OUTPUT_MODE_LABELS,
   SOURCE_LABELS,
   SUPPORTED_TIMEZONES,
@@ -83,6 +85,12 @@ const SCRIPT_OUTPUT_OPTIONS: readonly (readonly [ScriptOutputMode, string])[] = 
 const SCRIPT_ESCALATION_OPTIONS: readonly (readonly [ScriptEscalationKind, string])[] = [
   ["none", SCRIPT_ESCALATION_KIND_LABELS.none],
   ["bot", SCRIPT_ESCALATION_KIND_LABELS.bot],
+];
+
+const SCRIPT_ESCALATION_SESSION_MODE_OPTIONS: readonly (readonly [ScriptEscalationSessionMode, string])[] = [
+  ["new_thread_per_incident", SCRIPT_ESCALATION_SESSION_MODE_LABELS.new_thread_per_incident],
+  ["dedicated_thread", SCRIPT_ESCALATION_SESSION_MODE_LABELS.dedicated_thread],
+  ["reuse_active", SCRIPT_ESCALATION_SESSION_MODE_LABELS.reuse_active],
 ];
 
 const SCRIPT_PLAN_OPTIONS: readonly (readonly [ScriptSchedulePlan, string])[] = [
@@ -761,6 +769,19 @@ export function DraftSheetModal({
                         scriptBorderFor("escalation.botId"),
                       ]}
                     />
+                  </FieldRow>
+
+                  <FieldRow t={t} label="会话方式">
+                    <ChipRow
+                      t={t}
+                      options={SCRIPT_ESCALATION_SESSION_MODE_OPTIONS}
+                      value={scriptForm.escalationSessionMode}
+                      onChange={(escalationSessionMode) => patchScript({ escalationSessionMode })}
+                      compact={compact}
+                    />
+                    <Text style={{ fontSize: 11, color: t.muted, lineHeight: 16 }}>
+                      新建会话自动继承 Bot 默认安全模式，不打断当前对话。
+                    </Text>
                   </FieldRow>
 
                   <FieldRow

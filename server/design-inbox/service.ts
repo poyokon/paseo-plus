@@ -9,7 +9,7 @@ export function registerDesignInbox(server: PluginServerContext, store: InboxSto
   apply(input: RpcInput<typeof applyProposal>): Promise<Proposal>;
   discard(input: RpcInput<typeof discardProposal>): Promise<Proposal>;
   refine(input: RpcInput<typeof refineProposal>): Promise<Proposal>;
-  scan(): Promise<{ added: number }>;
+  scan(force?: boolean): Promise<{ added: number }>;
   reschedule(): void;
 }) {
   server.handle(listInbox, () => store.list());
@@ -19,7 +19,7 @@ export function registerDesignInbox(server: PluginServerContext, store: InboxSto
     actions.reschedule();
     return settings;
   });
-  server.handle(scanInbox, () => actions.scan());
+  server.handle(scanInbox, input => actions.scan(input.force));
   server.handle(applyProposal, input => actions.apply(input));
   server.handle(discardProposal, input => actions.discard(input));
   server.handle(refineProposal, input => actions.refine(input));

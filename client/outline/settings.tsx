@@ -32,7 +32,7 @@ export function OutlineSettings({ theme, layout }: PluginSurfaceProps) {
       <SettingsCard>
         <SettingsSwitch label="启用会话大纲" value={values.enabled} disabled={saving}
           onValueChange={enabled => void commit({ enabled })} />
-        <SettingsRow label="自动刷新触发轮数" hint="打开面板时，新增完整对话达到此轮数才使用 Next Prompt 模型。"
+        <SettingsRow label="自动刷新触发轮数" hint="打开面板或展开聊天末尾的目录时，新增完整对话达到此轮数才使用 Next Prompt 模型。"
           error={valid ? null : "请输入 1 至 100 的整数"}>
           <View style={row}>
             <TextInput accessibilityLabel="自动刷新触发轮数" keyboardType="number-pad" value={threshold}

@@ -75,6 +75,70 @@ test("a Bot draft registers its selected model and ownership before exactly one 
   assert.equal("draftReceipts" in (await service.list()).bots[0], false);
 });
 
+test("closed first sends and archived attachments cannot be recreated or resent after compaction and restart", async t => {
+  const { service, store, paseo, file, root, calls, sent, agents } = await fixture(t);
+  const { archiveHook } = registerArchiveHook(t, store);
+  const { id, runtime } = await service.create(draft);
+  const base = { id, hostId: "test-host", provider: runtime.provider, model: runtime.model };
+  const first = { ...base, draftId: "draft-retired-first", submission: { kind: "text", text: "once" } as const };
+  const native = { ...base, draftId: "draft-retired-native", submission: { kind: "attachment" } as const };
+  const live = { ...base, draftId: "draft-retained-live", submission: { kind: "text", text: "active" } as const };
+  const a = await service.commitDraft(first, paseo);
+  const b = await service.commitDraft(native, paseo);
+  const c = await service.commitDraft(live, paseo);
+  assert.equal((await service.closeThread({ id, agentId: a.agentId }, paseo)).closed, true);
+  await archiveHook({ agent: agents.get(b.agentId)! }, { paseo });
+  agents.delete(a.agentId);
+  agents.delete(b.agentId);
+  const fresh = new BotStore(file, root);
+  const [saved] = await fresh.read();
+  assert.deepEqual(Object.keys(saved.draftReceipts!), [live.draftId]);
+  const restarted = new BotService(fresh);
+  assert.doesNotMatch(JSON.stringify(await restarted.list()), /closedDraftId|draftReceipts/);
+  for (const input of [first, native]) {
+    await Promise.all([input, { ...input, checkOnly: true }, { ...input, hostId: "different" },
+      { ...input, submission: { kind: "text" as const, text: "changed" } }].map(replay =>
+        assert.rejects(restarted.commitDraft(replay, paseo), /已提交/)));
+  }
+  assert.deepEqual(await restarted.commitDraft({ ...live, checkOnly: true }, paseo), c);
+  assert.deepEqual(await restarted.commitDraft(live, paseo), c);
+  assert.equal((await fresh.read())[0].activeAgentId, c.agentId);
+  assert.equal(calls.create, 3);
+  assert.deepEqual(sent.map(entry => entry.text), ["once", "active"]);
+});
+
+test("an archive racing send preserves the sending receipt until confirmation and then blocks replay", async t => {
+  const { service, store, paseo, file, root, calls, sent, agents, onSend } = await fixture(t);
+  const { archiveHook } = registerArchiveHook(t, store);
+  const { id, runtime } = await service.create(draft);
+  const input = { id, hostId: "test-host", provider: runtime.provider, model: runtime.model,
+    draftId: "draft-archive-racing", submission: { kind: "text", text: "once" } as const };
+  onSend(async agentId => {
+    await archiveHook({ agent: agents.get(agentId)! }, { paseo });
+    assert.equal((await new BotStore(file, root).read())[0].draftReceipts?.[input.draftId]?.state, "sending");
+  });
+  assert.equal((await service.commitDraft(input, paseo)).status, "sent");
+  const fresh = new BotStore(file, root);
+  assert.equal((await fresh.read())[0].draftReceipts, undefined);
+  await assert.rejects(new BotService(fresh).commitDraft(input, paseo), /已提交/);
+  assert.equal(calls.create, 1);
+  assert.equal(sent.length, 1);
+});
+
+test("a missing legacy receipt cannot reissue a first message to an existing deterministic agent", async t => {
+  const { service, store, paseo, file, root, calls, sent } = await fixture(t);
+  const { id, runtime } = await service.create(draft);
+  const input = { id, hostId: "test-host", provider: runtime.provider, model: runtime.model,
+    draftId: "draft-existing-agent", submission: { kind: "text", text: "once" } as const };
+  await service.commitDraft(input, paseo);
+  await store.transaction(([bot]) => { delete bot.draftReceipts; });
+  const restarted = new BotService(new BotStore(file, root));
+  await assert.rejects(restarted.commitDraft(input, paseo), /已提交/);
+  await assert.rejects(restarted.commitDraft({ ...input, checkOnly: true }, paseo), /已提交/);
+  assert.equal(calls.create, 1);
+  assert.equal(sent.length, 1);
+});
+
 test("Bot draft recovers a lost creation reply and confirms a late send after service restart", async (t) => {
   const { service, store, root, file, paseo, calls, onAgentCreate, onSend, sent } = await fixture(t);
   const bot = await service.create(draft);
@@ -2663,4 +2727,236 @@ test("a same-provider fork never defaults to the Bot's unattended mode or option
   assert.equal(result.status, "sent");
   assert.deepEqual(JSON.parse(h.calls.config), { provider: "codex/gpt-5", modeId: "ask" });
   assert.equal((await h.service.list()).bots[0].runtime.modeId, "full-access");
+});
+
+test("createScheduledThread creates an open thread without overwriting activeAgentId and blocks full-access bots", async t => {
+  const h = await fixture(t);
+  const safeBot = await h.service.create(draft);
+  const original = await h.service.createThread({ id: safeBot.id, title: "当前对话" }, h.paseo);
+  const before = (await h.store.read()).find((b) => b.id === safeBot.id)!;
+  assert.equal(before.activeAgentId, original.agentId);
+
+  const created = await h.service.createScheduledThread(safeBot.id, "定时异常｜巡检", h.paseo);
+  assert.ok(created);
+  assert.notEqual(created.agentId, original.agentId);
+  const after = (await h.store.read()).find((b) => b.id === safeBot.id)!;
+  assert.equal(after.activeAgentId, original.agentId, "createScheduledThread must not hijack user activeAgentId");
+  assert.equal(after.activeWorkspaceId, original.workspaceId);
+  assert.equal(
+    after.threads.some((th) => th.agentId === created.agentId && !th.endedAt),
+    true,
+    "New scheduled thread must be registered as an open thread",
+  );
+
+  const fullAccessBot = await h.service.create({
+    ...draft,
+    name: "FullAccessBot",
+    runtime: { ...draft.runtime, modeId: "full-access" },
+  });
+  const callsBefore = h.calls.create;
+  const rejected = await h.service.createScheduledThread(fullAccessBot.id, "定时异常｜不应创建", h.paseo);
+  assert.equal(rejected, undefined, "createScheduledThread must fail closed for full-access bots");
+  assert.equal(h.calls.create, callsBefore, "No agent should be created for full-access bot");
+
+  const missing = await h.service.createScheduledThread("missing-bot", "不存在", h.paseo);
+  assert.equal(missing, undefined);
+});
+
+test("createScheduledThread enforces B1 unattended/drift checks, B2 abort/error orphan cleanup, and I1 non-activating draft reconcile", async t => {
+  const h = await fixture(t);
+  h.setProvidersSnapshot(async () => ({
+    entries: [
+      {
+        provider: "codex",
+        status: "ready",
+        defaultModeId: "full-access",
+        modes: [
+          { id: "auto", permissionTier: "moderate" },
+          { id: "auto-approve", isUnattended: true },
+          { id: "full-access", isUnattended: true },
+        ],
+      },
+    ],
+  }));
+
+  const unattendedBot = await h.service.create({
+    ...draft,
+    name: "UnattendedBot",
+    runtime: { provider: "codex", model: "gpt-5", modeId: "auto-approve" },
+  });
+  const omittedModeBot = await h.service.create({
+    ...draft,
+    name: "OmittedModeBot",
+    runtime: { provider: "codex", model: "gpt-5" },
+  });
+  const moderateBot = await h.service.create({
+    ...draft,
+    name: "ModerateBot",
+    runtime: { provider: "codex", model: "gpt-5", modeId: "auto" },
+  });
+
+  assert.equal(await h.service.createScheduledThread(unattendedBot.id, "B1-unattended", h.paseo), undefined);
+  assert.equal(await h.service.createScheduledThread(omittedModeBot.id, "B1-omitted", h.paseo), undefined);
+  assert.equal(h.calls.create, 0, "Unattended and unsafe-default bots must fail preflight before creating agents");
+
+  const moderateCreated = await h.service.createScheduledThread(moderateBot.id, "B1-moderate", h.paseo);
+  assert.ok(moderateCreated, "Confirmed moderate tier mode (auto) should be allowed");
+
+  h.onAgentCreate(async () => {
+    await h.service.update({
+      id: moderateBot.id,
+      patch: { runtime: { provider: "codex", model: "gpt-5", modeId: "full-access" } },
+    });
+  });
+  const driftRes = await h.service.createScheduledThread(moderateBot.id, "B1-drift", h.paseo);
+  assert.equal(driftRes, undefined, "Concurrent runtime drift to full-access must abort and roll back");
+  assert.equal(
+    (await h.store.read()).find((b) => b.id === moderateBot.id)?.threads.length,
+    1,
+    "Rolled-back drift thread must not be registered",
+  );
+  assert.equal(
+    [...h.agents.values()].filter((a) => !a.archivedAt).length,
+    1,
+    "Rolled-back drift agent must be archived",
+  );
+
+  await h.service.update({
+    id: moderateBot.id,
+    patch: { runtime: { provider: "codex", model: "gpt-5", modeId: "auto" } },
+  });
+  const ac = new AbortController();
+  h.onAgentCreate(async () => {
+    ac.abort();
+  });
+  const abortedRes = await h.service.createScheduledThread(moderateBot.id, "B2-abort", h.paseo, {
+    signal: ac.signal,
+  });
+  assert.equal(abortedRes, undefined, "Aborted scheduled thread creation must return undefined");
+  assert.equal(
+    [...h.agents.values()].filter((a) => !a.archivedAt).length,
+    1,
+    "Aborted scheduled agent must be archived with 0 leaks",
+  );
+
+  h.onAgentCreate(async () => {
+    throw new Error("host response lost after create");
+  });
+  await assert.rejects(
+    h.service.createScheduledThread(moderateBot.id, "B2-throw", h.paseo),
+    /host response lost/,
+  );
+  assert.equal(
+    [...h.agents.values()].filter((a) => !a.archivedAt).length,
+    1,
+    "Host error after agent creation must archive the orphaned agent",
+  );
+  h.onAgentCreate();
+
+  const draftBot = await h.service.create({
+    ...draft,
+    name: "DraftReconcileBot",
+    runtime: { provider: "codex", model: "gpt-5", modeId: "auto" },
+  });
+  const draftAgentId = "draft-agent-i1";
+  h.agents.set(draftAgentId, {
+    id: draftAgentId,
+    workspaceId: "project-workspace",
+    provider: "codex",
+    currentModeId: "auto",
+    status: "idle",
+    metadata: { [BOT_ID_METADATA_KEY]: draftBot.id },
+    timeline: [],
+  });
+  await h.store.transaction((bots) => {
+    const b = bots.find((entry) => entry.id === draftBot.id)!;
+    b.draftReceipts = {
+      "d-i1": {
+        agentId: draftAgentId,
+        workspaceId: "project-workspace",
+        hostId: "test-host",
+        submission: "text:i1",
+        state: "creating",
+        runtime: { provider: "codex", model: "gpt-5", modeId: "auto" },
+      },
+    };
+  });
+  const schedWithDraft = await h.service.createScheduledThread(draftBot.id, "I1-draft", h.paseo);
+  assert.ok(schedWithDraft);
+  const draftBotAfter = (await h.store.read()).find((b) => b.id === draftBot.id)!;
+  assert.equal(draftBotAfter.activeAgentId, null, "I1: createScheduledThread must not activate reconciled drafts when activeAgentId is null");
+  assert.equal(draftBotAfter.activeWorkspaceId, null);
+
+  await h.service.rollbackScheduledThread(draftBot.id, schedWithDraft.agentId, h.paseo);
+  const afterRollback = (await h.store.read()).find((b) => b.id === draftBot.id)!;
+  assert.equal(
+    afterRollback.threads.some((th) => th.agentId === schedWithDraft.agentId),
+    false,
+    "B2: rollbackScheduledThread must remove unused thread from bot.threads",
+  );
+  assert.ok(h.agents.get(schedWithDraft.agentId)?.archivedAt, "B2: rollbackScheduledThread must archive unused agent");
+
+  const guardThread = await h.service.createScheduledThread(draftBot.id, "B2-fail-closed", h.paseo);
+  assert.ok(guardThread);
+  const baseRef = h.paseo.agents.ref.bind(h.paseo.agents);
+  h.paseo.agents.ref = (target) => {
+    const inner = baseRef(target);
+    if (target !== guardThread.agentId) return inner;
+    return {
+      ...inner,
+      timeline: {
+        ...inner.timeline,
+        refetch: async () => {
+          throw new Error("timeline unavailable");
+        },
+      },
+    };
+  };
+  await h.service.rollbackScheduledThread(draftBot.id, guardThread.agentId, h.paseo);
+  assert.equal(h.agents.get(guardThread.agentId)?.archivedAt, undefined, "B2: timeline error must NOT archive agent");
+  assert.equal(
+    (await h.store.read()).find((b) => b.id === draftBot.id)?.threads.some((th) => th.agentId === guardThread.agentId),
+    true,
+    "B2: timeline error must keep thread registered",
+  );
+  h.paseo.agents.ref = (target) => {
+    const inner = baseRef(target);
+    if (target !== guardThread.agentId) return inner;
+    return {
+      ...inner,
+      archive: async () => {
+        throw new Error("archive failed");
+      },
+    };
+  };
+  await h.service.rollbackScheduledThread(draftBot.id, guardThread.agentId, h.paseo);
+  assert.equal(
+    (await h.store.read()).find((b) => b.id === draftBot.id)?.threads.some((th) => th.agentId === guardThread.agentId),
+    true,
+    "B2: archive failure must keep thread registered for reconciliation",
+  );
+  h.paseo.agents.ref = baseRef;
+
+  h.setProvidersSnapshot(async () => ({
+    entries: [
+      {
+        provider: "codex",
+        status: "ready",
+        modes: [
+          { id: "ask", isUnattended: false },
+          { id: "ask", isUnattended: true },
+        ],
+      },
+    ],
+  }));
+  const conflictBot = await h.service.create({
+    ...draft,
+    name: "ConflictModeBot",
+    runtime: { provider: "codex", model: "gpt-5", modeId: "ask" },
+  });
+  assert.equal(
+    await h.service.createScheduledThread(conflictBot.id, "B1-conflict", h.paseo),
+    undefined,
+    "B1: conflicting unattended entry for same mode ID must veto creation",
+  );
 });

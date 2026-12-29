@@ -494,7 +494,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     },
   };
 
-  const ModalContent = ({ children }: { children?: unknown }) => ({ type: "ModalContent", props: { children }, key: null });
+  const ModalContent = (props: Record<string, unknown>) => ({ type: "ModalContent", props, key: null });
   const ModalStub = Object.assign(
     ({ open, title, children }: { open: boolean; title?: string; children?: unknown }) => {
       const childList = Array.isArray(children) ? children : [children];
@@ -531,6 +531,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
   };
 
   const reactNative = {
+    Switch: "Switch",
     Platform: { select: (map: Record<string, unknown>) => map.default ?? map.ios ?? "monospace" },
     Pressable: (props: Record<string, unknown>) => ({ type: "Pressable", props, key: null }),
     Text: (props: Record<string, unknown>) => ({ type: "Text", props, key: null }),
@@ -1842,6 +1843,9 @@ test("Workbench surfaces the conversation action and /factory slash command star
     "./shared/secret-input": { SECRET_INPUT_PANEL_ID: "secret-panel" },
     "./shared/sidebar-view": { SIDEBAR_VIEW_ID: "sidebar-view" },
   };
+  const footer: Record<string, unknown> = {};
+  compileTsx("../outline/footer.tsx")(footer, (id: string) => entryModules[id] ?? {});
+  entryModules["./client/outline/footer"] = footer;
   loadClientEntry(stubExports, (id: string) => entryModules[id] ?? {});
   const contribute = stubExports.default as (client: Record<string, unknown>) => () => void;
 
@@ -3602,7 +3606,7 @@ test("design inbox handles standalone sidebar, subscription states, layout thres
   assert.equal(sidebarRow.props.trailing, null);
   (sidebarRow.props.onPress as () => void)();
   assert.deepEqual(opened, [{ screenId: inbox.DESIGN_INBOX_SCREEN_ID }]);
-  const settings = { enabled: true, intervalHours: 24, target: "~/anti-patterns.jsonl" };
+  const settings = inbox.designSettings.parse({ enabled: true, intervalHours: 24, target: "~/anti-patterns.jsonl" });
   const item = inbox.proposal.parse({
     id: "ap-review", revision: 0, createdAt: new Date().toISOString(), fingerprint: "fingerprint",
     status: "pending", source: { kind: "factory-rework", runId: "r1" }, diffSummary: "列表被裁切",
@@ -3617,7 +3621,7 @@ test("design inbox handles standalone sidebar, subscription states, layout thres
   h.inboxFeed.state = { status: "live" };
   const render = () => h.renderer.render({ type: h.inboxMod.DesignInboxScreen as (props: Record<string, unknown>) => unknown, key: "screen",
     props: h.screenProps({ theme }) });
-  const button = (label: string) => findPressableByText(render(), label === "抛弃" ? /^\s*抛弃\s*$/ : label === "待审" ? /^\s*待审\s*$/ : label);
+  const button = (label: string) => findPressableByText(render(), label === "抛弃" ? /^\s*抛弃\s*$/ : label);
   const press = (label: string) => (button(label).props.onPress as () => void)();
   const type = (label: string, text: string) =>
     (findInputByLabel(render(), label).props.onChangeText as (value: string) => void)(text);
@@ -3645,9 +3649,18 @@ test("design inbox handles standalone sidebar, subscription states, layout thres
   assert.doesNotMatch(collectText(render()), /应用到规范库/);
   press("处理溢出");
   assert.match(collectText(render()), /应用到规范库/);
+  const direction = () => (findAll(render(), node => node.props.testID === "design-comparison")[0].props.style as { flexDirection: string }).flexDirection;
+  assert.equal(direction(), "row");
+  resize(390);
+  assert.equal(direction(), "column");
+  assert.match(collectText(render()), /Avoid · DON'T/);
+  assert.match(collectText(render()), /Prefer · DO/);
   press("提案列表");
   resize(840);
-  assert.equal(findAll(render(), node => (node.props.style as { height?: number })?.height === 58).length, 2);
+  assert.equal(findAll(render(), node => (node.props.style as { height?: number })?.height === 56).length, 1);
+  assert.equal(direction(), "column");
+  resize(1440);
+  assert.equal(direction(), "row");
   press("改进");
   type("改进反馈", "旧草稿");
   type("搜索提案", "溢出");
@@ -3679,13 +3692,39 @@ test("design inbox handles standalone sidebar, subscription states, layout thres
   await yieldToEventLoop();
   assert.equal(h.inboxFeed.calls.filter(call => call.name === inbox.applyProposal.name).length, 1);
   assert.deepEqual(h.inboxFeed.calls.at(-1)?.input, { id: item.id, revision: 1, target: settings.target });
-  press("扫描设置");
-  type("扫描周期", "0");
+  press("信源与设置");
+  const modal = () => findAll(render(), node => node.type === "Modal");
+  assert.equal(modal().length, 1);
+  const content = findAll(modal(), node => node.type === "ModalContent")[0];
+  assert.equal(content.props.scrollable, false);
+  const list = findAll(content, node => node.type === "ScrollView")[0];
+  assert.match(collectText(list), /Apple HIG/);
+  assert.doesNotMatch(collectText(list), /保存设置|取消/);
+  assert.match(collectText(content), /保存设置/);
+  assert.equal(direction(), "row");
+  type("信源名称", "项目指南");
+  type("信源网址", "http://localhost");
+  assert.equal(button("添加").props.disabled, true);
+  type("信源网址", "https://design.example.org");
+  press("添加");
+  assert.match(collectText(modal()), /项目指南/);
+  const sourceSwitch = findAll(render(), node => node.props.accessibilityLabel === "监控 项目指南")[0];
+  (sourceSwitch.props.onValueChange as (value: boolean) => void)(false);
+  press("删除 Apple HIG");
+  assert.doesNotMatch(collectText(modal()), /Apple HIG/);
+  press("自动同步");
+  type("规范库路径", "invalid");
   assert.equal(button("保存设置").props.disabled, true);
-  type("扫描周期", "12");
+  type("规范库路径", settings.target);
+  press("72h");
   press("保存设置");
   await yieldToEventLoop();
-  assert.deepEqual(h.inboxFeed.calls.at(-1)?.input, { ...settings, intervalHours: 12 });
+  assert.equal(modal().length, 0);
+  const saved = inbox.designSettings.parse(h.inboxFeed.calls.at(-1)?.input);
+  assert.equal(saved.intervalHours, 72);
+  assert.equal(saved.sources[0].enabled, false);
+  assert.equal(saved.sources[0].name, "项目指南");
+  assert.deepEqual(saved.sources.slice(1), settings.sources.slice(1));
 });
 
 test("并行复核展示实时条目状态、多路执行中调度记录与分片会话切换", () => {

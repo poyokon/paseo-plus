@@ -7,6 +7,7 @@ import {
 } from "../../shared/design-inbox";
 import { writeTextAtomic } from "../data-dir";
 import { mask } from "../insights/privacy";
+import { generate, readable, type DesignAI } from "./completion";
 import type { InboxStore } from "./store";
 
 async function absent<T>(operation: Promise<T>) {
@@ -61,26 +62,17 @@ async function upsert(target: string, draft: Rule) {
   if (content !== original) await writeTextAtomic(path, content);
 }
 
-export function analyzeFeedback(draft: Rule, input: string): Rule {
-  const feedback = mask(input.trim());
-  const next = { ...draft };
-  const rename = feedback.match(/^标题(?:改为|改成|[:：])\s*(.+)$/);
-  const replacement = feedback.match(/^(?:把|将)?[“「"]?(.+?)[”」"]?(?:改为|改成|替换为)[“「"]?(.+?)[”」"]?$/);
-  if (rename) next.title = rename[1];
-  else if (replacement && [draft.title, draft.do, draft.dont].some(value => value.includes(replacement[1]))) {
-    for (const key of ["title", "do", "dont"] as const) next[key] = draft[key].replaceAll(replacement[1], () => replacement[2]);
-  } else if (/^(?:不要|禁止|避免|DON'T)/i.test(feedback)) {
-    next.dont = feedback;
-  } else {
-    const instruction = feedback.replace(/^(?:请|建议|改为|改成|DO[:：])\s*/i, "");
-    if (!instruction) throw new Error("请补充具体的改进要求");
-    next.do = /^(?:改为|改成|DO[:：])/i.test(feedback) ? instruction : `${instruction.replace(/[。！]$/, "")}。${draft.do}`;
-  }
+async function revise(ai: DesignAI, draft: Rule, feedback: string) {
+  const result = await generate(ai,
+    "你是设计评审员，按 feedback 的意图联动修订完整规范，保持原 id 和无关约束。使标题、适用端、组件、严重级别、正反例、执行方式和毕业条件一致，给出可执行的检查方法。",
+    { draft, feedback: mask(feedback.trim()) }, ruleSchema, AbortSignal.timeout(40000));
+  const next = ruleSchema.parse({ ...result, id: draft.id });
   if (JSON.stringify(next) === JSON.stringify(draft)) throw new Error("反馈未产生变化，请换一种描述");
-  return ruleSchema.parse(next);
+  if (![next.title, next.dont, next.do, next.graduation_hint].every(readable)) throw new Error("AI 改写内容不符合中文规范，请重试");
+  return next;
 }
 
-export function proposalActions(store: InboxStore, analyze = analyzeFeedback) {
+export function proposalActions(store: InboxStore, ai: DesignAI) {
   return {
     apply(input: RpcInput<typeof applyProposal>) {
       return store.edit(input, "applied", async (item, state) => {
@@ -95,17 +87,20 @@ export function proposalActions(store: InboxStore, analyze = analyzeFeedback) {
         if (!state.suppressed.includes(item.fingerprint)) state.suppressed.push(item.fingerprint);
       });
     },
-    refine(input: RpcInput<typeof refineProposal>) {
-      return store.edit(input, "pending", item => {
-        if ("restore" in input) {
+    async refine(input: RpcInput<typeof refineProposal>) {
+      if ("restore" in input) {
+        return store.edit(input, "pending", item => {
           if (!item.previousDraft) throw new Error("没有可恢复的上一版");
           item.draft = item.previousDraft;
           delete item.previousDraft;
-        } else {
-          const revised = analyze({ ...item.draft }, input.feedback);
-          item.previousDraft = item.draft;
-          item.draft = revised;
-        }
+        });
+      }
+      const current = (await store.list()).items.find(item => item.id === input.id);
+      if (!current || current.status !== "pending" || current.revision !== input.revision) throw new Error("提案已变更，请重新核对");
+      const revised = await revise(ai, current.draft, input.feedback);
+      return store.edit(input, "pending", item => {
+        item.previousDraft = item.draft;
+        item.draft = revised;
       });
     },
   };

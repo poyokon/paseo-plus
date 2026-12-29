@@ -50,6 +50,7 @@ const {
   parseCron,
   parseSafeIntervalMs,
   parseScriptRunOutput,
+  resolveScriptEscalationSessionMode,
   validateScheduleDraft,
   validateScheduleSnapshot,
   validateScriptScheduleConfig,
@@ -1941,4 +1942,128 @@ test("buildScriptEscalationPrompt formats bounded redacted Chinese prompts and b
   assert.equal(dryRunInc.normalStreak, 1);
   assert.equal(dryRunInc.recoveredAt, null);
   assert.equal(dryRunTask.needsAttention, true);
+});
+
+test("script escalation sessionMode schema, defaults, and tracker state transitions", () => {
+  assert.equal(resolveScriptEscalationSessionMode({}), "reuse_active");
+  assert.equal(
+    resolveScriptEscalationSessionMode({ sessionMode: "new_thread_per_incident" }),
+    "new_thread_per_incident",
+  );
+  assert.equal(
+    resolveScriptEscalationSessionMode({ sessionMode: "dedicated_thread" }),
+    "dedicated_thread",
+  );
+
+  const validUpsert = validateScriptScheduleInput({
+    title: "会话模式检验",
+    owner: "值班组",
+    plan: "paused",
+    trigger: { type: "interval", value: "PT1M", tz: "Asia/Singapore" },
+    command: "python3",
+    args: ["check.py"],
+    cwd: ".",
+    outputMode: "json",
+    policy: {
+      access: "read",
+      timeout_s: 30,
+      grace_s: 30,
+      max_attempts: 1,
+      overlap: "skip",
+      misfire: "skip",
+      notify: "changes",
+      cooldown_s: 900,
+      dedupe_by: "slot",
+    },
+    recoveryThreshold: 2,
+    escalation: {
+      kind: "bot",
+      botId: "bot-ops",
+      sessionMode: "new_thread_per_incident",
+      notifyDesktop: true,
+    },
+  });
+  assert.equal(validUpsert.ok, true);
+  assert.equal(validUpsert.value?.escalation.sessionMode, "new_thread_per_incident");
+
+  const invalidMode = validateScriptScheduleInput({
+    ...(validUpsert.ok ? validUpsert.value : {}),
+    escalation: {
+      kind: "bot",
+      botId: "bot-ops",
+      sessionMode: "invalid_mode",
+      notifyDesktop: true,
+    },
+  });
+  assert.equal(invalidMode.ok, false);
+
+  const initial = createInitialEscalationTrackerState();
+  assert.equal(initial.dedicatedAgentId, undefined);
+  assert.equal(initial.incidentAgentId, undefined);
+  assert.equal("dedicatedAgentId" in initial, false);
+  assert.equal("incidentAgentId" in initial, false);
+
+  const opened = decideScriptEscalation({
+    prev: { ...initial, incidentAgentId: "stale-old-thread" },
+    run: { state: "succeeded", health: "warning", code: "HTTP_530" },
+    recoveryThreshold: 1,
+    cooldownSeconds: 600,
+    nowMs: Date.parse("2026-12-29T10:00:00Z"),
+    notifyPolicy: "changes",
+  });
+  assert.equal(opened.decision, "opened");
+  assert.equal(opened.nextState.incidentAgentId, undefined, "New incident must clear stale incidentAgentId");
+
+  const failedCommit = commitScriptEscalationDelivery(opened.nextState, {
+    eventKind: "opened",
+    severity: "warning",
+    anomalyCode: "HTTP_530",
+    delivered: false,
+    nowIso: "2026-12-29T10:00:01Z",
+    dedicatedAgentId: "ded-1",
+    incidentAgentId: "inc-1",
+    runKey: "r1#1",
+    messageId: "m1",
+    targetBotId: "bot-ops",
+    sessionMode: "new_thread_per_incident",
+  });
+  assert.equal(failedCommit.dedicatedAgentId, "ded-1");
+  assert.equal(failedCommit.incidentAgentId, "inc-1", "Failed send must preserve created incidentAgentId for retry");
+  assert.equal(failedCommit.pendingDelivery?.targetBotId, "bot-ops");
+  assert.equal(failedCommit.pendingDelivery?.sessionMode, "new_thread_per_incident");
+
+  const recoveredDecision = decideScriptEscalation({
+    prev: { ...failedCommit, pendingDelivery: null },
+    run: { state: "succeeded", health: "ok" },
+    recoveryThreshold: 1,
+    cooldownSeconds: 600,
+    nowMs: Date.parse("2026-12-29T10:01:00Z"),
+    notifyPolicy: "changes",
+  });
+  assert.equal(recoveredDecision.decision, "recovered");
+  assert.equal(recoveredDecision.nextState.incidentAgentId, "inc-1");
+
+  const recoveredCommit = commitScriptEscalationDelivery(recoveredDecision.nextState, {
+    eventKind: "recovered",
+    severity: null,
+    anomalyCode: null,
+    delivered: true,
+    nowIso: "2026-12-29T10:01:01Z",
+    agentId: "inc-1",
+    botId: "bot-ops",
+  });
+  assert.equal(recoveredCommit.incidentAgentId, undefined, "Delivered recovery must clear incidentAgentId");
+  assert.equal("incidentAgentId" in recoveredCommit, false);
+  assert.equal(recoveredCommit.dedicatedAgentId, "ded-1");
+
+  const silentRecover = decideScriptEscalation({
+    prev: { ...failedCommit, pendingDelivery: null },
+    run: { state: "succeeded", health: "ok" },
+    recoveryThreshold: 1,
+    cooldownSeconds: 600,
+    nowMs: Date.parse("2026-12-29T10:01:00Z"),
+    notifyPolicy: "silent",
+  });
+  assert.equal(silentRecover.decision, "none");
+  assert.equal(silentRecover.nextState.incidentAgentId, undefined, "Silent recovery must also clear incidentAgentId");
 });

@@ -20,13 +20,21 @@ import {
   handoffBotThreadRpc, readBotHandoffRpc, updateBotRpc, watchBotsSubscription,
   botChatSubmission, botDraftSubmission, type BotDraft, type BotImage, type BotRecord, type BotThreadRef,
 } from "../../shared/bots";
-import { createBotAutonomy, type FactoryBotsBridge } from "./autonomy";
+import { createBotAutonomy, type CreateScheduledThreadOptions, type FactoryBotsBridge } from "./autonomy";
 import {
   handoffBotThread, isBusyBotThread, shouldAutoHandoff,
   type HandoffInput, type HandoffOptions, type HandoffWorkspaceContext, type WorkspaceScopeSnapshot,
 } from "./handoff";
 import { registerBotPrompt } from "./prompt";
-import { crossProviderRuntime, ensureProviderConfigured, isUnattendedBotMode, validateBotMode } from "./provider";
+import {
+  crossProviderRuntime,
+  ensureProviderConfigured,
+  isSafeScheduledAgentMode,
+  isSafeScheduledRuntime,
+  isUnattendedBotMode,
+  validateBotMode,
+  type ScheduledModeDescriptor,
+} from "./provider";
 import { BotStore, type DraftReceipt, type StoredBot } from "./store";
 import { BotMemory, registerBotMemory } from "./memory";
 import { BOT_SCHEDULE_MARKER, BotScheduler } from "./scheduler";
@@ -71,6 +79,13 @@ function stableId(...parts: string[]): string {
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
 }
 
+function assertUnusedDraft(bot: StoredBot, draftId: string, agentId: string) {
+  if (bot.draftReceipts?.[draftId] || bot.activeAgentId === agentId ||
+      bot.threads.some(thread => thread.agentId === agentId || thread.closedDraftId === draftId)) {
+    throw new Error("此草稿已提交，话题已结束或无法确认其 Bot 归属");
+  }
+}
+
 function stableWorkspaceId(...parts: string[]): string {
   const hash = createHash("sha256").update(JSON.stringify(parts)).digest("hex");
   return `wks_${hash.slice(0, 16)}`;
@@ -87,6 +102,7 @@ function isWorkspaceKeyConflict(error: unknown): boolean {
 class DraftPreflightError extends Error {}
 class ChatPreflightError extends Error {}
 class EndedChatError extends ChatPreflightError {}
+class ScheduledThreadAbortError extends Error {}
 
 const MAX_OPEN_THREADS_ERROR = "此 Bot 已达到 12 个同时进行的话题上限，请先结束部分话题。";
 
@@ -711,7 +727,139 @@ export class BotService {
     });
   }
 
-  private async reconcileDraftThreads(id: string, paseo: Paseo, activeDraftId?: string) {
+  createScheduledThread(
+    id: string,
+    title: string,
+    paseo: Paseo,
+    options?: CreateScheduledThreadOptions,
+  ) {
+    return this.withBotLock(id, async () => {
+      const checkAborted = () =>
+        Boolean(options?.signal?.aborted) ||
+        (options?.verifyLease !== undefined && !options.verifyLease());
+      if (checkAborted()) return undefined;
+      const bot = (await this.store.read()).find((entry) => entry.id === id);
+      if (!bot) return undefined;
+      const runtimeCheck = await isSafeScheduledRuntime(paseo, bot.runtime);
+      if (!runtimeCheck.safe || checkAborted()) return undefined;
+      try {
+        await this.reconcileDraftThreads(id, paseo, undefined, false);
+      } catch (error) {
+        if (error instanceof Error && error.message === "Bot 已不存在") return undefined;
+        throw error;
+      }
+      if (checkAborted()) return undefined;
+      const afterReconcile = (await this.store.read()).find((entry) => entry.id === id);
+      if (!afterReconcile) return undefined;
+      if (
+        afterReconcile.runtime.provider !== bot.runtime.provider ||
+        afterReconcile.runtime.modeId !== bot.runtime.modeId
+      ) {
+        return undefined;
+      }
+      try {
+        const created = await this.createThreadLocked(
+          { id, title },
+          paseo,
+          undefined,
+          false,
+          {
+            agentId: options?.agentId,
+            signal: options?.signal,
+            verifyLease: options?.verifyLease,
+            expectedRuntime: bot.runtime,
+            providerModes: runtimeCheck.modes,
+          },
+        );
+        if (checkAborted()) {
+          await this.rollbackScheduledThreadLocked(id, created.agentId, paseo);
+          return undefined;
+        }
+        return { bot: created.bot, agentId: created.agentId, workspaceId: created.workspaceId };
+      } catch (error) {
+        if (
+          error instanceof ScheduledThreadAbortError ||
+          (error instanceof Error && error.message === "Bot 已不存在")
+        ) {
+          return undefined;
+        }
+        throw error;
+      }
+    });
+  }
+
+  rollbackScheduledThread(id: string, agentId: string, paseo: Paseo): Promise<void> {
+    return this.withBotLock(id, () => this.rollbackScheduledThreadLocked(id, agentId, paseo));
+  }
+
+  private async rollbackScheduledThreadLocked(
+    id: string,
+    agentId: string,
+    paseo: Paseo,
+  ): Promise<void> {
+    const bot = (await this.store.read()).find((entry) => entry.id === id);
+    if (!bot || bot.activeAgentId === agentId) return;
+    const thread = bot.threads.find((entry) => entry.agentId === agentId && !entry.endedAt);
+    if (!thread) return;
+    const handle = paseo.agents.ref(agentId);
+    const agent = (await handle.refresh().catch(() => null))?.agent;
+    if (
+      !agent ||
+      agent.id !== agentId ||
+      agent.workspaceId !== thread.workspaceId ||
+      boundBotId(agent) !== id ||
+      agent.internal ||
+      isExcludedBotSession(agent) ||
+      isBusyBotThread(agent)
+    ) {
+      return;
+    }
+    if (typeof handle.timeline?.refetch !== "function") return;
+    let timelineEntries: readonly unknown[];
+    try {
+      const timeline = await handle.timeline.refetch();
+      if (!timeline || !Array.isArray(timeline.entries)) return;
+      timelineEntries = timeline.entries;
+    } catch {
+      return;
+    }
+    if (timelineEntries.length > 0) return;
+
+    if (typeof handle.queue?.list !== "function") return;
+    let queueItems: readonly unknown[];
+    try {
+      const queue = await handle.queue.list();
+      if (!queue || !Array.isArray(queue.items)) return;
+      queueItems = queue.items;
+    } catch {
+      return;
+    }
+    if (queueItems.length > 0) return;
+
+    if (!agent.archivedAt) {
+      if (typeof handle.archive !== "function") return;
+      try {
+        await handle.archive();
+      } catch {
+        return;
+      }
+    }
+    await this.store.transaction((bots) => {
+      const current = bots.find((entry) => entry.id === id);
+      if (!current || current.activeAgentId === agentId) return;
+      const idx = current.threads.findIndex((entry) => entry.agentId === agentId && !entry.endedAt);
+      if (idx < 0) return;
+      current.threads.splice(idx, 1);
+      current.updatedAt = now();
+    });
+  }
+
+  private async reconcileDraftThreads(
+    id: string,
+    paseo: Paseo,
+    activeDraftId?: string,
+    allowActivate = true,
+  ) {
     const bot = findBot(await this.store.read(), id);
     for (const [draftId, receipt] of Object.entries(bot.draftReceipts ?? {})) {
       const { agentId, workspaceId } = receipt;
@@ -728,7 +876,12 @@ export class BotService {
         const existing = current.threads.find(thread => thread.agentId === agentId);
         if (existing?.endedAt || (existing && existing.workspaceId !== workspaceId)) return;
         if (!existing && getOpenBotThreads(current).length >= BOT_MAX_OPEN_THREADS) return;
-        this.registerDraftThread(current, draftId, workspaceId, activeDraftId === draftId || !current.activeAgentId);
+        this.registerDraftThread(
+          current,
+          draftId,
+          workspaceId,
+          allowActivate && (activeDraftId === draftId || !current.activeAgentId),
+        );
       });
     }
   }
@@ -756,11 +909,30 @@ export class BotService {
     { id, title }: RpcInput<typeof createBotThreadRpc>,
     paseo: Paseo,
     draft?: { id: string; receipt: DraftReceipt },
+    activate = true,
+    scheduled?: CreateScheduledThreadOptions & {
+      expectedRuntime: BotRecord["runtime"];
+      providerModes?: readonly ScheduledModeDescriptor[];
+    },
   ) {
+    const assertScheduledValid = () => {
+      if (!scheduled) return;
+      if (scheduled.signal?.aborted || (scheduled.verifyLease && !scheduled.verifyLease())) {
+        throw new ScheduledThreadAbortError();
+      }
+    };
+    assertScheduledValid();
     const normalizedTitle = title?.trim() || undefined;
-    const agentId = draft?.receipt.agentId ?? randomUUID();
+    const agentId = scheduled?.agentId ?? draft?.receipt.agentId ?? randomUUID();
     const bot = await this.store.transaction((bots) => {
       const found = findBot(bots, id);
+      if (
+        scheduled &&
+        (found.runtime.provider !== scheduled.expectedRuntime.provider ||
+          found.runtime.modeId !== scheduled.expectedRuntime.modeId)
+      ) {
+        throw new ScheduledThreadAbortError();
+      }
       assertOpenThreadCapacity(found, agentId);
       return found;
     });
@@ -774,6 +946,7 @@ export class BotService {
           ? { id: workspace.id, snapshot: workspace }
           : { settings: await settings() }),
     ]);
+    assertScheduledValid();
     let createdThread: { agentId: string; workspaceId: string } | undefined;
     let cleanupWorkspace: (() => Promise<void>) | undefined;
     try {
@@ -792,6 +965,7 @@ export class BotService {
         placement = preflight;
       }
       const workspaceId = placement.id;
+      assertScheduledValid();
       if (draft) {
         const workspace = placement.snapshot ?? await readWorkspace(bot, workspaceId, paseo);
         await this.store.transaction((bots) => {
@@ -808,6 +982,9 @@ export class BotService {
           boundBotId(existing) !== id || isExcludedBotSession(existing))) {
         throw new Error("无法恢复 Bot 草稿会话");
       }
+      if (scheduled) {
+        createdThread = { agentId, workspaceId };
+      }
       const created = existing ?? await paseo.workspaces.ref(workspaceId).agents.create({
         agentId,
         idempotencyKey: `bot-thread:${agentId}`,
@@ -817,15 +994,40 @@ export class BotService {
       });
       if (created.id !== agentId) throw new Error("无法确认 Bot 草稿会话");
       createdThread = { agentId, workspaceId };
+      assertScheduledValid();
       const latest = findBot(await this.store.read(), id);
+      if (scheduled) {
+        if (
+          latest.runtime.provider !== scheduled.expectedRuntime.provider ||
+          latest.runtime.modeId !== scheduled.expectedRuntime.modeId
+        ) {
+          throw new ScheduledThreadAbortError();
+        }
+        const liveAgent = (await paseo.agents.ref(agentId).refresh())?.agent;
+        if (!liveAgent || !isSafeScheduledAgentMode(latest, liveAgent, scheduled.providerModes)) {
+          throw new ScheduledThreadAbortError();
+        }
+      }
       await verifyHomeAgent(latest, agentId, workspaceId, paseo);
       const workspaceSnapshot = await readWorkspace(latest, workspaceId, paseo);
+      assertScheduledValid();
       return await this.store.transaction((bots) => {
+        assertScheduledValid();
         const current = findBot(bots, id);
+        if (
+          scheduled &&
+          (current.runtime.provider !== scheduled.expectedRuntime.provider ||
+            current.runtime.modeId !== scheduled.expectedRuntime.modeId)
+        ) {
+          throw new ScheduledThreadAbortError();
+        }
         assertWorkspacePermitted(current, workspaceSnapshot);
         assertOpenThreadCapacity(current, created.id);
         assertNewHome(current, workspaceId);
-        if (draft) return this.registerDraftThread(current, draft.id, workspaceId, true);
+        if (draft) {
+          const registered = this.registerDraftThread(current, draft.id, workspaceId, true);
+          return { ...registered, bot: structuredClone(current) };
+        }
         const time = now();
         const thread: BotThreadRef = {
           agentId: created.id, workspaceId, provider: runtime.provider, model, modeId: runtime.modeId,
@@ -833,10 +1035,12 @@ export class BotService {
           createdAt: time, endedAt: null,
         };
         current.threads.push(thread);
-        current.activeAgentId = created.id;
-        current.activeWorkspaceId = workspaceId;
+        if (activate) {
+          current.activeAgentId = created.id;
+          current.activeWorkspaceId = workspaceId;
+        }
         current.updatedAt = time;
-        return { agentId: created.id, workspaceId, thread };
+        return { agentId: created.id, workspaceId, thread, bot: structuredClone(current) };
       });
     } catch (error) {
       if (!draft && createdThread) {
@@ -869,10 +1073,12 @@ export class BotService {
       await this.reconcileDraftThreads(id, paseo, checkOnly ? undefined : draftId);
       const bot = findBot(await this.store.read(), id);
       const previous = bot.draftReceipts?.[draftId];
+      const draftAgentId = stableId("bot-draft", hostId, id, draftId);
+      if (!previous) assertUnusedDraft(bot, draftId, draftAgentId);
       if (checkOnly && (!previous || previous.state === "creating")) {
-        return { agentId: previous?.agentId ?? stableId("bot-draft", hostId, id, draftId), status: "pending" as const };
+        return { agentId: previous?.agentId ?? draftAgentId, status: "pending" as const };
       }
-      const receipt = previous ?? await this.reserveDraft(bot, { hostId, draftId, forkedFromAgentId, provider, model, thinkingOptionId, modeId, options }, requested, identity, paseo);
+      const receipt = previous ?? await this.reserveDraft(bot, draftAgentId, { hostId, draftId, forkedFromAgentId, provider, model, thinkingOptionId, modeId, options }, requested, identity, paseo);
       const { agentId } = receipt;
       if (receipt.state === "creating") {
         if (previous && !receipt.workspaceId) await ensureProviderConfigured(paseo, receipt.runtime.provider, normalizeProviderId(receipt.runtime.provider) !== normalizeProviderId(bot.runtime.provider));
@@ -936,10 +1142,9 @@ export class BotService {
     });
   }
 
-  private async reserveDraft(bot: StoredBot,
+  private async reserveDraft(bot: StoredBot, agentId: string,
     { hostId, draftId, forkedFromAgentId, provider, model, thinkingOptionId, modeId, options }: Omit<RpcInput<typeof commitBotDraftRpc>, "id" | "submission">,
     requested: DraftReceipt["requested"], submission: string, paseo: Paseo) {
-    const agentId = stableId("bot-draft", hostId, bot.id, draftId);
     const cross = normalizeProviderId(bot.runtime.provider) !== normalizeProviderId(provider);
     let runtime: BotDraft["runtime"];
     try {
@@ -977,6 +1182,7 @@ export class BotService {
       if (forkedFromAgentId && !current.threads.some(t => t.agentId === forkedFromAgentId && !t.endedAt)) {
         throw new DraftPreflightError("原话题已结束，移除引用后可另开话题");
       }
+      assertUnusedDraft(current, draftId, agentId);
       const receipt: DraftReceipt = { hostId, agentId, runtime, requested, submission, state: "creating",
         ...(forkedFromAgentId ? { forkedFromAgentId } : {}),
         baseProvider: current.runtime.provider, baseModeId: current.runtime.modeId };
@@ -1413,6 +1619,10 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
       const latest = open[open.length - 1];
       return latest ? { bot, agentId: latest.agentId } : undefined;
     },
+    createScheduledThread: (botId, title, paseo, options) =>
+      service.createScheduledThread(botId, title, paseo, options),
+    rollbackScheduledThread: (botId, agentId, paseo) =>
+      service.rollbackScheduledThread(botId, agentId, paseo),
     autonomy,
   };
   const scheduler = new BotScheduler(store, bridge.autonomy, server.notifications);

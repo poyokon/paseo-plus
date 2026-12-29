@@ -54,7 +54,7 @@ export function BotGroup({ theme, bot, compact, active, isOpen, aggregate, disab
   const actionsVisible = hovered || touch || focused || menu;
   const focus = { onFocus: () => setFocused(true), onBlur: () => setFocused(false) };
   const act = (callback: () => void) => () => { setMenu(undefined); callback(); };
-  return <View>
+  return <View testID={"bot-group-" + bot.id}>
     <View onPointerEnter={() => setHovered(true)} onPointerLeave={() => setHovered(false)}
       style={{ position: "relative", minHeight: 36, paddingVertical: 3, paddingHorizontal: 4, borderRadius: 8,
         marginBottom: 4, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 4,
@@ -94,29 +94,44 @@ export function BotGroup({ theme, bot, compact, active, isOpen, aggregate, disab
       <Option theme={theme} icon="Pencil" label="编辑" disabled={disabled} onPress={act(onEdit)} />
       <Option theme={theme} icon={bot.pinned ? "PinOff" : "Pin"} label={bot.pinned ? "取消置顶" : "置顶"} disabled={disabled} onPress={act(onPin)} />
     </Options>}
-    {children}
+    {isOpen && <View style={{ paddingLeft: 28, gap: 2 }}>{children}</View>}
   </View>;
 }
 
-export function ChatRow({ theme, title, selected, disabled, live, onPress }: {
+type SidebarRowProps = {
   theme: PluginTheme; title: string; selected: boolean; disabled: boolean;
-  live?: BotThreadSignal & { issue?: string }; onPress(): void;
+  onPress(): void;
+};
+
+export function DraftRow({ botName, ...props }: SidebarRowProps & { botName: string }) {
+  return <SidebarRow {...props} accessibilityLabel={botName + " · " + props.title}>
+    <Icon name="FileText" size={14} color={props.theme.colors.foregroundMuted} />
+  </SidebarRow>;
+}
+
+export function ChatRow({ live, ...props }: SidebarRowProps & { live?: BotThreadSignal & { issue?: string } }) {
+  return <SidebarRow {...props} unread={live?.unread}
+    accessibilityLabel={"进入会话 " + props.title + (live?.issue ? "，" + live.issue : "")}>
+    {live?.issue ? <Icon name="TriangleAlert" size={14} color={props.theme.colors.statusWarning} />
+      : live && <BotActivity theme={props.theme} tone={live.tone} unread={Number(live.unread)} />}
+  </SidebarRow>;
+}
+
+function SidebarRow({ theme, title, selected, disabled, onPress, accessibilityLabel, unread, children }: SidebarRowProps & {
+  accessibilityLabel: string; unread?: boolean; children: ReactNode;
 }) {
   const { colors } = theme;
   const [hovered, setHovered] = useState(false);
   const tokens = nativeTokens(colors);
   const background = selected ? tokens.surfaceSidebarSelected : hovered ? colors.surface1 : "transparent";
-  return <Pressable accessibilityRole="button" accessibilityLabel={"进入会话 " + title + (live?.issue ? "，" + live.issue : "")} accessibilityState={{ selected }}
+  return <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel} accessibilityState={{ selected }}
     onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
     disabled={disabled} onPress={onPress}
     style={({ pressed }) => ({ position: "relative", minHeight: 36, marginBottom: 2, paddingVertical: 8,
       paddingLeft: 8, paddingRight: 12, borderRadius: 8, justifyContent: "center", backgroundColor: pressed ? colors.surface2 : background })}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8, width: "100%" }}>
-      <View style={{ width: 16, alignItems: "center" }}>
-        {live?.issue ? <Icon name="TriangleAlert" size={14} color={colors.statusWarning} />
-          : live && <BotActivity theme={theme} tone={live.tone} unread={Number(live.unread)} />}
-      </View>
-      <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 14, fontWeight: live?.unread ? "600" : "400",
+      <View style={{ width: 16, alignItems: "center" }}>{children}</View>
+      <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 14, fontWeight: unread ? "600" : "400",
         lineHeight: 20, color: colors.foreground, opacity: hovered || selected ? 1 : 0.76 }}>{title}</Text>
     </View>
   </Pressable>;

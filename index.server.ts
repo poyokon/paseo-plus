@@ -87,9 +87,10 @@ export default function contribute(server: PluginServerContext) {
     discoverUpstreamBots: () => upstream.discover(),
   });
   const inbox = new InboxStore();
-  const radar = new Radar(inbox);
+  const designAI = { readNextPromptSettings: () => readNextPromptSettings(true) };
+  const radar = new Radar(inbox, designAI);
   registerDesignInbox(server, inbox, {
-    ...proposalActions(inbox), scan: () => radar.scan(), reschedule: () => radar.reschedule(),
+    ...proposalActions(inbox, designAI), scan: force => radar.scan(force), reschedule: () => radar.reschedule(),
   });
   radar.reschedule();
   const cleanupFactory = registerFactory(server, {
