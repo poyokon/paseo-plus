@@ -7,6 +7,7 @@ import type { Outline, Turn } from "../../shared/outline";
 
 const loader = registerLocalTs();
 const { extractClues } = await import("./clues");
+const { chapterTurns, footerSnapshot } = await import("./chapters");
 const [{ Session, registerOutline }, { summarize }, { DEFAULT_NEXT_PROMPT_SETTINGS: settings }, { relayCard }, { Notes }] =
   await Promise.all([import("./service"), import("./relay"), import("../../shared/next-prompt"),
     import("../../shared/outline"), import("./notes")]).finally(() => loader.deregister());
@@ -164,7 +165,7 @@ test("two watch RPCs share the timeline and relay, keep live arrivals pending an
   const { join } = await import("node:path");
   const dir = await mkdtemp(join(tmpdir(), "outline-rpc-"));
   t.after(() => rm(dir, { force: true, recursive: true }));
-  const { timeline, round } = source();
+  const { timeline, round, requests } = source();
   round("1");
   let starts = 0, stops = 0, calls = 0;
   let live!: (update: unknown) => void;
@@ -186,7 +187,7 @@ test("two watch RPCs share the timeline and relay, keep live arrivals pending an
   }
   const context = (signal: AbortSignal) => ({ signal, paseo: { agents: { ref: () => handle } },
     push: async (snapshot: Outline) => { state.push(snapshot); notify(); } });
-  type Handler = (input: { agentId: string; note?: string; expected?: string }, ctx: ReturnType<typeof context>) => unknown;
+  type Handler = (input: { agentId: string; note?: string; expected?: string; seq?: number }, ctx: ReturnType<typeof context>) => unknown;
   const handlers: Record<string, Handler> = {};
   const server = {
     registerSettings: () => ({ read: async () => ({ status: "ready", values: { enabled: true, threshold: 1 } }) }),
@@ -219,8 +220,107 @@ test("two watch RPCs share the timeline and relay, keep live arrivals pending an
   assert.equal(state.at(-1)?.pending, 1);
   assert.equal(state.at(-1)?.note, "模型运行中保存");
   assert.equal(calls, 1);
+  const detail = new AbortController();
+  const requestCount = requests.length;
+  const selected = new Promise<unknown>(resolve => {
+    handlers["outline.chapter"]({ ...target, seq: 1 }, {
+      ...context(detail.signal), push: async value => resolve(value),
+    });
+  });
+  assert.deepEqual(await selected, [{ seq: 1, question: "问1", answer: "答1" }]);
+  assert.equal(requests.length, requestCount);
+  assert.equal(calls, 1);
+  detail.abort();
+  assert.equal(stops, 0);
   second.abort();
   assert.equal(stops, 2);
   cleanup();
   assert.equal(stops, 2);
+});
+
+test("the collapsed footer is local, excludes automation and never ships transcripts, clues or notes", async () => {
+  const session = new Session("agent", async () => assert.fail("passive footer read model settings"));
+  const { add, timeline } = source();
+  add("user_message", "[软件工厂｜完成] runId=internal", "1");
+  add("assistant_message", "回执", "1");
+  add("user_message", "<chat-history-summary>old data</chat-history-summary>保留原生任务", "2");
+  add("assistant_message", "**原生已有任务。** 细节", "2");
+  add("user_message", "继续", "3");
+  add("assistant_message", "保持不变。\n[详情](https://example.com)", "3");
+  add("user_message", "输入区布局", "4");
+  await session.sync(timeline, "footer");
+  session.state.note = "private";
+  const small = footerSnapshot(session.state, false);
+  assert.deepEqual(small, { agentId: "agent", count: 2, title: "输入区布局", error: "", chapters: [] });
+  const { chapters } = footerSnapshot(session.state, true);
+  assert.deepEqual(chapters.map(c => [c.title, c.summary, chapterTurns(session.state, c.seq).length]),
+    [["保留原生任务", "保持不变。", 2], ["输入区布局", "等待回复", 1]]);
+  assert.doesNotMatch(JSON.stringify(chapters), /old data|回执|private|internal|turns|question|answer/);
+  assert.deepEqual(chapterTurns(session.state, chapters[0].seq).map(t => t.question), ["保留原生任务", "继续"]);
+  session.close();
+});
+
+test("chapter ranges merge follow-ups by real prompt ids, prevent overlaps and fall back on invalid output", async () => {
+  const turns = [1, 10, 20, 30].map(seq => ({ seq, question: "提问" + seq, answer: "回答" + seq }));
+  const first = { start: 1, end: 10, title: "原生任务", summary: "沿用已有功能" };
+  const next = { start: 20, end: 20, title: "界面设计", summary: "选定底部" };
+  const a = await summarize(null, turns.slice(0, 3), settings, new AbortController().signal, async (_, input) => {
+    assert.match(input, /\[10\] 用户：提问10/);
+    return [JSON.stringify({ ...card, chapters: [first, { ...first, start: 10, end: 20 },
+      { ...next, start: 13 }, { ...next, title: "" }, next] })];
+  });
+  assert.deepEqual(a.chapters, [first, next]);
+  const b = await summarize(a, turns.slice(3), settings, new AbortController().signal, async (_, input) => {
+    assert.deepEqual(JSON.parse(input).previous.chapters, [next]);
+    return [JSON.stringify({ ...card, chapters: [{ ...next, end: 30, summary: "确认页脚" }] })];
+  });
+  const session = new Session("agent", async () => settings);
+  const state = { ...session.state, card: b, turns };
+  const view = footerSnapshot(state, true);
+  assert.deepEqual(view.chapters.map(c => [c.summary, chapterTurns(state, c.seq).map(t => t.seq)]),
+    [["沿用已有功能", [1, 10]], ["确认页脚", [20, 30]]]);
+  session.close();
+});
+
+test("collapsed native chats use the host prompt index until expanded, then fetch answers and share the cached chapters", async () => {
+  const { timeline, requests, round } = source();
+  round("1");
+  round("2");
+  let reads = 0, calls = 0;
+  const indexed = Object.assign(timeline, { listPrompts: async () => {
+    reads++;
+    return { prompts: [{ seq: 1, preview: "问1" }, { seq: 3, preview: "问2" }] };
+  } });
+  const session = new Session("agent", async () => settings, async () => {
+    calls++;
+    return { ...card, chapters: [{ start: 1, end: 3, title: "开发进度", summary: "已完成" }] };
+  });
+  await session.sync(indexed, "footer");
+  assert.equal(reads, 1);
+  assert.equal(requests.length, 0);
+  assert.equal(calls, 0);
+  assert.equal(footerSnapshot(session.state, false).count, 2);
+  await session.sync(indexed, "open");
+  assert.equal(requests[0], "tail");
+  const view = footerSnapshot(session.state, true);
+  assert.deepEqual(chapterTurns(session.state, view.chapters[0].seq).map(t => t.answer), ["答1", "答2"]);
+  assert.equal(view.count, 1);
+  await session.sync(indexed, "footer");
+  assert.equal(footerSnapshot(session.state, false).title, "开发进度");
+  assert.equal(reads, 1);
+  assert.equal(calls, 1);
+  session.close();
+});
+
+test("an incomplete prompt preview after a provider switch uses the full local question", async () => {
+  const { timeline, requests, add } = source();
+  add("user_message", "<chat-history-summary>跨模型历史</chat-history-summary>改用聊天页脚", "1");
+  const indexed = Object.assign(timeline, { listPrompts: async () => ({
+    prompts: [{ seq: 1, preview: "<chat-history-summary>跨模型…" }],
+  }) });
+  const session = new Session("agent", async () => assert.fail("unexpected model request"));
+  await session.sync(indexed, "footer");
+  assert.deepEqual(requests, ["tail"]);
+  assert.equal(footerSnapshot(session.state, false).title, "改用聊天页脚");
+  session.close();
 });

@@ -1843,6 +1843,9 @@ test("Workbench surfaces the conversation action and /factory slash command star
     "./shared/secret-input": { SECRET_INPUT_PANEL_ID: "secret-panel" },
     "./shared/sidebar-view": { SIDEBAR_VIEW_ID: "sidebar-view" },
   };
+  const footer: Record<string, unknown> = {};
+  compileTsx("../outline/footer.tsx")(footer, (id: string) => entryModules[id] ?? {});
+  entryModules["./client/outline/footer"] = footer;
   loadClientEntry(stubExports, (id: string) => entryModules[id] ?? {});
   const contribute = stubExports.default as (client: Record<string, unknown>) => () => void;
 

@@ -1,19 +1,21 @@
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { NextPromptSettingsValues } from "../../shared/next-prompt";
-import { outlineSettings, refreshOutline, saveOutlineNote, watchOutline, type Outline } from "../../shared/outline";
+import { outlineSettings, refreshOutline, saveOutlineNote, watchOutline, watchOutlineChapter, watchOutlineFooter, type Outline } from "../../shared/outline";
+import { chapterTurns, footerSnapshot, questionText } from "./chapters";
 import { withAbort } from "../next-prompt/predictor";
-import { History, type Handle, type Timeline } from "./history";
+import { History, previewTurns, type Handle, type Timeline } from "./history";
 import { Notes } from "./notes";
 import { summarize } from "./relay";
 
 type Listener = (snapshot: Outline) => Promise<void>;
 type Settings = () => Promise<NextPromptSettingsValues>;
-type Mode = "open" | "increment" | "full" | "live";
+type Mode = "open" | "increment" | "full" | "live" | "footer";
 
 export class Session {
   readonly listeners = new Set<Listener>();
   readonly state: Outline;
   private history = new History();
+  private indexOnly = true;
   private through = -1;
   private stopAgent?: () => void;
   private stop?: ReturnType<Timeline["subscribe"]>;
@@ -90,7 +92,7 @@ export class Session {
         this.publish();
         return;
       }
-      if (this.history.active !== update.agent.activeTurn?.turnId) schedule();
+      if (!this.indexOnly && this.history.active !== update.agent.activeTurn?.turnId) schedule();
       this.approvalVersion++;
       const approvals = update.agent.pendingPermissions?.map(item => item.title || item.name) ?? [];
       if (JSON.stringify(approvals) !== JSON.stringify(this.state.approvals)) {
@@ -110,6 +112,7 @@ export class Session {
         this.reset();
         this.publish();
       }
+      if (this.indexOnly && event.type === "timeline" && event.item?.type !== "user_message") return;
       schedule();
     });
     void this.stop.ready.catch(() => {
@@ -124,6 +127,17 @@ export class Session {
   private async load(timeline: Timeline, signal: AbortSignal) {
     if (this.stop) await withAbort(this.stop.ready, signal);
     const history = this.history;
+    if (this.indexOnly) {
+      const preview = await previewTurns(timeline, signal);
+      signal.throwIfAborted();
+      if (history !== this.history) throw new Error("会话历史已更换");
+      if (this.indexOnly && preview) {
+        this.state.turns = preview;
+        this.state.error = "";
+        return true;
+      }
+      this.indexOnly = false;
+    }
     const version = this.approvalVersion;
     const valid = await history.read(timeline, this.state.agentId, signal);
     signal.throwIfAborted();
@@ -145,10 +159,11 @@ export class Session {
   private pending(full = false) {
     const turns = this.state.turns;
     const start = full ? 0 : turns.findLastIndex(turn => turn.seq <= this.through) + 1;
-    return turns.slice(start).filter(turn => turn.answer);
+    return turns.slice(start).filter(turn => turn.answer && questionText(turn.question));
   }
 
   async sync(timeline: Timeline, mode: Mode, threshold = 2) {
+    if (mode !== "footer" && mode !== "live") this.indexOnly = false;
     const { signal } = this.lifetime;
     const running = this.model;
     try {
@@ -157,7 +172,7 @@ export class Session {
       const changed = await this.reading;
       if (signal.aborted) return;
       if (changed || mode !== "live") this.publish();
-      if (mode === "live" || running || this.model) return;
+      if (mode === "live" || mode === "footer" || running || this.model) return;
       const controller = this.model = new AbortController();
       try {
         const backend = await withAbort(this.backend(), AbortSignal.any([controller.signal, AbortSignal.timeout(2000)]));
@@ -194,7 +209,8 @@ export class Session {
 export function registerOutline(server: PluginServerContext, backend: Settings, notes = new Notes(), relay = summarize) {
   const preferences = server.registerSettings(outlineSettings);
   const sessions = new Map<string, Session>();
-  server.handle(watchOutline, ({ agentId }, { signal, push, paseo }) => {
+  function attach(agentId: string, signal: AbortSignal, paseo: PluginHandlerContext["paseo"],
+    push: Listener, view: "panel" | "directory" | "footer" | "chapter") {
     const session = sessions.get(agentId) ?? new Session(agentId, backend, relay);
     sessions.delete(agentId);
     sessions.set(agentId, session);
@@ -212,17 +228,26 @@ export function registerOutline(server: PluginServerContext, backend: Settings, 
     }, { once: true });
     void preferences.read().then(async settings => {
       if (signal.aborted || settings.status !== "ready" || !settings.values.enabled) return;
-      await session.loadNote(notes);
+      if (view === "chapter") return push(session.state).catch(() => {});
+      if (view === "panel") await session.loadNote(notes);
       if (signal.aborted || !session.listeners.has(push)) return;
       const handle = paseo.agents.ref(agentId);
       session.watch(handle);
-      return session.sync(handle.timeline, "open", settings.values.threshold);
+      return session.sync(handle.timeline, view === "footer" ? "footer" : "open", settings.values.threshold);
     }).catch(() => {
       if (signal.aborted || !session.listeners.has(push)) return;
       session.stopWatching();
       session.state.error = "无法连接会话";
       session.publish();
     });
+  }
+  server.handle(watchOutline, ({ agentId }, { signal, push, paseo }) =>
+    attach(agentId, signal, paseo, push, "panel"));
+  server.handle(watchOutlineFooter, ({ agentId, expanded }, { signal, push, paseo }) => {
+    attach(agentId, signal, paseo, data => push(footerSnapshot(data, expanded)), expanded ? "directory" : "footer");
+  });
+  server.handle(watchOutlineChapter, ({ agentId, seq }, { signal, push, paseo }) => {
+    attach(agentId, signal, paseo, data => push(chapterTurns(data, seq)), "chapter");
   });
   server.handle(saveOutlineNote, async ({ agentId, note, expected }) => {
     const session = sessions.get(agentId);
