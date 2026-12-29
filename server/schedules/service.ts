@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PluginHandlerContext, PluginNotifications, PluginServerContext } from "@getpaseo/plugin/server";
+import { backgroundPaseo, serverPaseo } from "../background-paseo";
 import {
   ScheduleFeedPayloadSchema,
   deleteScriptSchedule,
@@ -116,7 +117,7 @@ export function registerSchedules(
       runner: options.runner,
       bots: options.bots,
       notifications: options.notifications ?? server.notifications,
-      paseo: options.paseo,
+      paseo: options.paseo ?? serverPaseo(server),
       now,
       timers: options.timers,
     });
@@ -340,46 +341,51 @@ export function registerSchedules(
     }
   };
 
+  const observeContextPaseo = (ctx?: PluginHandlerContext): void => {
+    if (options.paseo) return;
+    engine.observePaseo(ctx ? backgroundPaseo(server, ctx) : serverPaseo(server));
+  };
+
   const removeOpenHook =
     typeof server.addHook === "function"
       ? server.addHook("agent.open.before", async (_input, ctx) => {
-          engine.observePaseo(ctx.paseo);
+          observeContextPaseo(ctx);
         })
       : undefined;
 
   server.handle(readSchedules, (input, ctx) => {
-    engine.observePaseo(ctx?.paseo);
+    observeContextPaseo(ctx);
     return readMerged({ resetBaseline: input.resetBaseline === true });
   });
 
-  server.handle(watchSchedules, (input, { push, signal, paseo }) => {
-    engine.observePaseo(paseo);
-    subscribeUnified(push, signal, input.generation !== undefined && input.generation > 0);
+  server.handle(watchSchedules, (input, ctx) => {
+    observeContextPaseo(ctx);
+    subscribeUnified(ctx.push, ctx.signal, input.generation !== undefined && input.generation > 0);
   });
 
   server.handle(upsertScriptSchedule, async (input, ctx) => {
-    engine.observePaseo(ctx?.paseo);
+    observeContextPaseo(ctx);
     const config = await engine.upsert(input);
     const feed = await publishFromEngine(true);
     return { ok: true as const, config, feed };
   });
 
   server.handle(toggleScriptSchedule, async ({ id, plan }, ctx) => {
-    engine.observePaseo(ctx?.paseo);
+    observeContextPaseo(ctx);
     const config = await engine.toggle(id, plan);
     const feed = await publishFromEngine(true);
     return { ok: true as const, config, feed };
   });
 
   server.handle(deleteScriptSchedule, async ({ id }, ctx) => {
-    engine.observePaseo(ctx?.paseo);
+    observeContextPaseo(ctx);
     const { deletedId } = await engine.delete(id);
     const feed = await publishFromEngine(true);
     return { ok: true as const, deletedId, feed };
   });
 
   server.handle(runScriptScheduleNow, async ({ id, suppressEscalation }, ctx) => {
-    engine.observePaseo(ctx?.paseo);
+    observeContextPaseo(ctx);
     const { run, meta } = await engine.runNow(id, { suppressEscalation });
     const feed = await publishFromEngine(true);
     return { ok: true as const, run, meta, feed };
