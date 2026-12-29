@@ -5221,6 +5221,26 @@ export class FactoryRunner {
           allRetired = false;
           continue;
         }
+        if (options?.forceBusyCandidates) {
+          const matchesOwnedShard =
+            agent.labels?.[FACTORY_RUN_LABEL] === run.id &&
+            agent.labels?.[FACTORY_SLOT_LABEL] === "reviewer" &&
+            agent.workspaceId === run.workspaceId;
+          if (!matchesOwnedShard) {
+            allRetired = false;
+            continue;
+          }
+          if (agent.archivedAt || agent.status === "closed") continue;
+          const slotLabel = agent.labels?.[FACTORY_SLOT_LABEL];
+          if (id === run.leadAgentId && !boundSlots.includes(id) &&
+              (typeof slotLabel !== "string" || !Object.hasOwn(FACTORY_SLOT_LABELS, slotLabel))) {
+            allRetired = false;
+            continue;
+          }
+          this.invalidatedAgentIds.add(id);
+          await handle.archive();
+          continue;
+        }
         if (agent.labels?.[FACTORY_RUN_LABEL] !== run.id) continue;
         if (agent.archivedAt || agent.status === "closed") continue;
         const slotLabel = agent.labels?.[FACTORY_SLOT_LABEL];

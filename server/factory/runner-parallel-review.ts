@@ -224,12 +224,24 @@ export function filterStaleFingerprintCheckRuns(
   const multiRepo = isMultiRepoRun(run);
   const gitRepoIds = new Set(gitRepos.map((repo) => repo.projectId));
   const primaryRepoId = gitRepos[0]!.projectId;
-  return run.checkRuns.filter((check) => {
-    const repoId = multiRepo ? check.repoId : primaryRepoId;
-    if (!repoId || !gitRepoIds.has(repoId)) return true;
+  const latestByCmd = latestCheckRunsByCommand(run.checkRuns);
+  const keptLatest = new Set<FactoryRun["checkRuns"][number]>();
+  for (const latest of latestByCmd) {
+    if (getCheckIssue(latest) !== null) {
+      keptLatest.add(latest);
+      continue;
+    }
+    const repoId = multiRepo ? latest.repoId : primaryRepoId;
+    if (!repoId || !gitRepoIds.has(repoId)) {
+      keptLatest.add(latest);
+      continue;
+    }
     const expectedFp = fingerprints?.[repoId];
-    return Boolean(expectedFp && check.worktreeFingerprint === expectedFp);
-  });
+    if (expectedFp && latest.worktreeFingerprint === expectedFp) {
+      keptLatest.add(latest);
+    }
+  }
+  return run.checkRuns.filter((check) => keptLatest.has(check));
 }
 
 export function applyFingerprintCheckEvidenceGate(

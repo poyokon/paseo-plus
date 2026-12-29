@@ -32,9 +32,11 @@ const {
   isFactoryPermissionWaiting,
 } = await import("../../shared/factory");
 const { FactoryRunner: ProductionRunner } = await import("./runner");
+const { applyFingerprintCheckEvidenceGate } = await import("./runner-parallel-review");
 const { HostChecksManager: RealHostChecksManager } = await import("./host-checks");
 const { FactoryStore } = await import("./store");
-const { createRun, failRun, recordBuild, initParallelReviewShards, startReviewShard, recordReviewShard } = await import("./state-machine");
+const { getVerificationBlockReason } = await import("../../shared/factory-evidence");
+const { createRun, failRun, finalizeParallelReview, recordBuild, initParallelReviewShards, startReviewShard, recordReviewShard } = await import("./state-machine");
 loader.deregister();
 
 const execFileAsync = promisify(execFile);
@@ -5351,5 +5353,333 @@ test("handoff-window pause keeps recoveryPending true when shard archive or refr
 
     assert.equal(paused.status, "interrupted");
     assert.equal(paused.recoveryPending, true, `${mode}: refresh failure must keep recoveryPending true`);
+  }
+});
+
+
+test("applyFingerprintCheckEvidenceGate preserves latest failing checks with null fingerprint and never resurrects older passing checks", () => {
+  const now = makeClock();
+  const buildApprovedParallelRun = (checkRuns: FactoryRun["checkRuns"]): FactoryRun => {
+    let run = createRun(
+      {
+        id: "run-fp-gate-failures",
+        projectId: "proj-1",
+        projectName: "proj-1",
+        workspaceId: "ws-wt-1",
+        workspaceName: "工厂｜wt-1",
+        cwd: "/tmp/factory-wt-1",
+        branch: "factory/fp-gate",
+        baseSha: "a".repeat(40),
+        executionKind: "git-code",
+        worktreeIsolated: true,
+        approvedPlan: makeApprovedPlan(2),
+        title: "fp gate failing checks",
+        requirement: "M1 and M2",
+      },
+      now(),
+    );
+    run = recordBuild(
+      run,
+      { summary: "built", changedFiles: ["src/m1.ts", "src/m2.ts"], commitSha: null, at: now() },
+      now(),
+    );
+    const e1 = "11111111-1111-4111-8111-111111111111";
+    const e2 = "22222222-2222-4222-8222-222222222222";
+    run = initParallelReviewShards(
+      run,
+      [
+        { id: "shard-1", executionId: e1, itemIds: ["M1"] },
+        { id: "shard-2", executionId: e2, itemIds: ["M2"] },
+      ],
+      now(),
+    );
+    run = startReviewShard(run, { shardId: "shard-1", executionId: e1, agentId: "a1" }, now());
+    run = startReviewShard(run, { shardId: "shard-2", executionId: e2, agentId: "a2" }, now());
+    run = recordReviewShard(
+      run,
+      "shard-1",
+      {
+        verdict: "approved",
+        summary: "M1 ok",
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: null,
+        at: now(),
+        coverage: { items: [{ id: "M1", passed: true, evidence: "ok", files: ["src/m1.ts"] }], outsideScope: [] },
+      },
+      now(),
+    );
+    run = recordReviewShard(
+      run,
+      "shard-2",
+      {
+        verdict: "approved",
+        summary: "M2 ok",
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: null,
+        at: now(),
+        coverage: { items: [{ id: "M2", passed: true, evidence: "ok", files: ["src/m2.ts"] }], outsideScope: [] },
+      },
+      now(),
+    );
+    run.checkRuns = checkRuns;
+    return run;
+  };
+
+  {
+    const run = buildApprovedParallelRun([
+      {
+        id: "chk-test-pass",
+        command: "npm test",
+        kind: "test",
+        source: "local-host",
+        exitCode: 0,
+        passed: 4,
+        failed: 0,
+        skipped: 0,
+        durationMs: 10,
+        summary: "4 passed",
+        logUrl: null,
+        worktreeFingerprint: "fp-current",
+        at: "2026-04-10T10:01:00.000Z",
+      },
+      {
+        id: "chk-lint-fail",
+        command: "npm run lint",
+        kind: "check",
+        source: "local-host",
+        exitCode: 1,
+        passed: 0,
+        failed: 1,
+        skipped: 0,
+        durationMs: 10,
+        summary: "1 lint error",
+        logUrl: null,
+        worktreeFingerprint: null,
+        at: "2026-04-10T10:02:00.000Z",
+      },
+    ]);
+    const gated = applyFingerprintCheckEvidenceGate(run, { "proj-1": "fp-current" });
+    assert.deepEqual(
+      gated.checkRuns.map((c) => c.id),
+      ["chk-test-pass", "chk-lint-fail"],
+      "must preserve failing npm run lint even when its worktreeFingerprint is null",
+    );
+    const finalized = finalizeParallelReview(gated, now(), ["src/m1.ts", "src/m2.ts"]);
+    const blockReason = getVerificationBlockReason(finalized);
+    assert.ok(blockReason, "failing lint check must block delivery");
+    assert.match(blockReason, /npm run lint/);
+  }
+
+  {
+    const run = buildApprovedParallelRun([
+      {
+        id: "chk-test-old-pass",
+        command: "npm test",
+        kind: "test",
+        source: "local-host",
+        exitCode: 0,
+        passed: 4,
+        failed: 0,
+        skipped: 0,
+        durationMs: 10,
+        summary: "4 passed",
+        logUrl: null,
+        worktreeFingerprint: "fp-current",
+        at: "2026-04-10T10:01:00.000Z",
+      },
+      {
+        id: "chk-test-new-fail",
+        command: "npm test",
+        kind: "test",
+        source: "local-host",
+        exitCode: 1,
+        passed: 3,
+        failed: 1,
+        skipped: 0,
+        durationMs: 10,
+        summary: "1 failed",
+        logUrl: null,
+        worktreeFingerprint: null,
+        at: "2026-04-10T10:02:00.000Z",
+      },
+    ]);
+    const gated = applyFingerprintCheckEvidenceGate(run, { "proj-1": "fp-current" });
+    assert.deepEqual(
+      gated.checkRuns.map((c) => c.id),
+      ["chk-test-new-fail"],
+      "must preserve newer failing npm test and never resurrect older passing npm test",
+    );
+    const finalized = finalizeParallelReview(gated, now(), ["src/m1.ts", "src/m2.ts"]);
+    const blockReason = getVerificationBlockReason(finalized);
+    assert.ok(blockReason, "newer failing npm test must block delivery");
+    assert.match(blockReason, /npm test/);
+  }
+});
+
+test("handoff-window pause refuses to archive ownership-mismatched shard and keeps recoveryPending true", async (t) => {
+  const dir = await makeTempDir(t);
+  const now = makeClock();
+
+  for (const drift of ["missing-run-label", "wrong-run-label", "drifted-workspace"] as const) {
+    const storePath = join(dir, `handoff-ownership-${drift}.json`);
+    const id = `run-handoff-${drift}`;
+    let seed = createRun(
+      {
+        id,
+        projectId: "proj-1",
+        projectName: "proj-1",
+        workspaceId: "ws-wt-1",
+        workspaceName: "工厂｜wt-1",
+        cwd: "/tmp/factory-wt-1",
+        branch: "factory/recover",
+        baseSha: "a".repeat(40),
+        executionKind: "git-code",
+        worktreeIsolated: true,
+        approvedPlan: makeApprovedPlan(2),
+        title: id,
+        requirement: "M1 and M2",
+      },
+      now(),
+    );
+    seed.checkRuns = [
+      {
+        id: "chk-1",
+        command: "npm test",
+        kind: "test",
+        source: "local-host",
+        exitCode: 0,
+        passed: 2,
+        failed: 0,
+        skipped: 0,
+        durationMs: 10,
+        summary: "2 passed",
+        logUrl: null,
+        worktreeFingerprint: "fp-/tmp/factory-wt-1",
+        at: now(),
+      },
+    ];
+    seed = recordBuild(
+      seed,
+      { summary: "built", changedFiles: ["src/m1.ts", "src/m2.ts"], commitSha: null, at: now() },
+      now(),
+    );
+    const e1 = "11111111-1111-4111-8111-111111111111";
+    const e2 = "22222222-2222-4222-8222-222222222222";
+    seed = initParallelReviewShards(
+      seed,
+      [
+        { id: "shard-1", executionId: e1, itemIds: ["M1"] },
+        { id: "shard-2", executionId: e2, itemIds: ["M2"] },
+      ],
+      now(),
+    );
+    seed = startReviewShard(seed, { shardId: "shard-1", executionId: e1, agentId: `${id}-a1` }, now());
+    seed = startReviewShard(seed, { shardId: "shard-2", executionId: e2, agentId: `${id}-a2` }, now());
+    seed.reviewBaselineFingerprints = { "proj-1": "fp-/tmp/factory-wt-1" };
+    await new FactoryStore(storePath).save([FactoryRunSchema.parse(seed)]);
+
+    let profileEntered!: () => void;
+    const profileEnteredPromise = new Promise<void>((resolve) => {
+      profileEntered = resolve;
+    });
+    let releaseProfiles!: () => void;
+    const profilesGate = new Promise<void>((resolve) => {
+      releaseProfiles = resolve;
+    });
+    let releaseTurns!: () => void;
+    const turnsGate = new Promise<void>((resolve) => {
+      releaseTurns = resolve;
+    });
+    t.after(() => {
+      releaseProfiles();
+      releaseTurns();
+    });
+
+    let newReviewerSpawns = 0;
+    let runner!: InstanceType<typeof TestFactoryRunner>;
+    const harness = createFakePaseoHarness({
+      getHandlers: () => runner.getToolHandlers(),
+      getProfiles: async () => {
+        profileEntered();
+        await profilesGate;
+        return makeProfiles(false);
+      },
+      script: async (ctx) => {
+        if (ctx.slot === "reviewer") {
+          newReviewerSpawns += 1;
+        }
+      },
+    });
+
+    const a1 = harness.registerExternalAgent({
+      id: `${id}-a1`,
+      workspaceId: "ws-wt-1",
+      cwd: "/tmp/factory-wt-1",
+      slot: "reviewer",
+      shardId: "shard-1",
+      labels: { [FACTORY_RUN_LABEL]: id, [FACTORY_SLOT_LABEL]: "reviewer", [FACTORY_SHARD_LABEL]: "shard-1" },
+      status: "running",
+      activeTurn: true,
+      pendingTurn: turnsGate.then(() => ({ status: "idle" })),
+    });
+    const a2 = harness.registerExternalAgent({
+      id: `${id}-a2`,
+      workspaceId: "ws-wt-1",
+      cwd: "/tmp/factory-wt-1",
+      slot: "reviewer",
+      shardId: "shard-2",
+      labels: { [FACTORY_RUN_LABEL]: id, [FACTORY_SLOT_LABEL]: "reviewer", [FACTORY_SHARD_LABEL]: "shard-2" },
+      status: "running",
+      activeTurn: true,
+      pendingTurn: turnsGate.then(() => ({ status: "idle" })),
+    });
+
+    runner = new TestFactoryRunner({
+      store: new FactoryStore(storePath),
+      hostChecks: createFakeHostChecks().manager,
+      settings: async () => makeSettings({ reviewConcurrency: 2 }),
+      exec: async (_cmd, args) => ({ stdout: args.includes("rev-parse") ? "a".repeat(40) : "", stderr: "" }),
+      now: makeClock("2026-04-10T14:00:00.000Z"),
+    });
+    t.after(() => runner.close());
+
+    await runner.observeHost(harness.paseo);
+    await profileEnteredPromise;
+    const duringHandoff = (await runner.getRun(id))!;
+    assert.equal(duringHandoff.recoveryPending, true);
+
+    if (drift === "missing-run-label") {
+      delete a2.state.labels[FACTORY_RUN_LABEL];
+    } else if (drift === "wrong-run-label") {
+      a2.state.labels[FACTORY_RUN_LABEL] = "other-run-id";
+    } else {
+      a2.state.workspaceId = "ws-drifted";
+    }
+
+    const paused = await runner.controlRun(
+      { runId: id, expectedRevision: duringHandoff.revision, action: "pause" },
+      harness.paseo,
+    );
+    releaseProfiles();
+    releaseTurns();
+    await runner.waitForIdle(id);
+
+    assert.equal(paused.status, "interrupted");
+    assert.equal(paused.recoveryPending, true, `${drift}: ownership mismatch must keep recoveryPending true`);
+    assert.ok(a1.state.archivedAt, `${drift}: valid shard-1 must still be archived`);
+    assert.equal(a2.state.archivedAt, null, `${drift}: ownership-mismatched shard-2 must NOT be archived`);
+
+    const resumeAttempt = await runner.controlRun(
+      { runId: id, expectedRevision: paused.revision, action: "resume" },
+      harness.paseo,
+    );
+    await runner.waitForIdle(id);
+    assert.equal(resumeAttempt.status, "interrupted", `${drift}: resume must go through recovery check and hold`);
+    assert.equal(resumeAttempt.recoveryPending, true);
+    assert.equal(newReviewerSpawns, 0, `${drift}: must not double-dispatch shards`);
   }
 });
