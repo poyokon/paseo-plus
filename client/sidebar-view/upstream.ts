@@ -2,7 +2,7 @@ import type { SidebarBot } from "../../shared/upstream-bots";
 import type { PluginAgentSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
 import type { AgentRef, Group, WorkspaceRef } from "@getpaseo/plugin/client";
 import { upstreamBotId } from "../../shared/bots";
-import { isSidebarSession, type SidebarDecision } from "../../shared/sidebar-pending";
+import { isVisibleSidebarSession, type SidebarDecision } from "../../shared/sidebar-pending";
 import {
   compareRecentWorkspaces, compareRunningWorkspaces, compareUnreadWorkspaces,
   DEFAULT_RECENT_WORKSPACE_LIMIT, isAgentRunningForSidebar, matchesSearchTerms, pendingLabel,
@@ -10,12 +10,14 @@ import {
 } from "./model";
 
 type Agent = PluginAgentSnapshot & { internal?: boolean; archivedAt?: string | null };
-type Conversation = WorkspaceSortInput & {
+export type Conversation = WorkspaceSortInput & {
   botId: string;
   workspaceId: string;
   title: string;
   unread: boolean;
   running: boolean;
+  closed: boolean;
+  statusEnteredAt: string;
 };
 
 export type UpstreamRow = Conversation & {
@@ -27,18 +29,29 @@ export type UpstreamRow = Conversation & {
 };
 export type ActivityRow = WorkspaceRef | UpstreamRow;
 
-export function upstreamGroup(agent: Agent) {
+type Session = Pick<Agent, "status" | "title" | "createdAt" | "updatedAt" | "labels"> &
+  Partial<Agent>;
+
+export function upstreamConversation(agent: Session): Conversation | null {
   const botId = upstreamBotId(agent);
-  if (!botId || !isSidebarSession(agent)) return [];
-  const running = isAgentRunningForSidebar(agent);
-  const indicator: WorkspaceIndicator = agent.attentionReason === "permission" ? "needs_input"
+  if (!botId || !agent.workspaceId || !isVisibleSidebarSession(agent)) return null;
+  const closed = agent.status === "closed";
+  const running = !closed && isAgentRunningForSidebar({
+    status: agent.status, labels: agent.labels, background: false, attentionReason: agent.attentionReason ?? null,
+  });
+  const indicator: WorkspaceIndicator = closed ? "done" : agent.attentionReason === "permission" ? "needs_input"
     : agent.status === "error" || agent.attentionReason === "error" ? "failed"
     : agent.requiresAttention ? "attention" : running ? "running" : "done";
-  const conversation: Conversation = {
+  return {
     botId, workspaceId: agent.workspaceId, title: agent.title?.trim() || "未命名会话",
-    name: botId, pinnedAt: null, indicator, running, unread: agent.requiresAttention,
-    createdAt: agent.createdAt, lastPromptAt: agent.lastActivityAt, statusEnteredAt: agent.updatedAt,
+    name: botId, pinnedAt: null, indicator, closed, running, unread: !closed && !!agent.requiresAttention,
+    createdAt: agent.createdAt, lastPromptAt: agent.lastActivityAt ?? agent.updatedAt, statusEnteredAt: agent.updatedAt,
   };
+}
+
+export function upstreamGroup(agent: Agent) {
+  const conversation = upstreamConversation(agent);
+  if (!conversation) return [];
   return [{ key: "upstream:" + agent.ref.key, title: JSON.stringify(conversation) }];
 }
 
@@ -50,15 +63,31 @@ type Section = keyof typeof comparators;
 
 export function upstreamSections(groups: readonly Group<AgentRef>[], hostId: string | null,
   decisions: readonly SidebarDecision[],
-  hosts?: ReadonlyMap<string, { upstream: ReadonlyMap<string, SidebarBot> }>,
-  terms: readonly string[] = []) {
+  hosts?: ReadonlyMap<string, { upstream: ReadonlyMap<string, SidebarBot>;
+    sessions?: ReadonlyMap<string, Conversation | null> }>,
+  terms: readonly string[] = [], hostFilter?: readonly string[]) {
   const byAgent = new Map(decisions.map(d => [d.agentId, d]));
   const rows: Record<Section, UpstreamRow[]> = { unread: [], pending: [], running: [], recent: [] };
+  const merged = new Map<string, { ref: AgentRef; chat: Conversation }>();
   for (const { key, title, items } of groups) {
     if (!key.startsWith("upstream:") || !title) continue;
     const ref = items[0];
-    const chat: Conversation = JSON.parse(title);
-    const signal = ref.hostId === hostId ? byAgent.get(ref.id) : undefined;
+    merged.set(ref.key, { ref, chat: JSON.parse(title) });
+  }
+  for (const [server, host] of hosts ?? []) {
+    if (!host.sessions || (hostFilter && !hostFilter.includes(server))) continue;
+    for (const [id, chat] of host.sessions) {
+      const key = JSON.stringify([server, id]);
+      const cached = merged.get(key);
+      if (!chat) merged.delete(key);
+      else if (!cached || Date.parse(chat.statusEnteredAt) > Date.parse(cached.chat.statusEnteredAt)) {
+        const ref = cached?.ref ?? { kind: "agent", hostId: server, id, key };
+        merged.set(key, { ref, chat });
+      }
+    }
+  }
+  for (const { ref, chat } of merged.values()) {
+    const signal = !chat.closed && ref.hostId === hostId ? byAgent.get(ref.id) : undefined;
     const decision = signal?.workspaceId === chat.workspaceId ? signal : undefined;
     const section = chat.unread ? "unread" : decision ? "pending" : chat.running ? "running" : "recent";
     const bot = hosts?.get(ref.hostId)?.upstream?.get(chat.botId);

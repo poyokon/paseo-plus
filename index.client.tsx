@@ -450,7 +450,7 @@ export default function contribute(client: PluginClientContext) {
     id: SIDEBAR_VIEW_ID,
     title: "分组折叠项目视图",
     description: "按名称前缀或目录路径多级递归分组折叠，提供未读、待处理、运行中、工厂任务、工厂执行中、最近与置顶分区，支持快捷归档与实时搜索。",
-    Component: props => <BotList><FactoryGroupedSidebarView {...props} /></BotList>,
+    Component: props => <BotList><FactoryGroupedSidebarView {...props} openUpstream={launcher.openUpstream} /></BotList>,
   });
   const removeLiveSpeedCommand = client.addCommandCenterItem({
     id: "open-live-speed",

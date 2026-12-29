@@ -454,10 +454,14 @@ test("upstream section opens its active agent and falls back when the projected 
   const archived: unknown[] = [];
   const captured: unknown[] = [];
   const errors: string[] = [];
+  const redirected: unknown[] = [];
+  let cached = true;
+  let evicted = false;
+  let disconnected = false;
   const modules: Record<string, unknown> = {
     react: { ...renderer.react, memo: (fn: unknown) => fn }, "react/jsx-runtime": renderer.reactRuntime,
     "react-native": { View: "View", Pressable: "Pressable", Text: "Text", Image: "Image" },
-    "@getpaseo/plugin/client": { usePaseo: () => ({ agents: { ref: (target: unknown) => ({
+    "@getpaseo/plugin/client": { useAgent: () => cached, usePaseo: () => ({ agents: { ref: (target: unknown) => ({
       archive: async () => { archived.push(target); if (archived.length === 1) throw Error("offline"); },
     }) } }) },
     "../ui/primitives": { Button: "Button" },
@@ -479,7 +483,14 @@ test("upstream section opens its active agent and falls back when the projected 
   const { CollapsibleWorkspaceSection } = load("./sections");
   const tree = renderer.render(renderer.reactRuntime.jsx(CollapsibleWorkspaceSection, {
     workspaces: [agent], shared: { onCaptureAgent: (target: unknown) => captured.push(target), activeAgentKey: ref.key, theme: { colors },
-      navigation: { openAgent: (target: unknown) => opens.push(target) } },
+      openUpstream: (target: unknown) => {
+        if (disconnected) throw Error("offline");
+        redirected.push(target);
+      },
+      navigation: { openAgent(target: unknown) {
+        if (evicted) throw Error("agentUnavailable");
+        opens.push(target);
+      } } },
   }));
   assert.match(collectText(tree), /跟进.*助手.*· 运行中/);
   assert.doesNotMatch(collectText(tree), /Bots/);
@@ -495,6 +506,16 @@ test("upstream section opens its active agent and falls back when the projected 
     const button = findAll(renderer.rerender(), n => (n.props.accessibilityLabel ?? n.props.label) === label)[0];
     return (button.props.onPress as () => Promise<void>)();
   }
+  evicted = true;
+  await click("打开会话 跟进，Bot 助手");
+  evicted = false;
+  cached = false;
+  await click("打开会话 跟进，Bot 助手");
+  assert.deepEqual(opens, [ref]);
+  assert.deepEqual(redirected, [ref, ref]);
+  disconnected = true;
+  await click("打开会话 跟进，Bot 助手");
+  assert.match(errors.pop()!, /无法打开会话/);
   await click("转入待办 跟进");
   assert.deepEqual(captured, [{ agentId: "a", workspaceId: "shared", hostId: "h", title: "跟进" }]);
   await click("归档会话 跟进");

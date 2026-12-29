@@ -166,3 +166,84 @@ test("two host clients isolate colliding workspace, topic, Bot and avatar IDs an
   b.streams[0].close();
   assert.equal(botHosts.read().size, 0);
 });
+
+test("upstream feed reconciles pages, live updates and reconnects independently of sidebar mounts", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { feed, streams } = fixture();
+  const calls: Array<{ page: { limit: number; cursor?: string }; signal: AbortSignal;
+    filter: unknown; sort: unknown; subscribe?: object }> = [];
+  const labels = { "paseo-bots.bot": "demo" };
+  const chat = { id: "same", labels, workspaceId: "shared", title: "phone", updatedAt: "2026-01-05",
+    status: "closed", requiresAttention: true };
+  const page = (items: object[], nextCursor: string | null = null) =>
+    ({ entries: items.map(agent => ({ agent })), pageInfo: { nextCursor } });
+  let resolvePage!: (value: ReturnType<typeof page>) => void;
+  const next = new Promise<ReturnType<typeof page>>(resolve => { resolvePage = resolve; });
+  let observer!: { snapshot(data: unknown): void; update(message: unknown): void; error(): void };
+  let push!: (event: object) => void;
+  let releases = 0, stops = 0, unlistens = 0;
+  const first = page([chat, { ...chat, id: "other", labels: {} }], "p2");
+  const subscription = {
+    subscribe(value: typeof observer) { observer = value; value.snapshot(first); return () => stops++; },
+    async release() { releases++; },
+  };
+  const client = { rpc: async () => [], paseo: {
+    observeEvents: () => ({ ready: Promise.resolve(), subscribe: () => () => {}, release: async () => {} }),
+    agents: {
+      list: async (opts: typeof calls[number]) => {
+        calls.push(opts);
+        return opts.page.cursor ? next : { ...first, subscription };
+      },
+      subscribe(listener: typeof push) { push = listener; return () => unlistens++; },
+    },
+  } } as unknown as PluginClientContext;
+  const unregister = registerBotHost(client, feed);
+  t.after(() => { unregister(); feed.dispose(); });
+  streams[0].push(snapshot);
+  await Promise.resolve();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].filter, { includeBackground: true, includeArchived: false });
+  assert.deepEqual(calls[0].sort, [{ key: "updated_at", direction: "desc" }]);
+  assert.deepEqual(calls[0].subscribe, {});
+  assert.deepEqual(calls[1].page, { cursor: "p2", limit: 100 });
+  assert.equal(calls[1].subscribe, undefined);
+  const read = () => botHosts.read().get("a")!.sessions;
+  const tick = () => t.mock.timers.tick(50);
+  tick();
+  assert.equal(read().get("same")?.closed, true);
+  assert.equal(read().has("other"), false);
+  push({ kind: "remove", agentId: "same", subscriptionId: "other-query" });
+  tick();
+  assert.ok(read().get("same"));
+  push({ kind: "upsert", agent: { ...chat, id: "new" } });
+  observer.update({ type: "agent_update", payload: { kind: "remove", agentId: "same" } });
+  resolvePage(page([chat, { ...chat, id: "new", title: "old" }, { ...chat, id: "older" }]));
+  await new Promise(resolve => setImmediate(resolve));
+  tick();
+  assert.equal(read().get("same"), null);
+  assert.equal(read().get("new")?.title, "phone");
+  assert.ok(read().get("older"));
+  for (const patch of [{ archivedAt: "today" }, { labels: {} }, { background: true }]) {
+    push({ kind: "upsert", agent: { ...chat, ...patch, id: "new" } });
+    tick();
+    assert.equal(read().get("new"), null);
+    push({ kind: "upsert", agent: { ...chat, id: "new" } });
+    tick();
+    assert.ok(read().get("new"));
+  }
+  observer.snapshot(page([chat]));
+  tick();
+  assert.equal(read().get("older"), null);
+  assert.ok(read().get("same"));
+  assert.equal(calls.length, 2);
+  observer.error();
+  assert.deepEqual([releases, stops, unlistens], [1, 1, 1]);
+  t.mock.timers.tick(1001);
+  await Promise.resolve();
+  unregister();
+  unregister();
+  tick();
+  assert.equal(botHosts.read().size, 0);
+  assert.deepEqual([releases, stops, unlistens], [2, 2, 2]);
+  assert.ok(calls.every(call => call.signal.aborted));
+});

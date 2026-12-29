@@ -1,6 +1,6 @@
 import { UpstreamItemRow } from "./upstream-row";
 import type { ActivityRow } from "./upstream";
-import type { PluginSidebarViewProps, ProjectRef, WorkspaceRef } from "@getpaseo/plugin/client";
+import type { AgentRef, PluginSidebarViewProps, ProjectRef, WorkspaceRef } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import type { SidebarDecision, SidebarPendingSignal } from "../../shared/sidebar-pending";
@@ -35,6 +35,7 @@ export interface SidebarRowSharedProps {
   readonly onCaptureAgent: (target: { agentId: string; workspaceId: string; hostId: string; title: string }) => void;
   readonly onCapture: (ref: WorkspaceRef, title: string) => void;
   readonly navigation: PluginSidebarViewProps["navigation"];
+  readonly openUpstream: (ref: AgentRef) => void;
   readonly theme: PluginSidebarViewProps["theme"];
   readonly compact: boolean;
 }

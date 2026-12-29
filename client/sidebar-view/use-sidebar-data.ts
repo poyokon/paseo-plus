@@ -336,8 +336,8 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
     [factoryStoreRunningKeys, otherHostFactoryAgentGroupKeys],
   );
 
-  const chats = useMemo(() => upstreamSections(sidebarAgentGroups, pendingHostId, decisions, registered, searchTerms),
-    [sidebarAgentGroups, pendingHostId, decisions, registered, searchTerms]);
+  const chats = useMemo(() => upstreamSections(sidebarAgentGroups, pendingHostId, decisions, registered, searchTerms, hostFilter),
+    [sidebarAgentGroups, pendingHostId, decisions, registered, searchTerms, hostFilter]);
 
   const unreadWorkspaceGroups = useWorkspaces({
     where: (ws) => {

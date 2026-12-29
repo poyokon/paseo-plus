@@ -2035,7 +2035,7 @@ function chatGroups(id: string, day: number, overrides: Partial<ChatAgent> = {})
 
 test("upstream rows share activity order and recent cap with workspaces, independent of workspace visibility", () => {
   const groups = [
-    ...chatGroups("read", 6), ...chatGroups("older", 4),
+    ...chatGroups("read", 6, { status: "closed" }), ...chatGroups("older", 4),
     ...chatGroups("alert", 2, { requiresAttention: true, status: "running" }),
     ...chatGroups("decision", 1, { status: "running" }), ...chatGroups("busy", 5, { status: "initializing" }),
   ];
@@ -2051,11 +2051,24 @@ test("upstream rows share activity order and recent cap with workspaces, indepen
   assert.deepEqual(mixed, [sections.recent[0], ...refs.slice(0, DEFAULT_RECENT_WORKSPACE_LIMIT - 1)]);
 });
 
+test("closed upstream sessions ignore stale attention, work and decisions until archived", () => {
+  const closed = { status: "closed", requiresAttention: true, attentionReason: "permission",
+    backgroundWork: { count: 1 }, archivedAt: null } as const;
+  const rows = upstream.upstreamSections(chatGroups("sleep", 1, closed), "h",
+    [{ kind: "decision", workspaceId: "shared", agentId: "sleep", turnId: "old" }]);
+  assert.deepEqual([...rows.unread, ...rows.running, ...rows.pending], []);
+  const { indicator, unread, running, statusLabel, decision } = rows.recent[0];
+  assert.deepEqual([indicator, unread, running, statusLabel, decision], ["done", false, false, "", undefined]);
+  assert.deepEqual(chatGroups("sleep", 1, { ...closed, archivedAt: "now" }), []);
+});
+
 test("upstream activity rejects hidden agents without suppressing routines", () => {
-  for (const override of [{ background: true }, { internal: true }, { archivedAt: "now" }, { status: "closed" as const },
+  for (const override of [{ background: true }, { internal: true }, { archivedAt: "now" },
+    { parentAgent: { kind: "agent" as const, hostId: "h", key: "h/owner", id: "owner" } },
     { parentAgentId: "owner" }, { labels: {} }, ...["paseo-bots.helper", "paseo.parent-agent-id", FACTORY_RUN_LABEL,
-      "paseo-plus.factory-v2-run"].map(key => ({ labels: { "paseo-bots.bot": "b", [key]: "x" } }))]) {
+      "paseo-team-manager.role", "paseo-plus.factory-v2-run"].map(key => ({ labels: { "paseo-bots.bot": "b", [key]: "x" } }))]) {
     assert.deepEqual(chatGroups("hidden", 1, override), []);
+    assert.deepEqual(chatGroups("hidden", 1, { ...override, status: "closed" }), []);
   }
   assert.equal(chatGroups("routine", 1, { labels: { "paseo-bots.bot": "b", "paseo-bots.routine": "r" } }).length, 1);
 });
@@ -2068,6 +2081,31 @@ test("upstream search combines bot, title, status and pending labels before the 
   assert.equal(search("助手 未命名 出错 待决策").pending[0].ref.id, "first");
   assert.equal(search("待处理").recent.length, 0);
   assert.equal(search("SECOND 助手").recent[0].ref.id, "second");
+});
+
+test("live upstream sessions reconcile by host and agent key before search, preserving fresh SDK refs", () => {
+  const cached = chatGroups("same", 3);
+  const ref = cached[0].items[0];
+  const chat = (day: number): import("./upstream").Conversation =>
+    JSON.parse(chatGroups("phone", day, { status: "closed" })[0].title);
+  const sessions = new Map<string, import("./upstream").Conversation | null>([["same", chat(2)]]);
+  const remote = new Map([["same", chat(1)]]);
+  const hosts = new Map([["h", { upstream: new Map(), sessions }], ["other", { upstream: new Map(), sessions: remote }]]);
+  const read = (terms: string[] = [], filter?: string[]) =>
+    upstream.upstreamSections(cached, "h", [], hosts, terms, filter).recent;
+  assert.deepEqual(read().map(r => r.title), ["same", "phone"]);
+  sessions.set("same", chat(3));
+  assert.equal(read()[0].ref, ref);
+  assert.equal(read()[0].title, "same");
+  sessions.set("same", chat(5));
+  assert.equal(read().length, 2);
+  assert.equal(read()[0].ref, ref);
+  assert.equal(read()[0].title, "phone");
+  assert.deepEqual(read(["same"]), []);
+  sessions.set("same", null);
+  assert.equal(read().length, 1);
+  assert.equal(read()[0].ref.hostId, "other");
+  assert.deepEqual(read([], ["h"]), []);
 });
 
 test("only marked upstream shells and their dedicated Bots project qualify for hiding", () => {

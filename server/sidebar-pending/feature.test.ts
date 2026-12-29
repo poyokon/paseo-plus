@@ -169,11 +169,13 @@ test("background workspace backfill isolates two upstream decisions and excludes
   const dir = await mkdtemp(join(tmpdir(), "sidebar-pending-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const labels = { "paseo-bots.bot": "demo" };
+  const archived = { id: "archived", labels, archivedAt: "2026-01-01T00:00:00Z" };
   const service = harness(join(dir, "pending.json"), { chats: [
     { id: "agent-1", labels }, { id: "agent-2", labels: { ...labels, "paseo-bots.routine": "r" } },
+    { id: "closed", labels, status: "closed" }, archived,
     { id: "background", labels, background: true }, { id: "internal", labels, internal: true },
     { id: "child", labels, parentAgentId: "parent" },
-    ...["paseo-bots.helper", "paseo.parent-agent-id", "paseo-plus.factory-run", "paseo-plus.factory-v2-slot"]
+    ...["paseo-bots.helper", "paseo.parent-agent-id", "paseo-team-manager.role", "paseo-plus.factory-run", "paseo-plus.factory-v2-slot"]
       .map(key => ({ id: key, labels: { ...labels, [key]: "hidden" } })),
   ] });
   t.after(() => service.stop());
