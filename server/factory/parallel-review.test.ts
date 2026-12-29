@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import type {
   FactoryCheckRun,
@@ -30,9 +32,12 @@ const {
   isFactoryPermissionWaiting,
 } = await import("../../shared/factory");
 const { FactoryRunner: ProductionRunner } = await import("./runner");
+const { HostChecksManager: RealHostChecksManager } = await import("./host-checks");
 const { FactoryStore } = await import("./store");
-const { createRun, recordBuild, initParallelReviewShards, startReviewShard, recordReviewShard } = await import("./state-machine");
+const { createRun, failRun, recordBuild, initParallelReviewShards, startReviewShard, recordReviewShard } = await import("./state-machine");
 loader.deregister();
+
+const execFileAsync = promisify(execFile);
 
 class TestFactoryRunner extends ProductionRunner {
   constructor(options: import("./runner").FactoryRunnerOptions) {
@@ -149,6 +154,7 @@ function createFakePaseoHarness(options: {
     timeoutMs: number,
     turn: Promise<{ status: string; error?: string | null }>,
   ) => Promise<{ status: string; error?: string | null }>;
+  onRefresh?: (state: FakeAgentState) => Promise<void | null>;
 }) {
   const defaultCwd = options.cwd ?? "/tmp/factory-wt-1";
   const agentStates = new Map<string, FakeAgentState>();
@@ -159,25 +165,31 @@ function createFakePaseoHarness(options: {
     return {
       id: state.id,
       current: () => ({ ...state }),
-      refresh: async () => ({
-        agent: {
-          id: state.id,
-          workspaceId: state.workspaceId,
-          cwd: state.cwd,
-          title: state.title,
-          labels: { ...state.labels },
-          provider: state.provider,
-          model: state.model,
-          currentModeId: state.currentModeId,
-          thinkingOptionId: state.thinkingOptionId,
-          status: state.status,
-          activeTurn: state.activeTurn,
+      refresh: async () => {
+        if (options.onRefresh) {
+          const override = await options.onRefresh(state);
+          if (override === null) return null;
+        }
+        return {
+          agent: {
+            id: state.id,
+            workspaceId: state.workspaceId,
+            cwd: state.cwd,
+            title: state.title,
+            labels: { ...state.labels },
+            provider: state.provider,
+            model: state.model,
+            currentModeId: state.currentModeId,
+            thinkingOptionId: state.thinkingOptionId,
+            status: state.status,
+            activeTurn: state.activeTurn,
+            pendingPermissions: [...state.pendingPermissions],
+            archivedAt: state.archivedAt,
+            lastError: state.lastError,
+          },
           pendingPermissions: [...state.pendingPermissions],
-          archivedAt: state.archivedAt,
-          lastError: state.lastError,
-        },
-        pendingPermissions: [...state.pendingPermissions],
-      }),
+        };
+      },
       queue: { list: async () => ({ held: false, items: [] }) },
       timeline: {
         refetch: async () => ({
@@ -363,7 +375,11 @@ function createFakeHostChecks(overrides: {
     cwd: string;
     signal?: AbortSignal;
   }) => Promise<FactoryPreview>;
-  collectWorktreeDiff?: (opts: { cwd: string; baseSha?: string | null }) => Promise<FactoryDiff>;
+  collectWorktreeDiff?: (opts: {
+    cwd: string;
+    baseSha?: string | null;
+    strictBaseSha?: boolean;
+  }) => Promise<FactoryDiff>;
   collectWorktreeFingerprint?: (opts: { cwd: string }) => Promise<string>;
 } = {}) {
   let checkSeq = 0;
@@ -423,7 +439,11 @@ function createFakeHostChecks(overrides: {
         updatedAt: "2026-04-10T10:02:00.000Z",
       };
     },
-    collectWorktreeDiff: async (opts: { cwd: string; baseSha?: string | null }): Promise<FactoryDiff> => {
+    collectWorktreeDiff: async (opts: {
+      cwd: string;
+      baseSha?: string | null;
+      strictBaseSha?: boolean;
+    }): Promise<FactoryDiff> => {
       if (overrides.collectWorktreeDiff) return overrides.collectWorktreeDiff(opts);
       return {
         branch: "factory/test",
@@ -4110,4 +4130,657 @@ test("fail-closed collectWorktreeDiff throw before parallel finalize refuses app
   assert.equal(finalRun.phase, "build");
   assert.equal(finalRun.status, "failed");
   assert.match(finalRun.lastError ?? "", /未能核对完整差异，禁止批准/);
+});
+
+
+test("fingerprint-bound checkRuns: mutation invalidates stale checkRuns on retry, and zero-receipt pause/resume invalidates pre-mutation checkRuns", async (t) => {
+  const dir = await makeTempDir(t);
+
+  {
+    const store = new FactoryStore(join(dir, "retry-rerun-checks.json"));
+    let fingerprint = "sha256-build-fp";
+    let mutatedOnce = false;
+    const hostChecks = createFakeHostChecks({
+      collectWorktreeFingerprint: async () => fingerprint,
+    });
+
+    let runner!: InstanceType<typeof TestFactoryRunner>;
+    const harness = createFakePaseoHarness({
+      getHandlers: () => runner.getToolHandlers(),
+      script: async (ctx) => {
+        if (ctx.slot === "builder") {
+          await ctx.handlers.onRunChecks(ctx.agentId, { command: "npm test" }, ctx.caller);
+          await ctx.handlers.onSubmitBuild(
+            ctx.agentId,
+            { summary: "built", changedFiles: ["src/m1.ts", "src/m2.ts"], commitSha: null },
+            ctx.caller,
+          );
+          return { status: "idle" };
+        }
+        if (ctx.slot === "reviewer") {
+          if (ctx.shardId === "shard-1" && !mutatedOnce) {
+            mutatedOnce = true;
+            fingerprint = "sha256-mutated-fp";
+          }
+          const idx = ctx.shardId === "shard-1" ? 1 : 2;
+          await ctx.handlers.onSubmitReview(
+            ctx.agentId,
+            {
+              verdict: "approved",
+              summary: `M${idx} ok`,
+              blockers: [],
+              advisories: [],
+              unverified: [],
+              commitSha: null,
+              coverage: {
+                items: [{ id: `M${idx}`, passed: true, evidence: "ok", files: [`src/m${idx}.ts`] }],
+                outsideScope: [],
+              },
+            },
+            ctx.caller,
+          );
+        }
+      },
+    });
+
+    runner = new TestFactoryRunner({
+      store,
+      hostChecks: hostChecks.manager,
+      settings: async () => makeSettings({ reviewConcurrency: 2 }),
+      prepareWorktree: async () => makePreparedWorktree(),
+      now: makeClock(),
+    });
+    t.after(() => runner.close());
+
+    const started = await runner.startRun(
+      {
+        projectId: "proj-1",
+        title: "mutation clears checkRuns for retry",
+        requirement: "M1 and M2",
+        approvedPlan: makeApprovedPlan(2),
+      },
+      harness.paseo,
+    );
+    await runner.waitForIdle(started.id);
+    const failed = (await runner.getRun(started.id))!;
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.checkRuns.length, 0, "mutation invalidation must clear stale pre-mutation checkRuns");
+    assert.equal(hostChecks.hostCheckCalls.length, 1, "only initial build check ran before failure");
+
+    await runner.controlRun(
+      { runId: started.id, expectedRevision: failed.revision, action: "retry" },
+      harness.paseo,
+    );
+    await runner.waitForIdle(started.id);
+    const retried = (await runner.getRun(started.id))!;
+    assert.equal(retried.phase, "review");
+    assert.equal(retried.status, "ready");
+    assert.equal(hostChecks.hostCheckCalls.length, 2, "retry on mutated worktree must re-run check instead of reusing stale checkRuns");
+    assert.equal(retried.checkRuns.at(-1)?.worktreeFingerprint, "sha256-mutated-fp");
+  }
+
+  {
+    const store = new FactoryStore(join(dir, "zero-receipt-pause-mutate.json"));
+    let fingerprint = "sha256-zero-receipt-before";
+    const hostChecks = createFakeHostChecks({
+      collectWorktreeFingerprint: async () => fingerprint,
+    });
+
+    let pausedOnce = false;
+    let gatedCount = 0;
+    let releaseShards!: () => void;
+    const shardsGate = new Promise<void>((resolve) => {
+      releaseShards = resolve;
+    });
+    t.after(() => releaseShards());
+
+    let runner!: InstanceType<typeof TestFactoryRunner>;
+    const harness = createFakePaseoHarness({
+      getHandlers: () => runner.getToolHandlers(),
+      script: async (ctx) => {
+        if (ctx.slot === "builder") {
+          await ctx.handlers.onRunChecks(ctx.agentId, { command: "npm test" }, ctx.caller);
+          await ctx.handlers.onSubmitBuild(
+            ctx.agentId,
+            { summary: "built", changedFiles: ["src/m1.ts", "src/m2.ts"], commitSha: null },
+            ctx.caller,
+          );
+          return { status: "idle" };
+        }
+        if (ctx.slot === "reviewer") {
+          if (!pausedOnce) {
+            gatedCount += 1;
+            await shardsGate;
+            return { status: "idle" };
+          }
+          const idx = ctx.shardId === "shard-1" ? 1 : 2;
+          await ctx.handlers.onSubmitReview(
+            ctx.agentId,
+            {
+              verdict: "approved",
+              summary: `M${idx} ok`,
+              blockers: [],
+              advisories: [],
+              unverified: [],
+              commitSha: null,
+              coverage: {
+                items: [{ id: `M${idx}`, passed: true, evidence: "ok", files: [`src/m${idx}.ts`] }],
+                outsideScope: [],
+              },
+            },
+            ctx.caller,
+          );
+        }
+      },
+    });
+
+    runner = new TestFactoryRunner({
+      store,
+      hostChecks: hostChecks.manager,
+      settings: async () => makeSettings({ reviewConcurrency: 2 }),
+      prepareWorktree: async () => makePreparedWorktree(),
+      now: makeClock(),
+    });
+    t.after(() => runner.close());
+
+    const started = await runner.startRun(
+      {
+        projectId: "proj-1",
+        title: "zero-receipt pause mutation",
+        requirement: "M1 and M2",
+        approvedPlan: makeApprovedPlan(2),
+      },
+      harness.paseo,
+    );
+    await waitForCondition("both shards running with zero receipts", async () => {
+      const r = await runner.getRun(started.id);
+      return (
+        gatedCount === 2 &&
+        r?.reviewShards?.every((s) => s.status === "running" && !s.received) === true
+      );
+    });
+
+    pausedOnce = true;
+    const beforePause = (await runner.getRun(started.id))!;
+    assert.equal(hostChecks.hostCheckCalls.length, 1);
+    await runner.controlRun(
+      { runId: started.id, expectedRevision: beforePause.revision, action: "pause" },
+      harness.paseo,
+    );
+    releaseShards();
+    await runner.waitForIdle(started.id);
+
+    fingerprint = "sha256-zero-receipt-mutated";
+    const afterPause = (await runner.getRun(started.id))!;
+    await runner.controlRun(
+      { runId: started.id, expectedRevision: afterPause.revision, action: "resume" },
+      harness.paseo,
+    );
+    await runner.waitForIdle(started.id);
+
+    const resumedFinal = (await runner.getRun(started.id))!;
+    assert.equal(resumedFinal.phase, "review");
+    assert.equal(resumedFinal.status, "ready");
+    assert.equal(hostChecks.hostCheckCalls.length, 2, "zero-receipt pause + mutation must invalidate old checkRuns and re-run check on resume");
+    assert.equal(resumedFinal.checkRuns.length, 1, "stale pre-mutation checkRun must be cleared");
+    assert.equal(resumedFinal.checkRuns[0]?.worktreeFingerprint, "sha256-zero-receipt-mutated");
+  }
+});
+
+test("strictBaseSha: true blocks approval on clean worktree with committed changes and unresolvable baseSha", async (t) => {
+  const dir = await makeTempDir(t);
+  const repoDir = join(dir, "repo");
+  await execFileAsync("git", ["init", "-b", "main", repoDir]);
+  await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+  await execFileAsync("git", ["config", "user.name", "Test User"], { cwd: repoDir });
+  await writeFile(join(repoDir, "src.ts"), "export const v = 1;\n", "utf8");
+  await execFileAsync("git", ["add", "."], { cwd: repoDir });
+  await execFileAsync("git", ["commit", "-m", "init"], { cwd: repoDir });
+  await writeFile(join(repoDir, "src.ts"), "export const v = 2;\n", "utf8");
+  await execFileAsync("git", ["add", "."], { cwd: repoDir });
+  await execFileAsync("git", ["commit", "-m", "feat"], { cwd: repoDir });
+
+  const realHostChecks = new RealHostChecksManager({ now: makeClock() });
+  t.after(() => realHostChecks.close());
+  const fakeCheckHelper = createFakeHostChecks();
+  const hybridHostChecks = {
+    reports: fakeCheckHelper.manager.reports,
+    runHostCheck: fakeCheckHelper.manager.runHostCheck,
+    syncHybridPreview: fakeCheckHelper.manager.syncHybridPreview,
+    releaseRunPreview: fakeCheckHelper.manager.releaseRunPreview,
+    close: () => realHostChecks.close(),
+    collectWorktreeDiff: (opts: { cwd: string; baseSha?: string | null; strictBaseSha?: boolean }) =>
+      realHostChecks.collectWorktreeDiff(opts),
+    collectWorktreeFingerprint: (opts: { cwd: string }) =>
+      realHostChecks.collectWorktreeFingerprint(opts),
+  } as unknown as HostChecksManager;
+
+  const bogusBaseSha = "f".repeat(40);
+  let runner!: InstanceType<typeof TestFactoryRunner>;
+  const harness = createFakePaseoHarness({
+    getHandlers: () => runner.getToolHandlers(),
+    cwd: repoDir,
+    script: async (ctx) => {
+      if (ctx.slot === "builder") {
+        await ctx.handlers.onRunChecks(ctx.agentId, { command: "npm test" }, ctx.caller);
+        await ctx.handlers.onSubmitBuild(
+          ctx.agentId,
+          { summary: "built", changedFiles: ["src.ts"], commitSha: null },
+          ctx.caller,
+        );
+        return { status: "idle" };
+      }
+      if (ctx.slot === "reviewer") {
+        const idx = ctx.shardId === "shard-1" ? 1 : 2;
+        await ctx.handlers.onSubmitReview(
+          ctx.agentId,
+          {
+            verdict: "approved",
+            summary: `M${idx} ok`,
+            blockers: [],
+            advisories: [],
+            unverified: [],
+            commitSha: null,
+            coverage: {
+              items: [{ id: `M${idx}`, passed: true, evidence: "ok", files: ["src.ts"] }],
+              outsideScope: [],
+            },
+          },
+          ctx.caller,
+        );
+      }
+    },
+  });
+
+  runner = new TestFactoryRunner({
+    store: new FactoryStore(join(dir, "runs.json")),
+    hostChecks: hybridHostChecks,
+    settings: async () => makeSettings({ reviewConcurrency: 2 }),
+    prepareWorktree: async () =>
+      makePreparedWorktree({
+        projectCwd: repoDir,
+        cwd: repoDir,
+        baseSha: bogusBaseSha,
+      }),
+    now: makeClock(),
+  });
+  t.after(() => runner.close());
+
+  const started = await runner.startRun(
+    {
+      projectId: "proj-1",
+      title: "strict baseSha check",
+      requirement: "M1 and M2",
+      approvedPlan: makeApprovedPlan(2),
+    },
+    harness.paseo,
+  );
+  await runner.waitForIdle(started.id);
+  const finalRun = (await runner.getRun(started.id))!;
+  assert.equal(finalRun.phase, "build");
+  assert.equal(finalRun.status, "failed");
+  assert.match(finalRun.lastError ?? "", /未能核对完整差异，禁止批准/);
+});
+
+test("handoff-window pause before recoveryPending clears archives busy verified shards; legacy failed + recoveryPending run retries cleanly", async (t) => {
+  const dir = await makeTempDir(t);
+  const now = makeClock();
+
+  {
+    const storePath = join(dir, "handoff-window-pause.json");
+    let seed = createRun(
+      {
+        id: "run-handoff-pause",
+        projectId: "proj-1",
+        projectName: "proj-1",
+        workspaceId: "ws-wt-1",
+        workspaceName: "工厂｜wt-1",
+        cwd: "/tmp/factory-wt-1",
+        branch: "factory/recover",
+        baseSha: "a".repeat(40),
+        executionKind: "git-code",
+        worktreeIsolated: true,
+        approvedPlan: makeApprovedPlan(2),
+        title: "handoff window pause",
+        requirement: "M1 and M2",
+      },
+      now(),
+    );
+    seed = recordBuild(
+      seed,
+      { summary: "built", changedFiles: ["src/m1.ts", "src/m2.ts"], commitSha: null, at: now() },
+      now(),
+    );
+    const e1 = "11111111-1111-4111-8111-111111111111";
+    const e2 = "22222222-2222-4222-8222-222222222222";
+    seed = initParallelReviewShards(
+      seed,
+      [
+        { id: "shard-1", executionId: e1, itemIds: ["M1"] },
+        { id: "shard-2", executionId: e2, itemIds: ["M2"] },
+      ],
+      now(),
+    );
+    seed = startReviewShard(seed, { shardId: "shard-1", executionId: e1, agentId: "handoff-a1" }, now());
+    seed = startReviewShard(seed, { shardId: "shard-2", executionId: e2, agentId: "handoff-a2" }, now());
+    seed.reviewBaselineFingerprints = { "proj-1": "fp-/tmp/factory-wt-1" };
+    await new FactoryStore(storePath).save([FactoryRunSchema.parse(seed)]);
+
+    let profileEntered!: () => void;
+    const profileEnteredPromise = new Promise<void>((resolve) => {
+      profileEntered = resolve;
+    });
+    let releaseProfiles!: () => void;
+    const profilesGate = new Promise<void>((resolve) => {
+      releaseProfiles = resolve;
+    });
+    let releaseTurns!: () => void;
+    const turnsGate = new Promise<void>((resolve) => {
+      releaseTurns = resolve;
+    });
+    t.after(() => {
+      releaseProfiles();
+      releaseTurns();
+    });
+
+    let runner!: InstanceType<typeof TestFactoryRunner>;
+    const harness = createFakePaseoHarness({
+      getHandlers: () => runner.getToolHandlers(),
+      getProfiles: async () => {
+        profileEntered();
+        await profilesGate;
+        return makeProfiles(false);
+      },
+      script: async () => ({ status: "idle" }),
+    });
+
+    const a1 = harness.registerExternalAgent({
+      id: "handoff-a1",
+      workspaceId: "ws-wt-1",
+      cwd: "/tmp/factory-wt-1",
+      slot: "reviewer",
+      shardId: "shard-1",
+      labels: { [FACTORY_RUN_LABEL]: seed.id, [FACTORY_SLOT_LABEL]: "reviewer", [FACTORY_SHARD_LABEL]: "shard-1" },
+      status: "running",
+      activeTurn: true,
+      pendingTurn: turnsGate.then(() => ({ status: "idle" })),
+    });
+    const a2 = harness.registerExternalAgent({
+      id: "handoff-a2",
+      workspaceId: "ws-wt-1",
+      cwd: "/tmp/factory-wt-1",
+      slot: "reviewer",
+      shardId: "shard-2",
+      labels: { [FACTORY_RUN_LABEL]: seed.id, [FACTORY_SLOT_LABEL]: "reviewer", [FACTORY_SHARD_LABEL]: "shard-2" },
+      status: "running",
+      activeTurn: true,
+      pendingTurn: turnsGate.then(() => ({ status: "idle" })),
+    });
+
+    runner = new TestFactoryRunner({
+      store: new FactoryStore(storePath),
+      hostChecks: createFakeHostChecks().manager,
+      settings: async () => makeSettings({ reviewConcurrency: 2 }),
+      exec: async (_cmd, args) => ({ stdout: args.includes("rev-parse") ? "a".repeat(40) : "", stderr: "" }),
+      now: makeClock("2026-04-10T12:00:00.000Z"),
+    });
+    t.after(() => runner.close());
+
+    await runner.observeHost(harness.paseo);
+    await profileEnteredPromise;
+    const duringHandoff = (await runner.getRun(seed.id))!;
+    assert.equal(duringHandoff.status, "running");
+    assert.equal(duringHandoff.recoveryPending, true, "must still be inside handoff window with recoveryPending=true");
+
+    const paused = await runner.controlRun(
+      { runId: seed.id, expectedRevision: duringHandoff.revision, action: "pause" },
+      harness.paseo,
+    );
+    releaseProfiles();
+    releaseTurns();
+    await runner.waitForIdle(seed.id);
+
+    assert.equal(paused.status, "interrupted");
+    assert.equal(paused.recoveryPending, false, "handoff pause must clear recoveryPending after retiring shards");
+    assert.ok(a1.state.archivedAt, "busy verified shard-1 agent must be archived during handoff pause");
+    assert.ok(a2.state.archivedAt, "busy verified shard-2 agent must be archived during handoff pause");
+  }
+
+  {
+    const storePath = join(dir, "legacy-failed-recovery-pending.json");
+    let seed = createRun(
+      {
+        id: "run-legacy-failed-recovery",
+        projectId: "proj-1",
+        projectName: "proj-1",
+        workspaceId: "ws-wt-1",
+        workspaceName: "工厂｜wt-1",
+        cwd: "/tmp/factory-wt-1",
+        branch: "factory/legacy",
+        baseSha: "a".repeat(40),
+        executionKind: "git-code",
+        worktreeIsolated: true,
+        approvedPlan: makeApprovedPlan(2),
+        title: "legacy failed recoveryPending",
+        requirement: "M1 and M2",
+      },
+      now(),
+    );
+    seed = recordBuild(
+      seed,
+      { summary: "built", changedFiles: ["src/m1.ts", "src/m2.ts"], commitSha: null, at: now() },
+      now(),
+    );
+    seed = failRun(seed, "legacy routing error", now());
+    seed.recoveryPending = true;
+    await new FactoryStore(storePath).save([FactoryRunSchema.parse(seed)]);
+
+    let runner!: InstanceType<typeof TestFactoryRunner>;
+    const harness = createFakePaseoHarness({
+      getHandlers: () => runner.getToolHandlers(),
+      script: async (ctx) => {
+        if (ctx.slot === "reviewer") {
+          const idx = ctx.shardId === "shard-1" ? 1 : 2;
+          await ctx.handlers.onSubmitReview(
+            ctx.agentId,
+            {
+              verdict: "approved",
+              summary: `M${idx} ok`,
+              blockers: [],
+              advisories: [],
+              unverified: [],
+              commitSha: null,
+              coverage: {
+                items: [{ id: `M${idx}`, passed: true, evidence: "ok", files: [`src/m${idx}.ts`] }],
+                outsideScope: [],
+              },
+            },
+            ctx.caller,
+          );
+        }
+      },
+    });
+
+    runner = new TestFactoryRunner({
+      store: new FactoryStore(storePath),
+      hostChecks: createFakeHostChecks().manager,
+      settings: async () => makeSettings({ reviewConcurrency: 2 }),
+      now: makeClock("2026-04-10T12:10:00.000Z"),
+    });
+    t.after(() => runner.close());
+
+    await runner.observeHost(harness.paseo);
+    const loaded = (await runner.getRun(seed.id))!;
+    assert.equal(loaded.status, "failed");
+    assert.equal(loaded.recoveryPending, true);
+
+    await runner.controlRun(
+      { runId: seed.id, expectedRevision: loaded.revision, action: "retry" },
+      harness.paseo,
+    );
+    await runner.waitForIdle(seed.id);
+
+    const retried = (await runner.getRun(seed.id))!;
+    assert.equal(retried.phase, "review");
+    assert.equal(retried.status, "ready");
+    assert.equal(retried.recoveryPending, false);
+  }
+});
+
+test("failed final refresh holds for recovery and immediate post-registration recheck auto-recovers when shard already turned idle", async (t) => {
+  const dir = await makeTempDir(t);
+
+  {
+    const store = new FactoryStore(join(dir, "failed-final-refresh.json"));
+    let failRefreshOnShard1 = false;
+
+    let runner!: InstanceType<typeof TestFactoryRunner>;
+    const harness = createFakePaseoHarness({
+      getHandlers: () => runner.getToolHandlers(),
+      onRefresh: async (state) => {
+        if (state.shardId === "shard-1" && failRefreshOnShard1) {
+          return null;
+        }
+      },
+      script: async (ctx) => {
+        if (ctx.slot === "builder") {
+          await ctx.handlers.onRunChecks(ctx.agentId, { command: "npm test" }, ctx.caller);
+          await ctx.handlers.onSubmitBuild(
+            ctx.agentId,
+            { summary: "built", changedFiles: ["src/m1.ts", "src/m2.ts"], commitSha: null },
+            ctx.caller,
+          );
+          return { status: "idle" };
+        }
+        if (ctx.slot === "reviewer") {
+          const idx = ctx.shardId === "shard-1" ? 1 : 2;
+          await ctx.handlers.onSubmitReview(
+            ctx.agentId,
+            {
+              verdict: "approved",
+              summary: `M${idx} ok`,
+              blockers: [],
+              advisories: [],
+              unverified: [],
+              commitSha: null,
+              coverage: {
+                items: [{ id: `M${idx}`, passed: true, evidence: "ok", files: [`src/m${idx}.ts`] }],
+                outsideScope: [],
+              },
+            },
+            ctx.caller,
+          );
+          if (ctx.shardId === "shard-1") {
+            failRefreshOnShard1 = true;
+          }
+          return { status: "idle" };
+        }
+      },
+    });
+
+    runner = new TestFactoryRunner({
+      store,
+      hostChecks: createFakeHostChecks().manager,
+      settings: async () => makeSettings({ reviewConcurrency: 2 }),
+      prepareWorktree: async () => makePreparedWorktree(),
+      now: makeClock(),
+    });
+    t.after(() => runner.close());
+
+    const started = await runner.startRun(
+      {
+        projectId: "proj-1",
+        title: "failed final refresh hold",
+        requirement: "M1 and M2",
+        approvedPlan: makeApprovedPlan(2),
+      },
+      harness.paseo,
+    );
+    await runner.waitForIdle(started.id);
+
+    const held = (await runner.getRun(started.id))!;
+    assert.equal(held.phase, "build", "must not finalize/approve when final refresh returned null");
+    assert.equal(held.status, "interrupted");
+    assert.equal(held.recoveryPending, true);
+  }
+
+  {
+    const store = new FactoryStore(join(dir, "immediate-post-register-recheck.json"));
+    let shard1RefreshCount = 0;
+
+    let runner!: InstanceType<typeof TestFactoryRunner>;
+    const harness = createFakePaseoHarness({
+      getHandlers: () => runner.getToolHandlers(),
+      onRefresh: async (state) => {
+        if (state.shardId === "shard-1" && state.turnCount > 0) {
+          shard1RefreshCount += 1;
+          if (shard1RefreshCount === 1) {
+            state.status = "running";
+            state.activeTurn = true;
+          } else {
+            state.status = "idle";
+            state.activeTurn = false;
+          }
+        }
+      },
+      script: async (ctx) => {
+        if (ctx.slot === "builder") {
+          await ctx.handlers.onRunChecks(ctx.agentId, { command: "npm test" }, ctx.caller);
+          await ctx.handlers.onSubmitBuild(
+            ctx.agentId,
+            { summary: "built", changedFiles: ["src/m1.ts", "src/m2.ts"], commitSha: null },
+            ctx.caller,
+          );
+          return { status: "idle" };
+        }
+        if (ctx.slot === "reviewer") {
+          const idx = ctx.shardId === "shard-1" ? 1 : 2;
+          await ctx.handlers.onSubmitReview(
+            ctx.agentId,
+            {
+              verdict: "approved",
+              summary: `M${idx} ok`,
+              blockers: [],
+              advisories: [],
+              unverified: [],
+              commitSha: null,
+              coverage: {
+                items: [{ id: `M${idx}`, passed: true, evidence: "ok", files: [`src/m${idx}.ts`] }],
+                outsideScope: [],
+              },
+            },
+            ctx.caller,
+          );
+          return { status: "idle" };
+        }
+      },
+    });
+
+    runner = new TestFactoryRunner({
+      store,
+      hostChecks: createFakeHostChecks().manager,
+      settings: async () => makeSettings({ reviewConcurrency: 2 }),
+      prepareWorktree: async () => makePreparedWorktree(),
+      exec: async (_cmd, args) => ({ stdout: args.includes("rev-parse") ? "a".repeat(40) : "", stderr: "" }),
+      now: makeClock(),
+    });
+    t.after(() => runner.close());
+
+    const started = await runner.startRun(
+      {
+        projectId: "proj-1",
+        title: "immediate post-registration recheck",
+        requirement: "M1 and M2",
+        approvedPlan: makeApprovedPlan(2),
+      },
+      harness.paseo,
+    );
+    await runner.waitForIdle(started.id);
+
+    const finalRun = (await runner.getRun(started.id))!;
+    assert.equal(finalRun.phase, "review", "immediate post-registration refresh must recheck and auto-finalize without external peerTurnEnded");
+    assert.equal(finalRun.status, "ready");
+    assert.equal(finalRun.recoveryPending, false);
+    assert.ok(finalRun.events.some((e) => e.kind === "execution_recovery_held"));
+  }
 });

@@ -887,6 +887,16 @@ export class FactoryRunner {
       registerRecoveryPeer: (runId, agentId, revision) => {
         this.recoveryPeers.set(runId, { agentId, revision });
       },
+      recheckRecoveryPeer: (runId, agentId, revision) => {
+        const peer = this.recoveryPeers.get(runId);
+        const run = this.runs.get(runId);
+        if (!peer || peer.agentId !== agentId || peer.revision !== revision) return;
+        if (!run?.recoveryPending || run.revision !== revision || !isServiceInterruptedRun(run)) return;
+        this.recoveryPeers.delete(runId);
+        this.notificationCounts.rechecks++;
+        this.startupCandidates.add(runId);
+        this.scheduleExecutionRecovery({ id: runId, revision });
+      },
       ensureSlotWorkspaces: (run, paseo, isCurrent, turnOwners, preparation) =>
         this.ensureSlotWorkspaces(run, paseo, isCurrent, turnOwners, preparation),
       awaitAgentTurn: (run, slot, agent, signal, isCurrent, shardId) =>
@@ -3471,7 +3481,16 @@ export class FactoryRunner {
       }
       if (input.action === "pause") {
         const paused = pauseRun(current, input.expectedRevision, input.note, this.now());
-        if (current.recoveryPending || this.recoveredAgents.has(current.id) || this.recoveredShardAgents.has(current.id)) {
+        const isVerifiedParallelHandoffPause =
+          current.activeSlot === "reviewer" &&
+          Boolean(current.reviewShards?.length) &&
+          !current.slotExecution &&
+          !this.recoveredAgents.has(current.id);
+        if (isVerifiedParallelHandoffPause) {
+          paused.recoveryPending = false;
+          paused.slotExecution = null;
+          this.recoveredShardAgents.delete(current.id);
+        } else if (current.recoveryPending || this.recoveredAgents.has(current.id) || this.recoveredShardAgents.has(current.id)) {
           paused.recoveryPending = true;
           this.recoveredAgents.delete(current.id);
           this.recoveredShardAgents.delete(current.id);
@@ -3498,8 +3517,13 @@ export class FactoryRunner {
           return structuredClone(current);
         }
       }
-      if (current.recoveryPending ||
-          input.preserveChanges && current.phase === "build" && isServiceInterruptedRun(current)) {
+      const isLegacyFailedRecoveryRetry =
+        input.action === "retry" && current.status === "failed" && Boolean(current.recoveryPending);
+      if (
+        !isLegacyFailedRecoveryRetry &&
+        (current.recoveryPending ||
+          (input.preserveChanges && current.phase === "build" && isServiceInterruptedRun(current)))
+      ) {
         if (current.revision !== input.expectedRevision || current.status !== "interrupted") {
           throw new Error("任务状态已变更，请刷新后重试");
         }
@@ -3518,7 +3542,10 @@ export class FactoryRunner {
         return this.commitRun(resumed);
       }
       const retried = retryRun(current, revision, input.note, this.now());
-      if (current.status === "failed" && (current.slotExecution || current.reviewShards?.some((shard) => shard.status === "running"))) {
+      if (
+        current.status === "failed" &&
+        (current.recoveryPending || current.slotExecution || current.reviewShards?.some((shard) => shard.status === "running"))
+      ) {
         const check = await this.raceWithAbort(
           this.inspectRecoveryAgents(current, paseo, getRunRepos(current)), this.shutdownAbort.signal,
           { ms: this.reconcileTimeoutMs, message: "核对原岗位停写超时，请检查原会话后重试" },
@@ -3756,6 +3783,7 @@ export class FactoryRunner {
         };
 
         let checkRun: FactoryCheckRun | null = null;
+        let checkFingerprint: string | null = null;
         let preview: FactoryPreview | undefined;
         let repoPreviews: Record<string, FactoryPreview> | undefined;
         let myPreviewSyncGen: number | null = null;
@@ -3763,6 +3791,17 @@ export class FactoryRunner {
         assertNotStaleBeforeWork();
 
         if (prep.command) {
+          if (
+            prep.runSnapshot.executionKind === "git-code" &&
+            prep.resolvedRepo.isGitRepo &&
+            typeof this.hostChecks.collectWorktreeFingerprint === "function"
+          ) {
+            const fp = await this.hostChecks
+              .collectWorktreeFingerprint({ cwd: prep.resolvedRepo.cwd })
+              .catch(() => null);
+            checkFingerprint = fp && typeof fp === "string" ? fp : null;
+          }
+          assertNotStaleBeforeWork();
           const hostCheckPromise = this.hostChecks.runHostCheck({
             runId: prep.runSnapshot.id,
             cwd: prep.resolvedRepo.cwd,
@@ -3865,9 +3904,13 @@ export class FactoryRunner {
             }
           }
 
-          const checkToRecord = checkRun && checkExecutionId && !checkRun.executionId
-            ? { ...checkRun, executionId: checkExecutionId }
-            : checkRun;
+          let checkToRecord = checkRun;
+          if (checkToRecord && checkExecutionId && !checkToRecord.executionId) {
+            checkToRecord = { ...checkToRecord, executionId: checkExecutionId };
+          }
+          if (checkToRecord && checkFingerprint && !checkToRecord.worktreeFingerprint) {
+            checkToRecord = { ...checkToRecord, worktreeFingerprint: checkFingerprint };
+          }
           const next = checkToRecord
             ? recordCheckRun(latest, checkToRecord, preview, this.now(), repoPreviews)
             : recordPreview(latest, preview!, this.now(), repoPreviews);
@@ -4652,10 +4695,21 @@ export class FactoryRunner {
           .map((shard) => shard.executionId),
       );
       const buildAtMs = latestNow.build?.at ? Date.parse(latestNow.build.at) : Number.NaN;
+      const requireRepoFingerprint = latestNow.executionKind === "git-code" && resolvedRepo.isGitRepo;
+      const currentRepoFingerprint = requireRepoFingerprint
+        ? typeof this.hostChecks.collectWorktreeFingerprint === "function"
+          ? await this.hostChecks
+              .collectWorktreeFingerprint({ cwd: resolvedRepo.cwd })
+              .catch(() => null)
+          : null
+        : undefined;
       const cached = latestCheckRunsByCommand(latestNow.checkRuns).find((check) => {
         if (normalizeWhitespace(check.command) !== normalizedCommand) return false;
         if (multiRepo && check.repoId !== resolvedRepo.projectId) return false;
         if (!multiRepo && check.repoId && check.repoId !== resolvedRepo.projectId) return false;
+        if (requireRepoFingerprint && (!currentRepoFingerprint || check.worktreeFingerprint !== currentRepoFingerprint)) {
+          return false;
+        }
         const fromThisReviewRound =
           (check.executionId && shardExecIds.has(check.executionId)) ||
           (!check.executionId && (!Number.isFinite(buildAtMs) || Date.parse(check.at) >= buildAtMs));
@@ -4680,7 +4734,7 @@ export class FactoryRunner {
         };
       }
 
-      const dedupKey = `${latestNow.id}::${latestNow.requirementRevision}::${latestNow.reworkRound}::${resolvedRepo.projectId}::${normalizedCommand}`;
+      const dedupKey = `${latestNow.id}::${latestNow.requirementRevision}::${latestNow.reworkRound}::${resolvedRepo.projectId}::${currentRepoFingerprint ?? "no-fp"}::${normalizedCommand}`;
       const existingInFlight = this.inFlightChecks.get(dedupKey);
       let checkOutcome: { run: FactoryRun; checkRun: FactoryCheckRun | null };
       if (existingInFlight) {
@@ -4776,6 +4830,7 @@ export class FactoryRunner {
         const diff = await this.hostChecks.collectWorktreeDiff({
           cwd: run.cwd,
           baseSha: run.baseSha,
+          strictBaseSha: true,
         });
         let insertions = 0;
         let deletions = 0;
@@ -4812,6 +4867,7 @@ export class FactoryRunner {
         const diff = await this.hostChecks.collectWorktreeDiff({
           cwd: repo.cwd,
           baseSha: repo.baseSha,
+          strictBaseSha: true,
         });
         let ins = 0;
         let del = 0;

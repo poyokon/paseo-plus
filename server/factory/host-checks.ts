@@ -322,6 +322,7 @@ export type DeployStagingOptions = {
 export type WorktreeDiffOptions = {
   cwd: string;
   baseSha?: string | null;
+  strictBaseSha?: boolean;
   maxPatchBytes?: number;
   maxBufferBytes?: number;
   timeoutMs?: number;
@@ -1829,10 +1830,16 @@ export async function collectWorktreeDiff(options: WorktreeDiffOptions): Promise
 
   let resolvedBaseSha: string | null = null;
   const candidateBase = options.baseSha?.trim() ?? "";
-  if (candidateBase && !candidateBase.startsWith("-") && /^[a-zA-Z0-9._/@^~-]+$/.test(candidateBase)) {
-    const verified = await runGitCapture(cwd, ["rev-parse", "--verify", `${candidateBase}^{commit}`], gitOpts);
-    if (verified.ok && verified.stdout.trim()) {
-      resolvedBaseSha = verified.stdout.trim();
+  if (candidateBase) {
+    const validSyntax = !candidateBase.startsWith("-") && /^[a-zA-Z0-9._/@^~-]+$/.test(candidateBase);
+    if (validSyntax) {
+      const verified = await runGitCapture(cwd, ["rev-parse", "--verify", `${candidateBase}^{commit}`], gitOpts);
+      if (verified.ok && verified.stdout.trim()) {
+        resolvedBaseSha = verified.stdout.trim();
+      }
+    }
+    if (!resolvedBaseSha && options.strictBaseSha) {
+      throw new Error(`无法解析指定基线提交 ${candidateBase}`);
     }
   }
 

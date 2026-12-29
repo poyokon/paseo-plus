@@ -79,6 +79,7 @@ export interface ParallelReviewHost {
   collectCommitEvidence(run: FactoryRun, submittedSha?: string | null): Promise<FactoryCommitEvidence>;
   holdForRecovery(run: FactoryRun, reason: string): FactoryRun;
   registerRecoveryPeer(runId: string, agentId: string, revision: number): void;
+  recheckRecoveryPeer(runId: string, agentId: string, revision: number): void;
   ensureSlotWorkspaces(
     run: FactoryRun,
     paseo: PaseoApi,
@@ -218,6 +219,7 @@ export function invalidateStaleParallelReviewShards(run: FactoryRun): FactoryRun
   delete next.reviewShards;
   delete next.reviewBaselineFingerprints;
   delete next.permissionWaitingAgentIds;
+  next.checkRuns = [];
   for (const item of next.plan?.items ?? []) {
     if (item.state === "verified" || item.state === "reviewing" || item.state === "failed") {
       item.state = "ready";
@@ -240,6 +242,7 @@ async function runPreReviewHostChecks(
   host: ParallelReviewHost,
   run: FactoryRun,
   diffByRepo: Record<string, FactoryDiffStats | null> | undefined,
+  currentFingerprints: Readonly<Record<string, string>> | null,
   turnAbort: AbortController,
   isCurrent: () => boolean,
 ): Promise<FactoryRun> {
@@ -286,9 +289,11 @@ async function runPreReviewHostChecks(
       ? latestChecks.filter((check) => check.repoId === repo.projectId)
       : latestChecks;
     const failingChecks = repoChecks.filter((check) => getCheckIssue(check) !== null);
+    const repoFingerprint = currentFingerprints?.[repo.projectId] ?? null;
     const hasFreshPassingCheck = repoChecks.some(
       (check) =>
         getCheckIssue(check) === null &&
+        Boolean(repoFingerprint && check.worktreeFingerprint === repoFingerprint) &&
         isFreshCheckForBuildRound(check, lastBuilderDispatch?.executionId, buildAtMs, currentShardExecIds),
     );
     if (failingChecks.length === 0 && hasFreshPassingCheck) continue;
@@ -415,6 +420,21 @@ export async function runParallelReview(
         if (afterFail) await host.retireRunAgents(afterFail, shardAgentIds, paseo);
         return;
       }
+    } else if (!isRecoveredEntry && current.reviewBaselineFingerprints !== undefined) {
+      const resumeFingerprints = await host.collectWorktreeFingerprints(current);
+      if (!isCurrent() || turnAbort.signal.aborted) return;
+      if (!areWorktreeFingerprintsMatching(current, current.reviewBaselineFingerprints, resumeFingerprints)) {
+        current = await host.enqueue(runId, async () => {
+          if (!isCurrent()) return host.requireRun(runId);
+          const latest = host.requireRun(runId);
+          if (latest.status !== "running") return latest;
+          const cleared = structuredClone(latest);
+          cleared.checkRuns = [];
+          delete cleared.reviewBaselineFingerprints;
+          return host.commitRun(cleared);
+        });
+        if (!isCurrent() || turnAbort.signal.aborted) return;
+      }
     }
 
     const initialObservedFiles: string[] = [];
@@ -426,7 +446,16 @@ export async function runParallelReview(
     const baselineCommitEvidence = initialCommitEvidence;
 
     if (!isRecoveredEntry) {
-      current = await runPreReviewHostChecks(host, current, initialDiff.byRepo, turnAbort, isCurrent);
+      const preCheckFingerprints = await host.collectWorktreeFingerprints(current);
+      if (!isCurrent() || turnAbort.signal.aborted) return;
+      current = await runPreReviewHostChecks(
+        host,
+        current,
+        initialDiff.byRepo,
+        preCheckFingerprints,
+        turnAbort,
+        isCurrent,
+      );
       if (!isCurrent() || turnAbort.signal.aborted) return;
     }
 
@@ -620,7 +649,9 @@ export async function runParallelReview(
         const settledIdle =
           waitResult.status === "idle" &&
           !waitResult.error &&
-          (!finalSnapshot || (!isAgentBusy(finalSnapshot) && finalSnapshot.status === "idle"));
+          Boolean(observed) &&
+          !isAgentBusy(observed!) &&
+          observed!.status === "idle";
         if (!settledIdle) {
           recoveryHolds.push({
             shardId: shard.id,
@@ -851,13 +882,26 @@ export async function runParallelReview(
 
     if (recoveryHolds.length > 0) {
       const primaryHold = recoveryHolds[0]!;
+      let heldRevision: number | null = null;
       await host.enqueue(runId, async () => {
         if (!isCurrent()) return;
         const latest = host.requireRun(runId);
         if (latest.status !== "running") return;
         const held = await host.commitRun(host.holdForRecovery(latest, primaryHold.reason));
         host.registerRecoveryPeer(runId, primaryHold.agentId, held.revision);
+        heldRevision = held.revision;
       });
+      if (heldRevision !== null && !host.closed) {
+        const postSnap = (await bounded(() => paseo.agents.ref(primaryHold.agentId).refresh()))?.agent;
+        if (
+          postSnap &&
+          postSnap.id === primaryHold.agentId &&
+          !isAgentBusy(postSnap) &&
+          (postSnap.status === "idle" || postSnap.status === "closed")
+        ) {
+          host.recheckRecoveryPeer(runId, primaryHold.agentId, heldRevision);
+        }
+      }
       return;
     }
 

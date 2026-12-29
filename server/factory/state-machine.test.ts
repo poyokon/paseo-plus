@@ -3011,4 +3011,30 @@ test("failRun prevents failed + recoveryPending deadlock and retryRun/resumeRun 
   );
   assert.equal(unlocked.status, "running");
   assert.equal(unlocked.recoveryPending, false);
+
+  // pauseRun cleanly cancels all in-flight reviewShards even when recoveryPending is true
+  const exec1 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const exec2 = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const initialized = initParallelReviewShards(
+    { ...running, reviewBaselineFingerprints: { "proj-1": "f".repeat(64) } },
+    [
+      { id: "shard-1", executionId: exec1, itemIds: ["M1"] },
+      { id: "shard-2", executionId: exec2, itemIds: ["M2"] },
+    ],
+    T5,
+  );
+  const shardRunning: FactoryRun = {
+    ...startReviewShard(initialized, { shardId: "shard-1", executionId: exec1, agentId: "ag-1" }, T5),
+    recoveryPending: true,
+    permissionWaitingAgentIds: ["ag-1"],
+  };
+  const pausedDuringRecovery = assertValid(
+    pauseRun(shardRunning, shardRunning.revision, "暂停恢复", T6),
+    shardRunning.revision + 1,
+  );
+  assert.equal(pausedDuringRecovery.status, "interrupted");
+  assert.deepEqual(pausedDuringRecovery.reviewShards?.map((s) => s.status), ["canceled", "canceled"]);
+  assert.deepEqual(pausedDuringRecovery.plan?.items?.map((i) => i.state), ["ready", "ready"]);
+  assert.equal(pausedDuringRecovery.permissionWaitingAgentIds, undefined);
+  assert.deepEqual(pausedDuringRecovery.reviewBaselineFingerprints, { "proj-1": "f".repeat(64) });
 });

@@ -1479,4 +1479,32 @@ test("reviewBaselineFingerprints, permissionWaitingAgentIds, and isFactoryPermis
     }),
     false,
   );
+
+  // FactoryCheckRunSchema supports optional worktreeFingerprint while preserving legacy compatibility
+  const legacyCheck = FactoryCheckRunSchema.parse({
+    id: "chk-legacy",
+    command: "npm test",
+    kind: "test",
+    exitCode: 0,
+    durationMs: 120,
+    summary: "1 passed",
+    logUrl: null,
+    at: "2026-12-20T00:00:01.000Z",
+    source: "local-host",
+  });
+  assert.equal(legacyCheck.worktreeFingerprint, undefined);
+
+  const boundCheck = FactoryCheckRunSchema.parse({
+    ...legacyCheck,
+    id: "chk-bound",
+    worktreeFingerprint: "c".repeat(64),
+  });
+  assert.equal(boundCheck.worktreeFingerprint, "c".repeat(64));
+
+  const nullFpCheck = FactoryCheckRunSchema.parse({
+    ...legacyCheck,
+    id: "chk-null-fp",
+    worktreeFingerprint: null,
+  });
+  assert.equal(nullFpCheck.worktreeFingerprint, null);
 });

@@ -583,6 +583,7 @@ export const FactoryCheckRunSchema = z.object({
   source: FactoryExecutionSourceSchema,
   repoId: nullableString.optional(),
   repoName: nullableString.optional(),
+  worktreeFingerprint: nullableString.optional(),
 });
 export type FactoryCheckRun = z.infer<typeof FactoryCheckRunSchema>;
 

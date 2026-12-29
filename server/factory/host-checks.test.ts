@@ -1038,6 +1038,28 @@ test("collectWorktreeDiff handles clean/unborn repos and fails closed when git q
     await assert.rejects(() => collectWorktreeDiff({ cwd: nonGit }), /git /);
     await assert.rejects(() => collectWorktreeDiff({ cwd: join(root, "missing-dir") }), /git /);
 
+    // strictBaseSha throws on unresolvable or malformed baseSha even when worktree is clean with new commits
+    await writeFile(join(repo, "committed.txt"), "new committed change\n", "utf8");
+    await execFileAsync("git", ["add", "committed.txt"], { cwd: repo });
+    await execFileAsync("git", ["commit", "-m", "feat: committed file"], { cwd: repo });
+    const nonStrictFallback = await collectWorktreeDiff({ cwd: repo, baseSha: "deadbeef0000" });
+    assert.equal(nonStrictFallback.baseSha, null);
+    assert.deepEqual(nonStrictFallback.files, []);
+    await assert.rejects(
+      () => collectWorktreeDiff({ cwd: repo, baseSha: "deadbeef0000", strictBaseSha: true }),
+      /无法解析指定基线提交 deadbeef0000/,
+    );
+    await assert.rejects(
+      () => collectWorktreeDiff({ cwd: repo, baseSha: "--bad-ref", strictBaseSha: true }),
+      /无法解析指定基线提交 --bad-ref/,
+    );
+    const strictValid = await collectWorktreeDiff({ cwd: repo, baseSha, strictBaseSha: true });
+    assert.equal(strictValid.baseSha, baseSha);
+    assert.equal(strictValid.files.some((item) => item.path === "committed.txt"), true);
+    const strictNoBase = await collectWorktreeDiff({ cwd: repo, baseSha: null, strictBaseSha: true });
+    assert.equal(strictNoBase.baseSha, null);
+    assert.deepEqual(strictNoBase.files, []);
+
     // Triggering maxBuffer limit on diff/status queries must fail closed
     await writeFile(join(repo, "README.md"), "# demo\nline 2 updated for overflow test\n", "utf8");
     await assert.rejects(
