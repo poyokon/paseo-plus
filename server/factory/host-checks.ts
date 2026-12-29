@@ -2188,7 +2188,7 @@ export class HostChecksManager {
 
   restorePreviewLease(runId: string, key: string, preview: FactoryPreview, env?: FactoryDockerEnv | null): void {
     const lease = preview.remoteLease;
-    if (!lease || preview.source !== "remote-docker" || this.remoteLeases.has(key) ||
+    if (!lease || preview.source !== "remote-docker" || preview.status === "unavailable" || this.remoteLeases.has(key) ||
         !env || env.role !== "preview" || env.mode !== "ssh" || !env.sshHost.trim() ||
         lease.binding !== previewBinding(runId, key, env, lease.composeFile, lease.marker)) return;
     this.remoteLeases.set(key, {
@@ -2205,7 +2205,8 @@ export class HostChecksManager {
       for (const key of tracked) keys.add(key);
     }
     const previewPrefix = `p-${createHash("sha256").update(runId).digest("hex").slice(0, 8)}-`;
-    for (const key of this.remoteLeases.keys()) {
+    for (const [key, lease] of this.remoteLeases) {
+      if (lease.marker) continue;
       if (key === runId || key.startsWith(`${runId}--`) || key.startsWith(previewPrefix)) {
         keys.add(key);
         this.trackPreviewLeaseKey(runId, key);
@@ -2217,7 +2218,7 @@ export class HostChecksManager {
     const attempts = [...keys].flatMap((key) => {
       const local = async () => { await this.localRuntime.stopPreviewAndWait(key); };
       const remoteLease = this.remoteLeases.get(key);
-      if (!remoteLease) return [{ key, target: "本地", release: local }];
+      if (!remoteLease || (remoteLease.marker && !known?.has(key))) return [{ key, target: "本地", release: local }];
       const remote = async () => {
         await this.remoteDocker.release(remoteLease.settings, { id: key, previewEnv: remoteLease.env, previewMarker: remoteLease.marker });
         if (this.remoteLeases.get(key) === remoteLease) this.remoteLeases.delete(key);
@@ -2412,16 +2413,8 @@ export class HostChecksManager {
   }
 
   async close(): Promise<void> {
-    for (const [runId, lease] of [...this.remoteLeases.entries()]) {
-      this.remoteLeases.delete(runId);
-      try {
-        await this.remoteDocker.release(lease.settings, {
-          id: runId,
-          previewEnv: lease.env,
-          previewMarker: lease.marker,
-        });
-      } catch {}
-    }
+    this.remoteLeases.clear();
+    this.runPreviewLeaseKeys.clear();
     await this.localRuntime.close();
   }
 }
