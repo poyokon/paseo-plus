@@ -54,7 +54,6 @@ export default function contribute(server: PluginServerContext) {
   const cleanupStats = registerObservatoryStats(server);
   const cleanupInsights = registerInsights(server);
   const cleanupQuota = registerQuota(server);
-  const cleanupSchedules = registerSchedules(server);
   const botSettings = server.registerSettings(botsSettings);
   const upstream = new UpstreamBots();
   const cleanupBots = registerBots(server, undefined, {
@@ -66,6 +65,7 @@ export default function contribute(server: PluginServerContext) {
     claimFactoryRuns: (agentId, botId) => cleanupFactory.claimFactoryRuns(agentId, botId),
     factorySummary: (botId, agentId) => cleanupFactory.botTaskSummary(botId, agentId),
   });
+  const cleanupSchedules = registerSchedules(server, { bots: cleanupBots.bridge });
   const cleanupTodos = registerTodos(server, {
     settings: () => readNextPromptSettings(),
     findBot: async id => (await cleanupBots.bridge.resolveBotById?.(id)) ?? upstream.findOwner(id),
@@ -105,6 +105,7 @@ export default function contribute(server: PluginServerContext) {
     await fingerprint.close();
     stopBotRouting();
     await cleanupSidebarPending();
+    await cleanupSchedules();
     await cleanupBots();
     await cleanupSupervisor();
     await cleanupFactory();
@@ -116,7 +117,6 @@ export default function contribute(server: PluginServerContext) {
     await cleanupSecretInput();
     await cleanupStats();
     await cleanupQuota();
-    await cleanupSchedules();
     await tokenStats.close();
     cleanupDispatchMode();
     await cleanupAutoTitle();
