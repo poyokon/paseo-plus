@@ -48,7 +48,7 @@ export function canSupplementEvidence(run: FactoryRun): boolean {
     !!getVerificationBlockReason(run);
 }
 
-export function latestCheckRunsByCommand(checks: readonly FactoryCheckRun[]): FactoryCheckRun[] {
+function latestRawCheckRunIndices(checks: readonly FactoryCheckRun[]): number[] {
   const latest = new Map<string, number>();
   for (const [index, check] of checks.entries()) {
     const key = JSON.stringify([check.repoId?.trim() ?? "", check.command.trim() || check.id]);
@@ -57,7 +57,15 @@ export function latestCheckRunsByCommand(checks: readonly FactoryCheckRun[]): Fa
       latest.set(key, index);
     }
   }
-  return [...latest.values()].sort((a, b) => a - b).filter(index => {
+  return [...latest.values()].sort((a, b) => a - b);
+}
+
+export function latestRawCheckRunsByCommand(checks: readonly FactoryCheckRun[]): FactoryCheckRun[] {
+  return latestRawCheckRunIndices(checks).map(index => checks[index]);
+}
+
+export function latestCheckRunsByCommand(checks: readonly FactoryCheckRun[]): FactoryCheckRun[] {
+  return latestRawCheckRunIndices(checks).filter(index => {
     const check = checks[index];
     if (check.exitCode !== 124 || check.failed) return true;
     const scope = goScope(check);
@@ -67,7 +75,7 @@ export function latestCheckRunsByCommand(checks: readonly FactoryCheckRun[]): Fa
       if (result.repoId !== check.repoId || result.executionId !== check.executionId ||
           !result.passed || getCheckIssue(result) || !parseTimestamp(check.at) ||
           parseTimestamp(result.at) < parseTimestamp(check.at)) continue;
-      if (check.worktreeFingerprint && result.worktreeFingerprint !== check.worktreeFingerprint) continue;
+      if ((check.worktreeFingerprint ?? null) !== (result.worktreeFingerprint ?? null)) continue;
       const part = goScope(result);
       if (part?.flags === scope.flags && part.packages.length === 1) covered.add(part.packages[0]);
     }

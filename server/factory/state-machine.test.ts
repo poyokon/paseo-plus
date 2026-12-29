@@ -64,6 +64,7 @@ const {
 const { FactoryStore, retainRuns } = await import("./store");
 const { buildReviewShardPrompt, buildShardReminderPrompt, buildSlotPrompt } = await import("./runner-prompts");
 const { latestCheckRunsByCommand, getVerificationBlockReason } = await import("../../shared/factory-evidence");
+const { applyFingerprintCheckEvidenceGate } = await import("./runner-parallel-review");
 const { LocalReportServer } = await import("./local-preview");
 loader.deregister();
 
@@ -3040,15 +3041,43 @@ test("failRun prevents failed + recoveryPending deadlock and retryRun/resumeRun 
 });
 
 test("Go sub-package timeout waiver requires matching worktreeFingerprint even across 50/51-item checkRuns pruning", () => {
-  const buildAt50 = (): FactoryRun => {
+  const approvedShard = {
+    id: "shard-1",
+    executionId: "11111111-1111-4111-8111-111111111111",
+    agentId: null,
+    workspaceId: null,
+    requirementRevision: 1,
+    reworkRound: 0,
+    itemIds: ["M1"],
+    status: "approved" as const,
+    received: true,
+    verdict: "approved" as const,
+    summary: "ok",
+    blockers: [],
+    advisories: [],
+    unverified: [],
+    commitSha: null,
+    startedAt: null,
+    finishedAt: null,
+    error: null,
+  };
+  const currentFingerprints = { "proj-1": "fp-B" };
+
+  const buildAt50 = (
+    timeoutFp: string | null,
+    pkgAFp: string | null,
+    fillerCount = 48,
+    extraBeforeTimeout?: FactoryCheckRun,
+  ): FactoryRun => {
     let run = toStage3Ready();
     run.checkRuns = [];
-    for (let i = 0; i < 48; i += 1) {
+    run.reviewShards = [approvedShard];
+    for (let i = 0; i < fillerCount; i += 1) {
       run = recordCheckRun(
         run,
         makeCheck({
           id: `filler-${i}`,
-          repoId: "repo",
+          repoId: "proj-1",
           executionId: "turn-1",
           command: `npm run check-${i}`,
           at: T2,
@@ -3058,17 +3087,20 @@ test("Go sub-package timeout waiver requires matching worktreeFingerprint even a
         T2,
       );
     }
+    if (extraBeforeTimeout) {
+      run = recordCheckRun(run, extraBeforeTimeout, undefined, T2);
+    }
     run = recordCheckRun(
       run,
       makeCheck({
         id: "go-agg-timeout",
-        repoId: "repo",
+        repoId: "proj-1",
         executionId: "turn-1",
         command: "go test -race ./a ./b",
         exitCode: 124,
         passed: 0,
         at: T3,
-        worktreeFingerprint: "fp-B",
+        worktreeFingerprint: timeoutFp,
       }),
       undefined,
       T3,
@@ -3077,13 +3109,13 @@ test("Go sub-package timeout waiver requires matching worktreeFingerprint even a
       run,
       makeCheck({
         id: "go-pkg-a",
-        repoId: "repo",
+        repoId: "proj-1",
         executionId: "turn-1",
         command: "go test -race ./a",
         exitCode: 0,
         passed: 3,
         at: T4,
-        worktreeFingerprint: "fp-B",
+        worktreeFingerprint: pkgAFp,
       }),
       undefined,
       T4,
@@ -3092,49 +3124,99 @@ test("Go sub-package timeout waiver requires matching worktreeFingerprint even a
     return run;
   };
 
-  for (const mismatchedFp of [null, "fp-A"] as const) {
-    const base = buildAt50();
-    const after51 = recordCheckRun(
-      base,
+  const runCombo = (
+    label: string,
+    timeoutFp: string | null,
+    pkgAFp: string | null,
+    pkgBFp: string | null,
+    expectPass: boolean,
+  ) => {
+    const at50 = buildAt50(timeoutFp, pkgAFp);
+    assert.match(
+      getVerificationBlockReason(applyFingerprintCheckEvidenceGate(at50, currentFingerprints)) ?? "",
+      /go test -race \.\/a \.\/b \(exit 124\)/,
+      `${label}: at 50 items timeout must block`,
+    );
+    const at51 = recordCheckRun(
+      at50,
       makeCheck({
-        id: "go-pkg-b-mismatch",
-        repoId: "repo",
+        id: "go-pkg-b",
+        repoId: "proj-1",
         executionId: "turn-1",
         command: "go test -race ./b",
         exitCode: 0,
         passed: 2,
         at: T5,
-        worktreeFingerprint: mismatchedFp,
+        worktreeFingerprint: pkgBFp,
       }),
       undefined,
       T5,
     );
-    assert.equal(after51.checkRuns.length, 50);
+    assert.equal(at51.checkRuns.length, 50);
     assert.equal(
-      after51.checkRuns.some((item) => item.id === "go-agg-timeout"),
-      true,
-      `aggregate Go timeout must be preserved after 51st check when ./b has fingerprint=${String(mismatchedFp)}`,
+      at51.checkRuns.some((item) => item.id === "go-agg-timeout"),
+      !expectPass,
+      `${label}: timeout presence in checkRuns after 51st check`,
     );
-    assert.match(getVerificationBlockReason(after51) ?? "", /go test -race \.\/a \.\/b \(exit 124\)/);
-  }
+    const gated = applyFingerprintCheckEvidenceGate(at51, currentFingerprints);
+    if (expectPass) {
+      assert.equal(getVerificationBlockReason(at51), null, `${label}: raw checkRuns should pass`);
+      assert.equal(getVerificationBlockReason(gated), null, `${label}: gated checkRuns should pass`);
+    } else {
+      assert.match(getVerificationBlockReason(at51) ?? "", /go test -race \.\/a \.\/b \(exit 124\)/, `${label}: raw blocks`);
+      assert.match(getVerificationBlockReason(gated) ?? "", /go test -race \.\/a \.\/b \(exit 124\)/, `${label}: gated blocks`);
+    }
+  };
 
-  const matchingBase = buildAt50();
-  const after51Match = recordCheckRun(
-    matchingBase,
+  // 1. timeout(fp B) + ./a(fp B) + ./b(null | fp A) -> 50 & 51 both block
+  runCombo("timeout(B)+a(B)+b(null)", "fp-B", "fp-B", null, false);
+  runCombo("timeout(B)+a(B)+b(A)", "fp-B", "fp-B", "fp-A", false);
+
+  // 2. timeout(fp B) + ./a(fp B) + ./b(fp B) -> 50 & 51 waive & pass
+  runCombo("timeout(B)+a(B)+b(B)", "fp-B", "fp-B", "fp-B", true);
+
+  // 3. timeout(null) + ./a(fp B) + ./b(null | fp A) -> symmetric equality prevents waiver, 50 & 51 both block
+  runCombo("timeout(null)+a(B)+b(null)", null, "fp-B", null, false);
+  runCombo("timeout(null)+a(B)+b(A)", null, "fp-B", "fp-A", false);
+
+  // 4. timeout(null) + ./a(null) + ./b(null) alongside passing npm test(fp B) -> 51 preserves timeout(null) and gate blocks delivery
+  const at50AllNull = buildAt50(
+    null,
+    null,
+    47,
     makeCheck({
-      id: "go-pkg-b-match",
-      repoId: "repo",
+      id: "npm-test-fp-b",
+      repoId: "proj-1",
+      executionId: "turn-1",
+      command: "npm test",
+      exitCode: 0,
+      passed: 5,
+      at: T2,
+      worktreeFingerprint: "fp-B",
+    }),
+  );
+  const at51AllNull = recordCheckRun(
+    at50AllNull,
+    makeCheck({
+      id: "go-pkg-b-null",
+      repoId: "proj-1",
       executionId: "turn-1",
       command: "go test -race ./b",
       exitCode: 0,
       passed: 2,
       at: T5,
-      worktreeFingerprint: "fp-B",
+      worktreeFingerprint: null,
     }),
     undefined,
     T5,
   );
-  assert.equal(after51Match.checkRuns.length, 50);
-  assert.equal(after51Match.checkRuns.some((item) => item.id === "go-agg-timeout"), false);
-  assert.equal(getVerificationBlockReason(after51Match), null);
+  assert.equal(at51AllNull.checkRuns.length, 50);
+  assert.equal(
+    at51AllNull.checkRuns.some((item) => item.id === "go-agg-timeout"),
+    true,
+    "unfingerprinted aggregate timeout must not be evicted as obsolete at 51st check",
+  );
+  const gatedAllNull = applyFingerprintCheckEvidenceGate(at51AllNull, currentFingerprints);
+  assert.equal(gatedAllNull.checkRuns.some((item) => item.id === "go-agg-timeout"), true);
+  assert.match(getVerificationBlockReason(gatedAllNull) ?? "", /go test -race \.\/a \.\/b \(exit 124\)/);
 });

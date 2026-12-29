@@ -1,5 +1,5 @@
 import { applyUserChange, checkCoverage, checkMvp, effectivePlan, findUnassignedDiffFiles, projectScope, validateShardCoverage } from "./scope";
-import { EMPTY_TEST_EVIDENCE, getCheckIssue, getVerificationBlockReason, canSupplementEvidence, latestCheckRunsByCommand } from "../../shared/factory-evidence";
+import { EMPTY_TEST_EVIDENCE, getCheckIssue, getVerificationBlockReason, canSupplementEvidence, latestCheckRunsByCommand, latestRawCheckRunsByCommand } from "../../shared/factory-evidence";
 import {
   FACTORY_MAX_REWORK,
   FactoryRunSchema,
@@ -737,7 +737,10 @@ export function recordCheckRun(
   next.checkRuns.push(parsedCheck);
   while (next.checkRuns.length > MAX_CHECK_RUNS) {
     const latest = new Set(latestCheckRunsByCommand(next.checkRuns));
-    const obsolete = next.checkRuns.findIndex(check => !latest.has(check));
+    const protectedUnfingerprintedTimeout = new Set(
+      latestRawCheckRunsByCommand(next.checkRuns).filter(check => check.exitCode === 124 && !check.worktreeFingerprint),
+    );
+    const obsolete = next.checkRuns.findIndex(check => !latest.has(check) && !protectedUnfingerprintedTimeout.has(check));
     if (obsolete >= 0) next.checkRuns.splice(obsolete, 1);
     else {
       const success = next.checkRuns.findIndex(check => !getCheckIssue(check));
