@@ -18,7 +18,9 @@ export function useOpenTopic(store: Bots, launcher: BotLauncher | undefined, scr
   }, [store.hostId, valid, screenKey]);
 
   async function openTopic(bot: BotRecord, agentId: string, inspectOnFailure = false) {
-    if (!valid || pending.current || !navigate) return;
+    if (!valid || !navigate) return;
+    pending.current?.dispose();
+    launcher?.leave();
     const revision = launcher?.revision();
     const route = trackDraftRoute();
     pending.current = route;

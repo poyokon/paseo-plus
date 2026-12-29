@@ -489,8 +489,12 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   load("../web", "../client/web.ts");
   load("./topic-picker", "../client/bots/topic-picker.tsx");
   const { BotComposer, BotShortcuts } = load("./quick-start", "../client/bots/quick-start.tsx");
-  const openScreen = (next: { params?: Record<string, string> }) => navigate(next.params, "screen",
-    webDocument.activeElement === managementButton ? managementButton : body);
+  let deferDraftRoute = false;
+  const openScreen = (next: { params?: Record<string, string> }) => {
+    const open = () => navigate(next.params, "screen", webDocument.activeElement === managementButton ? managementButton : body);
+    if (deferDraftRoute && next.params?.draftId) queueMicrotask(open);
+    else open();
+  };
   const launcher = launch.createBotLauncher(openScreen as Parameters<typeof launch.createBotLauncher>[0]);
   const screenProps = { host, theme, layout: { compact: width <= 375, platform: "web" }, launcher, openScreen: launcher.openScreen, openSettings() {},
       composers: ({ agentId }: { agentId: string }) => native && native.agent.id === agentId ? composerSnapshot : [],
@@ -544,12 +548,13 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     showSidebar() { sidebar = true; },
     submitEditor: (value: typeof bot) => submitEditor(value),
     delayTopics() { delayTopics = true; },
+    delayDraftRoute() { deferDraftRoute = true; },
     setMissingHandle(value: boolean) { missingHandle = value; },
     anchor, failures, gate, attach, navigate, render, button, press, input, change, select, draft,
     openDraft() {
       webDocument.activeElement = otherButton;
       const active = launcher.getActive(host.id, bot.id);
-      press(active?.text && !active.fork && !active.operation ? bot.name + " · 继续草稿" : "新话题 " + bot.name);
+      press(active?.text && !active.fork && !active.operation ? bot.name + " · 草稿 · " + active.text : "新话题 " + bot.name);
       render();
     },
     pause(hook?: () => Promise<void>) { beforeRequest = hook; },
@@ -1186,15 +1191,14 @@ test("light 320px recovery renders stable check and continue controls through pe
   h.press("核对请求结果");
   h.press("返回 Bot 管理台");
   late.release();
-  await until(() => h.button(`${h.bot.name} · 查看首发回执`));
+  await until(() => !saved.busy || undefined);
   assert.equal(h.opened.length, 0);
   assert.equal(h.provider.sent.length, 1);
   assert.equal(h.provider.sent[0].text, "recover original");
-  assert.equal(saved.completed, true);
+  assert.equal(h.launcher.getDraft(h.host.id, h.bot.id, saved.id), undefined);
   assert.equal(saved.images, undefined);
   assert.ok(h.requests.every(request => request.submission.images?.[0].data === screenshot.data));
-  h.press(`${h.bot.name} · 查看首发回执`);
-  assert.match(collectText(h.render()), /首条消息已确认发送/);
+  assert.doesNotMatch(collectText(h.render()), /查看首发回执|关闭回执|首条消息已确认发送/);
 });
 
 test("light attachment views show progress and recover ready after a lost create reply without overwriting native input", async t => {
@@ -1358,6 +1362,86 @@ test("desktop chat keeps drafts on search, isolates topics and returns to A with
   assert.deepEqual(h.opened, [{ agentId: a.agentId, serverId: h.host.id }]);
 });
 
+test("unfinished drafts appear once inside their host's Bot group and follow search and collapse", async t => {
+  const h = await setup(t, light, 1120);
+  const other = await h.service.create({ ...h.bot, name: "Other" });
+  h.allBots.push(other);
+  const add = (hostId = h.host.id) => {
+    h.launcher.openDraft(hostId, h.bot.id, h.bot.runtime, "saved", true);
+    return h.launcher.getActive(hostId, h.bot.id)!;
+  };
+  add("foreign");
+  const fork = add();
+  fork.fork = { quote: "quoted", count: 1, shortened: false };
+  fork.text = "";
+  Object.assign(add(), { operation: "text", busy: "submit" });
+  Object.assign(add(), { operation: "text", busy: "check" });
+  const uncertain = Object.assign(add(), { operation: "text", checkRequired: true });
+  Object.assign(add(), { operation: "text", result: { status: "pending" } });
+  Object.assign(add(), { operation: "attachment", busy: "submit" });
+  Object.assign(add(), { operation: "attachment", result: { status: "ready", agentId: "native" } });
+  add();
+  h.navigate();
+  const labels = ["分叉草稿", ...["发送中", "核对中", "待核对", "继续首发", "准备接管中", "继续原生接管", "草稿"].map(label => label + " · saved")];
+  const entries = (node: VNode) => findAll(node, n => n.type === "Pressable" && String(n.props.accessibilityLabel).startsWith(h.bot.name + " · "))
+    .map(n => collectText(n).trim());
+  const group = (id: string) => findAll(h.render(), n => n.props.testID === "bot-group-" + id)[0];
+  assert.deepEqual(entries(group(h.bot.id)), labels);
+  assert.deepEqual(entries(group(other.id)), []);
+  const search = (value: string) => {
+    const field = findAll(h.render(), n => n.props.accessibilityLabel === "搜索 Bot" && n.type === "TextInput")[0];
+    (field.props.onChangeText as Action)(value);
+  };
+  const list = () => findAll(h.render(), n => n.props.testID === "bots-chat-list")[0];
+  assert.deepEqual(entries(list()), labels);
+  h.press("收起 " + h.bot.name + " 的话题");
+  assert.deepEqual(entries(list()), []);
+  search(other.name);
+  assert.deepEqual(entries(list()), []);
+  search(h.bot.name);
+  assert.deepEqual(entries(list()), labels);
+  h.press(h.bot.name + " · 待核对 · saved");
+  assert.equal(h.draft(), uncertain);
+  assert.ok(h.button("核对请求结果"));
+  assert.deepEqual(entries(group(h.bot.id)), labels);
+  assert.deepEqual(h.button("待核对 · saved").props.accessibilityState, { selected: true });
+});
+
+test("editing keeps distinct single-line draft summaries in place and selects only the open draft", async t => {
+  const h = await setup(t, dark, 1120);
+  const group = () => findAll(h.render(), n => n.props.testID === "bot-group-" + h.bot.id)[0];
+  const rows = () => findAll(group(), n => n.type === "Pressable" && String(n.props.accessibilityLabel).startsWith(h.bot.name + " · "));
+  const titles = () => rows().map(n => collectText(n).trim());
+  h.openDraft();
+  assert.deepEqual(titles(), []);
+  const first = h.draft();
+  const edits: string[] = [];
+  const unsubscribe = first.subscribeText(() => edits.push(first.text));
+  h.change("  First\t  topic   \r\nhidden line");
+  assert.deepEqual(edits, [first.text]);
+  assert.deepEqual(titles(), ["草稿 · First topic"]);
+  assert.doesNotMatch(collectText(group()), /暂无话题|hidden line/);
+  assert.deepEqual(rows()[0].props.accessibilityState, { selected: true });
+  assert.equal(findAll(rows()[0], n => n.type === "Text")[0].props.numberOfLines, 1);
+  h.press("新话题 " + h.bot.name);
+  assert.deepEqual(titles(), ["草稿 · First topic"]);
+  h.change("Second topic");
+  const labels = ["草稿 · First topic", "草稿 · Second topic"];
+  assert.deepEqual(titles(), labels);
+  assert.deepEqual(rows().map(n => n.props.accessibilityState), [{ selected: false }, { selected: true }]);
+  h.press(h.bot.name + " · " + labels[0]);
+  assert.equal(h.draft(), first);
+  assert.equal(h.input().props.value, first.text);
+  assert.deepEqual(titles(), labels);
+  assert.deepEqual(rows().map(n => n.props.accessibilityState), [{ selected: true }, { selected: false }]);
+  h.change("Edited");
+  assert.deepEqual(titles(), ["草稿 · Edited", labels[1]]);
+  h.change("");
+  assert.deepEqual(titles(), [labels[1]]);
+  assert.deepEqual(edits.slice(1), ["Edited", ""]);
+  unsubscribe();
+});
+
 test("new topic stays beside the list and a late first receipt cannot replace a different Bot", async t => {
   const h = await setup(t, light, 1120);
   const other = await h.service.create({ ...h.bot, name: "Other" });
@@ -1369,23 +1453,180 @@ test("new topic stays beside the list and a late first receipt cannot replace a 
   h.change("original");
   h.press("新话题 " + h.bot.name);
   assert.equal(h.input().props.value, "");
-  h.press(h.bot.name + " · 恢复草稿");
+  h.press(h.bot.name + " · 草稿 · original");
   assert.equal(h.input().props.value, "original");
+  for (let i = 0; i < 2; i++) {
+    if (i) {
+      h.openDraft();
+      h.change("original");
+    }
+    const saved = h.draft();
+    const late = h.gate();
+    h.afterRequest(() => late.promise);
+    h.press("发送");
+    assert.deepEqual(h.button("发送中 · original").props.accessibilityState, { selected: true });
+    assert.match(collectText(h.render()), /original/);
+    await until(() => h.provider.sent[i]);
+    const otherRow = findAll(h.render(), n => n.type === "Pressable" && String(n.props.accessibilityLabel).startsWith("继续 Other，"))[0];
+    (otherRow.props.onPress as Action)();
+    await until(() => h.getParams().chatId === target.agentId || undefined);
+    h.render();
+    late.release();
+    await until(() => !saved.busy || undefined);
+    assert.equal(h.getParams().chatId, target.agentId);
+    assert.equal(h.launcher.getDraft(h.host.id, h.bot.id, saved.id), undefined);
+    assert.deepEqual(h.launcher.recoveries(h.host.id), []);
+    assert.doesNotMatch(collectText(h.render()), /查看首发回执|关闭回执/);
+    assert.deepEqual(h.opened, []);
+    assert.equal(h.provider.sent.length, i + 1);
+  }
+});
+
+for (const entry of ["发送中", "核对中", "打开已有草稿"]) {
+  test(`reopening an in-flight draft via ${entry} enters the confirmed topic exactly once`, async t => {
+    const h = await setup(t, light, 1120);
+    h.delayTopics();
+    h.openDraft();
+    h.change("send once");
+    const draft = h.draft();
+    const late = h.gate();
+    if (entry === "核对中") {
+      h.afterRequest(async () => { throw new Error("lost reply"); });
+      h.press("发送");
+      await until(() => h.button("核对请求结果"));
+    }
+    h.afterRequest(() => late.promise);
+    h.press(entry === "核对中" ? "核对请求结果" : "发送");
+    if (entry === "打开已有草稿") {
+      h.setSource("keep source");
+      h.navigate({}, "shortcut");
+      const picker = findAll(h.render(), node => node.type === "Combobox")[0];
+      (picker.props.onSelect as Action)({ item: { id: h.bot.id, label: h.bot.name } });
+      h.press(`仅发送文字给 ${h.bot.name}`);
+      h.press(entry);
+      assert.equal(h.source(), "keep source");
+    } else {
+      h.press("返回 Bot 管理台");
+      h.press(h.bot.name + " · " + entry + " · send once");
+    }
+    assert.equal(h.input().props.editable, false);
+    assert.strictEqual(h.draft(), draft);
+    const revision = h.launcher.revision();
+    late.release();
+    await until(() => !draft.busy || undefined);
+    assert.equal(h.provider.calls.create, 1);
+    assert.equal(h.provider.sent.length, 1);
+    assert.deepEqual(h.requests.map(req => req.checkOnly), entry === "核对中" ? [false, true] : [false]);
+    assert.ok(h.requests.every(req => req.draftId === draft.id));
+    assert.equal(h.launcher.getDraft(h.host.id, h.bot.id, draft.id), undefined);
+    assert.deepEqual(h.launcher.recoveries(h.host.id), []);
+    assert.doesNotMatch(collectText(h.render()), /链接已失效|查看首发回执|关闭回执/);
+    assert.equal(h.getParams().chatId, h.provider.sent[0].agentId);
+    assert.equal(h.launcher.revision(), revision + 1);
+    assert.match(collectText(h.render()), /等待宿主同步/);
+  });
+}
+
+test("a first receipt after the deferred draft route reopens but before its view mounts still opens the topic", async t => {
+  const h = await setup(t, light, 1120);
+  h.openDraft();
+  h.change("send once");
+  const draft = h.draft();
   const late = h.gate();
   h.afterRequest(() => late.promise);
   h.press("发送");
-  assert.match(collectText(h.render()), /original/);
   await until(() => h.provider.sent[0]);
-  const otherRow = findAll(h.render(), n => n.type === "Pressable" && String(n.props.accessibilityLabel).startsWith("继续 Other，"))[0];
-  (otherRow.props.onPress as Action)();
-  await tick(0);
-  h.render();
+  h.press("返回 Bot 管理台");
+  h.delayDraftRoute();
+  h.press(h.bot.name + " · 发送中 · send once");
+  await Promise.resolve();
+  // The URL has changed, but React has not committed the new draft view yet.
+  assert.equal(h.getParams().draftId, draft.id);
   late.release();
-  await until(() => h.button(h.bot.name + " · 查看首发回执"));
-  assert.equal(h.getParams().chatId, target.agentId);
-  assert.deepEqual(h.opened, []);
+  await until(() => !draft.busy || undefined);
+  assert.doesNotMatch(collectText(h.render()), /链接已失效|查看首发回执|关闭回执/);
+  assert.equal(h.getParams().chatId, h.provider.sent[0].agentId);
   assert.equal(h.provider.sent.length, 1);
+  assert.deepEqual(h.launcher.recoveries(h.host.id), []);
 });
+
+for (const mounted of [false, true]) {
+  test(`leaving a reopened draft ${mounted ? "after" : "before"} mount suppresses the late navigation`, async t => {
+    const h = await setup(t, light, 1120);
+    h.openDraft();
+    h.change("leaving again");
+    const draft = h.draft();
+    const late = h.gate();
+    h.afterRequest(() => late.promise);
+    h.press("发送");
+    h.press("返回 Bot 管理台");
+    h.press(h.bot.name + " · 发送中 · leaving again");
+    if (mounted) h.render();
+    const revision = h.launcher.revision();
+    h.navigate({}, "shortcut");
+    late.release();
+    await until(() => !draft.busy || undefined);
+    assert.equal(h.launcher.revision(), revision);
+    assert.deepEqual(h.getParams(), {});
+    assert.deepEqual(h.launcher.recoveries(h.host.id), []);
+    assert.equal(h.provider.sent.length, 1);
+  });
+}
+
+test("last same-Bot selection wins while the first send holds the Bot lock, even across draft disposal", t =>
+  selectDuringFirstSend(t, false));
+
+test("selecting an old topic from a reopened in-flight draft supersedes its late receipt", t =>
+  selectDuringFirstSend(t, true));
+
+async function selectDuringFirstSend(t: TestContext, reopen: boolean) {
+  const h = await inlineFixture(t);
+  const b = await h.service.createThread({ id: h.bot.id }, h.provider.paseo);
+  Object.assign(h.bot, (await h.service.list()).bots[0]);
+  for (const [topic, title] of [[h.a, "Old A"], [b, "Old B"]] as const) {
+    h.liveAgents.push({ id: topic.agentId, hostId: h.host.id, title, workspaceId: topic.workspaceId, status: "idle" });
+  }
+  const send = h.gate();
+  const select = h.gate();
+  let sends = 0;
+  h.provider.onSend(() => { sends++; return send.promise; });
+  // Both RPCs must share the same BotService lock.
+  h.store.commitDraft = input => h.service.commitDraft(input, h.provider.paseo);
+  const selections: string[] = [];
+  h.store.selectThread = async ({ agentId }) => {
+    selections.push(agentId);
+    const result = await h.service.selectThread({ id: h.bot.id, agentId }, h.provider.paseo);
+    await select.promise;
+    return result;
+  };
+  h.openDraft();
+  const draft = h.draft();
+  h.change("send once");
+  h.press("发送");
+  await until(() => sends || undefined);
+  if (reopen) {
+    h.press("返回 Bot 管理台");
+    h.press(h.bot.name + " · 发送中 · send once");
+    h.render();
+  }
+  const before = h.launcher.revision();
+  h.press("进入会话 Old A");
+  assert.ok(h.launcher.revision() > before);
+  h.press("进入会话 Old B");
+  send.release();
+  await until(() => !draft.busy || undefined);
+  assert.equal(h.launcher.getDraft(h.host.id, h.bot.id, draft.id), undefined);
+  assert.equal(h.getParams().chatId, undefined);
+  assert.match(collectText(h.render()), /正在切换话题/);
+  select.release();
+  await until(() => h.getParams().chatId);
+  assert.equal(h.getParams().chatId, b.agentId);
+  assert.equal((await h.service.list()).bots[0].activeAgentId, b.agentId);
+  assert.deepEqual(selections, [h.a.agentId, b.agentId]);
+  assert.deepEqual(h.button("进入会话 Old B").props.accessibilityState, { selected: true });
+  assert.equal(sends, 1);
+  assert.equal(h.provider.sent.length, 1);
+}
 
 test("chat unmounts on loss of access, ignores foreign routes and disables sending during approvals", async t => {
   const h = await setup(t, light, 1100);
@@ -2309,7 +2550,8 @@ test("draft paste leaves text to the browser, validates images, previews and res
   assert.equal(h.button("添加附件").props.disabled, true);
   h.backToManagement();
   await tick();
-  h.press(h.bot.name + " · 继续草稿");
+  assert.equal(collectText(h.button(h.bot.name + " · 草稿 · 含 1 张图片")).trim(), "草稿 · 含 1 张图片");
+  h.press(h.bot.name + " · 草稿 · 含 1 张图片");
   assert.equal(h.draft(), draft);
   await until(() => h.input()?.props.editable ? true : undefined);
   assert.equal(h.button("发送").props.disabled, false);
@@ -2916,12 +3158,12 @@ test("fork uses the live model, isolates permission and options, and restores se
   h.press("返回原话题");
   await h.ready();
   assert.equal(h.getParams().chatId, h.a.agentId);
-  assert.ok(h.button(h.bot.name + " · 恢复分叉草稿"));
+  assert.ok(h.button(h.bot.name + " · 分叉草稿 · keep this"));
   h.openDraft();
   assert.notEqual(h.draft().id, fork.id);
   assert.equal(h.draft().fork, undefined);
   assert.equal(h.input().props.value, "");
-  h.press(h.bot.name + " · 恢复分叉草稿");
+  h.press(h.bot.name + " · 分叉草稿 · keep this");
   assert.equal(h.draft().id, fork.id);
   assert.equal(h.input().props.value, "keep this");
   assert.equal(h.provider.sent.length, 2);

@@ -117,7 +117,7 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
     const bot = bots.find(entry => entry.id === id);
     if (!bot) return;
     const existingDraft = () => launcher.getActive(host.id, id) ??
-      launcher.recoveries(host.id).find(item => item.botId === id && !item.completed);
+      launcher.recoveries(host.id).find(item => item.botId === id);
     let expired = false;
     const draftTopic = () => {
       const draft = existingDraft();

@@ -48,6 +48,49 @@ test("serializes concurrent writes and recovers the queue after rejection", asyn
   await assert.rejects(store.workspaceDir("symlink"), /普通目录/);
 });
 
+test("v1 compaction retains only a private draft key on ended topics and never evicts unresolved work", async t => {
+  const root = await mkdtemp(join(tmpdir(), "bot-store-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "bots.json");
+  const date = new Date().toISOString();
+  const runtime = { provider: "codex", model: "gpt-5" };
+  const history = Array.from({ length: 100 }, (_, i) => ({
+    agentId: "agent-" + i, workspaceId: "workspace", createdAt: date, endedAt: date,
+  }));
+  const bot = botRecordSchema.parse({
+    id: "original", name: "Bot", roleTitle: "", runtime, createdAt: date, updatedAt: date,
+    avatar: { kind: "icon", value: "Bot", accent: "#112233" },
+    persona: { systemPrompt: "", tone: "" }, scope: { mode: "home_only", projectIds: [] },
+    threads: [...history, { ...history[0], agentId: "live", endedAt: null }],
+  });
+  const receipt = (agentId: string, state: string, submission = "digest") =>
+    ({ agentId, state, submission, hostId: "host", workspaceId: "workspace", runtime });
+  const unresolved = {
+    creating: receipt("pending", "creating"), sending: receipt("in-flight", "sending"),
+    ready: receipt("live", "ready"), orphan: receipt("unknown", "sent"),
+  };
+  const draftReceipts = { ...Object.fromEntries(history.map(({ agentId }, i) =>
+    ["draft-" + i, i % 2 ? receipt(agentId, "sent") : receipt(agentId, "ready", "attachment")])), ...unresolved };
+  const source = JSON.stringify({ version: 1, bots: [{ ...bot, draftReceipts }] }, null, 2);
+  await writeFile(file, source);
+  const store = new BotStore(file, root);
+  const updates: unknown[] = [];
+  store.subscribe(snapshot => updates.push(snapshot));
+  await assert.rejects(store.transaction(() => { throw new Error("abort"); }), /abort/);
+  assert.equal(await readFile(file, "utf8"), source);
+  await store.transaction(() => {});
+  const [saved] = await new BotStore(file, root).read();
+  assert.deepEqual(saved.draftReceipts, unresolved);
+  assert.deepEqual(saved.threads.slice(0, history.length).map(thread => thread.closedDraftId), history.map((_, i) => "draft-" + i));
+  assert.deepEqual(botRecordSchema.parse(saved), bot);
+  const compacted = await readFile(file, "utf8");
+  assert.equal(JSON.parse(compacted).version, 1);
+  assert.ok(compacted.length < source.length);
+  await store.transaction(() => {});
+  assert.equal(await readFile(file, "utf8"), compacted);
+  assert.deepEqual(updates, []);
+});
+
 test("corrupt and unsupported files report an error and stay intact", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "bot-store-"));
   t.after(() => rm(root, { recursive: true, force: true }));
