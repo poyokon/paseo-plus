@@ -1,3 +1,4 @@
+import { backgroundPaseo } from "../background-paseo";
 import type { RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
@@ -227,14 +228,14 @@ export function registerAutoTitle(
     }
   }
 
-  function schedule(agentId: string, turnId: string | null, context: PluginHandlerContext, delay: number) {
+  function schedule(agentId: string, turnId: string | null, paseo: PluginHandlerContext["paseo"], delay: number) {
     clearTimeout(timers.get(agentId));
     timers.set(agentId, setTimeout(() => {
       timers.delete(agentId);
       if (disposed || completedAgents.has(agentId) || inflight.has(agentId)) return;
       const controller = new AbortController();
       const promise = Promise.resolve()
-        .then(() => runAutomatic(agentId, turnId, context, controller.signal))
+        .then(() => runAutomatic(agentId, turnId, paseo, controller.signal))
         .finally(() => {
           if (inflight.get(agentId)?.controller === controller) inflight.delete(agentId);
         });
@@ -245,10 +246,9 @@ export function registerAutoTitle(
   async function runAutomatic(
     agentId: string,
     turnId: string | null,
-    context: PluginHandlerContext,
+    paseo: PluginHandlerContext["paseo"],
     signal: AbortSignal,
   ): Promise<void> {
-    const { paseo } = context;
     const tag = shortId(agentId);
     try {
       signal.throwIfAborted();
@@ -354,7 +354,7 @@ export function registerAutoTitle(
           await syncBotWorkspaceTitle(paseo, latestAgent, generated, signal);
         }
         if (!disposed && !signal.aborted && attempts < retryDelays.length) {
-          schedule(agentId, null, context, retryDelays[attempts]);
+          schedule(agentId, null, paseo, retryDelays[attempts]);
         }
         trace({ event: "write-deferred", agent: tag, attempt: attempts + 1 });
         return;
@@ -475,7 +475,7 @@ export function registerAutoTitle(
       }
       if (inflight.has(agent.id)) return;
 
-      schedule(agent.id, turnId, context, debounceMs);
+      schedule(agent.id, turnId, backgroundPaseo(server, context), debounceMs);
     }),
     server.addHook("agent.archive.after", async ({ agent }) => {
       cancelAgent(agent.id);

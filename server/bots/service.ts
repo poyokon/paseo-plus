@@ -1,3 +1,4 @@
+import { backgroundPaseo } from "../background-paseo";
 import { UpstreamBots } from "./upstream";
 import { messageIds } from "../../shared/bot-messages";
 import { assertHome, assertNewHome, backgroundWorkspace, boundWorkspaceId, canRegisterHome, checkFactoryHome, isWorkspacePermitted, readWorkspace, verifyBoundHome, verifyHomeAgent } from "./background";
@@ -1413,8 +1414,8 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   const scheduler = new BotScheduler(store, bridge.autonomy, server.notifications);
   const isInspection = (agentId: string) => bridge.autonomy.getAutomatedTurn(agentId)?.kind === "schedule";
   const removeMemory = registerBotMemory(server, store, new BotMemory(store), isInspection);
-  const removeObserve = server.addHook("agent.open.before", async (_input, { paseo }) => {
-    scheduler.observe(paseo);
+  const removeObserve = server.addHook("agent.open.before", async (_input, context) => {
+    scheduler.observe(backgroundPaseo(server, context));
   });
 
   async function turnMessage(agentId: string, turnId: string, paseo: Paseo, limit = 1) {
@@ -1423,7 +1424,7 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     if (user?.type === "user_message") return user;
   }
   const removeBefore = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
-    const recovery = scheduler.observe(paseo);
+    const recovery = scheduler.observe(backgroundPaseo(server, { paseo }));
     const botId = isExcludedBotSession(agent) ? null : boundBotId(agent);
     if (!turnId || (!botId && !bridge.autonomy.hasAutomatedTurn(agent.id))) return;
     bridge.autonomy.beginTurn(agent.id, turnId);
@@ -1468,7 +1469,8 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   });
   const removeAfter = server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
     const mark = turnId ? bridge.autonomy.finishTurn(agent.id, turnId) : undefined;
-    await scheduler.observe(paseo);
+    const background = backgroundPaseo(server, { paseo });
+    await scheduler.observe(background);
     const botId = isExcludedBotSession(agent) ? null : boundBotId(agent);
     const user = turnId && !mark && bridge.autonomy.hasAutomatedTurn(agent.id)
       ? await turnMessage(agent.id, turnId, paseo, 4).catch(() => undefined) : undefined;
@@ -1481,7 +1483,7 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
       await notifyBackground(agent.id, botId, "turn:" + turnId,
         outcome.kind === "completed" ? "有新回复" : "会话执行失败", paseo).catch(() => {});
     }
-    void service.autoHandoff(agent.id, paseo).catch(() => console.warn("[bots] 自动续命失败"));
+    void service.autoHandoff(agent.id, background).catch(() => console.warn("[bots] 自动续命失败"));
   });
   const removeTurnCleanup = [
     server.addHook("agent.close.after", async ({ agent }) => bridge.autonomy.clearAutomatedTurn(agent.id)),
@@ -1505,7 +1507,7 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
 
   server.handle(listBotsRpc, async (_input, context) => {
     const { paseo } = context;
-    scheduler.observe(paseo);
+    scheduler.observe(backgroundPaseo(server, context));
     return { ...await service.list(), hostId: await hostIdFor(paseo) };
   });
   const avatarKeys = new AvatarKeyStore();
@@ -1592,21 +1594,23 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     return { content: await store.readHandoff(id, file) };
   });
   server.handle(upsertBotScheduleRpc, async ({ id, schedule }, context) => {
-    scheduler.observe(context.paseo);
+    scheduler.observe(backgroundPaseo(server, context));
     return scheduler.upsert(id, schedule);
   });
   server.handle(deleteBotScheduleRpc, async ({ id, scheduleId }) => {
     return scheduler.delete(id, scheduleId);
   });
   server.handle(toggleBotScheduleRpc, async ({ id, scheduleId, enabled }, context) => {
-    scheduler.observe(context.paseo);
+    scheduler.observe(backgroundPaseo(server, context));
     return scheduler.toggle(id, scheduleId, enabled);
   });
   server.handle(runBotScheduleRpc, async ({ id, scheduleId }, context) => {
-    return scheduler.runNow(id, scheduleId, context.paseo);
+    return scheduler.runNow(id, scheduleId, context.paseo, backgroundPaseo(server, context));
   });
   let disposed = false;
-  server.handle(watchBotsSubscription, (_input, { paseo, push, signal }): void => {
+  server.handle(watchBotsSubscription, (_input, context): void => {
+    const { push, signal } = context;
+    const paseo = backgroundPaseo(server, context);
     if (signal.aborted || disposed) return;
 
     scheduler.observe(paseo);

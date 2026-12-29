@@ -1,3 +1,4 @@
+import { backgroundPaseo } from "../background-paseo";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -541,6 +542,6 @@ export function registerTokenStats(
     ingester: new TokenLogIngester({ roots: discoverTokenLogRoots() }),
     paseoHomeDir: process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo"),
   });
-  server.handle(readTokenStatsRpc, (input, { paseo }) => service.read(input, paseo));
+  server.handle(readTokenStatsRpc, (input, context) => service.read(input, backgroundPaseo(server, context)));
   return service;
 }
