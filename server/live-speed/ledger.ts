@@ -80,6 +80,7 @@ export interface AgentDirectoryMeta {
 
 export interface PendingTurnUsage {
   timingOnly?: boolean;
+  provisionalIdle?: boolean;
   agentId: string;
   sessionId: string;
   turnId: string;
@@ -96,6 +97,7 @@ export interface PersistedLiveSpeed {
   calibrations: Record<string, number>;
   liveCalls: LedgerCall[];
   pendingTurns?: PendingTurnUsage[];
+  provisionalTurns?: PendingTurnUsage[];
   pendingTimings?: PendingTurnUsage[];
 }
 
@@ -520,7 +522,11 @@ export class UnifiedSpeedLedger {
       }
     }
     const cutoff = now - RETENTION_MS;
-    for (const [pending, timingOnly] of [[state.pendingTimings, true], [state.pendingTurns, false]] as const) {
+    for (const [pending, timingOnly, provisionalIdle] of [
+      [state.pendingTimings, true, false],
+      [state.provisionalTurns, false, true],
+      [state.pendingTurns, false, false],
+    ] as const) {
       if (!Array.isArray(pending)) continue;
       for (const turn of pending) {
         if (!turn || typeof turn.agentId !== "string" || !turn.agentId || typeof turn.turnId !== "string" || !turn.turnId ||
@@ -529,7 +535,7 @@ export class UnifiedSpeedLedger {
           !Number.isSafeInteger(turn.stepCount) || turn.stepCount < 0 || turn.stepCount > MAX_CALLS ||
           !Number.isSafeInteger(turn.startedAt) || !Number.isSafeInteger(turn.endedAt) || turn.startedAt > turn.endedAt ||
           turn.endedAt < cutoff || turn.endedAt > now) continue;
-        this.deferTurn({ ...turn, timingOnly });
+        this.deferTurn({ ...turn, timingOnly, provisionalIdle });
       }
     }
     for (const rawCall of state.liveCalls ?? []) {
@@ -551,15 +557,19 @@ export class UnifiedSpeedLedger {
       if (entry.call.source === "live-stream") liveCalls.push(entry.call);
     }
     const pendingTurns: PendingTurnUsage[] = [];
+    const provisionalTurns: PendingTurnUsage[] = [];
     const pendingTimings: PendingTurnUsage[] = [];
     for (const turn of this.pendingTurns.values()) {
-      (turn.timingOnly ? pendingTimings : pendingTurns).push(turn);
+      if (turn.timingOnly) pendingTimings.push(turn);
+      else if (turn.provisionalIdle) provisionalTurns.push(turn);
+      else pendingTurns.push(turn);
     }
     return {
       version: 1,
       calibrations,
       liveCalls,
       ...(pendingTurns.length ? { pendingTurns } : {}),
+      ...(provisionalTurns.length ? { provisionalTurns } : {}),
       ...(pendingTimings.length ? { pendingTimings } : {}),
     };
   }

@@ -973,19 +973,23 @@ export function registerLiveSpeed(
     };
   }
 
-  function reconcileUsage(turn: PendingTurnUsage, usage: UsageSnapshot | NativeTurnUsage): void {
+  function reconcileUsage(turn: PendingTurnUsage, usage: UsageSnapshot | NativeTurnUsage, provisionalIdle = false): void {
     ledger.reconcileTurn(turn, usage);
     if ("spans" in usage && ledger.applyNativeTiming(turn, usage)) return;
-    if (ledger.needsTiming(turn)) {
-      const timing = { ...turn, timingOnly: true };
-      ledger.deferTurn(timing);
-      scheduleRecovery(timing);
+    if (provisionalIdle || ledger.needsTiming(turn)) {
+      // A first idle reading without a baseline can still belong to the previous turn.
+      // Keep its signature so replays are inert and a different reading can replace it.
+      const pending = provisionalIdle
+        ? { ...turn, provisionalIdle: true, baseline: usageSig(usage) }
+        : { ...turn, provisionalIdle: false, timingOnly: true };
+      ledger.deferTurn(pending);
+      scheduleRecovery(pending);
     }
   }
 
-  function settleLateTurn(turn: PendingTurnUsage, usage: UsageSnapshot | NativeTurnUsage): void {
+  function settleLateTurn(turn: PendingTurnUsage, usage: UsageSnapshot | NativeTurnUsage, provisionalIdle = false): void {
     if (usage.output == null || ledger.pendingFor(turn.agentId, turn.turnId) !== turn) return;
-    reconcileUsage(turn, usage);
+    reconcileUsage(turn, usage, provisionalIdle);
     const current = observers.get(turn.agentId);
     if (current?.deferRunningUsage && current.tracker.state.phase === "running") current.lastUsageSig = usageSig(usage);
     schedulePersist();
@@ -1001,7 +1005,7 @@ export function registerLiveSpeed(
     if (sid && turn.sessionId !== snapshot.id && sid !== turn.sessionId) return;
     const mapped = mapUsage(snapshot.lastUsage);
     const baseline = turn.baseline?.split("|", 3).join("|");
-    if (mapped && usageSig(mapped) !== baseline) settleLateTurn(turn, mapped);
+    if (mapped && usageSig(mapped) !== baseline) settleLateTurn(turn, mapped, turn.baseline === null);
   }
 
   function finishObservedTurn(
@@ -1023,14 +1027,9 @@ export function registerLiveSpeed(
     const turn = turnRecord(obs);
     if (turn) {
       if (usage?.output != null) {
-        reconcileUsage(turn, usage);
         const firstIdle = obs.deferRunningUsage && turn.baseline === null && obs.unboundUsageSig === null;
         const repeated = turn.sessionId !== turn.agentId && obs.unboundUsageSig === usageSig(usage);
-        if (tracker.state.provisional && (firstIdle || repeated)) {
-          turn.baseline = usageSig(usage);
-          ledger.deferTurn(turn);
-          scheduleRecovery(turn);
-        }
+        reconcileUsage(turn, usage, tracker.state.provisional && (firstIdle || repeated));
       } else if (tracker.state.provisional && !alreadyObserved) {
         ledger.deferTurn(turn);
         scheduleRecovery(turn);

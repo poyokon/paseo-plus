@@ -3142,6 +3142,51 @@ for (const restart of [false, true]) {
   });
 }
 
+for (const delivery of ["idle", "restart", "after"] as const) {
+  test(`Antigravity corrects a first stale snapshot received after observer release via ${delivery}`, async (t) => {
+    const c = await coldObserver(t);
+    await c.begin("a");
+    c.visible("a");
+    const endedAt = Date.now();
+    c.end("a");
+    t.mock.timers.tick(30_000);
+    if (delivery === "after") {
+      c.refresh(c.previousUsage);
+      await c.after("a");
+    } else {
+      c.snapshot("idle", c.previousUsage);
+      c.snapshot("idle", c.previousUsage);
+    }
+    if (delivery === "restart") await c.restart();
+    t.mock.timers.tick(267_000);
+    c.refresh(c.actual);
+    await c.after("a");
+    await c.after("a");
+    const saved = await c.finish();
+    assert.deepEqual(saved.liveCalls.map(x => [x.key, x.at, x.input, x.cacheRead, x.output]),
+      [["live:cold:a:rem", endedAt, 5_271, 463_134, 1_896]]);
+    assert.equal(saved.pendingTurns, undefined);
+    assert.equal(saved.provisionalTurns, undefined);
+  });
+}
+
+test("Antigravity never assigns a successor's idle usage to a detached provisional turn", async (t) => {
+  const c = await coldObserver(t);
+  await c.begin("a");
+  c.visible("a");
+  c.end("a");
+  t.mock.timers.tick(30_000);
+  c.snapshot("idle", c.actual);
+  await c.begin("b");
+  const second = { inputTokens: 50, cachedInputTokens: 0, outputTokens: 50 };
+  c.snapshot("idle", second);
+  await c.after("a");
+  c.end("b", second);
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.key, x.input, x.output]),
+    [["live:cold:a:rem", 5_271, 1_896], ["live:cold:b:rem", 50, 50]]);
+});
+
 test("Antigravity M2 keeps the 189 observed tokens if the native totals disagree", async (t) => {
   const { c } = await nativeTimingFixture(t, true);
   c.end("one", c.actual);
