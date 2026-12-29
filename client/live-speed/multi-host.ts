@@ -167,13 +167,91 @@ export function resolveTargetHosts(input: {
   return { targets, offlineSelected: false, offlineHosts };
 }
 
+export type SidebarHostSummaryItem = {
+  hostId: string;
+  label: string;
+  shortTag: string;
+  liveRate: number;
+  runningCount: number;
+  waiting: boolean;
+};
+
 export type AggregatedSidebarSummary = {
   liveRate: number;
   runningCount: number;
   waiting: boolean;
   hasLiveSource: boolean;
   allErrored: boolean;
+  hostItems: SidebarHostSummaryItem[];
 };
+
+function firstChars(text: string, count: number): string {
+  const chars = Array.from(text.trim());
+  if (chars.length === 0) return "?";
+  const slice = chars.slice(0, count).join("");
+  return /^[a-zA-Z]/.test(slice) ? slice[0]!.toUpperCase() + slice.slice(1) : slice;
+}
+
+export function buildHostShortTags(
+  hosts: readonly PluginHostSummary[],
+  registry: ReadonlyMap<string, LiveSpeedHostEntry>,
+): Record<string, string> {
+  const labels = buildHostLabels(hosts, registry);
+  const entries = hosts.map((host) => {
+    const raw = host.label?.trim() || registry.get(host.serverId)?.label?.trim() || host.serverId;
+    const words = raw.split(/[\s._-]+/).filter(Boolean);
+    return { hostId: host.serverId, raw, display: labels[host.serverId] || raw, words };
+  });
+
+  let sharedPrefixWords = 0;
+  if (entries.length > 1) {
+    const minLen = Math.min(...entries.map((item) => item.words.length));
+    while (sharedPrefixWords + 1 < minLen) {
+      const candidate = entries[0]!.words[sharedPrefixWords]!.toLowerCase();
+      if (entries.every((item) => item.words[sharedPrefixWords]!.toLowerCase() === candidate)) {
+        sharedPrefixWords++;
+      } else {
+        break;
+      }
+    }
+  }
+
+  const baseTokens = entries.map((item) => ({
+    hostId: item.hostId,
+    token: item.words[sharedPrefixWords] ?? item.raw,
+  }));
+
+  const initialTags = new Map<string, string>();
+  const initialCounts = new Map<string, number>();
+  for (const item of baseTokens) {
+    const tag = firstChars(item.token, 1);
+    initialTags.set(item.hostId, tag);
+    initialCounts.set(tag, (initialCounts.get(tag) ?? 0) + 1);
+  }
+
+  const expandedTags = new Map<string, string>();
+  const expandedCounts = new Map<string, number>();
+  for (const item of baseTokens) {
+    const initial = initialTags.get(item.hostId)!;
+    const tag = (initialCounts.get(initial) ?? 0) > 1 ? firstChars(item.token, 2) : initial;
+    expandedTags.set(item.hostId, tag);
+    expandedCounts.set(tag, (expandedCounts.get(tag) ?? 0) + 1);
+  }
+
+  const seenCollisionIndex = new Map<string, number>();
+  const result: Record<string, string> = {};
+  for (const item of baseTokens) {
+    const candidate = expandedTags.get(item.hostId)!;
+    if ((expandedCounts.get(candidate) ?? 0) > 1) {
+      const index = (seenCollisionIndex.get(candidate) ?? 0) + 1;
+      seenCollisionIndex.set(candidate, index);
+      result[item.hostId] = `${firstChars(item.token, 1)}${index}`;
+    } else {
+      result[item.hostId] = candidate;
+    }
+  }
+  return result;
+}
 
 export function aggregateSidebarSummary(input: {
   hosts: readonly PluginHostSummary[];
@@ -186,22 +264,43 @@ export function aggregateSidebarSummary(input: {
 
   if (hosts.length <= 1) {
     const entry = registry.get(currentHostId);
+    const singleHost = hosts[0];
+    const singleLabel = singleHost?.label?.trim() || entry?.label?.trim() || currentHostId;
+    const singleTag = firstChars(singleLabel, 1);
     if (entry && entry.summaryStatus === "live" && entry.summary) {
+      const liveRate = Number(entry.summary.liveRate.toFixed(1));
       return {
-        liveRate: Number(entry.summary.liveRate.toFixed(1)),
+        liveRate,
         runningCount: entry.summary.runningCount,
         waiting: entry.summary.waiting,
         hasLiveSource: true,
         allErrored: false,
+        hostItems: [{
+          hostId: currentHostId,
+          label: singleLabel,
+          shortTag: singleTag,
+          liveRate,
+          runningCount: entry.summary.runningCount,
+          waiting: entry.summary.waiting,
+        }],
       };
     }
     if (!entry && fallbackSummary && fallbackStatus !== "error") {
+      const liveRate = Number(fallbackSummary.liveRate.toFixed(1));
       return {
-        liveRate: Number(fallbackSummary.liveRate.toFixed(1)),
+        liveRate,
         runningCount: fallbackSummary.runningCount,
         waiting: fallbackSummary.waiting,
         hasLiveSource: fallbackStatus === "live" || fallbackSummary.liveRate > 0 || fallbackSummary.runningCount > 0,
         allErrored: false,
+        hostItems: [{
+          hostId: currentHostId,
+          label: singleLabel,
+          shortTag: singleTag,
+          liveRate,
+          runningCount: fallbackSummary.runningCount,
+          waiting: fallbackSummary.waiting,
+        }],
       };
     }
     const isErr = entry ? entry.summaryStatus === "error" : fallbackStatus === "error";
@@ -211,6 +310,7 @@ export function aggregateSidebarSummary(input: {
       waiting: false,
       hasLiveSource: false,
       allErrored: isErr,
+      hostItems: [],
     };
   }
 
@@ -220,17 +320,31 @@ export function aggregateSidebarSummary(input: {
   let hasLiveSource = false;
   let errorCount = 0;
   let onlineCount = 0;
+  const hostItems: SidebarHostSummaryItem[] = [];
+  const onlineHosts = hosts.filter((host) => host.status === "online");
+  const labels = buildHostLabels(onlineHosts, registry);
+  const shortTags = buildHostShortTags(onlineHosts, registry);
 
-  for (const host of hosts) {
-    if (host.status !== "online") continue;
+  for (const host of onlineHosts) {
     onlineCount++;
+    const label = labels[host.serverId] || host.label?.trim() || host.serverId;
+    const shortTag = shortTags[host.serverId] || firstChars(label, 1);
     const entry = registry.get(host.serverId);
     if (entry) {
       if (entry.summaryStatus === "live" && entry.summary) {
+        const hostRate = Number(entry.summary.liveRate.toFixed(1));
         liveRate += entry.summary.liveRate;
         runningCount += entry.summary.runningCount;
         waiting = waiting || entry.summary.waiting;
         hasLiveSource = true;
+        hostItems.push({
+          hostId: host.serverId,
+          label,
+          shortTag,
+          liveRate: hostRate,
+          runningCount: entry.summary.runningCount,
+          waiting: entry.summary.waiting,
+        });
       } else if (entry.summaryStatus === "error") {
         errorCount++;
       }
@@ -240,10 +354,19 @@ export function aggregateSidebarSummary(input: {
       if (fallbackStatus === "error") {
         errorCount++;
       } else if (fallbackSummary && (fallbackStatus === "live" || fallbackSummary.liveRate > 0 || fallbackSummary.runningCount > 0)) {
+        const hostRate = Number(fallbackSummary.liveRate.toFixed(1));
         liveRate += fallbackSummary.liveRate;
         runningCount += fallbackSummary.runningCount;
         waiting = waiting || fallbackSummary.waiting;
         hasLiveSource = true;
+        hostItems.push({
+          hostId: host.serverId,
+          label,
+          shortTag,
+          liveRate: hostRate,
+          runningCount: fallbackSummary.runningCount,
+          waiting: fallbackSummary.waiting,
+        });
       }
     }
   }
@@ -254,6 +377,7 @@ export function aggregateSidebarSummary(input: {
     waiting,
     hasLiveSource,
     allErrored: !hasLiveSource && onlineCount > 0 && errorCount === onlineCount,
+    hostItems,
   };
 }
 

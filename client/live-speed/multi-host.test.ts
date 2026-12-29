@@ -584,6 +584,10 @@ test("aggregateSidebarSummary sums multi-host rates, isolates errors/offline hos
     waiting: true,
     hasLiveSource: true,
     allErrored: false,
+    hostItems: [
+      { hostId: "h1", label: "Alpha", shortTag: "A", liveRate: 24.4, runningCount: 2, waiting: false },
+      { hostId: "h2", label: "Beta", shortTag: "B", liveRate: 13.1, runningCount: 1, waiting: true },
+    ],
   });
 
   // If h2 errors, h1 still reports cleanly!
@@ -599,6 +603,9 @@ test("aggregateSidebarSummary sums multi-host rates, isolates errors/offline hos
     waiting: false,
     hasLiveSource: true,
     allErrored: false,
+    hostItems: [
+      { hostId: "h1", label: "Alpha", shortTag: "A", liveRate: 24.4, runningCount: 2, waiting: false },
+    ],
   });
 
   // If all online hosts error, allErrored is true.
@@ -610,6 +617,7 @@ test("aggregateSidebarSummary sums multi-host rates, isolates errors/offline hos
   });
   assert.equal(allErr.allErrored, true);
   assert.equal(allErr.liveRate, 0);
+  assert.deepEqual(allErr.hostItems, []);
 
   // Single-host mode falls back cleanly when registry does not contain the host yet.
   const singleFallback = aggregateSidebarSummary({
@@ -625,6 +633,9 @@ test("aggregateSidebarSummary sums multi-host rates, isolates errors/offline hos
     waiting: true,
     hasLiveSource: true,
     allErrored: false,
+    hostItems: [
+      { hostId: "solo", label: "Solo", shortTag: "S", liveRate: 12.3, runningCount: 1, waiting: true },
+    ],
   });
 
   stopA();
@@ -1174,12 +1185,28 @@ function createUiTestHarness(options: {
   registryMap?: ReadonlyMap<string, import("./host-registry").LiveSpeedHostEntry>;
   fallbackSummary?: import("../../shared/live-speed").LiveSpeedSummary;
   rpcMap?: Map<unknown, (input: unknown) => Promise<unknown>>;
+  sidebarRateMode?: import("../../shared/live-speed").SidebarRateMode;
 }) {
   const renderer = createRenderer();
   const openedScreens: unknown[] = [];
   const toasts: unknown[] = [];
+  const savedSettings: unknown[] = [];
   const hostsList = options.hosts ?? [{ serverId: "host-a", label: "Alpha", status: "online" }];
   const regMap = options.registryMap ?? new Map();
+  const viewSettings = {
+    status: "ready" as const,
+    values: { sidebarRateMode: options.sidebarRateMode ?? "combined" },
+    revision: "1",
+    saveError: null,
+    save: async (values: unknown, revision: string) => {
+      savedSettings.push({ values, revision });
+      viewSettings.values = values as { sidebarRateMode: import("../../shared/live-speed").SidebarRateMode };
+      viewSettings.revision = String(Number(viewSettings.revision) + 1);
+      return true;
+    },
+    reload: async () => {},
+    reset: async () => {},
+  };
 
   const origJsx = renderer.reactRuntime.jsx;
   const origJsxs = renderer.reactRuntime.jsxs;
@@ -1228,6 +1255,7 @@ function createUiTestHarness(options: {
     },
     "@getpaseo/plugin/client": {
       useHosts: () => hostsList,
+      useSettings: () => viewSettings,
       useRpc: (contract: unknown) => async (input: unknown) => {
         const handler = options.rpcMap?.get(contract);
         if (handler) return handler(input);
@@ -1282,15 +1310,17 @@ function createUiTestHarness(options: {
     },
   };
 
-  function load(path: string) {
+  function load(path: string, ext = ".tsx") {
     const exports: Record<string, unknown> = {};
-    compileTsx(new URL("../" + path + ".tsx", import.meta.url))(exports, (name) => {
+    compileTsx(new URL("../" + path + ext, import.meta.url))(exports, (name) => {
       assert.ok(modules[name], `Missing mocked module: ${name}`);
       return modules[name];
     });
     return exports;
   }
 
+  modules["./sidebar-mode"] = load("live-speed/sidebar-mode", ".ts");
+  (modules["./sidebar-mode"] as { sidebarRateModeStore: { clear(): void } }).sidebarRateModeStore.clear();
   for (const name of ["kit", "ui", "charts", "stats-common"]) {
     modules["../observatory/" + name] = modules["./" + name] = load("observatory/" + name);
   }
@@ -1305,7 +1335,7 @@ function createUiTestHarness(options: {
   modules["./views"] = load("insights/views");
   modules["../insights/panel"] = load("insights/panel");
 
-  return { renderer, modules, load, openedScreens, toasts };
+  return { renderer, modules, load, openedScreens, toasts, savedSettings, viewSettings };
 }
 
 test("LiveSpeedSidebarItem aggregates multi-host liveRate across online hosts and ignores errored/offline hosts", () => {
@@ -1970,6 +2000,197 @@ test("LiveSpeedScreen drops stale localSnapshot when local subscription transiti
   assert.match(multiText, /20\s*tok\/s/);
 
   for (const unsub of activeFeedUnsubs) unsub();
+  stopA();
+  stopB();
+});
+
+test("buildHostShortTags produces concise, collision-free tags across English, shared-prefix, and Chinese host names", () => {
+  const sharedPrefix = multiHost.buildHostShortTags(
+    [
+      { serverId: "h1", label: "Mac Studio", status: "online" },
+      { serverId: "h2", label: "Mac Mini", status: "online" },
+    ],
+    new Map(),
+  );
+  assert.deepEqual(sharedPrefix, { h1: "S", h2: "M" });
+
+  const sameInitial = multiHost.buildHostShortTags(
+    [
+      { serverId: "h1", label: "Mac Studio", status: "online" },
+      { serverId: "h2", label: "Mac Server", status: "online" },
+    ],
+    new Map(),
+  );
+  assert.deepEqual(sameInitial, { h1: "St", h2: "Se" });
+
+  const exactDuplicate = multiHost.buildHostShortTags(
+    [
+      { serverId: "h1", label: "Mac Studio", status: "online" },
+      { serverId: "h2", label: "Mac Studio", status: "online" },
+    ],
+    new Map(),
+  );
+  assert.deepEqual(exactDuplicate, { h1: "S1", h2: "S2" });
+
+  const chinese = multiHost.buildHostShortTags(
+    [
+      { serverId: "h1", label: "工作机", status: "online" },
+      { serverId: "h2", label: "备用机", status: "online" },
+    ],
+    new Map(),
+  );
+  assert.deepEqual(chinese, { h1: "工", h2: "备" });
+});
+
+test("LiveSpeedSidebarItem renders per-host compact pills in split mode with overflow handling and running-dot fallback", () => {
+  const registry = createLiveSpeedHostRegistry();
+  const a = makeFakeHostClient({ serverId: "host-a", label: "Mac Studio" });
+  const b = makeFakeHostClient({ serverId: "host-b", label: "Mac Mini" });
+  const c = makeFakeHostClient({ serverId: "host-c", label: "Mac Book" });
+  const stopA = connectLiveSpeedHost(a.client, { registry, hostId: "host-a", label: "Mac Studio" });
+  const stopB = connectLiveSpeedHost(b.client, { registry, hostId: "host-b", label: "Mac Mini" });
+  const stopC = connectLiveSpeedHost(c.client, { registry, hostId: "host-c", label: "Mac Book" });
+  a.streams[0]!.push({ liveRate: 100, runningCount: 1, waiting: false });
+  b.streams[0]!.push({ liveRate: 56, runningCount: 1, waiting: false });
+  c.streams[0]!.push({ liveRate: 0, runningCount: 0, waiting: false });
+
+  const hosts: PluginHostSummary[] = [
+    { serverId: "host-a", label: "Mac Studio", status: "online" },
+    { serverId: "host-b", label: "Mac Mini", status: "online" },
+    { serverId: "host-c", label: "Mac Book", status: "online" },
+  ];
+
+  const harness = createUiTestHarness({
+    hosts,
+    registryMap: registry.read(),
+    sidebarRateMode: "split",
+  });
+  harness.modules["./host-registry"] = {
+    ...hostRegistry,
+    useLiveSpeedHosts: () => registry.read(),
+    useLiveSpeedHost: (id?: string | null) => (id ? registry.read().get(id) : undefined),
+  };
+  const { LiveSpeedSidebarItem } = harness.load("live-speed/sidebar");
+  let tree = harness.renderer.render(
+    harness.renderer.reactRuntime.jsx(LiveSpeedSidebarItem, {
+      theme: lightTheme,
+      host: { id: "host-a", label: "Mac Studio" },
+      layout: { compact: false, platform: "web" },
+      currentScreen: null,
+      openScreen: () => {},
+      openPopover: () => {},
+    }),
+  );
+  let row = findAll(tree, (n) => n.type === "SidebarRow")[0];
+  let trailingText = collectText(row?.props.trailing);
+  assert.match(trailingText, /S 100\/s/);
+  assert.match(trailingText, /M 56\/s/);
+  assert.doesNotMatch(trailingText, /156\/s/);
+  assert.doesNotMatch(trailingText, /\+1/);
+
+  c.streams[0]!.push({ liveRate: 24, runningCount: 1, waiting: false });
+  tree = harness.renderer.rerender();
+  row = findAll(tree, (n) => n.type === "SidebarRow")[0];
+  trailingText = collectText(row?.props.trailing);
+  assert.match(trailingText, /S 100\/s/);
+  assert.match(trailingText, /M 56\/s/);
+  assert.match(trailingText, /\+1/);
+
+  b.streams[0]!.push({ liveRate: 0, runningCount: 1, waiting: true });
+  c.streams[0]!.push({ liveRate: 0, runningCount: 0, waiting: false });
+  tree = harness.renderer.rerender();
+  row = findAll(tree, (n) => n.type === "SidebarRow")[0];
+  trailingText = collectText(row?.props.trailing);
+  assert.match(trailingText, /S 100\/s/);
+  assert.match(trailingText, /\bM\b/);
+
+  a.streams[0]!.push({ liveRate: 0, runningCount: 0, waiting: false });
+  b.streams[0]!.push({ liveRate: 0, runningCount: 0, waiting: false });
+  tree = harness.renderer.rerender();
+  row = findAll(tree, (n) => n.type === "SidebarRow")[0];
+  assert.equal(row?.props.trailing, null);
+
+  stopA();
+  stopB();
+  stopC();
+});
+
+test("LiveSpeedScreen multi-host toggle switches sidebar mode immediately and persists device setting, hidden on single host", () => {
+  const registry = createLiveSpeedHostRegistry();
+  const a = makeFakeHostClient({ serverId: "host-a", label: "Mac Studio" });
+  const b = makeFakeHostClient({ serverId: "host-b", label: "Mac Mini" });
+  const stopA = connectLiveSpeedHost(a.client, { registry, hostId: "host-a", label: "Mac Studio" });
+  const stopB = connectLiveSpeedHost(b.client, { registry, hostId: "host-b", label: "Mac Mini" });
+  a.streams[0]!.push({ liveRate: 100, runningCount: 1, waiting: false });
+  b.streams[0]!.push({ liveRate: 56, runningCount: 1, waiting: false });
+
+  const multiHosts: PluginHostSummary[] = [
+    { serverId: "host-a", label: "Mac Studio", status: "online" },
+    { serverId: "host-b", label: "Mac Mini", status: "online" },
+  ];
+  const harness = createUiTestHarness({
+    hosts: multiHosts,
+    registryMap: registry.read(),
+    sidebarRateMode: "combined",
+  });
+  const { LiveSpeedScreen } = harness.load("live-speed/screen");
+  const { LiveSpeedSidebarItem } = harness.load("live-speed/sidebar");
+
+  let screenTree = harness.renderer.render(
+    harness.renderer.reactRuntime.jsx(LiveSpeedScreen, {
+      theme: lightTheme,
+      host: { id: "host-a", label: "Mac Studio" },
+      layout: { compact: false, platform: "web" },
+      params: { tab: "tokens" },
+      navigation: { openAgent: () => {}, openWorkspace: () => {} },
+    }),
+  );
+  const toggleBtn = findPressables(screenTree, /侧栏速率/)[0];
+  assert.ok(toggleBtn);
+  assert.match(collectText(toggleBtn), /侧栏：总计/);
+
+  (toggleBtn.props.onPress as () => void)();
+  assert.equal(harness.savedSettings.length, 1);
+  assert.deepEqual(harness.savedSettings[0], {
+    values: { sidebarRateMode: "split" },
+    revision: "1",
+  });
+
+  screenTree = harness.renderer.rerender();
+  const updatedToggle = findPressables(screenTree, /侧栏速率/)[0];
+  assert.match(collectText(updatedToggle), /侧栏：分机/);
+
+  const sidebarTree = harness.renderer.render(
+    harness.renderer.reactRuntime.jsx(LiveSpeedSidebarItem, {
+      theme: lightTheme,
+      host: { id: "host-a", label: "Mac Studio" },
+      layout: { compact: false, platform: "web" },
+      currentScreen: null,
+      openScreen: () => {},
+      openPopover: () => {},
+    }),
+  );
+  const sidebarRow = findAll(sidebarTree, (n) => n.type === "SidebarRow")[0];
+  const sidebarText = collectText(sidebarRow?.props.trailing);
+  assert.match(sidebarText, /S 100\/s/);
+  assert.match(sidebarText, /M 56\/s/);
+
+  const singleHarness = createUiTestHarness({
+    hosts: [{ serverId: "host-a", label: "Mac Studio", status: "online" }],
+    registryMap: registry.read(),
+  });
+  const SingleScreen = singleHarness.load("live-speed/screen").LiveSpeedScreen;
+  const singleTree = singleHarness.renderer.render(
+    singleHarness.renderer.reactRuntime.jsx(SingleScreen, {
+      theme: lightTheme,
+      host: { id: "host-a", label: "Mac Studio" },
+      layout: { compact: false, platform: "web" },
+      params: { tab: "tokens" },
+      navigation: { openAgent: () => {}, openWorkspace: () => {} },
+    }),
+  );
+  assert.equal(findPressables(singleTree, /侧栏速率/).length, 0);
+
   stopA();
   stopB();
 });
