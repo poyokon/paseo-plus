@@ -23,6 +23,7 @@ const {
   buildSyncTarArgs,
   collectWorktreeDiff,
   collectWorktreeFingerprint,
+  inferCheckKind,
   parseHostCheckOutput,
   resolveRemotePreviewFetch,
   runHostCheck,
@@ -96,6 +97,7 @@ test("validateHostCheckCommand allows standard verification/build/test commands 
     ["yarn lint", "check"],
     ["bun test src/a.test.ts", "test"],
     ["node --test server/factory/host-checks.test.ts", "test"],
+    ["node --check server/factory/host-checks.test.ts", "check"],
     ["npx tsc --noEmit", "check"],
     ["npx --no-install vitest run", "test"],
     ["npx jest --runInBand", "test"],
@@ -109,9 +111,25 @@ test("validateHostCheckCommand allows standard verification/build/test commands 
     ["cargo test --workspace", "test"],
     ["cargo clippy", "check"],
     ["git diff --check", "check"],
+    ["git diff --numstat server/factory/runner.test.ts", "check"],
+    ["git diff --stat build/output.js", "check"],
+    ["git status --short tests/test_exec.py", "check"],
+    ["eslint server/factory/runner.test.ts", "check"],
+    ["npx eslint src/foo.test.ts", "check"],
+    ["./node_modules/.bin/eslint src/foo.test.ts", "check"],
+    ["ruff check tests/test_exec.py", "check"],
+    ["uv run ruff check tests/", "check"],
+    ["python3 -m mypy tests/test_exec.py", "check"],
+    ["python3 -m unittest discover -s tests -v", "test"],
+    ["npm run test:factory-ui", "test"],
+    ["npm run check -- server/factory/runner.test.ts", "check"],
+    ["npm run build -- --outDir test-dist", "build"],
+    ["go vet ./tests/...", "check"],
+    ["cargo clippy --tests", "check"],
     ["git status --short", "check"],
     ["NODE_ENV=test npm run check", "check"],
     ["npx tsc --noEmit && node --test demo.test.ts", "test"],
+    ["npm run typecheck && git diff --numstat server/factory/runner.test.ts", "check"],
     ["./node_modules/.bin/tsc --noEmit", "check"],
   ] as const;
 
@@ -131,6 +149,28 @@ test("validateHostCheckCommand allows standard verification/build/test commands 
   if (customDeclared.ok) {
     assert.equal(customDeclared.matchedDeclared, true);
     assert.equal(customDeclared.kind, "test");
+  }
+});
+
+test("inferCheckKind classifies commands by executable and subcommand rather than path arguments", () => {
+  const cases = [
+    ["git diff --numstat origin/main...HEAD -- server/factory/runner.test.ts", "check"],
+    ["git diff --stat build/dist/app.js", "check"],
+    ["python3 -B -m unittest discover -s tests -v", "test"],
+    ["python3 -B -m mypy tests/test_exec.py", "check"],
+    ["uv run --extra dev pytest tests/test_exec.py", "test"],
+    ["uv run --no-sync ruff check tests/test_exec.py", "check"],
+    ["pnpm exec eslint server/factory/runner.test.ts", "check"],
+    ["pnpm exec vitest run server/factory/runner.test.ts", "test"],
+    ["bunx jest src/foo.test.ts", "test"],
+    ["make build", "build"],
+    ["make test", "test"],
+    ["make lint", "check"],
+    ["npm run check -- build/index.ts tests/foo.test.ts", "check"],
+  ] as const;
+
+  for (const [cmd, expected] of cases) {
+    assert.equal(inferCheckKind(cmd), expected, `unexpected inferCheckKind for ${cmd}`);
   }
 });
 
