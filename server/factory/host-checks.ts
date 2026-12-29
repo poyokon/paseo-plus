@@ -743,17 +743,150 @@ function isAllowedSegment(file: string, args: readonly string[]): string | null 
   return `命令 ${file} 不在宿主验证白名单内`;
 }
 
-export function inferCheckKind(commandOrSegments: string | readonly HostCommandSegment[]): FactoryCheckKind {
-  const target = typeof commandOrSegments === "string"
-    ? commandOrSegments.toLowerCase()
-    : commandOrSegments.map(seg => [seg.file, ...seg.args].join(" ")).join(" ").toLowerCase();
-  if (/\b(?:vitest|jest|pytest|playwright|unittest|rspec|test)\b|--test\b/.test(target)) {
+const TEST_BINARIES = new Set(["vitest", "jest", "pytest", "playwright", "unittest", "rspec", "mocha", "ava"]);
+const CHECK_ONLY_BINARIES = new Set([
+  "git",
+  "tsc",
+  "eslint",
+  "biome",
+  "prettier",
+  "oxlint",
+  "svelte-check",
+  "vue-tsc",
+  "ruff",
+  "mypy",
+  "pyright",
+  "flake8",
+  "shellcheck",
+]);
+
+function normalizeBinaryName(file: string): string {
+  const base = file.split("/").at(-1) ?? file;
+  return base.toLowerCase();
+}
+
+function classifyScriptName(scriptName: string): FactoryCheckKind {
+  const lower = scriptName.toLowerCase();
+  if (/(?:^|[:._-])(?:vitest|jest|pytest|playwright|unittest|rspec|test|tests|e2e|spec)(?:$|[:._-])/.test(lower)) {
     return "test";
   }
-  if (/\bbuild\b/.test(target)) {
+  if (/(?:^|[:._-])build(?:$|[:._-])/.test(lower)) {
     return "build";
   }
   return "check";
+}
+
+function inferSegmentCheckKind(seg: HostCommandSegment): FactoryCheckKind {
+  const bin = normalizeBinaryName(seg.file);
+  const args = seg.args;
+  if (CHECK_ONLY_BINARIES.has(bin)) return "check";
+  if (TEST_BINARIES.has(bin)) return "test";
+  if (bin === "node") {
+    return args.some((arg) => arg === "--test" || arg.startsWith("--test=")) ? "test" : "check";
+  }
+  if (bin === "tsx") {
+    return args.includes("--test") ? "test" : "check";
+  }
+  if (bin === "npx" || bin === "bunx") {
+    let idx = 0;
+    while (idx < args.length && args[idx]!.startsWith("-")) idx++;
+    const tool = args[idx];
+    if (!tool) return "check";
+    return inferSegmentCheckKind({ env: {}, file: tool, args: args.slice(idx + 1) });
+  }
+  if (PACKAGE_MANAGERS.has(bin)) {
+    const sep = args.indexOf("--");
+    const head = sep >= 0 ? args.slice(0, sep) : args;
+    const positional = head.filter((arg) => !arg.startsWith("-"));
+    const first = positional[0]?.toLowerCase();
+    if (!first) return "check";
+    if (first === "test" || first === "t" || TEST_BINARIES.has(first)) return "test";
+    if (first === "build") return "build";
+    if (first === "exec" || first === "x") {
+      const toolIdx = args.findIndex((arg, index) => index > args.indexOf(positional[0]!) && !arg.startsWith("-"));
+      if (toolIdx < 0) return "check";
+      return inferSegmentCheckKind({ env: {}, file: args[toolIdx]!, args: args.slice(toolIdx + 1) });
+    }
+    if (first === "run" || first === "run-script") {
+      const script = positional[1];
+      return script ? classifyScriptName(script) : "check";
+    }
+    return classifyScriptName(first);
+  }
+  if (bin === "python" || bin === "python3") {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i]!;
+      if (arg === "-m") {
+        const mod = args[i + 1]?.toLowerCase();
+        return mod === "pytest" || mod === "unittest" ? "test" : "check";
+      }
+      if ((arg === "-W" || arg === "-X") && i + 1 < args.length) {
+        i++;
+        continue;
+      }
+      if (!arg.startsWith("-")) break;
+    }
+    return "check";
+  }
+  if (bin === "uv") {
+    if (args[0] === "run") {
+      let idx = 1;
+      while (idx < args.length) {
+        const arg = args[idx]!;
+        if (arg === "--") {
+          idx++;
+          break;
+        }
+        if ((arg === "--extra" || arg === "--with" || arg === "--python" || arg === "--group" || arg === "--directory" || arg === "--project" || arg === "-p") && idx + 1 < args.length) {
+          idx += 2;
+          continue;
+        }
+        if (arg.startsWith("-")) {
+          idx++;
+          continue;
+        }
+        break;
+      }
+      const target = args[idx];
+      if (target) {
+        return inferSegmentCheckKind({ env: {}, file: target, args: args.slice(idx + 1) });
+      }
+    }
+    return "check";
+  }
+  if (bin === "go" || bin === "cargo" || bin === "swift" || bin === "dotnet") {
+    const sub = args.find((arg) => !arg.startsWith("-"))?.toLowerCase();
+    if (sub === "test") return "test";
+    if (sub === "build") return "build";
+    return "check";
+  }
+  const sub = args.find((arg) => !arg.startsWith("-"))?.toLowerCase();
+  if (sub) return classifyScriptName(sub);
+  return "check";
+}
+
+export function inferCheckKind(commandOrSegments: string | readonly HostCommandSegment[]): FactoryCheckKind {
+  let segments: readonly HostCommandSegment[];
+  if (typeof commandOrSegments === "string") {
+    const tokenized = splitAndTokenizeCommand(commandOrSegments);
+    if (!tokenized.ok) return "check";
+    const parsed: HostCommandSegment[] = [];
+    for (const tokens of tokenized.segments) {
+      const segment = parseSegmentTokens(tokens);
+      if (!segment.ok) return "check";
+      parsed.push(segment.segment);
+    }
+    segments = parsed;
+  } else {
+    segments = commandOrSegments;
+  }
+  let hasBuild = false;
+  for (const seg of segments) {
+    const kind = inferSegmentCheckKind(seg);
+    if (kind === "test") return "test";
+    if (kind === "build") hasBuild = true;
+  }
+  return hasBuild ? "build" : "check";
 }
 
 export function validateHostCheckCommand(
