@@ -7,10 +7,11 @@ import type { PaseoApi, AgentTimelineItem } from "./paseo-types";
 import { addStatsMetrics, emptyStatsMetrics, statsMetricsSchema, statsToolSchema, TOOL_KINDS, type StatsMetrics,
   type StatsRange, type StatsResponse, type StatsSnapshot, type StatsTool, type ToolKind } from "../../shared/observatory-stats";
 import { StatsDirectory, statsAgentMetadata } from "./stats-directory";
+import { loadModelLabels } from "./model-labels";
 import { buildStatsSnapshot } from "./stats-snapshot";
 import { extractTurnContent } from "./turn-content";
 import { STATS_HOUR_MS as HOUR, statsDayText, statsHour, statsLocalDay, statsZone,
-  type StatsAgentMetadata, type StatsAgentRecord, type StatsAttribution, type StatsHour, type StatsToolHour } from "./stats-types";
+  type StatsAgentMetadata, type StatsAgentRecord, type StatsAttribution, type StatsHour, type StatsIdentity, type StatsToolHour } from "./stats-types";
 const MAX_HOURS = 92 * 24, MAX_AGENTS = 2_000;
 const MAX_ATTRIBUTIONS = 30_000;
 const MAX_BACKFILLS = 10, BACKFILL_CONCURRENCY = 4, ATTRIBUTION_SCAN_LIMIT = 512;
@@ -20,19 +21,31 @@ const MAX_TURN_MS = 12 * HOUR, WRITE_DELAY = 20_000, MAX_FILE_BYTES = 64 * 1024 
 const id = z.string().min(1).max(256), time = z.number().finite().nonnegative();
 const iso = z.iso.datetime();
 const toolList = (maximum: number) => z.array(statsToolSchema).max(maximum);
-const recordSchema = z.object({
+const identitySchema = z.object({ provider: z.string().max(1024).optional(), model: z.string().max(1024).optional() });
+const recordSchema = identitySchema.extend({
   agentId: id, lastKey: z.string().nullable(), maxTurnMs: time, maxTurnAt: iso.nullable(), updatedAt: time,
-  provider: z.string().max(1024).optional(), model: z.string().max(1024).optional(),
+  activeIdentity: identitySchema.optional(), maxTurnIdentity: identitySchema.optional(),
   projectKey: z.string().max(1024).optional(), projectName: z.string().max(240).optional(), title: z.string().max(240).optional(),
 });
 const metadataKeys = ["provider", "model", "projectKey", "projectName", "title"] as const;
 const usable = (value?: string | null) => !!value?.trim() && value !== "unknown" && value !== "未知";
 const hasIdentity = (metadata: StatsAgentMetadata) => usable(metadata.model) || usable(metadata.provider);
 
+function identityOf(source?: StatsAgentMetadata, fallback?: StatsAgentMetadata): StatsIdentity {
+  const provider = usable(source?.provider) ? source?.provider : fallback?.provider;
+  const compatible = !provider || !fallback?.provider || provider === fallback.provider;
+  const model = usable(source?.model) ? source?.model : compatible ? fallback?.model : undefined;
+  return { provider, model: model ?? undefined };
+}
+
+function attributionKey(agentId: string, { provider, model }: StatsIdentity) {
+  return JSON.stringify([agentId, provider, model]);
+}
+
 const savedSchema = z.object({ version: z.literal(1), change: z.number().int().nonnegative(),
   observedSince: iso.nullable(), contentSince: iso,
   hours: z.array(statsMetricsSchema.extend({ hour: iso })).max(MAX_HOURS),
-  agentHours: z.array(statsMetricsSchema.partial().extend({ agentId: id, hour: iso, lastActiveAt: iso })).max(MAX_ATTRIBUTIONS).default([]),
+  agentHours: z.array(statsMetricsSchema.partial().extend({ ...identitySchema.shape, agentId: id, hour: iso, lastActiveAt: iso })).max(MAX_ATTRIBUTIONS).default([]),
   toolHours: z.array(z.object({ hour: iso, tools: toolList(MAX_HOUR_TOOLS), kinds: toolList(TOOL_KINDS.length) })).max(MAX_HOURS).default([]),
   records: z.array(recordSchema).max(MAX_AGENTS), running: z.array(z.tuple([id, time])).max(MAX_AGENTS),
   permissions: z.array(z.object({ agentId: id, requests: z.array(z.tuple([z.string().max(64), time])).max(32) })).max(MAX_AGENTS),
@@ -65,6 +78,7 @@ export class StatsStore {
   private readonly directory: string;
   private readonly file: string;
   private readonly now: () => number;
+  private readonly modelLabels: ReturnType<typeof loadModelLabels>;
   private readonly directoryCache: StatsDirectory;
   private readonly hours = new Map<string, StatsHour>();
   private readonly attributions = new Map<string, Map<string, StatsAttribution>>();
@@ -96,6 +110,7 @@ export class StatsStore {
 
   constructor(options: StatsStoreOptions = {}) {
     this.directory = options.directory ?? pluginDataDir(); this.file = join(this.directory, "observatory-stats.json");
+    this.modelLabels = loadModelLabels(this.directory);
     this.now = options.now ?? Date.now; this.lastAdvance = this.now();
     this.contentSince = new Date(this.lastAdvance).toISOString();
     this.directoryCache = options.agents ?? new StatsDirectory(this.now);
@@ -107,18 +122,21 @@ export class StatsStore {
     });
   }
 
-  recordContent(agentId: string, at: number, items: readonly AgentTimelineItem[], metadata?: StatsAgentMetadata) {
+  recordContent(agentId: string, at: number, items: readonly AgentTimelineItem[], metadata?: StatsAgentMetadata, turn?: StatsIdentity) {
     if (this.closed || this.now() - at >= (MAX_HOURS - 1) * HOUR) return;
     const record = this.records.get(agentId);
-    if (record && metadata) this.updateMetadata(record, metadata, true);
+    const identity = turn ? identityOf(turn, metadata) : identityOf(metadata, this.currentIdentity(agentId));
+    if (record && metadata && (!record.provider || record.provider === identity.provider)) {
+      this.updateMetadata(record, { ...metadata, provider: identity.provider, model: record.model ?? identity.model }, true);
+    }
     if (!items.length) return;
     const content = extractTurnContent(items);
-    this.add(agentId, at, content.metrics);
+    this.add(agentId, at, content.metrics, identity);
     this.addTools(at, content.tools);
     this.changed();
   }
 
-  record(observation: StatsObservation, at = this.now()): boolean | Promise<boolean> {
+  record(observation: StatsObservation, at = this.now()): StatsIdentity | false | Promise<StatsIdentity | false> {
     if (this.closed) return false;
     if (!this.initialized) {
       return this.ready.then(() => this.record(observation, at));
@@ -147,8 +165,10 @@ export class StatsStore {
       this.advance(at);
       const agentId = observation.agentId, state = this.agent(agentId, at);
       if (observation.metadata) this.updateMetadata(state, observation.metadata, true);
+      const identity = observation.type === "turn_started" ? identityOf(state) : this.currentIdentity(agentId);
       switch (observation.type) {
         case "turn_started":
+          state.activeIdentity = identity;
           this.running.set(agentId, at);
           this.add(agentId, at, { turns: 1 });
           this.observePeak(at);
@@ -158,12 +178,15 @@ export class StatsStore {
           const delta: Partial<StatsMetrics> = { [observation.outcome]: 1 };
           if (start !== undefined) {
             const ms = Math.max(0, at - start); delta.runMs = ms; delta.runSamples = 1;
-            if (ms > state.maxTurnMs || state.maxTurnAt === null) { state.maxTurnMs = ms; state.maxTurnAt = new Date(at).toISOString(); }
+            if (ms > state.maxTurnMs || state.maxTurnAt === null) {
+              state.maxTurnMs = ms; state.maxTurnAt = new Date(at).toISOString(); state.maxTurnIdentity = identity;
+            }
           }
           this.running.delete(agentId);
+          delete state.activeIdentity;
           this.ended.delete(agentId); this.ended.set(agentId, at);
           while (this.ended.size > MAX_AGENTS) this.ended.delete(this.ended.keys().next().value!);
-          this.add(agentId, at, delta);
+          this.add(agentId, at, delta, identity);
           break;
         }
         case "permission_requested": {
@@ -185,7 +208,7 @@ export class StatsStore {
         }
       }
       this.changed(); this.prune(at);
-      return true;
+      return identity;
     } catch { return false; }
   }
 
@@ -215,13 +238,13 @@ export class StatsStore {
     const walkedAt = this.directoryCache.refreshedAt;
     const ended = new Set([...this.ended].filter(([agentId, at]) => at > walkedAt && !this.running.has(agentId)).map(([agentId]) => agentId));
     const zone = statsZone(input.utcOffsetMinutes, input.timeZone, now), today = statsDayText(statsLocalDay(now, zone));
-    const revision = createHash("sha256").update(JSON.stringify([this.change, this.directoryCache.digest,
+    const revision = createHash("sha256").update(JSON.stringify([this.change, this.directoryCache.digest, this.modelLabels.digest,
       input.range, input.utcOffsetMinutes, zone.name, today, [...this.running.keys()].sort(), [...ended].sort()])).digest("hex").slice(0, 24);
     if (input.revision === revision) return { mode: "unchanged", unchanged: true, revision };
     const key = JSON.stringify([input.range, input.utcOffsetMinutes, zone.name]), cached = this.memo.get(key);
     let snapshot = cached?.revision === revision ? cached.snapshot : undefined;
     if (!snapshot) {
-      snapshot = buildStatsSnapshot({ now, range: input.range, utcOffsetMinutes: input.utcOffsetMinutes, timeZone: zone.name,
+      snapshot = buildStatsSnapshot({ modelLabels: this.modelLabels, now, range: input.range, utcOffsetMinutes: input.utcOffsetMinutes, timeZone: zone.name,
         hours: [...this.hours.values()], attributions: this.attributionList(), toolHours: this.tools(),
         records: [...this.records.values()], running: this.running, directory: this.directoryCache.agents,
         observedSince: this.observedSince, contentSince: this.contentSince, directoryTruncated: this.directoryCache.truncated, ended, walkedAt });
@@ -250,7 +273,7 @@ export class StatsStore {
       if (next.done) { this.attributionCursor = undefined; break; }
       const entry = next.value, id = entry.agentId;
       if (this.records.has(id) || candidates.has(id) || !eligible(id)) continue;
-      if (this.attributions.get(entry.hour)?.get(id) !== entry) continue;
+      if (this.attributions.get(entry.hour)?.get(attributionKey(id, entry)) !== entry) continue;
       candidates.set(id, entry);
       available--;
     }
@@ -273,7 +296,7 @@ export class StatsStore {
         const metadata = await this.refreshMetadata(paseo, agentId, Math.min(REFRESH_MS, remaining));
         if (this.closed || nowListed(agentId)) continue;
         const current = this.records.get(agentId);
-        if (current ? hasIdentity(current) : !entry || this.attributions.get(entry.hour)?.get(agentId) !== entry) continue;
+        if (current ? hasIdentity(current) : !entry || this.attributions.get(entry.hour)?.get(attributionKey(agentId, entry)) !== entry) continue;
         this.retryAfter.delete(agentId);
         if (metadata) {
           if (current || this.records.size < MAX_AGENTS) this.updateMetadata(current ?? this.agent(agentId, this.now()), metadata);
@@ -307,6 +330,7 @@ export class StatsStore {
 
   private updateMetadata(record: StatsAgentRecord, metadata: StatsAgentMetadata, keepProject = false): void {
     let updated = false;
+    if (usable(metadata.provider) && record.provider && metadata.provider !== record.provider) record.model = undefined;
     const hasProject = keepProject && !!record.projectKey;
     for (const key of metadataKeys) {
       const value = metadata[key];
@@ -334,10 +358,18 @@ export class StatsStore {
     const hour = statsHour(at), bucket = this.hours.get(hour) ?? { hour, ...emptyStatsMetrics() };
     addStatsMetrics(bucket, metrics); this.hours.set(hour, bucket);
   }
-  private addAttribution(agentId: string, at: number, metrics: Partial<StatsMetrics>): void {
+  private currentIdentity(agentId: string): StatsIdentity {
+    const state = this.records.get(agentId);
+    return identityOf(this.running.has(agentId) ? state?.activeIdentity : undefined, state);
+  }
+  private addAttribution(agentId: string, at: number, metrics: Partial<StatsMetrics>, identity = this.currentIdentity(agentId)): void {
     const hour = statsHour(at), members = this.membersOf(hour);
-    let bucket = members.get(agentId);
-    if (!bucket) { bucket = { agentId, hour, lastActiveAt: new Date(at).toISOString(), ...emptyStatsMetrics() }; members.set(agentId, bucket); this.attributionCount++; }
+    const key = attributionKey(agentId, identity);
+    let bucket = members.get(key);
+    if (!bucket) {
+      bucket = { agentId, hour, ...identity, lastActiveAt: new Date(at).toISOString(), ...emptyStatsMetrics() };
+      members.set(key, bucket); this.attributionCount++;
+    }
     else if (at > Date.parse(bucket.lastActiveAt)) bucket.lastActiveAt = new Date(at).toISOString();
     addStatsMetrics(bucket, metrics);
     this.evictAttributions(hour);
@@ -348,8 +380,9 @@ export class StatsStore {
     return members;
   }
   private mergeAttribution(bucket: StatsAttribution): void {
-    const members = this.membersOf(bucket.hour), current = members.get(bucket.agentId);
-    if (!current) { members.set(bucket.agentId, bucket); this.attributionCount++; return; }
+    const key = attributionKey(bucket.agentId, bucket);
+    const members = this.membersOf(bucket.hour), current = members.get(key);
+    if (!current) { members.set(key, bucket); this.attributionCount++; return; }
     addStatsMetrics(current, bucket);
     if (Date.parse(bucket.lastActiveAt) > Date.parse(current.lastActiveAt)) current.lastActiveAt = bucket.lastActiveAt;
   }
@@ -363,7 +396,10 @@ export class StatsStore {
     }
   }
   private attributionList(): StatsAttribution[] { return [...this.attributions.values()].flatMap(members => [...members.values()]); }
-  private add(agentId: string, at: number, metrics: Partial<StatsMetrics>): void { this.addHour(at, metrics); this.addAttribution(agentId, at, metrics); }
+  private add(agentId: string, at: number, metrics: Partial<StatsMetrics>, identity?: StatsIdentity): void {
+    this.addHour(at, metrics);
+    this.addAttribution(agentId, at, metrics, identity);
+  }
 
   private observePeak(at: number): void {
     const peakParallel = this.running.size;
@@ -479,6 +515,10 @@ export class StatsStore {
       const payload = JSON.stringify({ version: 1, change,  observedSince: this.observedSince, contentSince: this.contentSince,
         hours: [...this.hours.values()], agentHours: this.attributionList().map(sparse), toolHours: this.tools(),
         records: [...this.records.values()], running: [...this.running], permissions: [...this.permissions].map(([agentId, requests]) => ({ agentId, requests: [...requests] })) });
+      if (Buffer.byteLength(payload) > MAX_FILE_BYTES) {
+        console.warn("统计账本超出容量，保留上次可读文件。");
+        return;
+      }
       const temporary = `${this.file}.${process.pid}.${randomUUID()}.tmp`;
       try {
         await mkdir(this.directory, { recursive: true, mode: 0o700 });

@@ -637,6 +637,12 @@ test("renders execution and Token panels in " + (compact ? "compact" : "wide") +
     assert.match(collectText(tree), /模型.*厂商.*Harness.*项目.*工具/);
     if (dimension === "tools") assert.match(collectText(tree), /shell/);
   }
+  const acp = buildStatsSnapshot({ now, range: "7d", utcOffsetMinutes: 0, running: new Map(),
+    directory: [{ ...directory[0], provider: "dsh", model: '["deepseek-official","deepseek-flash"]' }],
+    hours: [], attributions: [], toolHours: [], records: [], directoryTruncated: false, observedSince: stamp, contentSince: stamp });
+  const modelText = collectText(render(detail, { dimension: "models", stats: acp }));
+  assert.match(modelText, /DeepSeek-V4\.1-Flash/);
+  assert.doesNotMatch(modelText, /deepseek-official/);
   const duel = render(load("observatory/stats-compare").StatsCompare);
   assert.match(collectText(duel), /能力雷达.*产出.*效率.*质量.*投入/);
   (findPressables(duel, "交换左右")[0].props.onPress as () => void)();
