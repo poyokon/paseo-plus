@@ -1,8 +1,17 @@
 import type {
   ScheduleAccess,
   ScheduleFeedPayload,
+  ScheduleNotify,
   ScheduleRun,
   ScheduleTriggerType,
+  ScriptEscalationKind,
+  ScriptOutputMode,
+  ScriptRunMeta,
+  ScriptScheduleConfig,
+  ScriptSchedulePlan,
+  ScriptSchedulePolicy,
+  ScriptScheduleUpsertInput,
+  ScriptTaskMeta,
 } from "../../shared/schedules";
 import {
   CATEGORY_LABELS,
@@ -10,10 +19,13 @@ import {
   applyWriteGuardrails,
   buildScheduleViewModel,
   classifyRunKind,
+  computeNextTriggers,
   createScheduleDraftFields,
   fmtSmartTime,
   getDemoScheduleSnapshot,
   lookupLabel,
+  validateScriptScheduleInput,
+  type NextTriggersResult,
   type ScheduleDotTone,
   type ScheduleDraftFields,
   type ScheduleDraftValidationResult,
@@ -32,6 +44,7 @@ export type ScheduleSourceMode = "live" | "demo";
 export type ScheduleNavGroup = "all" | "attention" | "incidents" | "healthy" | `source:${string}`;
 export type ScheduleCenterMode = "list" | "timeline";
 export type ScheduleIncidentScope = "全部" | "待核对" | "观察中" | "已恢复";
+export type ScriptPresetKey = "json_check" | "http_probe" | "custom";
 
 export interface ScheduleSelectionTuple {
   taskId: string;
@@ -61,6 +74,40 @@ export interface ScheduleDraftUiState {
   advOpen: boolean;
   previewOpen: boolean;
   previewTab: "json" | "runbook";
+}
+
+export interface ScriptScheduleFormState {
+  editingId: string | null;
+  preset: ScriptPresetKey;
+  title: string;
+  owner: string;
+  command: string;
+  args: string[];
+  cwd: string;
+  triggerType: "cron" | "interval";
+  intervalNum: string;
+  intervalUnit: "S" | "M" | "H";
+  cronValue: string;
+  tz: string;
+  outputMode: ScriptOutputMode;
+  timeoutS: string;
+  cooldownS: string;
+  recoveryThreshold: string;
+  notify: ScheduleNotify;
+  escalationKind: ScriptEscalationKind;
+  botId: string;
+  triagePrompt: string;
+  notifyDesktop: boolean;
+  plan: ScriptSchedulePlan;
+  basePolicy: ScriptSchedulePolicy;
+}
+
+export interface ScriptFormValidationResult {
+  ok: boolean;
+  value: ScriptScheduleUpsertInput | null;
+  fieldErrors: Record<string, string>;
+  errors: string[];
+  nextTriggers: NextTriggersResult;
 }
 
 export interface ResolvedScheduleSelection {
@@ -149,6 +196,40 @@ export function createInitialScheduleUiState(
   };
 }
 
+export function extractRecoveryThresholds(
+  scriptTasks: Readonly<Record<string, ScriptTaskMeta>> | undefined,
+): Record<string, number> | null {
+  if (!scriptTasks) return null;
+  const entries = Object.entries(scriptTasks);
+  if (entries.length === 0) return null;
+  const map: Record<string, number> = {};
+  for (const [taskId, meta] of entries) {
+    map[taskId] = meta.config.recoveryThreshold;
+  }
+  return map;
+}
+
+export function extractSuppressedRunKeys(
+  scriptTasks: Readonly<Record<string, ScriptTaskMeta>> | undefined,
+): Record<string, ReadonlySet<string>> | null {
+  if (!scriptTasks) return null;
+  const map: Record<string, ReadonlySet<string>> = {};
+  let hasAny = false;
+  for (const [taskId, meta] of Object.entries(scriptTasks)) {
+    const keys = new Set<string>();
+    for (const [runKey, runMeta] of Object.entries(meta.runMetaByKey)) {
+      if (runMeta.suppressEscalation === true) {
+        keys.add(runKey);
+      }
+    }
+    if (keys.size > 0) {
+      map[taskId] = keys;
+      hasAny = true;
+    }
+  }
+  return hasAny ? map : null;
+}
+
 export function buildActiveScheduleViewModel(
   feed: ScheduleFeedPayload | undefined,
   sourceMode: ScheduleSourceMode,
@@ -182,9 +263,333 @@ export function buildActiveScheduleViewModel(
       lastTrustedAsOf: feed.lastTrustedAsOf,
       sourceDirLabel: feed.sourceDirLabel,
       error: feed.error,
+      scriptError: feed.scriptError,
+      mergedTruncatedCount: feed.mergedTruncatedCount,
       skippedFiles: feed.skippedFiles,
+      recoveryThresholdByTaskId: extractRecoveryThresholds(feed.scriptTasks),
+      suppressedRunKeysByTaskId: extractSuppressedRunKeys(feed.scriptTasks),
     },
   );
+}
+
+export function resolveScriptRunMeta(
+  scriptMeta: ScriptTaskMeta | undefined,
+  run: ScheduleRun | null,
+): ScriptRunMeta | null {
+  if (!scriptMeta || !run) return null;
+  const key = `${run.id}#${run.attempt}`;
+  return Object.prototype.hasOwnProperty.call(scriptMeta.runMetaByKey, key)
+    ? scriptMeta.runMetaByKey[key] ?? null
+    : null;
+}
+
+export function resolveEscalatedAgentId(
+  scriptMeta: ScriptTaskMeta | undefined,
+  runMeta: ScriptRunMeta | null,
+): string | null {
+  if (!scriptMeta) return null;
+  return runMeta?.escalatedAgentId ?? scriptMeta.escalationState.lastEscalatedAgentId ?? null;
+}
+
+const DEFAULT_SCRIPT_POLICY: ScriptSchedulePolicy = {
+  access: "read",
+  timeout_s: 60,
+  grace_s: 60,
+  max_attempts: 1,
+  overlap: "skip",
+  misfire: "skip",
+  notify: "changes",
+  cooldown_s: 1800,
+  dedupe_by: "slot",
+};
+
+export const SCRIPT_FORM_PRESETS: Readonly<
+  Record<ScriptPresetKey, { label: string; state: Omit<ScriptScheduleFormState, "editingId" | "preset"> }>
+> = {
+  json_check: {
+    label: "本地脚本巡检 (JSON)",
+    state: {
+      title: "本地服务状态巡检",
+      owner: "值班组",
+      command: "python3",
+      args: ["scripts/health_check.py", "--json"],
+      cwd: ".",
+      triggerType: "interval",
+      intervalNum: "5",
+      intervalUnit: "M",
+      cronValue: "*/5 * * * *",
+      tz: "Asia/Singapore",
+      outputMode: "json",
+      timeoutS: "60",
+      cooldownS: "1800",
+      recoveryThreshold: "2",
+      notify: "changes",
+      escalationKind: "none",
+      botId: "",
+      triagePrompt: "",
+      notifyDesktop: true,
+      plan: "paused",
+      basePolicy: { ...DEFAULT_SCRIPT_POLICY, timeout_s: 60 },
+    },
+  },
+  http_probe: {
+    label: "HTTP 健康探测",
+    state: {
+      title: "接口可用性探测",
+      owner: "值班组",
+      command: "curl",
+      args: ["-fsS", "--max-time", "10", "https://example.com/health"],
+      cwd: ".",
+      triggerType: "interval",
+      intervalNum: "5",
+      intervalUnit: "M",
+      cronValue: "*/5 * * * *",
+      tz: "Asia/Singapore",
+      outputMode: "exit-code",
+      timeoutS: "30",
+      cooldownS: "1800",
+      recoveryThreshold: "2",
+      notify: "changes",
+      escalationKind: "none",
+      botId: "",
+      triagePrompt: "",
+      notifyDesktop: true,
+      plan: "paused",
+      basePolicy: { ...DEFAULT_SCRIPT_POLICY, timeout_s: 30 },
+    },
+  },
+  custom: {
+    label: "自定义命令",
+    state: {
+      title: "自定义脚本定时任务",
+      owner: "值班组",
+      command: "",
+      args: [],
+      cwd: ".",
+      triggerType: "cron",
+      intervalNum: "10",
+      intervalUnit: "M",
+      cronValue: "*/15 * * * *",
+      tz: "Asia/Singapore",
+      outputMode: "auto",
+      timeoutS: "90",
+      cooldownS: "1800",
+      recoveryThreshold: "2",
+      notify: "changes",
+      escalationKind: "none",
+      botId: "",
+      triagePrompt: "",
+      notifyDesktop: true,
+      plan: "paused",
+      basePolicy: { ...DEFAULT_SCRIPT_POLICY, timeout_s: 90 },
+    },
+  },
+};
+
+export function createScriptFormState(
+  preset: ScriptPresetKey = "json_check",
+): ScriptScheduleFormState {
+  const base = SCRIPT_FORM_PRESETS[preset].state;
+  return {
+    editingId: null,
+    preset,
+    ...base,
+    args: [...base.args],
+    basePolicy: { ...base.basePolicy },
+  };
+}
+
+export function scriptFormStateFromConfig(
+  config: ScriptScheduleConfig,
+): ScriptScheduleFormState {
+  const intMatch =
+    config.trigger.type === "interval"
+      ? /^PT([1-9]\d*)([HMS])$/.exec(config.trigger.value)
+      : null;
+  return {
+    editingId: config.id,
+    preset: "custom",
+    title: config.title,
+    owner: config.owner,
+    command: config.command,
+    args: [...config.args],
+    cwd: config.cwd,
+    triggerType: config.trigger.type,
+    intervalNum: intMatch ? intMatch[1]! : "5",
+    intervalUnit: (intMatch ? intMatch[2]! : "M") as "S" | "M" | "H",
+    cronValue: config.trigger.type === "cron" ? config.trigger.value : "*/5 * * * *",
+    tz: config.trigger.tz,
+    outputMode: config.outputMode,
+    timeoutS: String(config.policy.timeout_s),
+    cooldownS: String(config.policy.cooldown_s),
+    recoveryThreshold: String(config.recoveryThreshold),
+    notify: config.policy.notify,
+    escalationKind: config.escalation.kind,
+    botId: config.escalation.botId ?? "",
+    triagePrompt: config.escalation.triagePrompt ?? "",
+    notifyDesktop: config.escalation.notifyDesktop,
+    plan: config.plan,
+    basePolicy: { ...config.policy },
+  };
+}
+
+export function addScriptFormArg(form: ScriptScheduleFormState): ScriptScheduleFormState {
+  if (form.args.length >= 64) return form;
+  return { ...form, args: [...form.args, ""] };
+}
+
+export function updateScriptFormArg(
+  form: ScriptScheduleFormState,
+  index: number,
+  value: string,
+): ScriptScheduleFormState {
+  if (index < 0 || index >= form.args.length) return form;
+  return { ...form, args: form.args.map((item, i) => (i === index ? value : item)) };
+}
+
+export function removeScriptFormArg(
+  form: ScriptScheduleFormState,
+  index: number,
+): ScriptScheduleFormState {
+  if (index < 0 || index >= form.args.length) return form;
+  return { ...form, args: form.args.filter((_, i) => i !== index) };
+}
+
+function parseStrictDecimalInt(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  return Number.isSafeInteger(num) ? num : null;
+}
+
+export function validateScriptForm(
+  form: ScriptScheduleFormState,
+  nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+): ScriptFormValidationResult {
+  const fieldErrors: Record<string, string> = {};
+  const errors: string[] = [];
+  const addErr = (field: string, msg: string) => {
+    if (!Object.prototype.hasOwnProperty.call(fieldErrors, field)) {
+      fieldErrors[field] = msg;
+    }
+    errors.push(msg);
+  };
+
+  let triggerValue = form.cronValue.trim();
+  if (form.triggerType === "interval") {
+    const num = parseStrictDecimalInt(form.intervalNum);
+    if (num === null || num < 1 || num > 9999) {
+      addErr("trigger.value", "固定间隔数值须为 1–9999 的整数");
+      triggerValue = form.intervalNum.trim();
+    } else {
+      triggerValue = `PT${num}${form.intervalUnit}`;
+    }
+  }
+
+  const timeoutS = parseStrictDecimalInt(form.timeoutS);
+  if (timeoutS === null || timeoutS < 1 || timeoutS > 86400) {
+    addErr("timeoutS", "超时秒数须为 1–86400 的整数");
+  }
+
+  const cooldownS = parseStrictDecimalInt(form.cooldownS);
+  if (cooldownS === null || cooldownS < 0 || cooldownS > 31536000) {
+    addErr("cooldownS", "冷却秒数须为非负整数");
+  }
+
+  const recoveryThreshold = parseStrictDecimalInt(form.recoveryThreshold);
+  if (recoveryThreshold === null || recoveryThreshold < 1 || recoveryThreshold > 10) {
+    addErr("recoveryThreshold", "连续恢复轮数须为 1–10 的整数");
+  }
+
+  const trimmedBotId = form.botId.trim();
+  const trimmedPrompt = form.triagePrompt.trim();
+
+  const candidate = {
+    ...(form.editingId ? { id: form.editingId } : {}),
+    title: form.title.trim(),
+    owner: form.owner.trim(),
+    plan: form.plan,
+    trigger: {
+      type: form.triggerType,
+      value: triggerValue,
+      tz: form.tz.trim(),
+    },
+    command: form.command,
+    args: [...form.args],
+    cwd: form.cwd,
+    outputMode: form.outputMode,
+    policy: {
+      ...form.basePolicy,
+      timeout_s: timeoutS !== null && timeoutS >= 1 && timeoutS <= 86400 ? timeoutS : 60,
+      cooldown_s: cooldownS ?? 1800,
+      notify: form.notify,
+    },
+    recoveryThreshold: recoveryThreshold ?? 2,
+    escalation: {
+      kind: form.escalationKind,
+      ...(form.escalationKind === "bot" && trimmedBotId ? { botId: trimmedBotId } : {}),
+      ...(trimmedPrompt ? { triagePrompt: trimmedPrompt } : {}),
+      notifyDesktop: form.notifyDesktop,
+    },
+  };
+
+  const sharedRes = validateScriptScheduleInput(candidate);
+  if (!sharedRes.ok) {
+    for (const [k, msg] of Object.entries(sharedRes.fieldErrors)) {
+      addErr(k, msg);
+    }
+  }
+
+  const nextTriggers = computeNextTriggers(candidate.trigger, nowIso, 3);
+
+  if (errors.length > 0 || !sharedRes.ok) {
+    return {
+      ok: false,
+      value: null,
+      fieldErrors,
+      errors,
+      nextTriggers,
+    };
+  }
+
+  return {
+    ok: true,
+    value: sharedRes.value,
+    fieldErrors: {},
+    errors: [],
+    nextTriggers,
+  };
+}
+
+export function formatScriptNextTriggersSummary(
+  validation: ScriptFormValidationResult,
+  triggerType: "cron" | "interval",
+): { text: string; isError: boolean } {
+  if (!validation.ok) {
+    const first = validation.errors[0] ?? "请先修正表单中的校验错误";
+    return { text: `存在 ${validation.errors.length} 项校验错误（${first}）`, isError: true };
+  }
+  const proj = validation.nextTriggers;
+  if (proj.kind === "list" && proj.items.length > 0) {
+    const first = proj.items[0]!;
+    const useSec = proj.hasSeconds;
+    const firstStr = useSec ? first.fullSec : first.full;
+    const rest = proj.items
+      .slice(1)
+      .map((it) =>
+        it.dateKey === first.dateKey ? (useSec ? it.hms : it.hm) : useSec ? it.mdhms : it.mdhm,
+      )
+      .join("、");
+    const anchorHint = triggerType === "interval" ? "（基于当前时刻按整周期估算）" : "";
+    return {
+      text: `预计触发：${firstStr}${rest ? `、${rest}` : ""}${anchorHint}`,
+      isError: false,
+    };
+  }
+  return {
+    text: proj.kind === "error" ? proj.message : "无法推算未来触发时刻",
+    isError: true,
+  };
 }
 
 export function filterScheduleTasks(

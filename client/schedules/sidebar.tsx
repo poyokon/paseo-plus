@@ -5,12 +5,12 @@ import { useCallback, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   SCHEDULES_SCREEN_ID,
+  SCRIPT_SCHEDULE_SOURCE,
   watchSchedules,
   type ScheduleFeedPayload,
 } from "../../shared/schedules";
 import {
   SOURCE_LABELS,
-  buildScheduleViewModel,
   fmtSGT,
   lookupLabel,
   type ScheduleViewModel,
@@ -18,6 +18,7 @@ import {
 import { createUiTokens, font, radius, space, stroke } from "../ui/tokens";
 import {
   advanceFeedCursor,
+  buildActiveScheduleViewModel,
   createFeedSeqCursor,
   shouldAcceptFeedPayload,
   type FeedSeqCursor,
@@ -42,24 +43,14 @@ function SchedulesSidebarItemInner({
 
   const attentionCount = useMemo(() => {
     if (!feed || feed.tasks.length === 0) return 0;
-    const vm = buildScheduleViewModel(
-      { as_of: feed.asOf, tasks: feed.tasks },
-      {
-        datasetKind: feed.datasetKind,
-        lastTrustedAsOf: feed.lastTrustedAsOf,
-        sourceDirLabel: feed.sourceDirLabel,
-        planFirstObserved: feed.planFirstObserved ?? null,
-        manualAnnotationKeys: feed.manualAnnotationKeys ?? null,
-        skippedFiles: feed.skippedFiles,
-      },
-    );
-    return vm.counts.attention;
+    return buildActiveScheduleViewModel(feed, "live").counts.attention;
   }, [feed]);
 
   const broken =
     subscription.status === "error" ||
     subscription.status === "closed" ||
-    feed?.datasetKind === "stale";
+    feed?.datasetKind === "stale" ||
+    Boolean(feed?.scriptError);
 
   return (
     <SidebarRow
@@ -154,7 +145,7 @@ export function SourceListPane({
   const sourceItems: SourceListItem[] = sourceKeys.map((src) => ({
     key: `source:${src}`,
     name: lookupLabel(SOURCE_LABELS, src),
-    icon: "Server",
+    icon: src === SCRIPT_SCHEDULE_SOURCE ? "Terminal" : "Server",
     count: vm.tasks.filter((task) => task.raw.source === src).length,
     tone: "muted",
   }));
