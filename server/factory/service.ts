@@ -1,3 +1,4 @@
+import { backgroundPaseo, serverPaseo } from "../background-paseo";
 import type { FactoryBotsBridge } from "../bots/autonomy";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
@@ -33,6 +34,7 @@ export function registerFactory(server: PluginServerContext, options?: { bots?: 
   const runner = new FactoryRunner({
     bots: options?.bots,
     onDesignFeedback: options?.onDesignFeedback,
+    serverPaseo: serverPaseo(server),
     async settings() {
       const state = await settings.read();
       if (state.status !== "ready") {
@@ -54,16 +56,16 @@ export function registerFactory(server: PluginServerContext, options?: { bots?: 
     void runner.observeHost(paseo).catch(() => {});
   };
   const removeOpen = server.addHook("agent.open.before", (input, context) => {
-    observeHost(context.paseo);
+    observeHost(backgroundPaseo(server, context));
     return factoryOpen(input, context);
   });
-  const removeCreate = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
+  const removeCreate = server.addHook("agent.create.after", async ({ agent }, context) => {
     if (agent.workspaceId && !agent.background) {
-      void runner.linkIndependentReview(agent.id, agent.workspaceId, agent.parentAgentId, paseo).catch(() => {});
+      void runner.linkIndependentReview(agent.id, agent.workspaceId, agent.parentAgentId, backgroundPaseo(server, context)).catch(() => {});
     }
   });
-  const removeTurnEnd = server.addHook("agent.turn.after", async ({ agent }, { paseo }) => {
-    void runner.peerTurnEnded(agent.id, paseo, agent.workspaceId).catch(() => {});
+  const removeTurnEnd = server.addHook("agent.turn.after", async ({ agent }, context) => {
+    void runner.peerTurnEnded(agent.id, backgroundPaseo(server, context), agent.workspaceId).catch(() => {});
   });
   const removeArchive = server.addHook("workspace.archive.after", async ({ workspace }) => {
     void runner.releaseWorkspacePreviews(workspace.id).catch((error) => {
@@ -72,7 +74,9 @@ export function registerFactory(server: PluginServerContext, options?: { bots?: 
   });
 
   server.handle(factorySnapshotRpc, (input, { paseo }) => runner.snapshot(input, paseo));
-  server.handle(factoryWatchSubscription, (input, { push, signal, paseo }) => {
+  server.handle(factoryWatchSubscription, (input, context) => {
+    const { push, signal } = context;
+    const paseo = backgroundPaseo(server, context);
     return new Promise<void>((resolve, reject) => {
       void runner
         .subscribe(input, push, signal, paseo, (error) => {

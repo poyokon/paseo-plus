@@ -207,8 +207,8 @@ export class BotScheduler {
     });
   }
 
-  async runNow(id: string, scheduleId: string, paseo: Paseo) {
-    this.observe(paseo);
+  async runNow(id: string, scheduleId: string, paseo: Paseo, background = paseo) {
+    this.observe(background);
     const result = await this.trigger(id, scheduleId, paseo);
     if (!result) throw new Error("巡检计划已停用或不存在");
     return result;

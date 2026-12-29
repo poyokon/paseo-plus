@@ -54,6 +54,7 @@ import type {
 export interface RecoveryHost {
   readonly closed: boolean;
   readonly lastPaseo: PaseoApi | null;
+  readonly serverPaseo?: PaseoApi;
   readonly runs: Map<string, FactoryRun>;
   readonly store: FactoryStore;
   readonly worktreeMeta: Map<string, WorktreeMeta>;
@@ -552,6 +553,9 @@ export async function recoverExecution(
             }
           }
         }
+        if (host.serverPaseo && host.serverPaseo !== paseo) {
+          for (const [id, handle] of reattached) reattached.set(id, host.serverPaseo.agents.ref(handle.id));
+        }
         const firstHandle = [...reattached.values()][0]!;
         next.status = "running";
         next.activeAgentId = firstHandle.id;
@@ -735,6 +739,7 @@ export async function recoverExecution(
         rescueReceipt ? "原岗位已空闲，准备请求补交一次本轮回执" : "已接续原岗位会话，等待本轮回执",
         host.now(),
       );
+      const recovered = host.serverPaseo && host.serverPaseo !== paseo ? host.serverPaseo.agents.ref(original.id) : original;
       if (rescueReceipt) next.slotExecution = { ...execution, rescueAttempts: 1 };
       next.status = recoveredStatus(run, receipt);
       next.activeAgentId = receipt ? null : original.id;
@@ -752,7 +757,7 @@ export async function recoverExecution(
       });
       host.invalidatedAgentIds.delete(original.id);
       host.agentBindings.set(original.id, { runId: run.id, slot: execution.slot, turnToken, executionId: execution.id });
-      host.recoveredAgents.set(run.id, original);
+      host.recoveredAgents.set(run.id, recovered);
       return next;
     }
     if (active || activeShardHandles.size) throw new Error("原岗位仍在运行或等待权限，请确认停写后继续");

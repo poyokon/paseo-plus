@@ -371,6 +371,7 @@ export class FactoryRunner {
 
   private loaded = false;
   private loadingPromise: Promise<void> | null = null;
+  private readonly serverPaseo?: PaseoApi;
   private lastPaseo: PaseoApi | null = null;
   private cachedSettings: FactorySettings | null = null;
   private closed = false;
@@ -395,6 +396,7 @@ export class FactoryRunner {
   constructor(options: FactoryRunnerOptions) {
     this.onDesignFeedback = options.onDesignFeedback;
     this.bots = options.bots;
+    this.serverPaseo = options.serverPaseo;
     this.readSettingsImpl = options.settings;
     this.store = options.store ?? new FactoryStore();
     this.hostChecks = options.hostChecks ?? new HostChecksManager({ now: options.now });
@@ -591,7 +593,7 @@ export class FactoryRunner {
 
   async flushConversationNotifications(paseo?: PaseoApi): Promise<void> {
     await this.ensureLoaded();
-    if (paseo) this.lastPaseo = paseo;
+    if (paseo) this.lastPaseo = this.serverPaseo ?? paseo;
     if (this.closed || !this.lastPaseo || this.store.storageWarning) return;
     await this.flushPendingNotifications();
   }
@@ -608,7 +610,7 @@ export class FactoryRunner {
 
   private bindPaseo(paseo: PaseoApi): void {
     const firstHost = !this.lastPaseo;
-    this.lastPaseo = paseo;
+    this.lastPaseo = this.serverPaseo ?? paseo;
     this.schedulePrPolling();
     this.scheduleExecutionRecovery();
     if (firstHost && this.loaded && !this.closed && !this.store.storageWarning) {
@@ -880,6 +882,7 @@ export class FactoryRunner {
       pendingSubmissions: this.pendingSubmissions,
       reviewShardTrackers: this.reviewShardTrackers,
       turnAborts: this.turnAborts,
+      serverPaseo: this.serverPaseo,
       recoveredAgents: this.recoveredAgents,
       recoveredShardAgents: this.recoveredShardAgents,
       shutdownAbort: this.shutdownAbort,
@@ -1051,7 +1054,7 @@ export class FactoryRunner {
         this.worktreeCleanupFor(runId, projectId, paseo, preparation, externalMerge, retainBranch),
       cleanupInvestigationWorkspaces: (run, paseo, enabled, bestEffort) =>
         this.cleanupInvestigationWorkspaces(run, paseo, enabled, bestEffort),
-      notifyLeadAgent: (run, message, paseo) => this.notifyLeadAgent(run, message, paseo),
+      notifyLeadAgent: (run, message, paseo) => this.notifyLeadAgent(run, message, this.serverPaseo ?? paseo),
     };
   }
 
@@ -4628,7 +4631,8 @@ export class FactoryRunner {
         if (current.recoveryPending && isServiceInterruptedRun(current) && (matchingSerial || matchingShard)) {
           const next = await this.recoverExecution(current, caller.paseo, undefined, true);
           if ((this.recoveredAgents.has(run.id) || this.recoveredShardAgents.has(run.id)) && next.status === "running") {
-            setImmediate(() => this.scheduleDrive(run.id, caller.paseo));
+            const paseo = this.serverPaseo ?? caller.paseo;
+            setImmediate(() => this.scheduleDrive(run.id, paseo));
           }
         }
       });
@@ -5394,7 +5398,8 @@ export class FactoryRunner {
     });
   }
 
-  private scheduleDrive(runId: string, paseo: PaseoApi): void {
+  private scheduleDrive(runId: string, fallback: PaseoApi): void {
+    const paseo = this.serverPaseo ?? fallback;
     if (this.closed || this.activeLoops.has(runId) || this.store.storageWarning) return;
     let completed = false;
     const loop = this.driveRun(runId, paseo).then(() => {
