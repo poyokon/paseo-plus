@@ -72,6 +72,70 @@ if (process.env.PREVIEW_MODE === "true" && !fs.existsSync(botsPath)) {
   fs.writeFileSync(botsPath, JSON.stringify({ version: 1, bots }), { flag: "wx", mode: 0o600 });
 }
 
+if (process.env.PREVIEW_MODE === "true") {
+  const inboxPath = path.join(dataDir, "design-inbox.json");
+  let inbox;
+  try {
+    inbox = JSON.parse(fs.readFileSync(inboxPath, "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      inbox = { version: 1, items: [], suppressed: [], radar: {},
+        settings: { enabled: true, intervalHours: 24, target: "~/.agents/skills/frontend-design/references/anti-patterns.jsonl" } };
+    } else {
+      console.warn("[preview] existing design inbox left untouched");
+    }
+  }
+  if (inbox?.version === 1 && Array.isArray(inbox.items) && !inbox.items.length &&
+    Array.isArray(inbox.suppressed) && inbox.settings?.target && inbox.radar) {
+    const sample = (key, hours, status, diffSummary, fields, previous) => {
+      const id = "ap-preview-" + key;
+      const createdAt = new Date(Date.now() - hours * 3600000).toISOString();
+      const draft = { id, category: "layout", severity: "P1", platforms: ["web"], components: ["panel"],
+        enforcement: "gate3_visual", ...fields };
+      return {
+        id, fingerprint: id, createdAt, status, revision: previous || status !== "pending" ? 1 : 0,
+        source: { kind: "factory-rework", runId: "示例 " + key }, diffSummary, draft,
+        ...(previous && { previousDraft: { ...draft, ...previous } }),
+        ...(status === "applied" && { appliedAt: createdAt, appliedPath: inbox.settings.target }),
+      };
+    };
+    const contrast = sample("01", 1, "pending",
+      "浅灰色的辅助文字在深色背景上容易失去对比度。让文字颜色跟随所在表面变化，用户在两种主题下都能读清日期和状态。", {
+        title: "让辅助文字在深浅主题下都清晰可读", category: "a11y", components: ["label"], platforms: ["all"],
+        dont: "给所有辅助文字套用同一个浅灰色，或仅靠降低透明度来区分信息层级。",
+        do: "从当前主题选取文字颜色，在实际背景上检查普通文字的对比度至少为 4.5:1。",
+        graduation_hint: "分别检查默认态和选中态，覆盖浅色与深色主题。",
+      }, { title: "提高辅助文字的对比度", do: "在两种主题下检查辅助文字是否清晰。" });
+    contrast.source = { kind: "external-radar", name: "WAI · 示例", sourceUrl: "https://www.w3.org/WAI/WCAG22/quickref/" };
+    const discarded = sample("05", 96, "discarded", "标题层级已经由共享样式统一定义，这条建议与现有规则重复。", {
+      title: "用字号和字重区分标题层级", category: "hierarchy", severity: "P2",
+      dont: "每个区块都使用最大字号。", do: "仅页面标题使用最高级字号。", graduation_hint: "检查各级标题的样式令牌。",
+    });
+    inbox.items = [
+      contrast,
+      sample("02", 4, "pending", "窄屏下路径会挤占操作区。优先保留文件名和常用操作，让用户不必横向滚动。", {
+        title: "长路径为主要操作留出空间", platforms: ["mobile", "web"], components: ["toolbar"],
+        dont: "让完整路径撑宽工具栏，把保存按钮挤出屏幕。", do: "允许路径所在列收缩，省略中间目录并保留文件名。",
+        graduation_hint: "在窄屏验证 scrollWidth <= clientWidth。", enforcement: "gate2_static",
+      }, { do: "空间不足时缩短路径。" }),
+      sample("03", 14, "pending", "紧邻的保存和删除按钮容易引发误触。分开两个操作，并在删除前让用户核对对象。", {
+        title: "将删除操作与保存按钮分区", category: "interaction", severity: "P0", components: ["button"],
+        dont: "将删除按钮紧贴保存按钮。", do: "将删除入口移到操作栏另一端，并在确认条中标明对象。",
+        graduation_hint: "确认取消操作不会改变数据。",
+      }),
+      sample("04", 48, "applied", "弹窗关闭后，键盘用户需要从原来的位置继续操作。", {
+        title: "关闭弹窗后恢复键盘焦点", category: "a11y", components: ["dialog"],
+        dont: "关闭后把焦点移回页面顶部。", do: "将焦点还给打开弹窗的按钮。", graduation_hint: "用键盘完成一次打开和关闭。",
+      }),
+      discarded,
+    ].filter(item => item.status === "discarded" || !inbox.suppressed.includes(item.fingerprint));
+    if (!inbox.suppressed.includes(discarded.fingerprint)) inbox.suppressed.push(discarded.fingerprint);
+    const temporary = inboxPath + "." + process.pid + ".tmp";
+    fs.writeFileSync(temporary, JSON.stringify(inbox), { flag: "wx", mode: 0o600 });
+    fs.renameSync(temporary, inboxPath);
+  }
+}
+
 const todosPath = path.join(dataDir, "todos.json");
 if (process.env.PREVIEW_MODE === "true" && !fs.existsSync(todosPath)) {
   const stamp = minutes => new Date(Date.now() - minutes * 60000).toISOString();

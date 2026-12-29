@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import {
-  designSettings, inboxFile, type InboxEvent, type InboxFile, type InboxSnapshot, type Proposal, type Rule,
+  designSettings, inboxFile, type DesignSource, type SourceState, type InboxEvent, type InboxFile, type InboxSnapshot, type Proposal, type Rule,
 } from "../../shared/design-inbox";
 import { pluginDataFile, writeJsonAtomic } from "../data-dir";
 
@@ -10,6 +10,20 @@ export type Candidate = Pick<Proposal, "source" | "diffSummary"> & {
 };
 type Listener = (event: InboxEvent) => void;
 const defaultTarget = "~/.agents/skills/frontend-design/references/anti-patterns.jsonl";
+
+type Settings = InboxSnapshot["settings"];
+export type ScanResult = { source: DesignSource; state: SourceState; candidates: Candidate[] };
+
+function schedule({ radar, settings }: InboxFile) {
+  delete radar.nextScanAt;
+  if (settings.enabled && settings.sources.some(source => source.enabled) && radar.lastScan) {
+    radar.nextScanAt = new Date(Date.parse(radar.lastScan) + settings.intervalHours * 3600000).toISOString();
+  }
+  const failures = settings.sources.filter(source => source.enabled && settings.sourceStates[source.id]?.error);
+  if (failures.length) radar.error = failures[0].name + " · " + settings.sourceStates[failures[0].id].error +
+    (failures.length > 1 ? "（共 " + failures.length + " 个信源异常）" : "");
+  else if (Object.keys(settings.sourceStates).length) delete radar.error;
+}
 
 function snapshot({ items, radar, settings }: InboxFile): InboxSnapshot {
   return { items, radar, settings };
@@ -36,6 +50,7 @@ export class InboxStore {
     try {
       const state = inboxFile.parse(JSON.parse(data));
       if (this.override) state.settings.target = designSettings.shape.target.parse(this.override);
+      schedule(state);
       return state;
     } catch { throw new Error("设计收件箱或目标路径无效，已保留原文件"); }
   }
@@ -81,28 +96,49 @@ export class InboxStore {
     return run;
   }
 
-  update(settings: InboxSnapshot["settings"]) {
+  update(settings: Omit<Settings, "sources" | "sourceStates"> & Partial<Settings>) {
     return this.write(state => {
       if (this.override && settings.target !== this.override) throw new Error("目标路径已由环境变量锁定");
-      state.settings = designSettings.parse(settings);
-      return state.settings;
+      const current = state.settings;
+      const next = designSettings.parse({ ...settings, sources: settings.sources ?? current.sources, sourceStates: {} });
+      for (const source of next.sources) {
+        const old = current.sources.find(item => item.id === source.id);
+        if (current.target === next.target && old?.url === source.url &&
+          JSON.stringify(old.platforms) === JSON.stringify(source.platforms) && current.sourceStates[source.id]) {
+          next.sourceStates[source.id] = current.sourceStates[source.id];
+        }
+      }
+      state.settings = next;
+      delete state.radar.error;
+      schedule(state);
+      return next;
     });
   }
 
-  collect(candidates: Candidate[], radar?: InboxSnapshot["radar"]) {
+  collect(candidates: Candidate[], scan?: { results: ScanResult[]; target: string }) {
     return this.write(state => {
       const known = new Set([...state.suppressed, ...state.items.map(item => item.fingerprint)]);
       let added = 0;
-      for (const { key, source, draft, diffSummary } of candidates) {
+      const insert = ({ key, source, draft, diffSummary }: Candidate) => {
         const fingerprint = createHash("sha256").update(key.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim()).digest("hex");
-        if (known.has(fingerprint)) continue;
+        if (known.has(fingerprint)) return;
         known.add(fingerprint);
         const id = "ap-inbox-" + fingerprint;
         state.items.unshift({ id, fingerprint, source, diffSummary, draft: { ...draft, id },
           createdAt: new Date().toISOString(), revision: 0, status: "pending" });
         added++;
+      };
+      candidates.forEach(insert);
+      if (scan && scan.target === state.settings.target) {
+        for (const result of scan.results) {
+          if (!state.settings.sources.some(source => JSON.stringify(source) === JSON.stringify(result.source))) continue;
+          const before = added;
+          result.candidates.forEach(insert);
+          state.settings.sourceStates[result.source.id] = { ...result.state, addedCount: added - before };
+        }
+        state.radar = { lastScan: new Date().toISOString() };
+        schedule(state);
       }
-      if (radar) state.radar = radar;
       return { added };
     });
   }

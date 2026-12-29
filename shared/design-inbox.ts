@@ -15,7 +15,43 @@ export const ruleSchema = z.strictObject({
   graduation_hint: text.max(1000),
 });
 export type Rule = z.infer<typeof ruleSchema>;
+export const sourceUrl = text.max(2048).refine(value => {
+  if (!/^https:\/\/[^/\\\s]/.test(value) || /[\\\s#]/.test(value)) return false;
+  try {
+    const { hostname, username, password } = new URL(value);
+    return !username && !password && !value.split("/")[2].includes("@") &&
+      /^(?:[a-z0-9-]+\.)+[a-z]{2,}$/.test(hostname) &&
+      !/\.(?:localhost|local|internal|home|lan|localdomain|corp|intranet|arpa|onion)$/.test(hostname);
+  } catch { return false; }
+});
+export const designSource = z.strictObject({
+  id: text.regex(/^[a-z0-9][a-z0-9_-]{0,79}$/i).refine(id => !(id in Object.prototype)),
+  name: text.max(80), url: sourceUrl, enabled: z.boolean(), platforms: ruleSchema.shape.platforms.optional(),
+});
+export type DesignSource = z.infer<typeof designSource>;
+export const defaultSources: DesignSource[] = [
+  { id: "apple", name: "Apple HIG", url: "https://developer.apple.com/design/human-interface-guidelines/accessibility.md", enabled: true },
+  { id: "fluent", name: "Microsoft Fluent 2", url: "https://fluent2.microsoft.design/accessibility", enabled: true },
+  { id: "material", name: "Material 3 Expressive", url: "https://design.google/library/expressive-material-design-google-research", enabled: true },
+  { id: "linear", name: "Linear Design", url: "https://linear.app/now/how-we-redesigned-the-linear-ui", enabled: true },
+  { id: "geist", name: "Vercel Geist", url: "https://vercel.com/geist/colors", enabled: true },
+  { id: "wai", name: "WCAG / WAI", url: "https://www.w3.org/WAI/WCAG22/quickref/", enabled: true },
+];
+function normalizedUrl(value: string) {
+  try { return new URL(value).href; }
+  catch { return value; }
+}
+const sources = z.array(designSource).max(64).refine(list =>
+  new Set(list.map(source => source.id)).size === list.length &&
+  new Set(list.map(source => normalizedUrl(source.url))).size === list.length);
+const sourceState = z.strictObject({
+  contentHash: z.string().optional(), lastCheckedAt: z.iso.datetime(),
+  status: z.enum(["ok", "unchanged", "error"]), error: text.optional(), addedCount: z.int().nonnegative(),
+});
+export type SourceState = z.infer<typeof sourceState>;
 export const designSettings = z.strictObject({
+  sources: sources.default(() => defaultSources.map(source => ({ ...source }))),
+  sourceStates: z.record(designSource.shape.id, sourceState).default({}),
   enabled: z.boolean(),
   intervalHours: z.int().min(1).max(720),
   target: text.max(1024).regex(/^(?:~)?\/(?:[^/\0\r\n]+\/)*anti-patterns\.jsonl$/)
@@ -35,15 +71,15 @@ export type Proposal = z.infer<typeof proposal>;
 export const inboxSnapshot = z.strictObject({
   settings: designSettings,
   items: z.array(proposal),
-  radar: z.strictObject({ lastScan: z.iso.datetime().optional(), error: text.optional() }),
+  radar: z.strictObject({ lastScan: z.iso.datetime().optional(), nextScanAt: z.iso.datetime().optional(), error: text.optional() }),
 });
 export type InboxSnapshot = z.infer<typeof inboxSnapshot>;
 const empty = z.strictObject({});
 const inboxEvent = z.union([inboxSnapshot, z.strictObject({ error: text })]);
 export type InboxEvent = z.infer<typeof inboxEvent>;
 export const watchInbox = defineSubscription({ name: "design-inbox.watch", input: z.strictObject({ attempt: z.int().optional() }), event: inboxEvent });
-export const scanInbox = defineRpc({ name: "design-inbox.scan-now", input: empty, output: z.object({ added: z.int() }) });
-export const updateInbox = defineRpc({ name: "design-inbox.update-settings", input: designSettings, output: designSettings });
+export const scanInbox = defineRpc({ name: "design-inbox.scan-now", input: empty.extend({ force: z.boolean().optional() }), output: z.object({ added: z.int() }) });
+export const updateInbox = defineRpc({ name: "design-inbox.update-settings", input: designSettings.extend({ sources: sources.optional(), sourceStates: designSettings.shape.sourceStates.optional() }), output: designSettings });
 export const listInbox = defineRpc({ name: "design-inbox.list", input: empty, output: inboxSnapshot });
 const selection = z.strictObject({ id: text, revision: z.int().nonnegative() });
 export const applyProposal = defineRpc({

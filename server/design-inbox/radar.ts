@@ -1,82 +1,46 @@
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { clearTimeout, setTimeout } from "node:timers";
-import type { Candidate, InboxStore } from "./store";
+import { z } from "zod";
+import { ruleSchema, type DesignSource, type InboxSnapshot } from "../../shared/design-inbox";
+import { DesignError, generate, readable, type DesignAI } from "./completion";
+import { cleanBody, fetchText } from "./source";
+import type { InboxStore, ScanResult } from "./store";
 
-const sources = [
-  {
-    name: "Apple HIG", url: "https://developer.apple.com/design/human-interface-guidelines/accessibility.md",
-    match: /dynamic type|larger text|text size/i, component: "text", category: "a11y",
-    title: "放大字号后保留完整操作入口", dont: "不要用固定行高裁掉放大后的文字。",
-    do: "允许内容随字号增高，放大系统字体后检查标签和操作仍可见。",
-  },
-  {
-    name: "Fluent 2", url: "https://fluent2.microsoft.design/accessibility",
-    match: /keyboard navigation|focus order/i, component: "navigation", category: "a11y",
-    title: "让键盘焦点跟随阅读顺序", dont: "不要只用鼠标验证页面导航。",
-    do: "逐个检查键盘焦点的顺序和可见性，关闭浮层后将焦点交还触发控件。",
-  },
-  {
-    name: "Material 3 Expressive", url: "https://design.google/library/expressive-material-design-google-research",
-    match: /key actions|grouping like elements/i, component: "button", category: "hierarchy",
-    title: "用分组突出关键动作", dont: "不要对所有操作使用相同的强强调。",
-    do: "按任务关系分组，用形状和层级突出当前最重要的动作，次要动作降低强调。",
-  },
-  {
-    name: "Linear", url: "https://linear.app/now/how-we-redesigned-the-linear-ui",
-    match: /visual noise|hierarchy|contrast/i, component: "sidebar", category: "hierarchy",
-    title: "降低导航区的视觉干扰", dont: "不要让常驻导航与工作内容争夺视觉重心。",
-    do: "弱化非活动导航的背景和装饰，保留清晰的选中态，再核对正文层级。",
-  },
-  {
-    name: "Geist", url: "https://vercel.com/geist/colors",
-    match: /backgrounds|color scales/i, component: "theme", category: "color",
-    title: "区分背景与交互色阶", dont: "不要让背景、悬停和选中共用一个色阶。",
-    do: "为背景与交互状态分别绑定语义令牌，在两套主题中核对每次状态变化。",
-  },
-] as const;
+const output = z.strictObject({
+  proposals: z.array(ruleSchema.omit({ id: true }).extend({
+    title: z.string().trim().min(1).max(64), diffSummary: z.string().trim().min(1).max(180),
+    components: z.array(z.string().trim().min(1).max(60)).min(1).max(12),
+  }).refine(rule => [rule.title, rule.diffSummary, rule.dont, rule.do, rule.graduation_hint].every(readable)
+    && rule.components.every(component => !/[<>\uFFFD]/.test(component)))).max(3),
+});
 
-type Fetcher = (url: string, signal: AbortSignal) => Promise<string>;
-
-async function fetchText(url: string, signal: AbortSignal) {
-  const response = await fetch(url, { redirect: "error", signal: signal as NonNullable<RequestInit["signal"]> });
-  if (!response.ok || !response.body) {
-    await response.body?.cancel();
-    throw new Error("信源不可用");
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let size = 0;
-  let text = "";
+async function library(target: string) {
+  const path = target.startsWith("~/") ? join(homedir(), target.slice(2)) : target;
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.length;
-      if (size > 2_000_000) throw new Error("信源响应过大");
-      text += decoder.decode(value, { stream: true });
-    }
-    return text + decoder.decode();
-  } finally { await reader.cancel(); }
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size > 8_000_000) throw new Error();
+      const rules: string[] = [];
+      for (const line of (await file.readFile("utf8")).split("\n")) {
+        if (!line.trim()) continue;
+        const { id, title } = ruleSchema.pick({ id: true, title: true }).strip().parse(JSON.parse(line));
+        rules.push(id + " " + title);
+      }
+      return rules;
+    } finally { await file.close(); }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw new DesignError("无法读取规范库，请检查路径、权限和 JSONL 格式");
+  }
 }
 
-function analyze(source: typeof sources[number], raw: string): Candidate[] {
-  const text = raw.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
-  const proposals: Candidate[] = [];
-  for (const topic of sources) {
-    const hit = topic.match.exec(text);
-    if (!hit || (topic !== source && hit[0].split(" ").length < 2)) continue;
-    const context = text.slice(Math.max(0, hit.index - 55), hit.index + hit[0].length + 80).trim();
-    proposals.push({
-      key: source.url + ":" + topic.component,
-      source: { kind: "external-radar", name: source.name, sourceUrl: source.url },
-      diffSummary: `${source.name} · …${context}…\n建议补充检查：${topic.dont}`,
-      draft: { title: topic.title, category: topic.category, severity: "P1", platforms: ["all"],
-        components: [topic.component], dont: topic.dont, do: topic.do, enforcement: "gate3_visual",
-        graduation_hint: "在代表性页面验证变化前后的可用性" },
-    });
-  }
-  if (!proposals.length) throw new Error("未找到对应设计依据");
-  return proposals;
-}
+const normalize = (value: string) => value.normalize("NFKC").toLowerCase().replace(/[\p{P}\s]/gu, "");
+type Options = DesignAI & { fetcher?: typeof fetchText };
 
 function detached(timer: number | NodeJS.Timeout) {
   if (typeof timer !== "number") timer.unref();
@@ -85,15 +49,15 @@ function detached(timer: number | NodeJS.Timeout) {
 
 export class Radar {
   private store: InboxStore;
-  private fetcher: Fetcher;
+  private options: Options;
   private timer?: number | NodeJS.Timeout;
   private running?: Promise<{ added: number }>;
   private generation = 0;
   private stop = new AbortController();
 
-  constructor(store: InboxStore, fetcher: Fetcher = fetchText) {
+  constructor(store: InboxStore, options: Options) {
     this.store = store;
-    this.fetcher = fetcher;
+    this.options = options;
   }
 
   reschedule() {
@@ -101,8 +65,8 @@ export class Radar {
     clearTimeout(this.timer);
     if (this.stop.signal.aborted) return;
     void this.store.list().then(({ settings, radar }) => {
-      if (this.generation !== generation || !settings.enabled) return;
-      const due = radar.lastScan ? Date.parse(radar.lastScan) + settings.intervalHours * 3600000 : Date.now();
+      if (this.generation !== generation || !settings.enabled || !settings.sources.some(source => source.enabled)) return;
+      const due = radar.nextScanAt ? Date.parse(radar.nextScanAt) : Date.now();
       const delay = Math.min(2147483647, Math.max(0, due - Date.now()));
       this.timer = detached(setTimeout(() => {
         if (due > Date.now()) this.reschedule();
@@ -111,9 +75,9 @@ export class Radar {
     }).catch(() => {});
   }
 
-  scan() {
+  scan(force = false) {
     if (this.running) return this.running;
-    this.running = this.run().then(value => {
+    this.running = this.run(force).then(value => {
       this.reschedule();
       return value;
     }, error => {
@@ -126,17 +90,59 @@ export class Radar {
     return this.running;
   }
 
-  private async run() {
-    this.stop.signal.throwIfAborted();
-    const signal = AbortSignal.any([this.stop.signal, AbortSignal.timeout(12000)]);
-    const results = await Promise.allSettled(sources.map(async source =>
-      analyze(source, await this.fetcher(source.url, signal))));
-    this.stop.signal.throwIfAborted();
-    const failed = sources.filter((_, index) => results[index].status === "rejected");
-    return this.store.collect(results.flatMap(result => result.status === "fulfilled" ? result.value : []), {
-      lastScan: new Date().toISOString(),
-      ...(failed.length && { error: "未能核验以下信源，请稍后重新扫描：" + failed.map(source => source.name).join("、") }),
-    });
+  private async run(force: boolean) {
+    const { signal } = this.stop;
+    signal.throwIfAborted();
+    const { settings, items } = await this.store.list();
+    const existing = items.map(item => item.id + " " + item.draft.title);
+    const results: ScanResult[] = [];
+    const enabled = settings.sources.filter(source => source.enabled);
+    let summary: Promise<string[]> | undefined;
+    const getRules = () => summary ??= library(settings.target).then(rules => [...rules, ...existing]);
+    const queue = [...enabled];
+    const worker = async () => {
+      for (let source = queue.shift(); source; source = queue.shift()) {
+        signal.throwIfAborted();
+        results.push(await this.check(source, settings, force, getRules));
+      }
+    };
+    await Promise.all([worker(), worker()]);
+    signal.throwIfAborted();
+    return this.store.collect([], { results, target: settings.target });
+  }
+
+  private async check(source: DesignSource, settings: InboxSnapshot["settings"], force: boolean,
+    getRules: () => Promise<string[]>): Promise<ScanResult> {
+    const previous = settings.sourceStates[source.id];
+    const { signal } = this.stop;
+    const checked = () => ({ lastCheckedAt: new Date().toISOString(), addedCount: 0 });
+    try {
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(12000)]);
+      const body = cleanBody(await (this.options.fetcher ?? fetchText)(source.url, deadline));
+      if (!body) throw new DesignError("信源没有可读正文，请检查链接");
+      const contentHash = createHash("sha256").update(body).digest("hex");
+      if (!force && previous?.status !== "error" && contentHash === previous?.contentHash) {
+        return { source, candidates: [], state: { ...checked(), contentHash, status: "unchanged" } };
+      }
+      const rules = await getRules();
+      const { proposals } = await generate(this.options,
+        "你是设计规范评审员。根据正文提炼零至三条高价值、具体可验证的新增规则，跳过已有规范与同义重复项。证据不足返回空数组。标题简明，diffSummary 用两句话解释问题影响和改进依据，正反例可直接执行，适用端遵守信源限制。",
+        { source: source.name, platforms: source.platforms, existing: rules.join("\n").slice(0, 8000), body }, output, signal);
+      const titles = new Set(rules.map(rule => normalize(rule.slice(rule.indexOf(" ") + 1))));
+      const candidates = proposals.flatMap(({ diffSummary, ...draft }) => {
+        const key = normalize(draft.title);
+        if (titles.has(key)) return [];
+        titles.add(key);
+        rules.push("pending " + draft.title);
+        return [{ key: "radar:" + key, diffSummary, draft,
+          source: { kind: "external-radar" as const, sourceUrl: source.url, name: source.name } }];
+      });
+      return { source, candidates, state: { ...checked(), contentHash, status: "ok" } };
+    } catch (cause) {
+      signal.throwIfAborted();
+      const error = cause instanceof DesignError ? cause.message : "无法抓取正文，请检查公网地址、访问权限或网络";
+      return { source, candidates: [], state: { ...checked(), status: "error", error, contentHash: previous?.contentHash } };
+    }
   }
 
   async close() {
