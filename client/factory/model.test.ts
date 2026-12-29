@@ -54,6 +54,7 @@ const {
   safeUrl,
   sessionSelectionId,
   slotBindingSummary,
+  summarizeParallelReview,
   summarizeSidebarIndicators,
   summarizeWorkspaceBadge,
   workbenchRunOverview,
@@ -2101,4 +2102,151 @@ test("only live permission requests interrupt work, including while a previous r
   assert.equal(summarizeSidebarIndicators([resumed]).running, 1);
   assert.equal(workbenchRunOverview(resumed).status, "正在修改");
   assert.equal(summarizeWorkspaceBadge({ ...run, status: "done", phase: "done" }), null);
+});
+
+test("parallel review shards drive live status, progress, and multi-reviewer session switching", () => {
+  const legacy = makeRun("legacy-review", {
+    phase: "build",
+    status: "running",
+    activeSlot: "reviewer",
+    activeAgentId: "rev-single",
+    slotAgentIds: { planner: "plan-1", builder: "build-1", reviewer: "rev-single" },
+  });
+  assert.equal(summarizeParallelReview(legacy), null);
+  assert.equal(runStatusBadge(legacy).label, "正在复核");
+  assert.equal(buildRunProgress(legacy).label, "2/4 · 独立复核中");
+  assert.deepEqual(
+    buildRunSessions(legacy).map((s) => [s.agentId, s.roleLabel, s.isActive]),
+    [
+      ["plan-1", "规划", false],
+      ["build-1", "编码", false],
+      ["rev-single", "独立复核", true],
+    ],
+  );
+
+  const parallelRun = makeRun("parallel-review", {
+    phase: "build",
+    status: "running",
+    activeSlot: "reviewer",
+    activeAgentId: "rev-m2",
+    slotAgentIds: { planner: "plan-1", builder: "build-1" },
+    reviewShards: [
+      {
+        id: "shard-1",
+        executionId: "11111111-1111-4111-8111-111111111111",
+        agentId: "rev-m1",
+        workspaceId: "ws-1",
+        requirementRevision: 1,
+        reworkRound: 0,
+        itemIds: ["M1"],
+        status: "approved",
+        received: true,
+        verdict: "approved",
+        summary: "M1 已核验通过",
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: "abc1234",
+        startedAt: T1,
+        finishedAt: T2,
+        error: null,
+      },
+      {
+        id: "shard-2",
+        executionId: "22222222-2222-4222-8222-222222222222",
+        agentId: "rev-m2",
+        workspaceId: "ws-1",
+        requirementRevision: 1,
+        reworkRound: 0,
+        itemIds: ["M2"],
+        status: "running",
+        received: false,
+        verdict: null,
+        summary: null,
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: null,
+        startedAt: T2,
+        finishedAt: null,
+        error: null,
+      },
+      {
+        id: "shard-3",
+        executionId: "33333333-3333-4333-8333-333333333333",
+        agentId: "rev-m3",
+        workspaceId: "ws-1",
+        requirementRevision: 1,
+        reworkRound: 0,
+        itemIds: ["M3"],
+        status: "running",
+        received: false,
+        verdict: null,
+        summary: null,
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: null,
+        startedAt: T2,
+        finishedAt: null,
+        error: null,
+      },
+      {
+        id: "shard-4",
+        executionId: "44444444-4444-4444-8444-444444444444",
+        agentId: null,
+        workspaceId: null,
+        requirementRevision: 1,
+        reworkRound: 0,
+        itemIds: ["M4"],
+        status: "queued",
+        received: false,
+        verdict: null,
+        summary: null,
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: null,
+        startedAt: null,
+        finishedAt: null,
+        error: null,
+      },
+    ],
+  });
+
+  const summary = summarizeParallelReview(parallelRun);
+  assert.ok(summary);
+  assert.equal(summary.total, 4);
+  assert.equal(summary.completed, 1);
+  assert.equal(summary.running, 2);
+  assert.equal(summary.queued, 1);
+  assert.equal(summary.approved, 1);
+  assert.equal(summary.isActive, true);
+
+  assert.equal(workbenchRunOverview(parallelRun).status, "正在并行复核（1/4，2 路进行中）");
+  assert.equal(runStatusBadge(parallelRun).label, "并行复核 1/4");
+  assert.equal(summarizeWorkspaceBadge(parallelRun)?.label, "并行复核 1/4");
+  assert.equal(latestProgressLabel(parallelRun), "正在并行复核（已完成 1/4，2 路运行中）…");
+  assert.equal(buildPhaseStepper(parallelRun)[1].subLabel, "并行复核 1/4");
+  assert.equal(buildArtifactStats(parallelRun).teamPulse.roleLabel, "并行复核 1/4");
+  assert.equal(buildArtifactStats(parallelRun).teamPulse.stateLabel, "2 路运行中");
+
+  const progress = buildRunProgress(parallelRun);
+  assert.equal(progress.label, "2/4 · 并行复核中 (1/4 · 2 路)");
+  assert.equal(progress.stages[2].detailLabel, "并行 1/4 · 2 路中");
+  assert.equal(progress.stages[2].agentId, "rev-m2");
+
+  const sessions = buildRunSessions(parallelRun);
+  assert.deepEqual(
+    sessions.map((s) => [s.agentId, s.roleLabel, s.status, s.statusLabel, s.isActive]),
+    [
+      ["plan-1", "规划", "idle", "已结束", false],
+      ["build-1", "编码", "idle", "已结束", false],
+      ["rev-m1", "独立复核 · M1", "done", "已通过", false],
+      ["rev-m2", "独立复核 · M2", "running", "复核中", true],
+      ["rev-m3", "独立复核 · M3", "running", "复核中", true],
+    ],
+  );
+  assert.equal(sessions[2]?.summary, "M1 已核验通过");
+  assert.equal(sessions[3]?.shard?.id, "shard-2");
 });

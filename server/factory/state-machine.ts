@@ -1,4 +1,4 @@
-import { applyUserChange, checkCoverage, checkMvp, effectivePlan, projectScope } from "./scope";
+import { applyUserChange, checkCoverage, checkMvp, effectivePlan, findUnassignedDiffFiles, projectScope, validateShardCoverage } from "./scope";
 import { EMPTY_TEST_EVIDENCE, getCheckIssue, getVerificationBlockReason, canSupplementEvidence, latestCheckRunsByCommand } from "../../shared/factory-evidence";
 import {
   FACTORY_MAX_REWORK,
@@ -6,19 +6,23 @@ import {
   FactoryBuildReportSchema,
   FactoryCheckRunSchema,
   FactoryDeliverySchema,
+  FactoryDispatchSchema,
   FactoryInvestigationWorkspaceSchema,
   FactoryItemProgressSchema,
   FactoryPreviewSchema,
   FactoryRepoTargetSchema,
   FactoryReviewReportSchema,
+  FactoryReviewShardSchema,
   getRunRepos,
   isFactoryTerminalPhase,
   isMultiRepoRun,
   type FactoryRun,
   type FactoryBuildReport,
   type FactoryCheckRun,
+  type FactoryCommitEvidence,
   type FactoryDelivery,
   type FactoryDiffStats,
+  type FactoryDispatch,
   type FactoryEventActor,
   type FactoryExecutionKind,
   type FactoryInvestigationWorkspace,
@@ -30,6 +34,8 @@ import {
   type FactoryRepoDelivery,
   type FactoryRepoTarget,
   type FactoryReviewReport,
+  type FactoryReviewScopeNotes,
+  type FactoryReviewShard,
   type FactorySlot,
   type FactoryStopAt,
 } from "../../shared/factory";
@@ -162,6 +168,7 @@ export function invalidateStaleEvidence(run: FactoryRun): void {
   delete run.evidenceOnly;
   run.preview = null;
   run.review = null;
+  delete run.reviewShards;
   delete run.advisorReport;
   if (run.repos.length > 0) {
     run.repos = run.repos.map((repo) => ({
@@ -591,6 +598,7 @@ export function requeueForCiFailure(
   next.status = "running";
   next.activeSlot = "builder";
   next.activeAgentId = null;
+  delete next.reviewShards;
   next.review = {
     verdict: "rework",
     summary: failureSummary,
@@ -806,6 +814,7 @@ export function recordBuild(
   const next = cloneNext(run, nowIso);
   next.build = parsed;
   for (const item of next.plan?.items ?? []) item.state = "ready";
+  delete next.reviewShards;
   delete next.advisorReport;
   next.phase = "build";
   next.status = "running";
@@ -825,6 +834,10 @@ export function startEvidenceReview(run: FactoryRun, revision: number, nowIso: s
   next.activeSlot = "reviewer";
   next.activeAgentId = null;
   next.evidenceOnly = true;
+  delete next.reviewShards;
+  for (const item of next.plan?.items ?? []) {
+    if (item.state === "reviewing") item.state = "ready";
+  }
   next.stopAt = "preview";
   next.autoMergePr = false;
   next.lastError = null;
@@ -907,6 +920,544 @@ export function recordReview(
       ? `已达自动返工上限（${run.reworkRound}/${run.maxRework}），转交人工验收裁决：${result.summary}`
       : gap ? `复核已结束，验证未通过：${gap}`.slice(0, 450)
       : `独立复核通过，等待验收交付：${result.summary}`,
+    nowIso,
+  );
+  return next;
+}
+
+export type ReviewShardSpec = {
+  id: string;
+  executionId: string;
+  itemIds: readonly string[];
+};
+
+function cancelInFlightShardsInPlace(run: FactoryRun, nowIso: string, reason?: string): boolean {
+  let changed = false;
+  if (run.reviewShards) {
+    const trimmed = reason?.trim() || null;
+    for (const shard of run.reviewShards) {
+      if (shard.status === "queued" || shard.status === "running") {
+        shard.status = "canceled";
+        shard.finishedAt = nowIso;
+        if (trimmed) shard.error = trimmed;
+        changed = true;
+      }
+    }
+  }
+  for (const item of run.plan?.items ?? []) {
+    if (item.state === "reviewing") {
+      item.state = "ready";
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function nextRunningShardAgentId(shards: readonly FactoryReviewShard[] | undefined): string | null {
+  return shards?.find((shard) => shard.status === "running" && shard.agentId)?.agentId ?? null;
+}
+
+function prefixShardBlocker(itemIds: readonly string[], blocker: string): string {
+  const trimmed = blocker.trim();
+  if (!trimmed) return "";
+  if (itemIds.some((id) => trimmed.includes(id))) return trimmed;
+  return `[${itemIds.join(",")}] ${trimmed}`;
+}
+
+function clampScopeText(value: string | null | undefined, fallback: string): string {
+  const trimmed = value?.trim();
+  const text = trimmed && trimmed.length > 0 ? trimmed : fallback;
+  return text.slice(0, 4000);
+}
+
+export function initParallelReviewShards(
+  run: FactoryRun,
+  shards: readonly ReviewShardSpec[],
+  nowIso: string,
+  options?: { reuseCompleted?: boolean },
+): FactoryRun {
+  assertNotTerminal(run);
+  if (run.phase !== "build" || run.status !== "running" || run.activeSlot !== "reviewer") {
+    throw new Error(`当前状态（${run.phase}/${run.status}/${run.activeSlot ?? "none"}）无法初始化并行复核分片`);
+  }
+  const planItems = run.plan?.items ?? [];
+  if (planItems.length === 0 || shards.length === 0) {
+    throw new Error("并行复核分片不能为空");
+  }
+  const planItemIds = new Set(planItems.map((item) => item.id));
+  const next = cloneNext(run, nowIso);
+  const preserved: FactoryReviewShard[] = options?.reuseCompleted
+    ? (next.reviewShards ?? []).filter(
+        (shard) =>
+          shard.requirementRevision === next.requirementRevision &&
+          shard.reworkRound === next.reworkRound &&
+          shard.received &&
+          (shard.status === "approved" || shard.status === "rework"),
+      )
+    : [];
+  const coveredIds = new Set(preserved.flatMap((shard) => shard.itemIds));
+  const usedShardIds = new Set(preserved.map((shard) => shard.id));
+  const created: FactoryReviewShard[] = [];
+  for (const spec of shards) {
+    const remainingIds = spec.itemIds.filter((id) => !coveredIds.has(id));
+    if (remainingIds.length === 0) continue;
+    for (const id of remainingIds) {
+      if (!planItemIds.has(id)) {
+        throw new Error(`分片包含未知必做项编号：${id}`);
+      }
+      coveredIds.add(id);
+    }
+    let shardId = spec.id.trim();
+    if (!shardId || usedShardIds.has(shardId)) {
+      let suffix = usedShardIds.size + 1;
+      while (usedShardIds.has(`shard-${suffix}`)) suffix += 1;
+      shardId = `shard-${suffix}`;
+    }
+    usedShardIds.add(shardId);
+    created.push(
+      FactoryReviewShardSchema.parse({
+        id: shardId,
+        executionId: spec.executionId,
+        agentId: null,
+        workspaceId: null,
+        requirementRevision: next.requirementRevision,
+        reworkRound: next.reworkRound,
+        itemIds: remainingIds,
+        status: "queued",
+        received: false,
+        verdict: null,
+        summary: null,
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: null,
+        startedAt: null,
+        finishedAt: null,
+        error: null,
+      }),
+    );
+  }
+  const itemOrder = new Map(planItems.map((item, index) => [item.id, index]));
+  const combined = [...preserved, ...created].sort(
+    (a, b) => (itemOrder.get(a.itemIds[0]!) ?? 0) - (itemOrder.get(b.itemIds[0]!) ?? 0),
+  );
+  if (combined.length === 0) {
+    throw new Error("未生成有效的并行复核分片");
+  }
+  const missingPlanItems = planItems.filter((item) => !coveredIds.has(item.id)).map((item) => item.id);
+  if (missingPlanItems.length > 0) {
+    throw new Error(`并行复核分片缺少必做项：${missingPlanItems.join("、")}`);
+  }
+  const queuedItemIds = new Set(created.flatMap((shard) => shard.itemIds));
+  for (const item of next.plan?.items ?? []) {
+    if (queuedItemIds.has(item.id)) {
+      item.state = "ready";
+    }
+  }
+  next.reviewShards = combined;
+  next.activeAgentId = nextRunningShardAgentId(combined);
+  appendEvent(
+    next,
+    "reviewer",
+    "review_shards_initialized",
+    preserved.length > 0
+      ? `续跑并行复核：沿用已完成 ${preserved.length} 项，待复核 ${created.length} 个分片`
+      : `已拆分为 ${combined.length} 个并行复核分片`,
+    nowIso,
+  );
+  return next;
+}
+
+export function startReviewShard(
+  run: FactoryRun,
+  input: { shardId: string; executionId: string; agentId: string; dispatch?: FactoryDispatch },
+  nowIso: string,
+): FactoryRun {
+  assertNotTerminal(run);
+  if (run.phase !== "build" || run.status !== "running" || run.activeSlot !== "reviewer") {
+    throw new Error(`当前状态（${run.phase}/${run.status}/${run.activeSlot ?? "none"}）无法启动复核分片`);
+  }
+  const next = cloneNext(run, nowIso);
+  const shard = next.reviewShards?.find(
+    (entry) => entry.id === input.shardId && entry.executionId === input.executionId,
+  );
+  if (!shard || shard.status !== "queued") {
+    throw new Error(`未找到待启动的复核分片：${input.shardId}`);
+  }
+  shard.status = "running";
+  shard.agentId = input.agentId;
+  shard.workspaceId = next.workspaceId;
+  shard.startedAt = nowIso;
+  shard.finishedAt = null;
+  shard.error = null;
+  for (const item of next.plan?.items ?? []) {
+    if (shard.itemIds.includes(item.id)) {
+      item.state = "reviewing";
+    }
+  }
+  next.slotAgentIds = { ...next.slotAgentIds, reviewer: input.agentId };
+  if (!next.activeAgentId || !next.reviewShards?.some((entry) => entry.status === "running" && entry.agentId === next.activeAgentId)) {
+    next.activeAgentId = input.agentId;
+  }
+  if (!next.leadAgentId) {
+    next.leadAgentId = input.agentId;
+  }
+  if (input.dispatch) {
+    const parsedDispatch = FactoryDispatchSchema.parse(input.dispatch);
+    next.dispatches = [...(next.dispatches ?? []), parsedDispatch].slice(-60);
+  }
+  appendEvent(next, "reviewer", "agent_bound", `已分配会话 ${input.agentId}`, nowIso);
+  return next;
+}
+
+export function recordReviewShard(
+  run: FactoryRun,
+  shardId: string,
+  reviewReport: FactoryReviewReport,
+  nowIso: string,
+): FactoryRun {
+  assertNotTerminal(run);
+  if (run.phase !== "build" || run.status !== "running" || run.activeSlot !== "reviewer") {
+    throw new Error(`当前状态（${run.phase}/${run.status}/${run.activeSlot ?? "none"}）不能提交分片复核结果`);
+  }
+  const parsed = FactoryReviewReportSchema.parse(reviewReport);
+  const next = cloneNext(run, nowIso);
+  const shard = next.reviewShards?.find((entry) => entry.id === shardId);
+  if (!shard || shard.status !== "running" || shard.received) {
+    throw new Error(`分片 ${shardId} 未处于运行中或已提交回执`);
+  }
+  validateShardCoverage(shard.itemIds, parsed);
+  shard.received = true;
+  shard.status = parsed.verdict;
+  shard.verdict = parsed.verdict;
+  shard.summary = parsed.summary;
+  shard.blockers = parsed.blockers;
+  shard.advisories = parsed.advisories;
+  shard.unverified = parsed.unverified;
+  if (parsed.scopeNotes !== undefined) shard.scopeNotes = parsed.scopeNotes;
+  else delete shard.scopeNotes;
+  if (parsed.failureKind !== undefined) shard.failureKind = parsed.failureKind;
+  else delete shard.failureKind;
+  if (parsed.coverage !== undefined) shard.coverage = parsed.coverage;
+  else delete shard.coverage;
+  shard.commitSha = parsed.commitSha;
+  shard.finishedAt = nowIso;
+  shard.error = null;
+  const firstBlocker = parsed.blockers.find((entry) => entry.trim().length > 0);
+  for (const item of next.plan?.items ?? []) {
+    if (!shard.itemIds.includes(item.id)) continue;
+    const evidence = parsed.coverage?.items.find((entry) => entry.id === item.id);
+    if (parsed.verdict === "approved" && (evidence ? evidence.passed : true)) {
+      item.state = parsed.unverified.length === 0 ? "verified" : "ready";
+      if (evidence) item.detail = clampScopeText(evidence.evidence, "已核验");
+    } else {
+      item.state = "failed";
+      item.detail = clampScopeText(evidence?.evidence ?? firstBlocker ?? parsed.summary, "分片复核未通过");
+    }
+  }
+  if (next.activeAgentId === shard.agentId) {
+    next.activeAgentId = nextRunningShardAgentId(next.reviewShards);
+  }
+  appendEvent(
+    next,
+    "reviewer",
+    "review_shard_completed",
+    `分片 ${shard.id}（${shard.itemIds.join("、")}）${parsed.verdict === "approved" ? "通过" : "需返工"}：${parsed.summary}`,
+    nowIso,
+  );
+  return next;
+}
+
+export function failReviewShard(
+  run: FactoryRun,
+  shardId: string,
+  error: string,
+  nowIso: string,
+): FactoryRun {
+  assertNotTerminal(run);
+  const existing = run.reviewShards?.find((entry) => entry.id === shardId);
+  if (!existing || !["queued", "running"].includes(existing.status)) {
+    return run;
+  }
+  const next = cloneNext(run, nowIso);
+  const shard = next.reviewShards?.find((entry) => entry.id === shardId);
+  if (!shard) return run;
+  const detail = error.trim() || "分片复核失败";
+  shard.status = "failed";
+  shard.error = detail;
+  shard.finishedAt = nowIso;
+  for (const item of next.plan?.items ?? []) {
+    if (shard.itemIds.includes(item.id) && item.state === "reviewing") {
+      item.state = "failed";
+      item.detail = clampScopeText(detail, "分片复核失败");
+    }
+  }
+  if (next.activeAgentId === shard.agentId) {
+    next.activeAgentId = nextRunningShardAgentId(next.reviewShards);
+  }
+  appendEvent(
+    next,
+    "reviewer",
+    "review_shard_failed",
+    `分片 ${shard.id}（${shard.itemIds.join("、")}）失败：${detail}`,
+    nowIso,
+  );
+  return next;
+}
+
+export function cancelActiveReviewShards(
+  run: FactoryRun,
+  reason: string | undefined,
+  nowIso: string,
+): FactoryRun {
+  assertNotTerminal(run);
+  const hasActive = Boolean(
+    run.reviewShards?.some((shard) => shard.status === "queued" || shard.status === "running") ||
+      run.plan?.items?.some((item) => item.state === "reviewing"),
+  );
+  if (!hasActive) return run;
+  const next = cloneNext(run, nowIso);
+  cancelInFlightShardsInPlace(next, nowIso, reason);
+  next.activeAgentId = null;
+  const trimmed = reason?.trim();
+  appendEvent(
+    next,
+    "host",
+    "review_shards_canceled",
+    trimmed ? `已中止并行复核分片：${trimmed}` : "已中止并行复核分片",
+    nowIso,
+  );
+  return next;
+}
+
+export function finalizeParallelReview(
+  run: FactoryRun,
+  nowIso: string,
+  observedFiles: readonly string[] = run.diffStats?.files.map((file) => file.path) ?? [],
+  commitEvidence?: FactoryCommitEvidence,
+): FactoryRun {
+  assertNotTerminal(run);
+  if (run.phase !== "build" || run.status !== "running" || run.activeSlot !== "reviewer") {
+    throw new Error(`当前状态（${run.phase}/${run.status}/${run.activeSlot ?? "none"}）无法汇总并行复核结果`);
+  }
+  const rawShards = run.reviewShards ?? [];
+  if (rawShards.length === 0) {
+    throw new Error("缺少并行复核分片记录");
+  }
+  const incomplete = rawShards.filter(
+    (shard) => !shard.received || (shard.status !== "approved" && shard.status !== "rework"),
+  );
+  if (incomplete.length > 0) {
+    throw new Error(`仍有 ${incomplete.length} 个复核分片未完成`);
+  }
+  const planItems = run.plan?.items ?? [];
+  const itemOrder = new Map(planItems.map((item, index) => [item.id, index]));
+  const shards = [...rawShards].sort(
+    (a, b) => (itemOrder.get(a.itemIds[0]!) ?? 0) - (itemOrder.get(b.itemIds[0]!) ?? 0),
+  );
+  const coverageById = new Map<string, NonNullable<FactoryReviewReport["coverage"]>["items"][number]>();
+  const outsideScope: string[] = [];
+  const blockers: string[] = [];
+  const unverified: string[] = [];
+  const advisories: string[] = [];
+  const scopeNotes: FactoryReviewScopeNotes = [];
+  const seenScopeNotes = new Set<string>();
+  let failureKind: FactoryReviewReport["failureKind"];
+  let commitSha: string | null = null;
+  const failedItemIds: string[] = [];
+  let firstApprovedSummary: string | null = null;
+  let firstReworkSummary: string | null = null;
+
+  for (const shard of shards) {
+    if (!commitSha && shard.commitSha) commitSha = shard.commitSha;
+    if (shard.verdict === "approved" && shard.summary && !firstApprovedSummary) {
+      firstApprovedSummary = shard.summary;
+    }
+    if (shard.verdict === "rework") {
+      for (const id of shard.itemIds) {
+        if (!failedItemIds.includes(id)) failedItemIds.push(id);
+      }
+      if (shard.summary && !firstReworkSummary) firstReworkSummary = shard.summary;
+      if (shard.failureKind === "reasoning") {
+        failureKind = "reasoning";
+      } else if (!failureKind && shard.failureKind) {
+        failureKind = shard.failureKind;
+      }
+    }
+    for (const entry of shard.coverage?.items ?? []) {
+      if (!coverageById.has(entry.id)) {
+        coverageById.set(entry.id, entry);
+      }
+      if (!entry.passed && !failedItemIds.includes(entry.id)) {
+        failedItemIds.push(entry.id);
+      }
+    }
+    if (shard.verdict === "rework") {
+      const reworkEvidence = clampScopeText(
+        shard.blockers.find((entry) => entry.trim().length > 0) ?? shard.summary,
+        "分片复核要求返工",
+      );
+      for (const id of shard.itemIds) {
+        const existing = coverageById.get(id);
+        if (!existing) {
+          coverageById.set(id, { id, evidence: reworkEvidence, files: [], passed: false });
+        } else if (existing.passed && (shard.coverage?.outsideScope.length ?? 0) === 0) {
+          coverageById.set(id, { ...existing, passed: false });
+        }
+      }
+    }
+    for (const item of shard.coverage?.outsideScope ?? []) {
+      const trimmed = item.trim().slice(0, 4000);
+      if (trimmed && !outsideScope.includes(trimmed)) outsideScope.push(trimmed);
+    }
+    for (const blocker of shard.blockers) {
+      const formatted = prefixShardBlocker(shard.itemIds, blocker);
+      if (formatted && !blockers.includes(formatted)) blockers.push(formatted);
+    }
+    for (const gap of shard.unverified) {
+      const trimmed = gap.trim();
+      if (trimmed && !unverified.includes(trimmed)) unverified.push(trimmed);
+    }
+    for (const note of shard.advisories) {
+      const trimmed = note.trim();
+      if (trimmed && !advisories.includes(trimmed)) advisories.push(trimmed);
+    }
+    for (const note of shard.scopeNotes ?? []) {
+      const key = `${note.kind}\0${note.detail}`;
+      if (!seenScopeNotes.has(key) && scopeNotes.length < 4) {
+        seenScopeNotes.add(key);
+        scopeNotes.push(note);
+      }
+    }
+  }
+
+  const orderedCoverageItems = [...coverageById.values()].sort(
+    (a, b) => (itemOrder.get(a.id) ?? 0) - (itemOrder.get(b.id) ?? 0),
+  );
+  const coverage = orderedCoverageItems.length > 0 || outsideScope.length > 0
+    ? { items: orderedCoverageItems, outsideScope }
+    : undefined;
+
+  if (outsideScope.length > 0) {
+    const scopeBlocker = `存在越界改动：${outsideScope.join("；")}`;
+    if (!blockers.includes(scopeBlocker)) blockers.push(scopeBlocker);
+  }
+  const missingFiles = findUnassignedDiffFiles(run, coverage, observedFiles);
+  if (missingFiles.length > 0) {
+    for (const file of missingFiles) {
+      const clamped = file.trim().slice(0, 4000);
+      if (clamped && !outsideScope.includes(clamped)) outsideScope.push(clamped);
+    }
+    const missingBlocker = `存在未归属任何必做项的改动文件：${missingFiles.join("、")}`;
+    if (!blockers.includes(missingBlocker)) blockers.push(missingBlocker);
+    if (!failureKind) failureKind = "implementation";
+  }
+
+  const aggregatedCoverage = coverage
+    ? { items: orderedCoverageItems, outsideScope }
+    : outsideScope.length > 0
+      ? { items: [], outsideScope }
+      : undefined;
+
+  const hasReworkShard = shards.some((shard) => shard.verdict === "rework");
+  if (hasReworkShard && blockers.length === 0) {
+    blockers.push(firstReworkSummary ?? "分片复核要求返工");
+  }
+  const verdict = blockers.length > 0 || hasReworkShard ? "rework" : "approved";
+  const summary = verdict === "approved"
+    ? `并行复核通过（${shards.length}/${shards.length} 项）${firstApprovedSummary ? `：${firstApprovedSummary}` : ""}`.slice(0, 120)
+    : `并行复核发现 ${blockers.length} 项阻断${failedItemIds.length > 0 ? `（${failedItemIds.join("、")}）` : ""}${firstReworkSummary ? `：${firstReworkSummary}` : ""}`.slice(0, 120);
+
+  const next = cloneNext(run, nowIso);
+  delete next.remoteActivity;
+  delete next.evidenceOnly;
+  let mergedReport = FactoryReviewReportSchema.parse({
+    verdict,
+    summary,
+    blockers,
+    advisories,
+    unverified,
+    ...(scopeNotes.length > 0 ? { scopeNotes } : {}),
+    ...(verdict === "rework" && failureKind ? { failureKind } : {}),
+    ...(aggregatedCoverage ? { coverage: aggregatedCoverage } : {}),
+    ...(commitEvidence && Object.keys(commitEvidence).length > 0 ? { commitEvidence } : {}),
+    commitSha: commitSha ?? run.build?.commitSha ?? null,
+    at: nowIso,
+  });
+
+  if (run.advisorReport) {
+    const mergedBlockers = [...new Set([...run.advisorReport.blockers, ...mergedReport.blockers])];
+    const mergedUnverified = [...new Set([...run.advisorReport.unverified, ...mergedReport.unverified])];
+    const mergedAdvisories = [...new Set([...run.advisorReport.advisories, ...mergedReport.advisories])];
+    const forcedRework = mergedBlockers.length > 0 && mergedReport.verdict === "approved";
+    mergedReport = FactoryReviewReportSchema.parse({
+      ...mergedReport,
+      verdict: forcedRework ? "rework" : mergedReport.verdict,
+      summary: forcedRework ? `顾问阻断项尚未关闭：${run.advisorReport.summary}` : mergedReport.summary,
+      blockers: mergedBlockers,
+      unverified: mergedUnverified,
+      advisories: mergedAdvisories,
+      ...(forcedRework ? { failureKind: undefined } : {}),
+    });
+  }
+
+  next.review = mergedReport;
+  next.lastError = null;
+  const willRework =
+    mergedReport.verdict === "rework" &&
+    mergedReport.blockers.length > 0 &&
+    !run.evidenceOnly &&
+    run.reworkRound < run.maxRework;
+  checkCoverage(next, mergedReport, [...observedFiles], {
+    keepFailedState: !willRework && mergedReport.verdict === "rework",
+  });
+
+  if (willRework) {
+    next.reworkRound = run.reworkRound + 1;
+    next.phase = "build";
+    next.status = "running";
+    next.activeSlot = "builder";
+    next.activeAgentId = null;
+    appendEvent(
+      next,
+      "reviewer",
+      "review_rework",
+      `发现 ${mergedReport.blockers.length} 项阻断问题，自动返工（第 ${next.reworkRound}/${next.maxRework} 轮）：${mergedReport.summary}`,
+      nowIso,
+    );
+    return next;
+  }
+
+  next.phase = "review";
+  next.status = "ready";
+  next.activeSlot = null;
+  next.activeAgentId = null;
+  if (
+    run.executionKind === "git-code" &&
+    run.checkRuns.length === 0 &&
+    !next.review.unverified.includes(NO_CHECK_RUNS_UNVERIFIED_NOTE)
+  ) {
+    next.review = {
+      ...next.review,
+      unverified: [...next.review.unverified, NO_CHECK_RUNS_UNVERIFIED_NOTE],
+    };
+  }
+  const gap = getVerificationBlockReason(next);
+  if (gap) {
+    for (const item of next.plan?.items ?? []) {
+      if (item.state === "verified") item.state = "ready";
+    }
+  }
+  const hitCap = mergedReport.verdict === "rework" && mergedReport.blockers.length > 0;
+  appendEvent(
+    next,
+    "reviewer",
+    hitCap ? "review_cap_reached" : "review_ready",
+    hitCap
+      ? `已达自动返工上限（${run.reworkRound}/${run.maxRework}），转交人工验收裁决：${mergedReport.summary}`
+      : gap
+        ? `复核已结束，验证未通过：${gap}`.slice(0, 450)
+        : `并行独立复核通过，等待验收交付：${mergedReport.summary}`,
     nowIso,
   );
   return next;
@@ -1042,6 +1593,7 @@ export function completeDelivery(
   next.activeAgentId = null;
   next.lastError = null;
   next.completedAt = nowIso;
+  cancelInFlightShardsInPlace(next, nowIso);
   appendEvent(next, "user", "delivery_completed", parsed.summary, nowIso);
   return next;
 }
@@ -1062,6 +1614,7 @@ export function discardRun(
   next.activeAgentId = null;
   next.completedAt = nowIso;
   const trimmed = reason?.trim();
+  cancelInFlightShardsInPlace(next, nowIso, trimmed);
   appendEvent(next, "user", "run_discarded", trimmed ? `已放弃任务：${trimmed}` : "已放弃任务", nowIso);
   return next;
 }
@@ -1082,6 +1635,7 @@ export function pauseRun(
   next.activeSlot = run.activeSlot ?? defaultSlotForPhase(run);
   next.activeAgentId = null;
   const trimmed = note?.trim();
+  cancelInFlightShardsInPlace(next, nowIso, trimmed ? `已暂停：${trimmed}` : "用户暂停执行");
   appendEvent(next, "user", "run_paused", trimmed ? `已暂停：${trimmed}` : "用户暂停执行", nowIso);
   return next;
 }
@@ -1162,6 +1716,8 @@ export function reconcileInterruptedPr(
   next.activeAgentId = null;
   next.lastError = null;
   next.review = null;
+  cancelInFlightShardsInPlace(next, nowIso);
+  delete next.reviewShards;
   next.delivery = null;
   next.autopilot = false;
   next.autoMergePr = false;
@@ -1269,6 +1825,9 @@ export function resumeRun(
   } else {
     next.status = "running";
     next.activeSlot = run.activeSlot ?? defaultSlotForPhase(run);
+    if (next.activeSlot === "reviewer") {
+      cancelInFlightShardsInPlace(next, nowIso);
+    }
   }
   const trimmed = note?.trim();
   if (trimmed) next.recoveryLimits = appendConfirmedConstraints(next.recoveryLimits ?? [], [trimmed]);
@@ -1287,6 +1846,7 @@ export function failRun(
   next.activeSlot = run.activeSlot ?? defaultSlotForPhase(run);
   next.activeAgentId = null;
   next.lastError = error.trim() || "执行失败";
+  cancelInFlightShardsInPlace(next, nowIso, next.lastError);
   appendEvent(next, "host", "run_failed", next.lastError, nowIso);
   return next;
 }
@@ -1518,6 +2078,18 @@ export function retryRun(
   } else {
     next.status = "running";
     next.activeSlot = run.activeSlot ?? defaultSlotForPhase(run);
+    if (next.activeSlot === "reviewer") {
+      delete next.reviewShards;
+      for (const item of next.plan?.items ?? []) {
+        if (item.state === "reviewing" || item.state === "failed" || item.state === "verified") {
+          item.state = "ready";
+        }
+      }
+    } else if (next.activeSlot === "builder") {
+      for (const item of next.plan?.items ?? []) {
+        if (item.state === "reviewing" || item.state === "failed") item.state = "pending";
+      }
+    }
   }
   const trimmed = note?.trim();
   if (trimmed) next.recoveryLimits = appendConfirmedConstraints(next.recoveryLimits ?? [], [trimmed]);

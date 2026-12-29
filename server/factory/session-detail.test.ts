@@ -567,4 +567,55 @@ describe("fetchRunSessionDetail access control", () => {
     assert.equal(detail.entries.length, 0);
     assert.equal(detail.error, "timeline unavailable");
   });
+
+  test("authorizes parallel review shard agents directly as reviewer sessions without widening origin or lead access", async () => {
+    const run = makeRun({
+      id: "run-parallel-shards",
+      activeSlot: "reviewer",
+      activeAgentId: "ag-shard-2",
+      leadAgentId: "ag-external-lead",
+      originAgentId: "ag-origin-sup",
+      slotAgentIds: { builder: "ag-build-1", reviewer: "ag-shard-2" },
+      reviewShards: [
+        {
+          id: "shard-1",
+          executionId: "11111111-1111-4111-8111-111111111111",
+          agentId: "ag-shard-1",
+          workspaceId: "ws-shared",
+          requirementRevision: 1,
+          reworkRound: 0,
+          itemIds: ["M1"],
+          status: "approved",
+          received: true,
+          verdict: "approved",
+          summary: "M1 passed",
+        },
+        {
+          id: "shard-2",
+          executionId: "22222222-2222-4222-8222-222222222222",
+          agentId: "ag-shard-2",
+          workspaceId: "ws-shared",
+          requirementRevision: 1,
+          reworkRound: 0,
+          itemIds: ["M2"],
+          status: "running",
+          received: false,
+        },
+      ],
+    });
+
+    assert.equal(resolveRunSessionSlot(run, "ag-shard-1"), "reviewer");
+    assert.equal(resolveRunSessionSlot(run, "ag-shard-2"), "reviewer");
+    assert.equal(isDirectRunAgent(run, "ag-shard-1"), true);
+    assert.equal(isDirectRunAgent(run, "ag-shard-2"), true);
+    assert.equal(resolveRunSessionSlot(run, "ag-external-lead"), null);
+    assert.equal(resolveRunSessionSlot(run, "ag-origin-sup"), null);
+
+    const { paseo, refreshCalls, refetchCalls } = makeFakePaseo({});
+    const shard1Detail = await fetchRunSessionDetail(run, "ag-shard-1", paseo, 40);
+    assert.equal(shard1Detail.slot, "reviewer");
+    assert.equal(shard1Detail.agentId, "ag-shard-1");
+    assert.deepEqual(refreshCalls, []);
+    assert.deepEqual(refetchCalls, ["ag-shard-1"]);
+  });
 });

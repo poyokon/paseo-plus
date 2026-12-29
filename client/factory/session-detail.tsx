@@ -125,7 +125,12 @@ export function RunProgressTrack({
 
       <View style={{ flexDirection: "row", alignItems: "stretch", gap: 6, flexWrap: "wrap" }}>
         {progress.stages.map((stage) => {
-          const isSelected = Boolean(stage.agentId && activeAgentId === stage.agentId);
+          const isSelected = Boolean(
+            activeAgentId && (
+              activeAgentId === stage.agentId ||
+              (stage.key === "review" && run.reviewShards?.some((shard) => shard.agentId === activeAgentId))
+            ),
+          );
           const agentId = stage.agentId;
           const onPress = agentId && onSelectSession ? () => onSelectSession(agentId)
             : stage.key === "deliver" ? onSelectOverview : undefined;
@@ -451,6 +456,111 @@ function StageDeliverableBox({
             {run.build.changedFiles.slice(0, 10).map((file) => (
               <Text key={file} selectable style={{ color: t.muted, fontFamily: MONO_FONT, fontSize: 11 }}>
                 · {file}
+              </Text>
+            ))}
+          </View>
+        ) : null}
+      </View>
+    );
+  }
+
+  if (session.slot === "reviewer" && session.shard) {
+    const shard = session.shard;
+    const scopeLabel = shard.itemIds.join(", ");
+    const approved = shard.status === "approved" && shard.blockers.length === 0;
+    const hasProblem = shard.status === "rework" || shard.status === "failed" || shard.blockers.length > 0;
+    const statusText = shard.status === "running"
+      ? "复核中"
+      : shard.status === "queued"
+        ? "排队中"
+        : shard.status === "canceled"
+          ? "已取消"
+          : shard.status === "failed"
+            ? "执行出错"
+            : approved
+              ? "已通过"
+              : `需返工 · ${shard.blockers.length || 1} 项阻塞`;
+    const statusColor = approved
+      ? t.success
+      : hasProblem
+        ? t.danger
+        : shard.status === "running"
+          ? t.statusInfo
+          : t.muted;
+    const borderColor = approved
+      ? alphaHex(t.success, 0.38)
+      : hasProblem
+        ? alphaHex(t.danger, 0.42)
+        : t.border;
+    return (
+      <View
+        style={{
+          backgroundColor: t.surface0,
+          borderWidth: stroke.thin,
+          borderColor,
+          borderRadius: 10,
+          padding: 14,
+          gap: 8,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+          <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "700" }}>
+            {`独立复核分片 · ${scopeLabel}`}
+          </Text>
+          <Text style={{ color: statusColor, fontSize: 12, fontWeight: "600" }}>
+            {statusText}
+          </Text>
+        </View>
+        {shard.summary ? (
+          <Text selectable style={{ color: t.foreground, fontSize: 13, lineHeight: 20 }}>
+            {shard.summary}
+          </Text>
+        ) : shard.status === "running" || shard.status === "queued" ? (
+          <Text style={{ color: t.muted, fontSize: 12, lineHeight: 18 }}>
+            正在只读核验负责验收项与共享检查证据，完成后自动汇总。
+          </Text>
+        ) : null}
+        {shard.error ? (
+          <Text selectable style={{ color: t.danger, fontSize: 12, lineHeight: 18 }}>
+            {shard.error}
+          </Text>
+        ) : null}
+        {shard.blockers.length > 0 ? (
+          <View style={{ gap: 4 }}>
+            <Text style={{ color: t.danger, fontSize: 12, fontWeight: "600" }}>阻断项</Text>
+            {shard.blockers.map((item, idx) => (
+              <Text key={`${idx}:${item}`} selectable style={{ color: t.foreground, fontSize: 12, lineHeight: 18 }}>
+                · {item}
+              </Text>
+            ))}
+          </View>
+        ) : null}
+        {shard.advisories.length > 0 ? (
+          <View style={{ gap: 4 }}>
+            <Text style={{ color: t.warning, fontSize: 12, fontWeight: "600" }}>注意事项 / 建议</Text>
+            {shard.advisories.map((item, idx) => (
+              <Text key={`${idx}:${item}`} selectable style={{ color: t.muted, fontSize: 12, lineHeight: 18 }}>
+                · {item}
+              </Text>
+            ))}
+          </View>
+        ) : null}
+        {shard.unverified.length > 0 ? (
+          <View style={{ gap: 4 }}>
+            <Text style={{ color: t.warning, fontSize: 12, fontWeight: "600" }}>未验证项</Text>
+            {shard.unverified.map((item, idx) => (
+              <Text key={`${idx}:${item}`} selectable style={{ color: t.muted, fontSize: 12, lineHeight: 18 }}>
+                · {item}
+              </Text>
+            ))}
+          </View>
+        ) : null}
+        {shard.scopeNotes?.length ? (
+          <View style={{ gap: 4 }}>
+            <Text style={{ color: t.muted, fontSize: 12, fontWeight: "600" }}>后续与范围说明</Text>
+            {shard.scopeNotes.map((note, idx) => (
+              <Text key={idx} selectable style={{ color: t.muted, fontSize: 12, lineHeight: 18 }}>
+                {note.kind === "later-stage" ? "后续核验" : "约定范围外"} · {note.detail}
               </Text>
             ))}
           </View>

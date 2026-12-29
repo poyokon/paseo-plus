@@ -1329,6 +1329,18 @@ export function createFactoryTools(handlers: FactoryToolHandlers, opened?: Pick<
                       ...(run.review.scopeNotes === undefined ? {} : { reviewScopeNotes: run.review.scopeNotes }),
                     }
                   : {}),
+                ...(run.reviewShards && run.reviewShards.length > 0
+                  ? {
+                      reviewShards: run.reviewShards.map((shard) => ({
+                        id: shard.id,
+                        itemIds: shard.itemIds,
+                        status: shard.status,
+                        ...(shard.summary ? { summary: shard.summary } : {}),
+                        ...(shard.blockers.length > 0 ? { blockers: cleanStringList(shard.blockers) } : {}),
+                        ...(shard.error ? { error: shard.error } : {}),
+                      })),
+                    }
+                  : {}),
                 delivery: run.delivery,
                 lastError: run.lastError,
                 updatedAt: run.updatedAt,

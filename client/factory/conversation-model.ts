@@ -12,6 +12,7 @@ import {
   needsUserAttention,
   newestRunsFirst,
   conversationPreviews,
+  summarizeParallelReview,
   type AcceptanceSummary,
 } from "./model";
 
@@ -240,11 +241,23 @@ export function conversationCard(
       stepDetail = run.plan ? "正在按意见修订方案" : "正在调研并生成方案";
     } else if (run.phase === "build") {
       if (run.activeSlot === "reviewer") {
-        status = "复核中";
-        stepDetail =
-          evidence.failedChecks.length > 0
-            ? `独立复核中（${evidence.failedChecks.length} 项检查未通过）`
-            : "独立复核中";
+        const parallel = summarizeParallelReview(run);
+        if (parallel) {
+          status = `并行复核 ${parallel.completed}/${parallel.total}`;
+          const runningDetail = parallel.running > 0
+            ? `已完成 ${parallel.completed}/${parallel.total}，${parallel.running} 路进行中`
+            : `已完成 ${parallel.completed}/${parallel.total}`;
+          stepDetail =
+            evidence.failedChecks.length > 0
+              ? `并行独立复核中（${runningDetail}，${evidence.failedChecks.length} 项检查未通过）`
+              : `并行独立复核中（${runningDetail}）`;
+        } else {
+          status = "复核中";
+          stepDetail =
+            evidence.failedChecks.length > 0
+              ? `独立复核中（${evidence.failedChecks.length} 项检查未通过）`
+              : "独立复核中";
+        }
       } else if (run.reworkRound > 0) {
         status = `返工中 (${run.reworkRound}/${run.maxRework})`;
         stepDetail =

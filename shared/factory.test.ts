@@ -11,23 +11,28 @@ const {
   DEFAULT_FACTORY_SETTINGS,
   DEFAULT_FACTORY_WORKSPACE_LABEL,
   FACTORY_CONTROL_ACTIONS,
+  FACTORY_DEFAULT_REVIEW_CONCURRENCY,
   FACTORY_DELIVERY_MODES,
   FACTORY_DELIVERY_MODE_LABELS,
   FACTORY_EXECUTION_KINDS,
   FACTORY_EXECUTION_KIND_LABELS,
   FACTORY_LOCAL_CHECKS,
+  FACTORY_MAX_REVIEW_CONCURRENCY,
   FACTORY_MAX_REWORK,
   FACTORY_PANEL_ID,
   FACTORY_PHASES,
   FACTORY_PHASE_LABELS,
+  FACTORY_PLAN_ITEM_STATES,
   FACTORY_PROVIDER_ID,
   FACTORY_REPO_ROLES,
   FACTORY_REPO_ROLE_LABELS,
+  FACTORY_REVIEW_SHARD_STATUSES,
   FACTORY_RISK_LEVELS,
   FACTORY_RISK_LEVEL_LABELS,
   FACTORY_RUN_LABEL,
   FACTORY_SCREEN_ID,
   FACTORY_SETTINGS_ID,
+  FACTORY_SHARD_LABEL,
   FACTORY_SLOTS,
   FACTORY_SLOT_LABEL,
   FACTORY_SLOT_LABELS,
@@ -43,10 +48,12 @@ const {
   FactoryCheckRunSchema,
   FactoryDeliverySchema,
   FactoryDiffSchema,
+  FactoryDispatchSchema,
   FactoryDockerEnvSchema,
   FactoryEnvTargetSchema,
   FactoryEventSchema,
   FactoryExecutionKindSchema,
+  FactoryPlanItemStateSchema,
   FactoryPlanSchema,
   FactoryPreviewEnvSchema,
   FactoryPreviewModeSchema,
@@ -60,6 +67,8 @@ const {
   FactoryRepoRoleSchema,
   FactoryRepoTargetSchema,
   FactoryReviewReportSchema,
+  FactoryReviewShardSchema,
+  FactoryReviewShardStatusSchema,
   FactoryRiskLevelSchema,
   FactoryRunSchema,
   FactorySessionDetailSchema,
@@ -1219,4 +1228,116 @@ test("supervisor conversation closed-loop fields (originAgentId, originWorkspace
     conversationLaunchKey: launchKey,
   } as Record<string, unknown>);
   assert.equal("conversationLaunchKey" in startStripped, false);
+});
+
+test("parallel review schemas, reviewConcurrency setting migration, and legacy run compatibility", () => {
+  assert.equal(FACTORY_SHARD_LABEL, "paseo-plus.factory-shard");
+  assert.equal(FACTORY_DEFAULT_REVIEW_CONCURRENCY, 3);
+  assert.equal(FACTORY_MAX_REVIEW_CONCURRENCY, 6);
+  assert.deepEqual(FACTORY_PLAN_ITEM_STATES, ["pending", "ready", "reviewing", "verified", "failed"]);
+  assert.deepEqual(FACTORY_REVIEW_SHARD_STATUSES, [
+    "queued",
+    "running",
+    "approved",
+    "rework",
+    "failed",
+    "canceled",
+  ]);
+  for (const state of FACTORY_PLAN_ITEM_STATES) {
+    assert.equal(FactoryPlanItemStateSchema.parse(state), state);
+  }
+  for (const status of FACTORY_REVIEW_SHARD_STATUSES) {
+    assert.equal(FactoryReviewShardStatusSchema.parse(status), status);
+  }
+
+  assert.equal(DEFAULT_FACTORY_SETTINGS.reviewConcurrency, 3);
+  assert.equal(FactorySettingsSchema.parse({ reviewConcurrency: 1 }).reviewConcurrency, 1);
+  assert.equal(FactorySettingsSchema.parse({ reviewConcurrency: 6 }).reviewConcurrency, 6);
+  assert.throws(() => FactorySettingsSchema.parse({ reviewConcurrency: 0 }));
+  assert.throws(() => FactorySettingsSchema.parse({ reviewConcurrency: 7 }));
+  assert.equal(migrateFactorySettings({ reviewConcurrency: 4 }, 5).reviewConcurrency, 4);
+  assert.equal(migrateFactorySettings({ reviewConcurrency: 2 }, 6).reviewConcurrency, 2);
+  assert.equal(migrateFactorySettings({ reviewConcurrency: 99 }, 5).reviewConcurrency, 3);
+  assert.equal(migrateFactorySettings({}, 4).reviewConcurrency, 3);
+
+  const plan = FactoryPlanSchema.parse({
+    summary: "Parallel review plan",
+    steps: ["Step 1", "Step 2"],
+    acceptance: ["Crit 1", "Crit 2"],
+    items: [
+      { id: "M1", criterion: "Crit 1", state: "reviewing" },
+      { id: "M2", criterion: "Crit 2", state: "failed", detail: "P1 bug" },
+    ],
+  });
+  assert.deepEqual(plan.items?.map((item) => item.state), ["reviewing", "failed"]);
+
+  const shard = FactoryReviewShardSchema.parse({
+    id: "shard-1",
+    executionId: "11111111-1111-4111-8111-111111111111",
+    requirementRevision: 1,
+    reworkRound: 0,
+    itemIds: ["M1"],
+    status: "queued",
+  });
+  assert.equal(shard.agentId, null);
+  assert.equal(shard.received, false);
+  assert.deepEqual(shard.blockers, []);
+
+  const dispatch = FactoryDispatchSchema.parse({
+    executionId: shard.executionId,
+    agentId: "ag-shard-1",
+    slot: "reviewer",
+    shardId: "shard-1",
+    itemIds: ["M1"],
+    requirementRevision: 1,
+    reworkRound: 0,
+    profileId: "prof-rev",
+    role: "评审",
+    provider: "claude",
+    model: "claude-opus-4",
+    modeId: "plan",
+    effort: "high",
+    observedModel: "claude-opus-4",
+    observedEffort: "high",
+    reason: "独立复核",
+    complexity: "complex",
+    quotaPct: 80,
+    startedAt: "2026-12-20T00:00:00.000Z",
+  });
+  assert.equal(dispatch.shardId, "shard-1");
+  assert.deepEqual(dispatch.itemIds, ["M1"]);
+
+  const runWithShards = FactoryRunSchema.parse({
+    id: "run-sharded",
+    projectId: "proj-1",
+    projectName: "Demo",
+    workspaceId: "ws-1",
+    workspaceName: "Demo",
+    cwd: "/tmp/demo",
+    title: "Sharded review",
+    requirement: "Run parallel review",
+    phase: "build",
+    status: "running",
+    activeSlot: "reviewer",
+    reviewShards: [shard],
+    createdAt: "2026-12-20T00:00:00.000Z",
+    updatedAt: "2026-12-20T00:00:00.000Z",
+  });
+  assert.equal(runWithShards.reviewShards?.length, 1);
+
+  const legacyRun = FactoryRunSchema.parse({
+    id: "run-legacy",
+    projectId: "proj-1",
+    projectName: "Demo",
+    workspaceId: "ws-1",
+    workspaceName: "Demo",
+    cwd: "/tmp/demo",
+    title: "Legacy run",
+    requirement: "No reviewShards field",
+    phase: "review",
+    status: "ready",
+    createdAt: "2026-12-20T00:00:00.000Z",
+    updatedAt: "2026-12-20T00:00:00.000Z",
+  });
+  assert.equal(legacyRun.reviewShards, undefined);
 });

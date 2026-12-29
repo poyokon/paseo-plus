@@ -1223,7 +1223,7 @@ test("auto-rework reuses builder session, enforces hard cap at 2, and requestCha
   );
 
   runner = new FactoryRunner({
-    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, reviewConcurrency: 1 }),
     store,
     hostChecks: hostChecks.manager,
     prepareInvestigation: makeFakePrepareInvestigation(dir),
@@ -15616,7 +15616,7 @@ test("project scope gates dispatch, persists one current item and reconciles act
   const dir = await makeTempDir(t);
   const store = new FactoryStore(join(dir, "runs.json"));
   const runner = new FactoryRunner({
-    settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, projectMvps: [
+    settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, reviewConcurrency: 1, projectMvps: [
       { projectId: "proj-1", loop: "借阅", milestones: ["登记"], deferred: ["预约"], budget: "2小时" },
       { projectId: "proj-2", loop: "盘点", milestones: [], deferred: [] },
     ] }),

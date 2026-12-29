@@ -27,11 +27,15 @@ const {
   attachRepoWorktrees,
   attachWorktree,
   bindSlotAgent,
+  cancelActiveReviewShards,
   changeConversationRequirement,
   completeDelivery,
   createRun,
   discardRun,
+  failReviewShard,
   failRun,
+  finalizeParallelReview,
+  initParallelReviewShards,
   isServiceInterruptedRun,
   markInterrupted,
   pauseRun,
@@ -45,14 +49,16 @@ const {
   recordProgress, recordItemProgress,
   recordReconcileHold,
   recordReview,
+  recordReviewShard,
   recordStagingDeployment,
   requestChangesFromReview,
   resumeRun,
   retryRun,
   revisePlan,
+  startReviewShard,
 } = await import("./state-machine");
 const { FactoryStore, retainRuns } = await import("./store");
-const { buildSlotPrompt } = await import("./runner-prompts");
+const { buildReviewShardPrompt, buildShardReminderPrompt, buildSlotPrompt } = await import("./runner-prompts");
 const { latestCheckRunsByCommand, getVerificationBlockReason } = await import("../../shared/factory-evidence");
 const { LocalReportServer } = await import("./local-preview");
 loader.deregister();
@@ -2296,6 +2302,410 @@ test("plain feedback stays unstructured and partial edits preserve approved chec
   assert.deepEqual(next.plan?.steps, start.plan?.steps);
   assert.deepEqual(next.plan?.affectedAreas, start.plan?.affectedAreas);
   assert.equal(next.planNote, "unrelated");
+});
+
+test("parallel review shard lifecycle updates item states live, aggregates coverage/scopeNotes, and enforces file ownership", () => {
+  const built = toBuildReadyForReview();
+  const exec1 = "11111111-1111-4111-8111-111111111111";
+  const exec2 = "22222222-2222-4222-8222-222222222222";
+
+  const initialized = assertValid(
+    initParallelReviewShards(
+      built,
+      [
+        { id: "shard-1", executionId: exec1, itemIds: ["M1"] },
+        { id: "shard-2", executionId: exec2, itemIds: ["M2"] },
+      ],
+      T5,
+    ),
+    built.revision + 1,
+  );
+  assert.equal(initialized.reviewShards?.length, 2);
+  assert.deepEqual(initialized.plan?.items?.map((item) => item.state), ["ready", "ready"]);
+
+  const started1 = assertValid(
+    startReviewShard(
+      initialized,
+      {
+        shardId: "shard-1",
+        executionId: exec1,
+        agentId: "ag-shard-1",
+        dispatch: {
+          executionId: exec1,
+          agentId: "ag-shard-1",
+          slot: "reviewer",
+          shardId: "shard-1",
+          itemIds: ["M1"],
+          requirementRevision: 1,
+          reworkRound: 0,
+          profileId: "prof-rev",
+          role: "评审",
+          provider: "claude",
+          model: "claude-opus-4",
+          modeId: "plan",
+          effort: "high",
+          observedModel: "claude-opus-4",
+          observedEffort: "high",
+          reason: "独立复核",
+          complexity: "routine",
+          quotaPct: 90,
+          startedAt: T5,
+        },
+      },
+      T5,
+    ),
+    initialized.revision + 1,
+  );
+  assert.deepEqual(started1.plan?.items?.map((item) => item.state), ["reviewing", "ready"]);
+  assert.equal(started1.activeAgentId, "ag-shard-1");
+  assert.equal(started1.dispatches?.at(-1)?.shardId, "shard-1");
+
+  const started2 = assertValid(
+    startReviewShard(started1, { shardId: "shard-2", executionId: exec2, agentId: "ag-shard-2" }, T5),
+    started1.revision + 1,
+  );
+  assert.deepEqual(started2.plan?.items?.map((item) => item.state), ["reviewing", "reviewing"]);
+  assert.equal(started2.activeAgentId, "ag-shard-1");
+
+  const prompt = buildReviewShardPrompt(started2, { id: "shard-1", itemIds: ["M1"] }, ["npm run check"], null, null, {
+    observedFiles: ["src/export.ts", "src/export.test.ts"],
+    evidenceIndex: "http://127.0.0.1:1234/reports/run-1/evidence.json",
+  });
+  assert.match(prompt, /本分片（shard-1）专属复核必做项/);
+  assert.match(prompt, /其他并行分片负责的必做项/);
+  assert.match(prompt, /src\/export\.ts/);
+  assert.match(prompt, /evidence\.json/);
+  assert.match(buildShardReminderPrompt({ id: "shard-1", itemIds: ["M1"] }), /factory_submit_review/);
+
+  assert.throws(
+    () =>
+      recordReviewShard(
+        started2,
+        "shard-1",
+        makeReview({
+          coverage: {
+            outsideScope: [],
+            items: [{ id: "M2", passed: true, evidence: "wrong shard item", files: ["src/export.test.ts"] }],
+          },
+        }),
+        T5,
+      ),
+    /不属于本分片/,
+  );
+
+  const afterShard1 = assertValid(
+    recordReviewShard(
+      started2,
+      "shard-1",
+      makeReview({
+        summary: "M1 序列化转义通过",
+        advisories: ["建议补充边界用例"],
+        scopeNotes: [
+          { kind: "later-stage", detail: "PR 创建后执行远端 CI" },
+          { kind: "out-of-scope", detail: "不含流式导入" },
+          { kind: "out-of-scope", detail: "不含多语言表头" },
+        ],
+        coverage: {
+          outsideScope: [],
+          items: [{ id: "M1", passed: true, evidence: "CSV 转义单测通过", files: ["src/export.ts"] }],
+        },
+      }),
+      T5,
+    ),
+    started2.revision + 1,
+  );
+  assert.deepEqual(afterShard1.plan?.items?.map((item) => item.state), ["verified", "reviewing"]);
+  assert.equal(afterShard1.activeAgentId, "ag-shard-2");
+
+  const afterShard2 = assertValid(
+    recordReviewShard(
+      afterShard1,
+      "shard-2",
+      makeReview({
+        summary: "M2 全量单测通过",
+        scopeNotes: [
+          { kind: "later-stage", detail: "PR 创建后执行远端 CI" },
+          { kind: "later-stage", detail: "合并前人工核对变更日志" },
+          { kind: "out-of-scope", detail: "超出的第五条说明会被裁剪" },
+        ],
+        coverage: {
+          outsideScope: [],
+          items: [{ id: "M2", passed: true, evidence: "12 passed", files: ["src/export.test.ts"] }],
+        },
+      }),
+      T5,
+    ),
+    afterShard1.revision + 1,
+  );
+  assert.deepEqual(afterShard2.plan?.items?.map((item) => item.state), ["verified", "verified"]);
+  assert.equal(afterShard2.activeAgentId, null);
+
+  const finalized = assertValid(
+    finalizeParallelReview(afterShard2, T6, ["src/export.ts", "src/export.test.ts"]),
+    afterShard2.revision + 1,
+  );
+  assert.equal(finalized.phase, "review");
+  assert.equal(finalized.status, "ready");
+  assert.equal(finalized.activeSlot, null);
+  assert.equal(finalized.review?.verdict, "approved");
+  assert.equal(finalized.review?.scopeNotes?.length, 4);
+  assert.deepEqual(finalized.plan?.items?.map((item) => item.state), ["verified", "verified"]);
+  assert.equal(finalized.reviewShards?.length, 2);
+
+  const missingFileRework = assertValid(
+    finalizeParallelReview(afterShard2, T6, ["src/export.ts", "src/export.test.ts", "src/unclaimed.ts"]),
+    afterShard2.revision + 1,
+  );
+  assert.equal(missingFileRework.phase, "build");
+  assert.equal(missingFileRework.activeSlot, "builder");
+  assert.equal(missingFileRework.reworkRound, 1);
+  assert.equal(missingFileRework.review?.verdict, "rework");
+  assert.ok(missingFileRework.review?.blockers.some((item) => item.includes("src/unclaimed.ts")));
+  assert.ok(missingFileRework.review?.coverage?.outsideScope.includes("src/unclaimed.ts"));
+});
+
+test("parallel review rework, maxRework cap, pause/resume shard reuse, retry reset, and advisor merge", () => {
+  const built = toBuildReadyForReview({ maxRework: 1 });
+  const exec1 = "33333333-3333-4333-8333-333333333333";
+  const exec2 = "44444444-4444-4444-8444-444444444444";
+  const initialized = initParallelReviewShards(
+    built,
+    [
+      { id: "shard-1", executionId: exec1, itemIds: ["M1"] },
+      { id: "shard-2", executionId: exec2, itemIds: ["M2"] },
+    ],
+    T5,
+  );
+  const running = startReviewShard(
+    startReviewShard(initialized, { shardId: "shard-1", executionId: exec1, agentId: "ag-1" }, T5),
+    { shardId: "shard-2", executionId: exec2, agentId: "ag-2" },
+    T5,
+  );
+  const shard1Passed = recordReviewShard(
+    running,
+    "shard-1",
+    makeReview({
+      summary: "M1 ok",
+      coverage: { outsideScope: [], items: [{ id: "M1", passed: true, evidence: "ok", files: ["src/export.ts"] }] },
+    }),
+    T5,
+  );
+
+  const paused = assertValid(pauseRun(shard1Passed, shard1Passed.revision, "暂停核对", T5), shard1Passed.revision + 1);
+  assert.equal(paused.reviewShards?.[0]?.status, "approved");
+  assert.equal(paused.reviewShards?.[1]?.status, "canceled");
+  assert.deepEqual(paused.plan?.items?.map((item) => item.state), ["verified", "ready"]);
+
+  const resumed = assertValid(resumeRun(paused, paused.revision, undefined, T5), paused.revision + 1);
+  const exec2b = "55555555-5555-4555-8555-555555555555";
+  const reused = assertValid(
+    initParallelReviewShards(
+      resumed,
+      [
+        { id: "shard-1", executionId: exec1, itemIds: ["M1"] },
+        { id: "shard-2", executionId: exec2b, itemIds: ["M2"] },
+      ],
+      T5,
+      { reuseCompleted: true },
+    ),
+    resumed.revision + 1,
+  );
+  assert.equal(reused.reviewShards?.length, 2);
+  assert.equal(reused.reviewShards?.[0]?.status, "approved");
+  assert.equal(reused.reviewShards?.[1]?.status, "queued");
+  assert.equal(reused.reviewShards?.[1]?.executionId, exec2b);
+
+  const running2 = startReviewShard(reused, { shardId: "shard-2", executionId: exec2b, agentId: "ag-2b" }, T5);
+  const shard2Rework = assertValid(
+    recordReviewShard(
+      running2,
+      "shard-2",
+      makeReview({
+        verdict: "rework",
+        summary: "边界逻辑缺陷",
+        blockers: ["缺少引号转义"],
+        failureKind: "reasoning",
+        coverage: {
+          outsideScope: [],
+          items: [{ id: "M2", passed: false, evidence: "单测缺失引号场景", files: ["src/export.test.ts"] }],
+        },
+      }),
+      T5,
+    ),
+    running2.revision + 1,
+  );
+  assert.deepEqual(shard2Rework.plan?.items?.map((item) => item.state), ["verified", "failed"]);
+
+  const rework = assertValid(
+    finalizeParallelReview(shard2Rework, T6, ["src/export.ts", "src/export.test.ts"]),
+    shard2Rework.revision + 1,
+  );
+  assert.equal(rework.phase, "build");
+  assert.equal(rework.activeSlot, "builder");
+  assert.equal(rework.reworkRound, 1);
+  assert.equal(rework.review?.failureKind, "reasoning");
+  assert.deepEqual(rework.review?.blockers, ["[M2] 缺少引号转义"]);
+  assert.deepEqual(rework.plan?.items?.map((item) => item.state), ["ready", "pending"]);
+
+  const progressed = assertValid(
+    recordItemProgress(rework, { id: "M2", detail: "已补引号转义单测", ready: true }, T6),
+    rework.revision + 1,
+  );
+  assert.equal(progressed.plan?.items?.[1]?.state, "ready");
+
+  const capRun = { ...shard2Rework, reworkRound: 1, maxRework: 1 };
+  const hitCap = assertValid(
+    finalizeParallelReview(capRun, T6, ["src/export.ts", "src/export.test.ts"]),
+    capRun.revision + 1,
+  );
+  assert.equal(hitCap.phase, "review");
+  assert.equal(hitCap.status, "ready");
+  assert.deepEqual(hitCap.plan?.items?.map((item) => item.state), ["ready", "failed"]);
+
+  const changedAfterCap = assertValid(
+    changeConversationRequirement(hitCap, hitCap.revision, "补充说明", T6),
+    hitCap.revision + 1,
+  );
+  assert.equal(changedAfterCap.reviewShards, undefined);
+  assert.deepEqual(changedAfterCap.plan?.items?.map((item) => item.state), ["pending", "pending"]);
+
+  const failedShard = assertValid(failReviewShard(running, "shard-2", "分片超时", T5), running.revision + 1);
+  assert.equal(failedShard.reviewShards?.[1]?.status, "failed");
+  assert.equal(failedShard.plan?.items?.[1]?.state, "failed");
+  const canceled = assertValid(cancelActiveReviewShards(failedShard, "中止", T5), failedShard.revision + 1);
+  assert.equal(canceled.reviewShards?.[0]?.status, "canceled");
+  assert.equal(canceled.plan?.items?.[0]?.state, "ready");
+
+  const retried = assertValid(
+    retryRun(failRun(running, "boom", T5), running.revision + 1, undefined, T6),
+    running.revision + 2,
+  );
+  assert.equal(retried.reviewShards, undefined);
+  assert.deepEqual(retried.plan?.items?.map((item) => item.state), ["ready", "ready"]);
+});
+
+test("parallel review edge cases: rework shard without coverage preserves passing sibling, failRun/completeDelivery/reconcile cancel shards, detail clamping, and partition completeness", () => {
+  const built = toBuildReadyForReview({ maxRework: 1 });
+  const exec1 = "66666666-6666-4666-8666-666666666666";
+  const exec2 = "77777777-7777-4777-8777-777777777777";
+
+  assert.throws(
+    () => initParallelReviewShards(built, [{ id: "shard-1", executionId: exec1, itemIds: ["M1"] }], T5),
+    /缺少必做项：M2/,
+  );
+
+  const initialized = initParallelReviewShards(
+    built,
+    [
+      { id: "shard-1", executionId: exec1, itemIds: ["M1"] },
+      { id: "shard-2", executionId: exec2, itemIds: ["M2"] },
+    ],
+    T5,
+  );
+  const running = startReviewShard(
+    startReviewShard(initialized, { shardId: "shard-1", executionId: exec1, agentId: "ag-1" }, T5),
+    { shardId: "shard-2", executionId: exec2, agentId: "ag-2" },
+    T5,
+  );
+
+  const longError = "E".repeat(4500);
+  const failedShard = assertValid(failReviewShard(running, "shard-1", longError, T5), running.revision + 1);
+  assert.equal(failedShard.plan?.items?.[0]?.detail?.length, 4000);
+
+  const failedRun = assertValid(failRun(running, "runner crashed", T5), running.revision + 1);
+  assert.deepEqual(failedRun.reviewShards?.map((shard) => shard.status), ["canceled", "canceled"]);
+  assert.deepEqual(failedRun.plan?.items?.map((item) => item.state), ["ready", "ready"]);
+
+  const externalDone = assertValid(
+    completeDelivery(failedRun, failedRun.revision, makeDelivery(), T6, { allowExternalClosure: true }),
+    failedRun.revision + 1,
+  );
+  assert.equal(externalDone.phase, "done");
+
+  const interrupted = markInterrupted(running, "service restart", T5);
+  assert.deepEqual(interrupted.reviewShards?.map((shard) => shard.status), ["running", "running"]);
+  const reconciled = assertValid(
+    reconcileInterruptedPr(
+      interrupted,
+      {
+        platform: "github",
+        prNumber: 99,
+        prUrl: "https://github.com/org/repo/pull/99",
+        branch: "factory/demo-1234",
+        targetBranch: "main",
+        baseSha: "a".repeat(40),
+        headSha: "b".repeat(40),
+        commitCount: 1,
+        changedFiles: ["src/export.ts"],
+        mergeStateStatus: "CLEAN",
+        ciState: "passed",
+        ciSummary: "ok",
+        reviewDecision: null,
+        gaps: [],
+      },
+      T6,
+    ),
+    interrupted.revision + 1,
+  );
+  assert.equal(reconciled.reviewShards, undefined);
+  assert.deepEqual(reconciled.plan?.items?.map((item) => item.state), ["ready", "ready"]);
+
+  const shard1BlankBlocker = assertValid(
+    recordReviewShard(
+      running,
+      "shard-1",
+      makeReview({
+        verdict: "rework",
+        summary: "M1 逻辑错误",
+        blockers: ["   ", "B".repeat(4500)],
+        coverage: undefined,
+      }),
+      T5,
+    ),
+    running.revision + 1,
+  );
+  assert.equal(shard1BlankBlocker.plan?.items?.[0]?.state, "failed");
+  assert.equal(shard1BlankBlocker.plan?.items?.[0]?.detail?.length, 4000);
+
+  const shard2Approved = assertValid(
+    recordReviewShard(
+      shard1BlankBlocker,
+      "shard-2",
+      makeReview({
+        summary: "M2 passed",
+        coverage: {
+          outsideScope: [],
+          items: [{ id: "M2", passed: true, evidence: "M2 tests green", files: ["src/export.test.ts"] }],
+        },
+      }),
+      T5,
+    ),
+    shard1BlankBlocker.revision + 1,
+  );
+
+  const rework = assertValid(
+    finalizeParallelReview(shard2Approved, T6, ["src/export.ts", "src/export.test.ts"]),
+    shard2Approved.revision + 1,
+  );
+  assert.equal(rework.phase, "build");
+  assert.equal(rework.activeSlot, "builder");
+  assert.deepEqual(rework.plan?.items?.map((item) => item.state), ["pending", "ready"]);
+
+  const atCap = { ...shard2Approved, reworkRound: 1, maxRework: 1 };
+  const capReady = assertValid(
+    finalizeParallelReview(atCap, T6, ["src/export.ts", "src/export.test.ts"]),
+    atCap.revision + 1,
+  );
+  assert.equal(capReady.phase, "review");
+  assert.equal(capReady.status, "ready");
+  assert.deepEqual(capReady.plan?.items?.map((item) => item.state), ["failed", "ready"]);
+
+  const failedBuilderRun = failRun({ ...rework, plan: { ...rework.plan!, items: [
+    { id: "M1", criterion: "c1", state: "failed" },
+    { id: "M2", criterion: "c2", state: "ready" },
+  ] } }, "build fail", T6);
+  const retriedBuilder = assertValid(retryRun(failedBuilderRun, failedBuilderRun.revision, undefined, T6), failedBuilderRun.revision + 1);
+  assert.deepEqual(retriedBuilder.plan?.items?.map((item) => item.state), ["pending", "ready"]);
 });
 
 test("evidence review attributes only current host paths and preserves repo identity", () => {

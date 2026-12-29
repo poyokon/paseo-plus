@@ -120,6 +120,7 @@ import {
   readProfiles,
   resolveSlotBindings,
   toProfileInfo,
+  type PaseoAgentProfile,
   type PaseoApi,
 } from "./profiles";
 import { AGENT_BOUND_DETAIL_PREFIX, fetchRunSessionDetail, resolveLabeledRunSlot } from "./session-detail";
@@ -146,6 +147,7 @@ import {
   recordPreview,
   recordProgress, recordItemProgress,
   recordReview,
+  recordReviewShard,
   recordStagingDeployment,
   requestChangesFromReview,
   resumeRun,
@@ -221,6 +223,11 @@ import {
   runAutopilotDeliveryIfEnabled as runAutopilotDeliveryIfEnabledHelper,
   type DeliveryHost,
 } from "./runner-delivery";
+import {
+  runParallelReview,
+  shouldUseParallelReview,
+  type ParallelReviewHost,
+} from "./runner-parallel-review";
 import type {
   AgentBinding,
   AgentHandle,
@@ -228,6 +235,7 @@ import type {
   CriticalRemoteStep,
   FactoryRunnerOptions,
   RepoWorktreeMeta,
+  ShardSubmissionTracker,
   SubmissionTracker,
   Subscriber,
   TurnOutcome,
@@ -327,6 +335,8 @@ export class FactoryRunner {
   private readonly agentBindings = new Map<string, AgentBinding>();
   private readonly invalidatedAgentIds = new Set<string>();
   private readonly pendingSubmissions = new Map<string, SubmissionTracker>();
+  private readonly reviewShardTrackers = new Map<string, Map<string, ShardSubmissionTracker>>();
+  private readonly inFlightChecks = new Map<string, Promise<{ run: FactoryRun; checkRun: FactoryCheckRun | null }>>();
   private readonly turnTokens = new Map<string, number>();
   private readonly turnAborts = new Map<string, AbortController>();
   private readonly checkAborts = new Map<string, Set<AbortController>>();
@@ -342,6 +352,7 @@ export class FactoryRunner {
   private readonly startupCandidates = new Set<string>();
   private startupWaitingWorkersChecked = false;
   private readonly recoveredAgents = new Map<string, AgentHandle>();
+  private readonly recoveredShardAgents = new Map<string, { turnToken: number; agents: Map<string, AgentHandle> }>();
   private readonly activeReconciliations = new Map<string, Promise<void>>();
   private prPollTimer?: ReturnType<typeof setPrPollTimeout>;
   private prPollAbort?: AbortController;
@@ -490,12 +501,21 @@ export class FactoryRunner {
     return run ? structuredClone(run) : null;
   }
 
+  private pendingCheckQueuesForRun(runId: string): Promise<unknown>[] {
+    const prefix = `${runId}::`;
+    const tasks: Promise<unknown>[] = [];
+    for (const [key, promise] of this.checkQueues) {
+      if (key === runId || key.startsWith(prefix)) tasks.push(promise);
+    }
+    return tasks;
+  }
+
   async waitForIdle(runId?: string): Promise<void> {
     if (runId) {
       while (
         this.activeLoops.has(runId) ||
         this.runQueues.has(runId) ||
-        this.checkQueues.has(runId) ||
+        this.pendingCheckQueuesForRun(runId).length > 0 ||
         this.activeReconciliations.has(runId) || this.startupRecovery.has(runId)
       ) {
         await this.startupRecovery.get(runId);
@@ -505,8 +525,8 @@ export class FactoryRunner {
         if (reconcile) await reconcile.catch(() => {});
         const queued = this.runQueues.get(runId);
         if (queued) await queued.catch(() => {});
-        const checkQueued = this.checkQueues.get(runId);
-        if (checkQueued) await checkQueued.catch(() => {});
+        const checkQueued = this.pendingCheckQueuesForRun(runId);
+        if (checkQueued.length > 0) await Promise.all(checkQueued.map((task) => task.catch(() => {})));
       }
       if (this.activeNotificationFlush) {
         await this.activeNotificationFlush.catch(() => {});
@@ -629,21 +649,27 @@ export class FactoryRunner {
         return next;
       }
       if (previous.status !== "running") {
+        const hasActiveShards = Boolean(
+          previous.reviewShards?.some((shard) => shard.status === "running" || shard.status === "queued"),
+        );
         if (previous.recoveryPending && isServiceInterruptedRun(previous)) {
           this.startupCandidates.add(previous.id);
         }
         if (!previous.recoveryPending && previous.phase !== "review" &&
-            (previous.status === "interrupted" && previous.slotExecution ||
+            (previous.status === "interrupted" && (previous.slotExecution || hasActiveShards) ||
              isServiceInterruptedRun(previous) && Object.values(previous.slotAgentIds ?? {}).some(Boolean))) {
           const next = { ...previous, recoveryPending: true };
           recoveredTransitions.push({ previous, next });
-          if (previous.slotExecution && isServiceInterruptedRun(previous)) this.startupCandidates.add(next.id);
+          if ((previous.slotExecution || hasActiveShards) && isServiceInterruptedRun(previous)) {
+            this.startupCandidates.add(next.id);
+          }
           return next;
         }
         return previous;
       }
       const next = markInterrupted(previous, "服务重启，正在核对原岗位和工作区", timestamp);
-      if (previous.slotExecution !== undefined || previous.activeAgentId ||
+      const hasRunningShards = Boolean(previous.reviewShards?.some((shard) => shard.status === "running"));
+      if (previous.slotExecution !== undefined || previous.activeAgentId || hasRunningShards ||
           Object.values(previous.slotAgentIds ?? {}).some(Boolean)) {
         next.recoveryPending = true;
         this.startupCandidates.add(next.id);
@@ -671,6 +697,17 @@ export class FactoryRunner {
           if (agentId && (slot === "planner" || slot === "builder" || slot === "reviewer")) {
             this.agentBindings.set(agentId, { runId: next.id, slot, turnToken: -1 });
           }
+        }
+      }
+      for (const shard of next.reviewShards ?? []) {
+        if (shard.agentId) {
+          this.agentBindings.set(shard.agentId, {
+            runId: next.id,
+            slot: "reviewer",
+            turnToken: -1,
+            shardId: shard.id,
+            executionId: shard.executionId,
+          });
         }
       }
     }
@@ -762,7 +799,7 @@ export class FactoryRunner {
         await this.recoverExecution(run, paseo);
       }).then(() => {
         const run = this.runs.get(id);
-        if (this.recoveredAgents.has(id) || run?.status === "running" ||
+        if (this.recoveredAgents.has(id) || this.recoveredShardAgents.has(id) || run?.status === "running" ||
             run?.status === "ready" && !run.recoveryPending) this.scheduleDrive(id, paseo);
       }).catch(() => {}).finally(() => this.startupRecovery.delete(id));
       this.startupRecovery.set(id, recovery);
@@ -780,8 +817,10 @@ export class FactoryRunner {
       agentBindings: this.agentBindings,
       invalidatedAgentIds: this.invalidatedAgentIds,
       pendingSubmissions: this.pendingSubmissions,
+      reviewShardTrackers: this.reviewShardTrackers,
       turnAborts: this.turnAborts,
       recoveredAgents: this.recoveredAgents,
+      recoveredShardAgents: this.recoveredShardAgents,
       shutdownAbort: this.shutdownAbort,
       reconcileTimeoutMs: this.reconcileTimeoutMs,
       turnTimeoutMs: this.turnTimeoutMs,
@@ -800,9 +839,51 @@ export class FactoryRunner {
       invalidateRunAgents: (run) => this.invalidateRunAgents(run),
       runAgentIds: (run) => this.runAgentIds(run),
       retireRunAgents: (run, candidateIds, paseo) => this.retireRunAgents(run, candidateIds, paseo),
+      collectDiffStatsSafe: (run, observedFiles) => this.collectDiffStatsSafe(run, observedFiles),
+      collectCommitEvidence: (run, submittedSha) => this.collectCommitEvidence(run, submittedSha),
       raceWithAbort: (promise, signal, timeout) => this.raceWithAbort(promise, signal, timeout),
-      awaitAgentTurn: (run, slot, agent, signal, isCurrent) =>
-        this.awaitAgentTurn(run, slot, agent, signal, isCurrent),
+      awaitAgentTurn: (run, slot, agent, signal, isCurrent, shardId) =>
+        this.awaitAgentTurn(run, slot, agent, signal, isCurrent, shardId),
+    };
+  }
+
+  private parallelReviewHost(): ParallelReviewHost {
+    const runner = this;
+    return {
+      get closed() { return runner.closed; },
+      hostChecks: this.hostChecks,
+      agentBindings: this.agentBindings,
+      invalidatedAgentIds: this.invalidatedAgentIds,
+      reviewShardTrackers: this.reviewShardTrackers,
+      recoveredShardAgents: this.recoveredShardAgents,
+      exec: this.exec,
+      now: this.now,
+      requireRun: (runId) => this.requireRun(runId),
+      getRunDirect: (runId) => this.runs.get(runId),
+      enqueue: (runId, fn) => this.enqueue(runId, fn),
+      drainRunQueue: async (runId) => {
+        await (this.runQueues.get(runId) ?? Promise.resolve()).catch(() => {});
+      },
+      commitRun: (next) => this.commitRun(next),
+      currentTurnToken: (runId) => this.currentTurnToken(runId),
+      withExecutionId: (prompt, executionId) => this.withExecutionId(prompt, executionId),
+      resolveCheckCommand: (run, explicitCommand, targetRepo) =>
+        this.resolveCheckCommand(run, explicitCommand, targetRepo),
+      runPreReviewCheck: async (input) => {
+        await this.runChecksInternal({
+          runId: input.runId,
+          ...(input.repoId ? { repoId: input.repoId } : {}),
+          command: input.command,
+          withPreview: false,
+        });
+      },
+      collectDiffStatsSafe: (run, observedFiles) => this.collectDiffStatsSafe(run, observedFiles),
+      collectCommitEvidence: (run, submittedSha) => this.collectCommitEvidence(run, submittedSha),
+      ensureSlotWorkspaces: (run, paseo, isCurrent, turnOwners, preparation) =>
+        this.ensureSlotWorkspaces(run, paseo, isCurrent, turnOwners, preparation),
+      awaitAgentTurn: (run, slot, agent, signal, isCurrent, shardId) =>
+        this.awaitAgentTurn(run, slot, agent, signal, isCurrent, shardId),
+      retireRunAgents: (run, candidateIds, paseo) => this.retireRunAgents(run, candidateIds, paseo),
     };
   }
 
@@ -1480,12 +1561,49 @@ export class FactoryRunner {
         }
       }
     }
+    for (const shard of run.reviewShards ?? []) {
+      if (shard.agentId) {
+        this.invalidatedAgentIds.add(shard.agentId);
+      }
+    }
+  }
+
+  private isReceiptReceived(runId: string, agentId: string, shardId?: string): boolean {
+    const run = this.runs.get(runId);
+    if (!run) return false;
+    if (shardId) {
+      return Boolean(
+        run.reviewShards?.find((shard) => shard.id === shardId && shard.agentId === agentId)?.received,
+      );
+    }
+    return Boolean(run.slotExecution?.received && run.slotExecution.agentId === agentId);
+  }
+
+  private isExecutionStillMatching(runId: string, agentId: string, shardId?: string, executionId?: string): boolean {
+    const run = this.runs.get(runId);
+    if (!run) return false;
+    if (shardId) {
+      return Boolean(
+        run.reviewShards?.some(
+          (shard) =>
+            shard.id === shardId &&
+            shard.agentId === agentId &&
+            (!executionId || shard.executionId === executionId),
+        ),
+      );
+    }
+    return Boolean(
+      run.slotExecution &&
+        run.slotExecution.agentId === agentId &&
+        (!executionId || run.slotExecution.id === executionId),
+    );
   }
 
   private async raceWaitForFinish(
     agent: AgentHandle,
     signal: AbortSignal,
     runId: string,
+    shardId?: string,
   ): Promise<{ status: string; error?: string | null } | null> {
     if (signal.aborted) return null;
     let onAbort: (() => void) | null = null;
@@ -1500,11 +1618,16 @@ export class FactoryRunner {
       timer = setTimeout(() => resolve({ status: "timeout" }), this.turnTimeoutMs + 1000);
       const inspect = async () => {
         if (finished) return;
-        const execution = this.runs.get(runId)?.slotExecution;
-        if (execution?.received && execution.agentId === agent.id) {
+        const run = this.runs.get(runId);
+        const executionId = shardId
+          ? run?.reviewShards?.find((shard) => shard.id === shardId && shard.agentId === agent.id)?.executionId
+          : run?.slotExecution?.agentId === agent.id
+            ? run.slotExecution.id
+            : undefined;
+        if (executionId && this.isReceiptReceived(runId, agent.id, shardId)) {
           const snapshot = (await bounded(() => agent.refresh()))?.agent;
           if (snapshot?.status === "idle" && !snapshot.archivedAt && !snapshot.lastError &&
-              this.runs.get(runId)?.slotExecution?.id === execution.id) {
+              this.isExecutionStillMatching(runId, agent.id, shardId, executionId)) {
             if (snapshot.pendingPermissions?.length) {
               resolve({ status: "permission" });
               return;
@@ -1535,6 +1658,7 @@ export class FactoryRunner {
     signal: AbortSignal,
     isCurrent: () => boolean,
     runId: string,
+    shardId?: string,
   ): Promise<string | undefined> {
     let wake: (() => void) | null = null;
     const trigger = () => {
@@ -1556,15 +1680,15 @@ export class FactoryRunner {
           })
         : () => {};
     try {
-      const deadline = Date.now() + (this.recoveredAgents.has(runId) ? 1 : 3) * this.turnTimeoutMs;
+      const recovering = this.recoveredAgents.has(runId) || this.recoveredShardAgents.has(runId);
+      const deadline = Date.now() + (recovering ? 1 : 3) * this.turnTimeoutMs;
       while (isCurrent() && !signal.aborted) {
         const observed = await this.raceWithAbort(bounded(() => agent.refresh()), signal);
         if (!isCurrent() || observed.aborted || signal.aborted) return;
         const snap = observed.value;
         if (!snap || snap.agent.archivedAt || snap.agent.status === "closed") return;
         if (!snap.agent.pendingPermissions?.some((item) => item.id === permissionId)) return;
-        const execution = this.runs.get(runId)?.slotExecution;
-        if (execution?.received && execution.agentId === agent.id && snap.agent.status === "idle") {
+        if (this.isReceiptReceived(runId, agent.id, shardId) && snap.agent.status === "idle") {
           const confirmed = await bounded(() => agent.refresh());
           if (!confirmed) return "无法复核原岗位权限状态，请检查原会话后继续";
           if (!confirmed.agent.pendingPermissions?.length) return;
@@ -1594,12 +1718,13 @@ export class FactoryRunner {
     agent: AgentHandle,
     signal: AbortSignal,
     isCurrent: () => boolean,
+    shardId?: string,
   ): Promise<TurnOutcome | null> {
     let consecutiveBusyTimeouts = 0;
     let busyWindows = 0;
     let previousCheck = this.runs.get(run.id)?.checkRuns.at(-1)?.id;
     let stalePermissions = 0;
-    let waitResult = await this.raceWaitForFinish(agent, signal, run.id);
+    let waitResult = await this.raceWaitForFinish(agent, signal, run.id, shardId);
     while (waitResult && (waitResult.status === "permission" || waitResult.status === "timeout") && isCurrent()) {
       const snap = await bounded(() => agent.refresh());
       if (!isCurrent() || signal.aborted) return null;
@@ -1632,7 +1757,7 @@ export class FactoryRunner {
               error: `「${FACTORY_SLOT_LABELS[slot]}」岗位连续 ${consecutiveBusyTimeouts} 次等待超时，会话仍忙碌。请先检查原会话，再手动重试。`,
             };
           }
-          waitResult = await this.raceWaitForFinish(agent, signal, run.id);
+          waitResult = await this.raceWaitForFinish(agent, signal, run.id, shardId);
           continue;
         }
         if (refreshed.status === "idle") {
@@ -1643,11 +1768,11 @@ export class FactoryRunner {
 
       const pending = snap.agent.pendingPermissions?.[0];
       if (!pending) {
-        if (this.runs.get(run.id)?.slotExecution?.received && snap.agent.status === "idle" && !isAgentBusy(snap.agent)) {
+        if (this.isReceiptReceived(run.id, agent.id, shardId) && snap.agent.status === "idle" && !isAgentBusy(snap.agent)) {
           return { status: snap.agent.lastError ? "error" : "idle", error: snap.agent.lastError ?? null };
         }
         if (++stalePermissions >= 3) return { status: "error", error: "权限请求已失效，请核对原岗位会话" };
-        waitResult = await this.raceWaitForFinish(agent, signal, run.id);
+        waitResult = await this.raceWaitForFinish(agent, signal, run.id, shardId);
         continue;
       }
       stalePermissions = 0;
@@ -1656,35 +1781,47 @@ export class FactoryRunner {
         if (!isCurrent() || signal.aborted) return;
         const latest = this.runs.get(run.id);
         if (!latest || latest.status !== "running") return;
-        await this.commitRun(
-          recordProgress(
-            latest,
-            slot,
-            "permission_waiting",
-            `正在等待权限确认：${pending.title ?? pending.name}`,
-            this.now(),
-          ),
+        const waiting = recordProgress(
+          latest,
+          slot,
+          "permission_waiting",
+          `正在等待权限确认：${pending.title ?? pending.name}`,
+          this.now(),
         );
+        if (shardId) waiting.activeAgentId = agent.id;
+        await this.commitRun(waiting);
       });
       if (!isCurrent() || signal.aborted) return null;
-      const reason = await this.waitForPermissionCleared(agent, pending.id, signal, isCurrent, run.id);
+      const reason = await this.waitForPermissionCleared(agent, pending.id, signal, isCurrent, run.id, shardId);
       if (!isCurrent() || signal.aborted) return null;
       if (reason) return { status: "error", error: reason };
       await this.enqueue(run.id, async () => {
         const latest = this.runs.get(run.id);
-        if (!isCurrent() || signal.aborted || !latest || latest.activeAgentId !== agent.id ||
-            !isFactoryPermissionWaiting(latest) || latest.events.at(-1)?.slot !== slot) return;
-        await this.commitRun(recordProgress(latest, slot, "permission_cleared", "授权等待已结束", this.now()));
+        if (!isCurrent() || signal.aborted || !latest || latest.status !== "running") return;
+        if (!shardId && (latest.activeAgentId !== agent.id ||
+            !isFactoryPermissionWaiting(latest) || latest.events.at(-1)?.slot !== slot)) return;
+        const cleared = recordProgress(latest, slot, "permission_cleared", "授权等待已结束", this.now());
+        if (shardId) {
+          const runningSibling = cleared.reviewShards?.find(
+            (shard) => shard.status === "running" && shard.agentId && shard.agentId !== agent.id,
+          );
+          const selfRunning = cleared.reviewShards?.some(
+            (shard) => shard.id === shardId && shard.status === "running" && shard.agentId === agent.id,
+          );
+          if (cleared.activeAgentId === agent.id && !selfRunning) {
+            cleared.activeAgentId = runningSibling?.agentId ?? null;
+          }
+        }
+        await this.commitRun(cleared);
       });
       if (!isCurrent() || signal.aborted) return null;
-      const receipt = this.runs.get(run.id)?.slotExecution;
-      if (receipt?.received && receipt.agentId === agent.id) {
+      if (this.isReceiptReceived(run.id, agent.id, shardId)) {
         const fresh = (await bounded(() => agent.refresh()))?.agent;
         if (!isCurrent() || signal.aborted) return null;
         if (fresh?.status === "idle" && !fresh.archivedAt && !fresh.lastError && !isAgentBusy(fresh) &&
-            this.runs.get(run.id)?.slotExecution?.id === receipt.id) return { status: "idle", error: null };
+            this.isExecutionStillMatching(run.id, agent.id, shardId)) return { status: "idle", error: null };
       }
-      waitResult = await this.raceWaitForFinish(agent, signal, run.id);
+      waitResult = await this.raceWaitForFinish(agent, signal, run.id, shardId);
     }
     if (!waitResult || !isCurrent()) return null;
     if (waitResult.status === "idle" && !waitResult.error) {
@@ -2045,6 +2182,9 @@ export class FactoryRunner {
     const ids = new Set(Object.values(run.slotAgentIds ?? {}));
     for (const id of [run.activeAgentId, run.leadAgentId, run.slotExecution?.agentId]) {
       if (id) ids.add(id);
+    }
+    for (const shard of run.reviewShards ?? []) {
+      if (shard.agentId) ids.add(shard.agentId);
     }
     for (const event of run.events) {
       if (event.kind === "agent_bound" && event.detail.startsWith(AGENT_BOUND_DETAIL_PREFIX)) {
@@ -2860,7 +3000,7 @@ export class FactoryRunner {
     this.bindPaseo(paseo);
     const updated = await this.enqueue(input.runId, async () => {
       const current = this.requireRun(input.runId);
-      if (current.recoveryPending || this.recoveredAgents.has(current.id)) {
+      if (current.recoveryPending || this.recoveredAgents.has(current.id) || this.recoveredShardAgents.has(current.id)) {
         throw new Error("请先确认原规划会话已结束");
       }
       const next = applyApprovePlan(
@@ -2880,7 +3020,7 @@ export class FactoryRunner {
     this.bindPaseo(paseo);
     const updated = await this.enqueue(input.runId, async () => {
       const current = this.requireRun(input.runId);
-      if (current.recoveryPending || this.recoveredAgents.has(current.id)) {
+      if (current.recoveryPending || this.recoveredAgents.has(current.id) || this.recoveredShardAgents.has(current.id)) {
         throw new Error("请先核对原岗位并通过继续入口恢复任务");
       }
       const next = applyRevisePlan(current, input.expectedRevision, input.feedback, this.now());
@@ -2896,7 +3036,7 @@ export class FactoryRunner {
     return this.enqueue(input.runId, async () => {
       this.assertNoCriticalRemoteStep(input.runId, "采纳交付");
       const current = this.requireRun(input.runId);
-      if (current.recoveryPending || this.recoveredAgents.has(current.id)) {
+      if (current.recoveryPending || this.recoveredAgents.has(current.id) || this.recoveredShardAgents.has(current.id)) {
         throw new Error("请先核对原岗位并通过继续入口恢复任务");
       }
       if (current.revision !== input.expectedRevision) {
@@ -3131,7 +3271,7 @@ export class FactoryRunner {
     const updated = await this.enqueue(input.runId, async () => {
       this.assertNoCriticalRemoteStep(input.runId, "需求变更");
       const current = this.requireRun(input.runId);
-      if (current.recoveryPending || this.recoveredAgents.has(current.id)) {
+      if (current.recoveryPending || this.recoveredAgents.has(current.id) || this.recoveredShardAgents.has(current.id)) {
         throw new Error("请先核对原岗位并通过继续入口恢复任务");
       }
       const selectedAdvisories = input.selectedAdvisories ?? [];
@@ -3163,6 +3303,8 @@ export class FactoryRunner {
       this.invalidateRunAgents(current);
       this.bumpTurnToken(current.id);
       this.pendingSubmissions.delete(current.id);
+      this.reviewShardTrackers.delete(current.id);
+      this.recoveredShardAgents.delete(current.id);
       await this.retireRunAgents(next, this.runAgentIds(current), paseo);
       await this.hostChecks.releaseRunPreview(current.id).catch(() => {});
       return this.publishRunChange(current, next);
@@ -3243,6 +3385,8 @@ export class FactoryRunner {
     this.invalidateRunAgents(current);
     this.bumpTurnToken(current.id);
     this.pendingSubmissions.delete(current.id);
+    this.reviewShardTrackers.delete(current.id);
+    this.recoveredShardAgents.delete(current.id);
   }
 
   async discardRun(input: FactoryDiscardRunInput, paseo: PaseoApi): Promise<FactoryRun> {
@@ -3322,9 +3466,10 @@ export class FactoryRunner {
       }
       if (input.action === "pause") {
         const paused = pauseRun(current, input.expectedRevision, input.note, this.now());
-        if (current.recoveryPending || this.recoveredAgents.has(current.id)) {
+        if (current.recoveryPending || this.recoveredAgents.has(current.id) || this.recoveredShardAgents.has(current.id)) {
           paused.recoveryPending = true;
           this.recoveredAgents.delete(current.id);
+          this.recoveredShardAgents.delete(current.id);
         } else {
           paused.slotExecution = null;
         }
@@ -3332,6 +3477,7 @@ export class FactoryRunner {
         this.invalidateRunAgents(current);
         this.bumpTurnToken(current.id);
         this.pendingSubmissions.delete(current.id);
+        this.reviewShardTrackers.delete(current.id);
         await this.retireRunAgents(paused, this.runAgentIds(current), paseo);
         return this.publishRunChange(current, paused);
       }
@@ -3367,7 +3513,7 @@ export class FactoryRunner {
         return this.commitRun(resumed);
       }
       const retried = retryRun(current, revision, input.note, this.now());
-      if (current.status === "failed" && current.slotExecution) {
+      if (current.status === "failed" && (current.slotExecution || current.reviewShards?.some((shard) => shard.status === "running"))) {
         const check = await this.raceWithAbort(
           this.inspectRecoveryAgents(current, paseo, getRunRepos(current)), this.shutdownAbort.signal,
           { ms: this.reconcileTimeoutMs, message: "核对原岗位停写超时，请检查原会话后重试" },
@@ -3380,12 +3526,15 @@ export class FactoryRunner {
       this.invalidateRunAgents(current);
       this.bumpTurnToken(current.id);
       this.pendingSubmissions.delete(current.id);
+      this.reviewShardTrackers.delete(current.id);
+      this.recoveredShardAgents.delete(current.id);
       await this.retireRunAgents(retried, this.runAgentIds(current), paseo);
       return this.publishRunChange(current, retried);
     });
 
     if (
       this.recoveredAgents.has(updated.id) ||
+      this.recoveredShardAgents.has(updated.id) ||
       (updated.status === "running" && updated.activeSlot) ||
       (resumeAutomatic && updated.phase === "review" &&
         updated.status === "ready" &&
@@ -3528,6 +3677,7 @@ export class FactoryRunner {
     input: FactoryRunChecksInput,
     paseo?: PaseoApi,
     callbackGuard?: (run: FactoryRun) => void,
+    checkExecutionId?: string,
   ): Promise<{ run: FactoryRun; checkRun: FactoryCheckRun | null }> {
     await this.ensureWritable();
     if (paseo) this.bindPaseo(paseo);
@@ -3535,7 +3685,13 @@ export class FactoryRunner {
     const initialRun = this.requireRun(input.runId);
     const queuedToken = this.currentTurnToken(initialRun.id);
     const queuedRequirementRevision = initialRun.requirementRevision;
-    return this.enqueueCheck(input.runId, async () => {
+    const initialTargetRepo = input.withPreview
+      ? null
+      : findRunRepo(initialRun, input.repoId) ?? getRunRepos(initialRun)[0] ?? null;
+    const queueKey = input.withPreview
+      ? input.runId
+      : `${input.runId}::${initialTargetRepo?.projectId ?? initialRun.projectId}`;
+    return this.enqueueCheck(queueKey, async () => {
       const checkAbort = new AbortController();
       this.registerCheckAbort(input.runId, checkAbort);
       try {
@@ -3704,11 +3860,14 @@ export class FactoryRunner {
             }
           }
 
-          const next = checkRun
-            ? recordCheckRun(latest, checkRun, preview, this.now(), repoPreviews)
+          const checkToRecord = checkRun && checkExecutionId && !checkRun.executionId
+            ? { ...checkRun, executionId: checkExecutionId }
+            : checkRun;
+          const next = checkToRecord
+            ? recordCheckRun(latest, checkToRecord, preview, this.now(), repoPreviews)
             : recordPreview(latest, preview!, this.now(), repoPreviews);
           const saved = await this.commitRun(next);
-          return { run: saved, checkRun };
+          return { run: saved, checkRun: checkToRecord };
         });
       } finally {
         this.unregisterCheckAbort(input.runId, checkAbort);
@@ -3872,6 +4031,8 @@ export class FactoryRunner {
         this.releasedPreviewGenerations.delete(runId);
         this.worktreeMeta.delete(runId);
         this.pendingSubmissions.delete(runId);
+        this.reviewShardTrackers.delete(runId);
+        this.recoveredShardAgents.delete(runId);
         this.criticalRemoteSteps.delete(runId);
         for (const [agentId, binding] of this.agentBindings) {
           if (binding.runId === runId) {
@@ -4237,19 +4398,42 @@ export class FactoryRunner {
     agentId: string, caller: SlotToolCaller | undefined, receiptSlot?: FactorySlot,
   ): Promise<AgentBinding> {
     if (caller) this.bindPaseo(caller.paseo);
-    const run = [...this.runs.values()].find((item) => item.slotExecution?.agentId === agentId && item.recoveryPending);
+    const run = [...this.runs.values()].find(
+      (item) =>
+        item.recoveryPending &&
+        (item.slotExecution?.agentId === agentId ||
+          item.reviewShards?.some(
+            (shard) => shard.agentId === agentId && shard.status === "running" && !shard.received,
+          )),
+    );
     if (run) {
       await this.startupRecovery.get(run.id);
       await this.runQueues.get(run.id);
       if (caller && receiptSlot) await this.enqueue(run.id, async () => {
         const current = this.requireRun(run.id);
         const execution = current.slotExecution;
-        if (current.recoveryPending && isServiceInterruptedRun(current) && execution &&
-            !execution.received && execution.agentId === agentId && execution.slot === receiptSlot &&
-            execution.workspaceId === caller.workspaceId && current.cwd === caller.cwd &&
-            execution.id === caller.executionId) {
+        const matchingSerial =
+          execution &&
+          !execution.received &&
+          execution.agentId === agentId &&
+          execution.slot === receiptSlot &&
+          execution.workspaceId === caller.workspaceId &&
+          current.cwd === caller.cwd &&
+          execution.id === caller.executionId;
+        const matchingShard =
+          receiptSlot === "reviewer" &&
+          current.reviewShards?.some(
+            (shard) =>
+              shard.status === "running" &&
+              !shard.received &&
+              shard.agentId === agentId &&
+              shard.workspaceId === caller.workspaceId &&
+              current.cwd === caller.cwd &&
+              shard.executionId === caller.executionId,
+          );
+        if (current.recoveryPending && isServiceInterruptedRun(current) && (matchingSerial || matchingShard)) {
           const next = await this.recoverExecution(current, caller.paseo, undefined, true);
-          if (this.recoveredAgents.has(run.id) && next.status === "running") {
+          if ((this.recoveredAgents.has(run.id) || this.recoveredShardAgents.has(run.id)) && next.status === "running") {
             setImmediate(() => this.scheduleDrive(run.id, caller.paseo));
           }
         }
@@ -4262,6 +4446,16 @@ export class FactoryRunner {
     const direct = this.agentBindings.get(agentId);
     if (direct) return direct;
     for (const run of this.runs.values()) {
+      const shard = run.reviewShards?.find((entry) => entry.agentId === agentId);
+      if (shard) {
+        return {
+          runId: run.id,
+          slot: "reviewer",
+          turnToken: -1,
+          shardId: shard.id,
+          executionId: shard.executionId,
+        };
+      }
       if (run.activeAgentId === agentId && run.activeSlot) {
         return { runId: run.id, slot: run.activeSlot, turnToken: this.currentTurnToken(run.id) };
       }
@@ -4274,6 +4468,52 @@ export class FactoryRunner {
       }
     }
     throw new Error(`未找到与会话 ${agentId} 绑定的工厂任务`);
+  }
+
+  private assertShardCallbackActive(
+    agentId: string,
+    binding: AgentBinding,
+    run: FactoryRun,
+    caller?: SlotToolCaller,
+  ): void {
+    if (this.invalidatedAgentIds.has(agentId)) {
+      throw new Error("旧会话回调令牌已失效（任务需求或状态已变更），已拒收");
+    }
+    const liveToken = this.currentTurnToken(binding.runId);
+    if (binding.turnToken !== liveToken) {
+      throw new Error(
+        `回调令牌已失效（当前令牌 #${liveToken}，回调令牌 #${binding.turnToken}），已拒收旧轮次提交`,
+      );
+    }
+    if (run.status !== "running" || run.activeSlot !== "reviewer") {
+      throw new Error(
+        `当前活动岗位为 ${run.activeSlot ?? "none"}（状态 ${run.status}），拒收来自 reviewer 分片的错岗或过期回调`,
+      );
+    }
+    const shard = run.reviewShards?.find((entry) => entry.id === binding.shardId);
+    if (
+      !shard ||
+      shard.status !== "running" ||
+      shard.received ||
+      shard.agentId !== agentId ||
+      shard.workspaceId !== run.workspaceId ||
+      shard.requirementRevision !== run.requirementRevision ||
+      shard.reworkRound !== run.reworkRound ||
+      (binding.executionId && shard.executionId !== binding.executionId) ||
+      (caller && (caller.workspaceId !== shard.workspaceId || caller.cwd !== run.cwd || caller.executionId !== shard.executionId))
+    ) {
+      throw new Error("复核分片会话、工作区或执行轮次不匹配，已拒收");
+    }
+    const tracker = this.reviewShardTrackers.get(binding.runId)?.get(shard.id);
+    if (
+      !tracker ||
+      tracker.turnToken !== liveToken ||
+      tracker.received ||
+      tracker.executionId !== shard.executionId ||
+      (tracker.agentId !== null && tracker.agentId !== agentId)
+    ) {
+      throw new Error("当前无匹配的活跃复核分片或回调令牌已失效，已拒收");
+    }
   }
 
   private assertSlotCallbackActive(
@@ -4361,9 +4601,122 @@ export class FactoryRunner {
       throw new Error("回调令牌已失效，已拒收旧轮次检查请求");
     }
     const active = this.requireRun(binding.runId);
-    const decision = active.dispatches?.findLast(entry => entry.executionId === active.slotExecution?.id);
+    const dispatchExecutionId = binding.shardId ? binding.executionId : active.slotExecution?.id;
+    const decision = active.dispatches?.findLast(entry => entry.executionId === dispatchExecutionId);
     if (decision?.readOnly || decision?.modeId?.trim().toLowerCase() === "plan" || decision?.advisory) {
       throw new Error("只读岗位禁止执行宿主检查或预览");
+    }
+    if (binding.shardId) {
+      if (input.withPreview) {
+        throw new Error("并行复核分片禁止触发预览同步");
+      }
+      if (input.progress) {
+        throw new Error("请由开发岗单独报告当前项进度");
+      }
+      this.assertShardCallbackActive(agentId, binding, active, caller);
+      const multiRepo = isMultiRepoRun(active);
+      const targetRepo = findRunRepo(active, input.repoId);
+      if (input.repoId && !targetRepo) {
+        const available = getRunRepos(active)
+          .map((repo) => `${repo.alias}(${repo.projectName})`)
+          .join(", ");
+        throw new Error(`未找到目标项目「${input.repoId}」，可选项目：${available}`);
+      }
+      const resolvedRepo = targetRepo ?? getRunRepos(active)[0]!;
+      const resolvedCommand = await this.resolveCheckCommand(active, input.command, resolvedRepo);
+      if (!resolvedCommand) {
+        throw new Error("未配置或探测到可执行的验证命令，请显式指定 command");
+      }
+      const normalizedCommand = normalizeWhitespace(resolvedCommand);
+      const latestNow = this.requireRun(binding.runId);
+      this.assertShardCallbackActive(agentId, binding, latestNow, caller);
+
+      const lastBuilderDispatch = latestNow.dispatches?.findLast(
+        (entry) =>
+          entry.slot === "builder" &&
+          entry.requirementRevision === latestNow.requirementRevision &&
+          entry.reworkRound === latestNow.reworkRound,
+      );
+      const shardExecIds = new Set(
+        (latestNow.reviewShards ?? [])
+          .filter(
+            (shard) =>
+              shard.requirementRevision === latestNow.requirementRevision &&
+              shard.reworkRound === latestNow.reworkRound,
+          )
+          .map((shard) => shard.executionId),
+      );
+      const buildAtMs = latestNow.build?.at ? Date.parse(latestNow.build.at) : Number.NaN;
+      const cached = latestCheckRunsByCommand(latestNow.checkRuns).find((check) => {
+        if (normalizeWhitespace(check.command) !== normalizedCommand) return false;
+        if (multiRepo && check.repoId !== resolvedRepo.projectId) return false;
+        if (!multiRepo && check.repoId && check.repoId !== resolvedRepo.projectId) return false;
+        const fromThisReviewRound =
+          (check.executionId && shardExecIds.has(check.executionId)) ||
+          (!check.executionId && (!Number.isFinite(buildAtMs) || Date.parse(check.at) >= buildAtMs));
+        if (fromThisReviewRound) return true;
+        const fromThisBuildRound = Boolean(lastBuilderDispatch && check.executionId === lastBuilderDispatch.executionId);
+        return fromThisBuildRound && getCheckIssue(check) === null;
+      });
+      if (cached) {
+        return {
+          exitCode: cached.exitCode,
+          command: cached.command,
+          passed: cached.passed,
+          failed: cached.failed,
+          skipped: cached.skipped,
+          durationMs: cached.durationMs,
+          summary: cached.summary,
+          logUrl: cached.logUrl ?? null,
+          source: cached.source,
+          previewUrl: null,
+          previewStatus: null,
+          previewNote: null,
+        };
+      }
+
+      const dedupKey = `${latestNow.id}::${latestNow.requirementRevision}::${latestNow.reworkRound}::${resolvedRepo.projectId}::${normalizedCommand}`;
+      const existingInFlight = this.inFlightChecks.get(dedupKey);
+      let checkOutcome: { run: FactoryRun; checkRun: FactoryCheckRun | null };
+      if (existingInFlight) {
+        checkOutcome = await existingInFlight;
+        this.assertShardCallbackActive(agentId, binding, this.requireRun(binding.runId), caller);
+      } else {
+        const createdPromise = this.runChecksInternal(
+          {
+            runId: binding.runId,
+            ...(input.repoId ? { repoId: input.repoId } : {}),
+            command: resolvedCommand,
+            withPreview: false,
+          },
+          undefined,
+          (current) => this.assertShardCallbackActive(agentId, binding, current, caller),
+          binding.executionId,
+        );
+        this.inFlightChecks.set(dedupKey, createdPromise);
+        try {
+          checkOutcome = await createdPromise;
+        } finally {
+          if (this.inFlightChecks.get(dedupKey) === createdPromise) {
+            this.inFlightChecks.delete(dedupKey);
+          }
+        }
+      }
+      const checkRun = checkOutcome.checkRun;
+      return {
+        exitCode: checkRun ? checkRun.exitCode : 0,
+        command: checkRun?.command,
+        passed: checkRun?.passed,
+        failed: checkRun?.failed,
+        skipped: checkRun?.skipped,
+        durationMs: checkRun?.durationMs,
+        summary: checkRun ? checkRun.summary : "检查完成",
+        logUrl: checkRun?.logUrl ?? null,
+        source: checkRun?.source,
+        previewUrl: null,
+        previewStatus: null,
+        previewNote: null,
+      };
     }
     if (input.progress) {
       if (binding.slot !== "builder" || input.command || input.withPreview || input.repoId)
@@ -4570,6 +4923,42 @@ export class FactoryRunner {
     if (this.invalidatedAgentIds.has(agentId) || binding.turnToken !== this.currentTurnToken(binding.runId)) {
       throw new Error("回调令牌已失效，已拒收旧轮次复核提交");
     }
+    if (binding.shardId) {
+      const shardId = binding.shardId;
+      const saved = await this.enqueue(binding.runId, async () => {
+        const current = this.requireRun(binding.runId);
+        this.assertShardCallbackActive(agentId, binding, current, caller);
+        const next = recordReviewShard(
+          current,
+          shardId,
+          {
+            verdict: input.verdict,
+            ...(input.coverage ? { coverage: input.coverage } : {}),
+            ...(input.failureKind ? { failureKind: input.failureKind } : {}),
+            summary: input.summary,
+            blockers: input.blockers,
+            advisories: input.advisories,
+            unverified: input.unverified,
+            ...(input.scopeNotes === undefined ? {} : { scopeNotes: input.scopeNotes }),
+            commitSha: input.commitSha,
+            at: this.now(),
+          },
+          this.now(),
+        );
+        await this.persistRun(next);
+        const tracker = this.reviewShardTrackers.get(binding.runId)?.get(shardId);
+        if (tracker && tracker.turnToken === binding.turnToken) {
+          tracker.received = true;
+        }
+        return this.publishRunChange(current, next);
+      });
+      return {
+        ok: true,
+        phase: saved.phase,
+        status: saved.status,
+        reworkRound: saved.reworkRound,
+      };
+    }
     const saved = await this.enqueue(binding.runId, async () => {
       const current = this.requireRun(binding.runId);
       this.assertSlotCallbackActive(agentId, binding, current, "reviewer", caller);
@@ -4648,6 +5037,9 @@ export class FactoryRunner {
     const ids = new Set(Object.values(run.slotAgentIds ?? {}).filter((id): id is string => Boolean(id)));
     if (run.activeAgentId) ids.add(run.activeAgentId);
     if (run.slotExecution) ids.add(run.slotExecution.agentId);
+    for (const shard of run.reviewShards ?? []) {
+      if (shard.agentId) ids.add(shard.agentId);
+    }
     return ids;
   }
 
@@ -4656,6 +5048,11 @@ export class FactoryRunner {
     const terminal = isFactoryTerminalPhase(run.phase);
     const waiting = run.phase === "review" && run.status === "ready";
     const boundSlots = Object.values(run.slotAgentIds ?? {});
+    const runningShardAgentIds = new Set(
+      (run.reviewShards ?? [])
+        .filter((shard) => shard.status === "running" && shard.agentId)
+        .map((shard) => shard.agentId!),
+    );
     const candidates = new Set(candidateIds ?? this.runAgentIds(run));
     if (candidateIds === null) {
       try {
@@ -4679,8 +5076,8 @@ export class FactoryRunner {
 
     for (const id of candidates) {
       if (this.closed || id === run.originAgentId) continue;
-      if (!terminal && (id === run.slotExecution?.agentId ||
-          run.recoveryPending && (id === run.activeAgentId || !run.slotExecution))) continue;
+      if (!terminal && (id === run.slotExecution?.agentId || runningShardAgentIds.has(id) ||
+          run.recoveryPending && (id === run.activeAgentId || (!run.slotExecution && runningShardAgentIds.size === 0)))) continue;
       try {
         const handle = paseo.agents.ref(id);
         const agent = (await handle.refresh())?.agent;
@@ -4707,8 +5104,8 @@ export class FactoryRunner {
       const latest = this.runs.get(runId);
       if (latest?.phase === "review" && latest.status === "ready" &&
           !latest.activeSlot && !latest.slotExecution && !latest.recoveryPending &&
-          !this.recoveredAgents.has(runId) && latest.remoteActivity !== "automatic" &&
-          !this.criticalRemoteSteps.has(runId)) {
+          !this.recoveredAgents.has(runId) && !this.recoveredShardAgents.has(runId) &&
+          latest.remoteActivity !== "automatic" && !this.criticalRemoteSteps.has(runId)) {
         await this.retireRunAgents(latest, null, paseo);
       }
     });
@@ -4880,10 +5277,17 @@ export class FactoryRunner {
     paseo: PaseoApi,
     turnToken: number,
     tracker: SubmissionTracker,
+    preRouted?: {
+      profile: PaseoAgentProfile;
+      decision: DispatchPlan;
+      canonicalModel?: string;
+      rawProfiles: PaseoAgentProfile[];
+    },
   ): Promise<AgentHandle> {
     const settings = await this.readSettings();
-    const rawProfiles = await readProfiles(paseo);
-    const { profile, decision, canonicalModel } = await routeSlot(run, slot, rawProfiles, settings, paseo, Date.parse(this.now()));
+    const rawProfiles = preRouted?.rawProfiles ?? await readProfiles(paseo);
+    const { profile, decision, canonicalModel } = preRouted ??
+      await routeSlot(run, slot, rawProfiles, settings, paseo, Date.parse(this.now()));
     let prompt = makePrompt(Boolean(decision.readOnly));
     if (decision.advisory) {
       prompt += "\n本轮仅做只读顾问复核：核实需求漏洞、假设和反例。禁止运行检查、预览或变更，只提交结构化复核结果，后续仍须独立复核。";
@@ -5410,7 +5814,11 @@ export class FactoryRunner {
 
       const slot = current.activeSlot;
       const expectedTool = expectedToolForSlot(slot);
-      const token = this.allocateTurnToken(runId);
+      const recoveredShardsEntry = slot === "reviewer" ? this.recoveredShardAgents.get(runId) : undefined;
+      if (recoveredShardsEntry) {
+        this.recoveredShardAgents.delete(runId);
+      }
+      const token = recoveredShardsEntry ? recoveredShardsEntry.turnToken : this.allocateTurnToken(runId);
       const isCurrent = () => !this.closed && this.currentTurnToken(runId) === token;
       const turnAbort = new AbortController();
       this.turnAborts.set(runId, turnAbort);
@@ -5450,6 +5858,44 @@ export class FactoryRunner {
         }
         const previewEnv = resolveDockerEnvByRole(settings, "preview", current.previewEnvId);
         const stagingEnv = resolveDockerEnvByRole(settings, "staging", current.stagingEnvId);
+
+        let preRoutedReviewer:
+          | {
+              profile: PaseoAgentProfile;
+              decision: DispatchPlan;
+              canonicalModel?: string;
+              rawProfiles: PaseoAgentProfile[];
+            }
+          | undefined;
+        if (slot === "reviewer") {
+          const rawProfiles = await readProfiles(paseo);
+          if (!isCurrent()) return;
+          const routed = await routeSlot(current, "reviewer", rawProfiles, settings, paseo, Date.parse(this.now()));
+          if (!isCurrent()) return;
+          preRoutedReviewer = { ...routed, rawProfiles };
+          if (recoveredShardsEntry || shouldUseParallelReview(current, settings, routed.decision)) {
+            await runParallelReview(this.parallelReviewHost(), {
+              run: current,
+              paseo,
+              settings,
+              profile: routed.profile,
+              decision: routed.decision,
+              canonicalModel: routed.canonicalModel,
+              rawProfiles,
+              detectedCommands,
+              repoDetectedCommands,
+              previewEnv,
+              stagingEnv,
+              turnToken: token,
+              turnAbort,
+              turnOwners,
+              isCurrent,
+              recoveredShards: recoveredShardsEntry?.agents,
+            });
+            continue;
+          }
+        }
+
         const promptRun = current;
         const evidence = slot === "reviewer" && (current.checkRuns.length || current.build?.proofs?.length)
           ? await bounded(() => this.hostChecks.reports.writeEvidenceIndex(promptRun)) : null;
@@ -5469,7 +5915,15 @@ export class FactoryRunner {
         });
         if (!isCurrent()) return;
 
-        const agent = await this.resolveOrCreateSlotAgent(current, slot, makePrompt, paseo, token, tracker);
+        const agent = await this.resolveOrCreateSlotAgent(
+          current,
+          slot,
+          makePrompt,
+          paseo,
+          token,
+          tracker,
+          preRoutedReviewer,
+        );
         if (!isCurrent()) return;
 
         let waitResult = await this.awaitAgentTurn(current, slot, agent, turnAbort.signal, isCurrent);
