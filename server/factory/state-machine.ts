@@ -1,5 +1,5 @@
 import { applyUserChange, checkCoverage, checkMvp, effectivePlan, findUnassignedDiffFiles, projectScope, validateShardCoverage } from "./scope";
-import { EMPTY_TEST_EVIDENCE, getCheckIssue, getVerificationBlockReason, canSupplementEvidence, latestCheckRunsByCommand } from "../../shared/factory-evidence";
+import { EMPTY_TEST_EVIDENCE, getCheckIssue, getVerificationBlockReason, canSupplementEvidence, goWaiverEvidenceChecks, latestCheckRunsByCommand } from "../../shared/factory-evidence";
 import {
   FACTORY_MAX_REWORK,
   FactoryRunSchema,
@@ -737,6 +737,7 @@ export function recordCheckRun(
   next.checkRuns.push(parsedCheck);
   while (next.checkRuns.length > MAX_CHECK_RUNS) {
     const latest = new Set(latestCheckRunsByCommand(next.checkRuns));
+    const waiverEvidence = goWaiverEvidenceChecks(next.checkRuns);
     const latestFailures = new Map<string, FactoryCheckRun>();
     for (const check of next.checkRuns) {
       if (!getCheckIssue(check)) continue;
@@ -748,41 +749,39 @@ export function recordCheckRun(
     }
     const protectedFailures = new Set(latestFailures.values());
     const protectedFailureKeys = new Set(latestFailures.keys());
-    const obsoletePass = next.checkRuns.findIndex(check => !latest.has(check) && !getCheckIssue(check));
+    const obsoletePass = next.checkRuns.findIndex(
+      check => !latest.has(check) && !waiverEvidence.has(check) && !getCheckIssue(check),
+    );
     if (obsoletePass >= 0) {
       next.checkRuns.splice(obsoletePass, 1);
       continue;
     }
-    const obsoleteDupFail = next.checkRuns.findIndex(check => !latest.has(check) && !protectedFailures.has(check));
+    const obsoleteDupFail = next.checkRuns.findIndex(
+      check => !latest.has(check) && Boolean(getCheckIssue(check)) && !protectedFailures.has(check),
+    );
     if (obsoleteDupFail >= 0) {
       next.checkRuns.splice(obsoleteDupFail, 1);
       continue;
     }
     const earlierPass = next.checkRuns.findIndex((check) => {
-      if (getCheckIssue(check)) return false;
+      if (getCheckIssue(check) || waiverEvidence.has(check)) return false;
       const key = JSON.stringify([check.repoId?.trim() ?? "", check.command.trim() || check.id]);
-      if (protectedFailureKeys.has(key)) return false;
-      if (
-        check.command.trim().startsWith("go test") &&
-        [...protectedFailures].some(
-          (fail) =>
-            fail.exitCode === 124 &&
-            fail.repoId === check.repoId &&
-            fail.executionId === check.executionId &&
-            fail.command.trim().startsWith("go test"),
-        )
-      ) {
-        return false;
-      }
-      return true;
+      return !protectedFailureKeys.has(key);
     });
     if (earlierPass >= 0 && earlierPass < next.checkRuns.length - 1) {
       next.checkRuns.splice(earlierPass, 1);
       continue;
     }
-    const supersededFail = next.checkRuns.findIndex(check => !latest.has(check));
+    const supersededFail = next.checkRuns.findIndex(
+      check => !latest.has(check) && Boolean(getCheckIssue(check)),
+    );
     if (supersededFail >= 0) {
       next.checkRuns.splice(supersededFail, 1);
+      continue;
+    }
+    const fallbackPass = next.checkRuns.findIndex(check => !getCheckIssue(check));
+    if (fallbackPass >= 0 && fallbackPass < next.checkRuns.length - 1) {
+      next.checkRuns.splice(fallbackPass, 1);
       continue;
     }
     break;

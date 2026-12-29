@@ -3392,4 +3392,294 @@ test("Go sub-package timeout waiver requires matching worktreeFingerprint even a
     assert.equal(gated.checkRuns.some((item) => item.id === "go-agg-timeout-a"), true);
     assert.match(getVerificationBlockReason(gated) ?? "", /go test -race \.\/a \.\/b \(exit 124\)/);
   }
+
+  // 7. 1 Go timeout + 60 unrelated `go test ./p1..p60` passes strictly respects 50-item cap
+  let cappedRun = toStage3Ready();
+  cappedRun.checkRuns = [];
+  cappedRun = recordCheckRun(
+    cappedRun,
+    makeCheck({
+      id: "go-cap-timeout",
+      repoId: "proj-1",
+      executionId: "turn-1",
+      command: "go test -race ./a ./b",
+      exitCode: 124,
+      passed: 0,
+      at: T2,
+      worktreeFingerprint: "fp-B",
+    }),
+    undefined,
+    T2,
+  );
+  for (let i = 1; i <= 60; i += 1) {
+    cappedRun = recordCheckRun(
+      cappedRun,
+      makeCheck({
+        id: `go-unrelated-${i}`,
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: `go test -race ./p${i}`,
+        exitCode: 0,
+        passed: 1,
+        at: T3,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T3,
+    );
+    assert.ok(cappedRun.checkRuns.length <= 50, `checkRuns length must stay <= 50 at step ${i}`);
+  }
+  assert.equal(cappedRun.checkRuns.length, 50);
+  assert.equal(cappedRun.checkRuns.some((item) => item.id === "go-cap-timeout"), true);
+
+  // 8. 48 unrelated `go test ./pN (fp-B)` + timeout(null)+retry pass(null) and timeout(fp-A)+./a(fp-A)+./b(fp-A) + 51st npm test(fp-B) preserve timeout and block
+  {
+    let run = toStage3Ready();
+    run.checkRuns = [];
+    run.reviewShards = [approvedShard];
+    for (let i = 1; i <= 48; i += 1) {
+      run = recordCheckRun(
+        run,
+        makeCheck({
+          id: `go-p-${i}`,
+          repoId: "proj-1",
+          executionId: "turn-1",
+          command: `go test -race ./p${i}`,
+          exitCode: 0,
+          passed: 1,
+          at: T2,
+          worktreeFingerprint: "fp-B",
+        }),
+        undefined,
+        T2,
+      );
+    }
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-timeout-null-vs-go",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./a ./b",
+        exitCode: 124,
+        passed: 0,
+        at: T3,
+        worktreeFingerprint: null,
+      }),
+      undefined,
+      T3,
+    );
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-retry-pass-null-vs-go",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./a ./b",
+        exitCode: 0,
+        passed: 4,
+        at: T4,
+        worktreeFingerprint: null,
+      }),
+      undefined,
+      T4,
+    );
+    assert.equal(run.checkRuns.length, 50);
+    const after51 = recordCheckRun(
+      run,
+      makeCheck({
+        id: "npm-test-51-a",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "npm test",
+        exitCode: 0,
+        passed: 5,
+        at: T5,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T5,
+    );
+    assert.equal(after51.checkRuns.length, 50);
+    assert.equal(after51.checkRuns.some((item) => item.id === "go-timeout-null-vs-go"), true);
+    const gated = applyFingerprintCheckEvidenceGate(after51, currentFingerprints);
+    assert.match(getVerificationBlockReason(gated) ?? "", /go test -race \.\/a \.\/b \(exit 124\)/);
+  }
+  {
+    let run = toStage3Ready();
+    run.checkRuns = [];
+    run.reviewShards = [approvedShard];
+    for (let i = 1; i <= 47; i += 1) {
+      run = recordCheckRun(
+        run,
+        makeCheck({
+          id: `go-p-stale-${i}`,
+          repoId: "proj-1",
+          executionId: "turn-1",
+          command: `go test -race ./p${i}`,
+          exitCode: 0,
+          passed: 1,
+          at: T2,
+          worktreeFingerprint: "fp-B",
+        }),
+        undefined,
+        T2,
+      );
+    }
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-timeout-a-vs-go",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./a ./b",
+        exitCode: 124,
+        passed: 0,
+        at: T3,
+        worktreeFingerprint: "fp-A",
+      }),
+      undefined,
+      T3,
+    );
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-a-stale-vs-go",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./a",
+        exitCode: 0,
+        passed: 2,
+        at: T4,
+        worktreeFingerprint: "fp-A",
+      }),
+      undefined,
+      T4,
+    );
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-b-stale-vs-go",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./b",
+        exitCode: 0,
+        passed: 2,
+        at: T4,
+        worktreeFingerprint: "fp-A",
+      }),
+      undefined,
+      T4,
+    );
+    assert.equal(run.checkRuns.length, 50);
+    const after51 = recordCheckRun(
+      run,
+      makeCheck({
+        id: "npm-test-51-b",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "npm test",
+        exitCode: 0,
+        passed: 5,
+        at: T5,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T5,
+    );
+    assert.equal(after51.checkRuns.length, 50);
+    assert.equal(after51.checkRuns.some((item) => item.id === "go-timeout-a-vs-go"), true);
+    const gated = applyFingerprintCheckEvidenceGate(after51, currentFingerprints);
+    assert.match(getVerificationBlockReason(gated) ?? "", /go test -race \.\/a \.\/b \(exit 124\)/);
+  }
+
+  // 9. Cross-execution waiver protection: 47 passes + timeout(B)+./a(B)+./b(B) (exec-1) + 51st ./a(B) (exec-2) preserves exec-1 waiver evidence and stays waived
+  {
+    let run = toStage3Ready();
+    run.checkRuns = [];
+    run.reviewShards = [approvedShard];
+    for (let i = 1; i <= 47; i += 1) {
+      run = recordCheckRun(
+        run,
+        makeCheck({
+          id: `cross-exec-filler-${i}`,
+          repoId: "proj-1",
+          executionId: "exec-1",
+          command: `npm run check-${i}`,
+          exitCode: 0,
+          passed: 1,
+          at: T2,
+          worktreeFingerprint: "fp-B",
+        }),
+        undefined,
+        T2,
+      );
+    }
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-cross-timeout",
+        repoId: "proj-1",
+        executionId: "exec-1",
+        command: "go test -race ./a ./b",
+        exitCode: 124,
+        passed: 0,
+        at: T3,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T3,
+    );
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-cross-a-exec1",
+        repoId: "proj-1",
+        executionId: "exec-1",
+        command: "go test -race ./a",
+        exitCode: 0,
+        passed: 3,
+        at: T4,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T4,
+    );
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-cross-b-exec1",
+        repoId: "proj-1",
+        executionId: "exec-1",
+        command: "go test -race ./b",
+        exitCode: 0,
+        passed: 2,
+        at: T4,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T4,
+    );
+    assert.equal(run.checkRuns.length, 50);
+    const after51 = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-cross-a-exec2",
+        repoId: "proj-1",
+        executionId: "exec-2",
+        command: "go test -race ./a",
+        exitCode: 0,
+        passed: 3,
+        at: T5,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T5,
+    );
+    assert.equal(after51.checkRuns.length, 50);
+    assert.equal(after51.checkRuns.some((item) => item.id === "go-cross-a-exec1"), true);
+    assert.equal(getVerificationBlockReason(after51), null);
+    const gated = applyFingerprintCheckEvidenceGate(after51, currentFingerprints);
+    assert.equal(getVerificationBlockReason(gated), null);
+  }
 });
