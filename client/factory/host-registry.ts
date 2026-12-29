@@ -1,9 +1,12 @@
 import type { PluginHostSummary } from "@getpaseo/plugin/client";
 import { useSyncExternalStore } from "react";
 import type { FactoryRun } from "../../shared/factory";
+import { createHostRegistry } from "../host-registry";
 import type { FactoryActions, FactoryFeed, FactoryStore } from "./store";
 
-export type FactoryHost = Pick<FactoryFeed, "snapshot" | "connectionState" | "error"> & {
+export type FactoryHostFeed = Pick<FactoryFeed, "snapshot" | "connectionState" | "error">;
+
+export type FactoryHost = FactoryHostFeed & {
   hostId: string;
   store: FactoryStore;
   feed: FactoryFeed;
@@ -15,55 +18,10 @@ export type FactoryHostSource = {
   value: FactoryHost;
 };
 
-export type FactoryHostRegistry = {
-  read(): ReadonlyMap<string, FactoryHost>;
-  subscribe(listener: () => void): () => void;
-  register(): {
-    update(source: FactoryHostSource | null): void;
-    dispose(): void;
-  };
-};
+export type FactoryHostRegistry = ReturnType<typeof createHostRegistry<FactoryHost>>;
 
 export function createFactoryHostRegistry(): FactoryHostRegistry {
-  const sources = new Map<symbol, FactoryHostSource | null>();
-  const listeners = new Set<() => void>();
-  let snapshot: ReadonlyMap<string, FactoryHost> = new Map();
-
-  function publish() {
-    const next = new Map<string, FactoryHost>();
-    for (const source of sources.values()) {
-      if (source) next.set(source.hostId, source.value);
-    }
-    if (next.size === snapshot.size && [...next].every(([id, value]) => snapshot.get(id) === value)) {
-      return;
-    }
-    snapshot = next;
-    for (const listener of listeners) listener();
-  }
-
-  return {
-    read: () => snapshot,
-    subscribe(listener: () => void) {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-    register() {
-      const token = Symbol();
-      sources.set(token, null);
-      return {
-        update(source: FactoryHostSource | null) {
-          if (!sources.has(token)) return;
-          sources.set(token, source);
-          publish();
-        },
-        dispose() {
-          if (sources.delete(token)) publish();
-        },
-      };
-    },
-  };
+  return createHostRegistry<FactoryHost>();
 }
 
 const FACTORY_HOSTS_KEY = Symbol.for("paseo-plus.factory-hosts.v1");

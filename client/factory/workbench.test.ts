@@ -1786,6 +1786,7 @@ test("Workbench surfaces the conversation action and /factory slash command star
     "./client/prompt-bookmark-popover": { registerPromptBookmarkPills: () => () => {} },
     "./client/prompt-bookmark-settings": { PromptBookmarkSettings: () => null },
     "./client/secret-input/popover": { registerSecretInputPills: () => () => {}, SecretInputAgentPanel: () => null },
+    "./client/sidebar-view/use-pending": { connectSidebarPending: () => () => lifecycle.push("stop pending") },
     "./client/sidebar-view/view": { GroupedSidebarView: () => null },
     "./client/supervisor-settings": { SupervisorSettingsScreen: () => null },
     "./shared/supervisor-workspaces": { supervisorSettings: { id: "supervisor-workspaces" } },
@@ -1923,7 +1924,7 @@ test("Workbench surfaces the conversation action and /factory slash command star
   assert.deepEqual([...botEntries].sort(), ["bot-composer", "bot-project-filter", "bot-shortcuts"]);
   dispose();
   assert.equal(botEntries.size, 0);
-  assert.deepEqual(lifecycle, ["timeline", "pill", "remove pill", "remove timeline", "stop store"]);
+  assert.deepEqual(lifecycle, ["timeline", "pill", "remove pill", "remove timeline", "stop store", "stop pending"]);
 });
 
 test("Workspace panel and badge reflect workspace-bound factory run cleanly", () => {

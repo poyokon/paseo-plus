@@ -527,4 +527,10 @@ test("upstream section opens its active agent and falls back when the projected 
   assert.match(errors[0], /归档失败/);
   await click("确认归档");
   assert.deepEqual(archived, [ref, ref]);
+  const pending = renderer.render(renderer.reactRuntime.jsx(CollapsibleWorkspaceSection, {
+    workspaces: [{ ...agent, indicator: "done", statusLabel: "", pending: { kind: "factory", label: "待验收" } }],
+    shared: { theme: { colors } },
+  }));
+  assert.match(collectText(pending), /待验收/);
+  assert.doesNotMatch(collectText(pending), /忽略/);
 });

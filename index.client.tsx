@@ -52,6 +52,7 @@ import { WorktreesScreen } from "./client/worktrees/screen";
 import { SupervisorSettingsScreen } from "./client/supervisor-settings";
 import { supervisorSettings } from "./shared/supervisor-workspaces";
 import { WORKTREES_SCREEN_ID } from "./shared/worktrees";
+import { connectSidebarPending } from "./client/sidebar-view/use-pending";
 import { GroupedSidebarView } from "./client/sidebar-view/view";
 import { connectTodoHost } from "./client/todos/host-registry";
 import { TodosScreen, TodosSidebarItem } from "./client/todos/screen";
@@ -449,6 +450,7 @@ export default function contribute(client: PluginClientContext) {
     id: "bots-manage", title: "管理 Bots", icon: "ListChecks", context: "global",
     onSelect: () => openBotsScreen({ screenId: BOTS_SCREEN_ID }),
   });
+  const stopSidebarPending = connectSidebarPending(client);
   const FactoryGroupedSidebarView = withFactoryStore(client, GroupedSidebarView);
   const removeGroupedSidebarView = client.addSidebarView({
     id: SIDEBAR_VIEW_ID,
@@ -633,6 +635,7 @@ export default function contribute(client: PluginClientContext) {
     removeBotsSettings();
     disposeBotList();
     removeGroupedSidebarView();
+    stopSidebarPending();
     removeWorktreesCommand();
     removeWorktreesScreen();
     removeSupervisorSettings();

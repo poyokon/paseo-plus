@@ -5,6 +5,7 @@ import {
   factoryHosts,
   useFactoryHosts,
   type FactoryHost,
+  type FactoryHostFeed,
   type FactoryHostRegistry,
 } from "./host-registry";
 import {
@@ -939,7 +940,7 @@ export function withFactoryStore<Props extends object>(
   };
 }
 
-export { factoryHosts, useFactoryHosts, type FactoryHost };
+export { factoryHosts, useFactoryHosts, type FactoryHost, type FactoryHostFeed };
 
 export function useFactoryStore(): FactoryStore | null {
   return useContext(StoreContext);

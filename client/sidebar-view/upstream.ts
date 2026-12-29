@@ -2,11 +2,11 @@ import type { SidebarBot } from "../../shared/upstream-bots";
 import type { PluginAgentSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
 import type { AgentRef, Group, WorkspaceRef } from "@getpaseo/plugin/client";
 import { upstreamBotId } from "../../shared/bots";
-import { isVisibleSidebarSession, type SidebarDecision } from "../../shared/sidebar-pending";
+import { isVisibleSidebarSession, type SidebarDecision, type SidebarPendingSignal } from "../../shared/sidebar-pending";
 import {
   compareRecentWorkspaces, compareRunningWorkspaces, compareUnreadWorkspaces,
   DEFAULT_RECENT_WORKSPACE_LIMIT, isAgentRunningForSidebar, matchesSearchTerms, pendingLabel,
-  type WorkspaceSortInput,
+  type buildFactoryActivity, type WorkspaceSortInput,
 } from "./model";
 
 type Agent = PluginAgentSnapshot & { internal?: boolean; archivedAt?: string | null };
@@ -24,6 +24,7 @@ export type UpstreamRow = Conversation & {
   kind: "upstream";
   ref: AgentRef;
   decision?: SidebarDecision;
+  pending?: SidebarPendingSignal;
   avatar?: SidebarBot["avatar"];
   statusLabel: string;
 };
@@ -57,21 +58,22 @@ export function upstreamGroup(agent: Agent) {
 
 const comparators = {
   unread: compareUnreadWorkspaces, pending: compareRecentWorkspaces,
-  running: compareRunningWorkspaces, recent: compareRecentWorkspaces,
+  running: compareRunningWorkspaces, factoryTask: compareRecentWorkspaces, recent: compareRecentWorkspaces,
 };
 type Section = keyof typeof comparators;
 
-export function upstreamSections(groups: readonly Group<AgentRef>[], hostId: string | null,
-  decisions: readonly SidebarDecision[],
-  hosts?: ReadonlyMap<string, { upstream: ReadonlyMap<string, SidebarBot>;
-    sessions?: ReadonlyMap<string, Conversation | null> }>,
-  terms: readonly string[] = [], hostFilter?: readonly string[]) {
-  const byAgent = new Map(decisions.map(d => [d.agentId, d]));
-  const rows: Record<Section, UpstreamRow[]> = { unread: [], pending: [], running: [], recent: [] };
+type UpstreamHosts = ReadonlyMap<string, {
+  upstream: ReadonlyMap<string, SidebarBot>;
+  sessions?: ReadonlyMap<string, Conversation | null>;
+}>;
+
+export function mergeUpstreamConversations(groups: readonly Group<AgentRef>[], hosts?: UpstreamHosts,
+  hostFilter?: readonly string[]) {
   const merged = new Map<string, { ref: AgentRef; chat: Conversation }>();
   for (const { key, title, items } of groups) {
     if (!key.startsWith("upstream:") || !title) continue;
     const ref = items[0];
+    if (hostFilter && !hostFilter.includes(ref.hostId)) continue;
     merged.set(ref.key, { ref, chat: JSON.parse(title) });
   }
   for (const [server, host] of hosts ?? []) {
@@ -86,17 +88,30 @@ export function upstreamSections(groups: readonly Group<AgentRef>[], hostId: str
       }
     }
   }
+  return merged;
+}
+
+export function upstreamSections(groups: readonly Group<AgentRef>[] | ReturnType<typeof mergeUpstreamConversations>,
+  hostId: string | null, decisions: readonly (SidebarDecision & { hostId?: string })[],
+  hosts?: UpstreamHosts, terms: readonly string[] = [], hostFilter?: readonly string[],
+  factory?: Pick<ReturnType<typeof buildFactoryActivity>, "agentTasks" | "agentPending">) {
+  const merged = groups instanceof Map ? groups : mergeUpstreamConversations(groups, hosts, hostFilter);
+  const byAgent = new Map(decisions.map(d => [JSON.stringify([d.hostId ?? hostId, d.workspaceId, d.agentId]), d]));
+  const rows: Record<Section, UpstreamRow[]> = { unread: [], pending: [], running: [], factoryTask: [], recent: [] };
   for (const { ref, chat } of merged.values()) {
-    const signal = !chat.closed && ref.hostId === hostId ? byAgent.get(ref.id) : undefined;
-    const decision = signal?.workspaceId === chat.workspaceId ? signal : undefined;
-    const section = chat.unread ? "unread" : decision ? "pending" : chat.running ? "running" : "recent";
+    const key = JSON.stringify([ref.hostId, chat.workspaceId, ref.id]);
+    const task = factory?.agentTasks.has(key);
+    const decision = chat.closed || (task && chat.running) ? undefined : byAgent.get(key);
+    const pending = decision ?? (!chat.running && !chat.unread ? factory?.agentPending.get(key) : undefined);
+    const section = chat.unread ? "unread" : pending ? "pending" : chat.running ? "running"
+      : task ? "factoryTask" : "recent";
     const bot = hosts?.get(ref.hostId)?.upstream?.get(chat.botId);
     const statusLabel = chat.indicator === "needs_input" ? "待确认" : chat.indicator === "failed" ? "出错"
       : chat.running ? "运行中" : chat.unread ? "未读" : "";
     const name = bot?.name ?? chat.botId;
     if (!matchesSearchTerms([chat.title, name, statusLabel || "空闲", chat.unread ? "未读" : "",
-      decision && pendingLabel(decision), decision && "待处理"], terms)) continue;
-    rows[section].push({ ...chat, name, avatar: bot?.avatar, ref, kind: "upstream", decision, statusLabel });
+      pending && pendingLabel(pending), pending && "待处理", section === "factoryTask" ? "工厂任务" : ""], terms)) continue;
+    rows[section].push({ ...chat, name, avatar: bot?.avatar, ref, kind: "upstream", decision, pending, statusLabel });
   }
   for (const section of Object.keys(comparators) as Section[]) rows[section].sort(comparators[section]);
   return rows;

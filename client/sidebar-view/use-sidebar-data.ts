@@ -1,4 +1,4 @@
-import { activityGroup, mergeActivity, upstreamGroup, upstreamSections, type ActivityRow } from "./upstream";
+import { activityGroup, mergeActivity, mergeUpstreamConversations, upstreamGroup, upstreamSections, type ActivityRow } from "./upstream";
 import { useTaskOwner } from "../bots/use-task-owner";
 import type { PluginProjectSnapshot, PluginWorkspaceSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
 import {
@@ -28,11 +28,11 @@ import {
   resolveWorkspaceBot,
 } from "../bots/model";
 import { useBotHosts, useBotList } from "../bots/store";
-import { useFactoryFeed } from "../factory/store";
+import { useFactoryFeed, useFactoryHosts } from "../factory/store";
 import {
   botWorkspaceSearchMeta,
   botWorkspaceThreadGroup,
-  buildFactoryTaskWorkspaceKeys,
+  buildFactoryActivity,
   buildSidebarProjection,
   classifySidebarEmptyState,
   collectFolderKeys,
@@ -43,8 +43,6 @@ import {
   compareUnreadWorkspaces,
   compareWorkspacesByActivity,
   countHiddenUnreadWorkspaces,
-  buildFactoryPendingWorkspaceSignals,
-  factoryStoreRunningWorkspaceKeys,
   isAgentUnread,
   isEffectivelyPinned,
   isFactoryAgentRunningForSidebar,
@@ -107,7 +105,7 @@ export interface SidebarDataResult {
   readonly unreadWorkspaces: readonly ActivityRow[];
   readonly pendingWorkspaces: readonly ActivityRow[];
   readonly standardRunningWorkspaces: readonly ActivityRow[];
-  readonly factoryTaskWorkspaces: readonly WorkspaceRef[];
+  readonly factoryTaskWorkspaces: readonly ActivityRow[];
   readonly factoryRunningWorkspaces: readonly WorkspaceRef[];
   readonly recentWorkspaces: readonly ActivityRow[];
   readonly pinnedWorkspaces: readonly WorkspaceRef[];
@@ -147,21 +145,13 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
 
   const { snapshot: botSnapshot } = useBotList();
   const bots = botSnapshot ?? { bots: [], hostId: null };
-  const {
-    snapshot: factorySnapshot,
-    connectionState: factoryConnectionState,
-    error: factoryError,
-  } = useFactoryFeed();
-  const { hostId: pendingHostId, decisions, ignore } = useSidebarPending();
+  const factoryHosts = useFactoryHosts();
+  const localFactory = useFactoryFeed();
   const botSettings = useSettings(botsSettings);
   const supervisor = useSettings(supervisorSettings);
   const showSupervisor = supervisor.status !== "ready" || supervisor.values.showInRecent;
   const hosts = useHosts();
 
-  const factoryTaskWorkspaceKeys = useMemo(
-    () => buildFactoryTaskWorkspaceKeys(factorySnapshot, factoryConnectionState, factoryError, hosts),
-    [factorySnapshot, factoryConnectionState, factoryError, hosts],
-  );
   const hostLabelsById = useMemo(() => {
     const map = new Map<string, string>();
     for (const host of hosts) {
@@ -178,6 +168,7 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
         : undefined,
     [selectedHostId, hosts],
   );
+  const { decisions, ignore } = useSidebarPending(hosts, hostFilter);
   const showHostBadges = showHostPicker && !hostFilter;
 
   const searchTerms = useMemo(() => tokenizeSearchQuery(query), [query]);
@@ -303,7 +294,19 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
     () => botOnlyWorkspaceKeys(botThreadKeys, Array.from(nonBotWorkspaceKeys)),
     [botThreadKeys, nonBotWorkspaceKeys],
   );
+  const conversations = useMemo(
+    () => mergeUpstreamConversations(sidebarAgentGroups, registered, hostFilter),
+    [sidebarAgentGroups, registered, hostFilter],
+  );
+  const factory = useMemo(
+    () => buildFactoryActivity(factoryHosts, hosts, hostFilter, localFactory, conversations),
+    [factoryHosts, hosts, hostFilter, localFactory, conversations],
+  );
+  const { taskKeys: factoryTaskWorkspaceKeys, runningKeys: factoryStoreRunningKeys } = factory;
   const isShell = (ws: PluginWorkspaceSnapshot) => isUpstreamShell(ws, ordinaryAgentWorkspaceKeys);
+  const isActivityShell = (ws: PluginWorkspaceSnapshot) => isShell(ws) ||
+    (factory.upstreamWorkspaces.has(ws.ref.key) && !ordinaryAgentWorkspaceKeys.has(ws.ref.key) &&
+      !factoryTaskWorkspaceKeys.has(ws.ref.key));
   const shellGroups = useWorkspaces({
     hosts: hostFilter,
     where: ws => hideBotThreads && isShell(ws),
@@ -313,10 +316,6 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
   const isHiddenBotWorkspace = (ws: PluginWorkspaceSnapshot) =>
     hideBotThreads && (isShell(ws) || shouldHideBotWorkspace(ws, ws.hostId, hiddenBotWorkspaces, nonBotWorkspaceKeys));
 
-  const factoryStoreRunningKeys = useMemo(
-    () => factoryStoreRunningWorkspaceKeys(factorySnapshot, factoryConnectionState === "connected" && !factoryError),
-    [factorySnapshot, factoryConnectionState, factoryError],
-  );
   const factoryRunningAgentWorkspaceKeys = useMemo(
     () => new Set([...factoryStoreRunningKeys, ...factoryRunningAgentGroupKeys]),
     [factoryStoreRunningKeys, factoryRunningAgentGroupKeys],
@@ -336,12 +335,12 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
     [factoryStoreRunningKeys, otherHostFactoryAgentGroupKeys],
   );
 
-  const chats = useMemo(() => upstreamSections(sidebarAgentGroups, pendingHostId, decisions, registered, searchTerms, hostFilter),
-    [sidebarAgentGroups, pendingHostId, decisions, registered, searchTerms, hostFilter]);
+  const chats = useMemo(() => upstreamSections(conversations, null, decisions, registered, searchTerms, hostFilter, factory),
+    [conversations, decisions, registered, searchTerms, hostFilter, factory]);
 
   const unreadWorkspaceGroups = useWorkspaces({
     where: (ws) => {
-      if (isShell(ws) || managedTask(ws) || pendingArchives.has(ws.ref.key)) return false;
+      if (isActivityShell(ws) || managedTask(ws) || pendingArchives.has(ws.ref.key)) return false;
       const matchesHost = !hostFilter || hostFilter.includes(ws.hostId);
       if (matchesHost) {
         return (
@@ -387,7 +386,7 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
   const runningGroups = useWorkspaces({
     hosts: hostFilter,
     where: (ws) =>
-      !isShell(ws) && !managedTask(ws) &&
+      !isActivityShell(ws) && !managedTask(ws) &&
       !pendingArchives.has(ws.ref.key) &&
       !isWorkspaceUnread(ws, unreadAgentWorkspaceKeys, factoryAgentWorkspaceKeys) &&
       isWorkspaceRunning(
@@ -421,20 +420,18 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
   );
 
   const pendingSignals = useMemo(() => {
-    const signals = new Map<string, SidebarPendingSignal>(
-      buildFactoryPendingWorkspaceSignals(factorySnapshot, factoryConnectionState, factoryError, hosts),
-    );
+    const signals = new Map<string, SidebarPendingSignal>(factory.pending);
     for (const decision of decisions) {
-      if (!pendingHostId || !ordinaryAgentKeys.has(JSON.stringify([pendingHostId, decision.agentId]))) continue;
-      const key = JSON.stringify([pendingHostId, decision.workspaceId]);
+      if (!ordinaryAgentKeys.has(JSON.stringify([decision.hostId, decision.agentId]))) continue;
+      const key = JSON.stringify([decision.hostId, decision.workspaceId]);
       if (signals.get(key)?.kind !== "decision") signals.set(key, decision);
     }
     return signals;
-  }, [ordinaryAgentKeys, decisions, pendingHostId, factorySnapshot, factoryConnectionState, factoryError, hosts]);
+  }, [ordinaryAgentKeys, decisions, factory]);
 
   const recentOrderedGroups = useWorkspaces({
     hosts: hostFilter,
-    where: (ws) => !ws.background && !isShell(ws) && !managedTask(ws) && !pendingArchives.has(ws.ref.key),
+    where: (ws) => !ws.background && !isActivityShell(ws) && !managedTask(ws) && !pendingArchives.has(ws.ref.key),
     orderBy: compareRecentWorkspaces,
     groupBy: (ws) => {
       const buckets: string[] = [];
@@ -477,12 +474,12 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
             runningAgentWorkspaceKeys.has(ws.ref.key),
           ));
       if (isFactoryTask) {
-        buckets.push("factory-task");
+        buckets.push(activityGroup("factoryTask", chats.factoryTask, ws));
       }
       if (
         !isPending &&
         !isFactoryTask &&
-        (isSearching || ws.hostId !== (pendingHostId ?? bots.hostId) || showSupervisorInRecent(ws, showSupervisor)) &&
+        (isSearching || ws.hostId !== (bots.hostId ?? localFactory.snapshot?.hostId) || showSupervisorInRecent(ws, showSupervisor)) &&
         !unreadWorkspaceKeys.has(ws.ref.key) &&
         !runningWorkspaceKeys.has(ws.ref.key) &&
         !isFactoryOnlyWorkspace(ws, factoryAgentWorkspaceKeys, ordinaryAgentWorkspaceKeys) &&
@@ -497,20 +494,17 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
 
   const { pendingWorkspaces, pendingKeys, factoryTaskWorkspaces, recentWorkspaces } = useMemo(() => {
     const pendingAllKeys = new Set<string>();
-    let factoryTasks: readonly WorkspaceRef[] = [];
     for (const group of recentOrderedGroups) {
       if (group.key === "pending-all") {
         for (const ref of group.items) {
           pendingAllKeys.add(ref.key);
         }
-      } else if (group.key === "factory-task") {
-        factoryTasks = group.items;
       }
     }
     return {
       pendingWorkspaces: mergeActivity("pending", chats.pending, recentOrderedGroups),
       pendingKeys: pendingAllKeys,
-      factoryTaskWorkspaces: factoryTasks,
+      factoryTaskWorkspaces: mergeActivity("factoryTask", chats.factoryTask, recentOrderedGroups),
       recentWorkspaces: mergeActivity("recent", chats.recent, recentOrderedGroups),
     };
   }, [recentOrderedGroups, chats]);
@@ -535,7 +529,7 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
   ]);
 
   const visibleFactoryTaskWorkspaceKeys = useMemo(
-    () => new Set(factoryTaskWorkspaces.map((ref) => ref.key)),
+    () => new Set(factoryTaskWorkspaces.flatMap(ref => ref.kind === "workspace" ? [ref.key] : [])),
     [factoryTaskWorkspaces],
   );
   const factoryRunningWorkspaces = useMemo(
