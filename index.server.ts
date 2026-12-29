@@ -1,5 +1,6 @@
 import { registerOutline } from "./server/outline/service";
 import { registerProviders } from "./server/providers/service";
+import { pluginDataFile } from "./server/data-dir";
 import { registerDispatchMode } from "./server/dispatch-mode";
 import { registerInsights } from "./server/insights/service";
 import { registerObservatoryStats } from "./server/observatory-stats/service";
@@ -65,6 +66,7 @@ export default function contribute(server: PluginServerContext) {
   const upstream = new UpstreamBots();
   const cleanupBots = registerBots(server, undefined, {
     upstream,
+    deferApprovalNotification: true,
     readSettings: async () => {
       const state = await botSettings.read();
       return state.status === "ready" ? state.values : DEFAULT_BOTS_SETTINGS;
@@ -79,7 +81,11 @@ export default function contribute(server: PluginServerContext) {
     owner: cleanupBots.bridge.resolveBotForAgent,
     closeTopic: cleanupBots.closeTopic,
   });
-  const cleanupAutoReview = registerAutoReview(server, undefined, undefined, undefined, cleanupBots.isInspection);
+  const cleanupAutoReview = registerAutoReview(server, undefined, undefined, undefined, cleanupBots.isInspection, {
+    historyFile: pluginDataFile("auto-review-history.json"),
+    onManualPermission: (event, paseo) => cleanupBots.notifyApproval(event.agent, event.request.id, paseo),
+    discoverUpstreamBots: () => upstream.discover(),
+  });
   const inbox = new InboxStore();
   const radar = new Radar(inbox);
   registerDesignInbox(server, inbox, {

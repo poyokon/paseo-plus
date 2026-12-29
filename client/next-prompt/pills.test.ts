@@ -482,6 +482,164 @@ test("a concurrent desktop edit or rejected synchronization never advances the b
   }
 });
 
+interface MockPromptNode {
+  nodeType: number;
+  nodeValue?: string;
+  textContent?: string;
+  childNodes?: MockPromptNode[];
+  attrs?: Record<string, string>;
+  getAttribute?: (name: string) => string | null;
+}
+
+function makeParagraphs(text: string): MockPromptNode[] {
+  if (text === "") {
+    return [{ nodeType: 1, childNodes: [{ nodeType: 1 }] }];
+  }
+  return text.split(/\r\n?|\n/).map((line) => ({
+    nodeType: 1,
+    childNodes: line === "" ? [{ nodeType: 1 }] : [{ nodeType: 3, nodeValue: line }],
+  }));
+}
+
+function promptEditorFixture(initial = "") {
+  const inputs = createComposerInputs({ OS: "web" })!;
+  const focusCalls: Array<{ selection: { start: number; end: number } } | undefined> = [];
+  const attrs = new Map<string, string>([["contenteditable", "true"]]);
+  if (initial === "") attrs.set("data-empty", "");
+  const editor = {
+    isConnected: true,
+    isContentEditable: true,
+    children: makeParagraphs(initial),
+    getClientRects: () => [{}],
+    hasAttribute: (name: string) => attrs.has(name),
+    getAttribute: (name: string) => attrs.get(name) ?? null,
+    setText(text: string) {
+      if (text === "") attrs.set("data-empty", "");
+      else attrs.delete("data-empty");
+      editor.children = makeParagraphs(text);
+    },
+    closest: (selector: string) => selector === "[data-prompt-editor]" ? editor : null,
+  };
+  const editors = [editor];
+  const baseComposer = createMockComposer(initial);
+  const composer: MockComposer & {
+    insertText(text: string): void;
+    focus(options?: { selection: { start: number; end: number } }): Promise<void>;
+  } = {
+    prompt: baseComposer.prompt,
+    setPromptCalls: baseComposer.setPromptCalls,
+    setPrompt(text: string) {
+      composer.prompt = text;
+      composer.setPromptCalls.push(text);
+      editor.setText(text);
+    },
+    insertText(text: string) {
+      composer.prompt += text;
+      editor.setText(composer.prompt);
+    },
+    async focus(options?: { selection: { start: number; end: number } }) {
+      focusCalls.push(options);
+    },
+  };
+  type Listener = (event: { target: unknown }) => void;
+  const listeners = new Map<string, Listener>();
+  const release = inputs.bind(batch.agentId, {
+    closest: (selector: string) => selector === '[data-testid="message-input-root"]' ? {
+      querySelectorAll: (query: string) => query === "[data-prompt-editor]" ? editors : [],
+      addEventListener: (name: string, fn: Listener) => listeners.set(name, fn),
+      removeEventListener: (name: string) => listeners.delete(name),
+    } : null,
+  })!;
+  const controller = createPrefillController(() => composer, inputs.get);
+  return { inputs, controller, composer, editor, editors, attrs, focusCalls, release, listeners };
+}
+
+test("desktop prompt editor supports auto prefill, cycle, clear, select and multiline selection focus", () => {
+  const { controller, composer, editor, focusCalls, release } = promptEditorFixture("");
+  const multiBatch = makeState({
+    agentId: batch.agentId,
+    status: "ready",
+    updatedAt: "t-prosemirror",
+    suggestions: [
+      makeSuggestion("s1", "第一条", "第一行\n\n第三行"),
+      makeSuggestion("s2", "第二条", "补充回归测试"),
+    ],
+  });
+  controller.handleState(multiBatch, true);
+  assert.equal(composer.prompt, "第一行\n\n第三行");
+  assert.equal(editor.hasAttribute("data-empty"), false);
+  assert.equal(controller.get(batch.agentId)?.lastFilledPrompt, "第一行\n\n第三行");
+  assert.equal(focusCalls.length, 0);
+
+  assert.equal(controller.cycle(batch.agentId, multiBatch.suggestions), "cycled");
+  assert.equal(composer.prompt, "补充回归测试");
+  assert.deepEqual(focusCalls, [{ selection: { start: 6, end: 6 } }]);
+
+  assert.equal(controller.clearAndReset(batch.agentId), true);
+  assert.equal(composer.prompt, "");
+  assert.equal(editor.hasAttribute("data-empty"), true);
+
+  assert.equal(controller.select(batch.agentId, "手动填入"), true);
+  assert.equal(composer.prompt, "手动填入");
+  assert.deepEqual(focusCalls, [
+    { selection: { start: 6, end: 6 } },
+    { selection: { start: 4, end: 4 } },
+  ]);
+  release();
+});
+
+test("desktop prompt editor reads token pills by data-token-source and preserves user draft", () => {
+  const { controller, composer, editor, attrs } = promptEditorFixture("");
+  composer.prompt = "检查 @src/app.ts 报错";
+  attrs.delete("data-empty");
+  editor.children = [{
+    nodeType: 1,
+    childNodes: [
+      { nodeType: 3, nodeValue: "检查 " },
+      {
+        nodeType: 1,
+        getAttribute: (name: string) => name === "data-token-source" ? "@src/app.ts" : null,
+        childNodes: [{ nodeType: 3, nodeValue: "app.ts" }],
+      },
+      { nodeType: 3, nodeValue: " 报错" },
+    ],
+  }];
+  controller.handleState(batch, true);
+  assert.equal(composer.prompt, "检查 @src/app.ts 报错");
+  assert.equal(controller.get(batch.agentId)?.lastFilledPrompt, null);
+  assert.equal(controller.select(batch.agentId, " 补充测试"), true);
+  assert.equal(composer.prompt, "检查 @src/app.ts 报错 补充测试");
+});
+
+test("desktop prompt editor blocks IME composition from descendant nodes and guards read-only or stale writes", () => {
+  const { controller, composer, editor, attrs, listeners } = promptEditorFixture("");
+  const descendantTextNode = {
+    parentElement: {
+      closest: (selector: string) => selector === "[data-prompt-editor]" ? editor : null,
+    },
+  };
+  listeners.get("compositionstart")!({ target: descendantTextNode });
+  controller.handleState(batch, true);
+  assert.equal(composer.prompt, "");
+  listeners.get("compositionend")!({ target: descendantTextNode });
+
+  attrs.set("aria-readonly", "true");
+  controller.handleState(batch, true);
+  assert.equal(composer.prompt, "");
+  attrs.delete("aria-readonly");
+
+  editor.isContentEditable = false;
+  controller.handleState(batch, true);
+  assert.equal(composer.prompt, "");
+  editor.isContentEditable = true;
+
+  // If SDK setPrompt fails to update the visible ProseMirror DOM, prefill must fail without advancing state
+  composer.setPrompt = (text: string) => { composer.prompt = text; };
+  controller.handleState(batch, true);
+  assert.equal(controller.get(batch.agentId)?.lastFilledPrompt, null);
+  assert.equal(controller.get(batch.agentId)?.appliedUpdatedAt, null);
+});
+
 test("manual insertion verifies a changed snapshot before closing and never retries on focus failure", async () => {
   let draft = "已有草稿";
   let ignore = true;

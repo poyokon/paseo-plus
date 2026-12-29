@@ -12,8 +12,8 @@ export interface PrefillComposerTarget {
 
 export interface ComposerInput {
   read(): string | undefined;
-  sync(previous: string, next: string): void;
-  focus(): void;
+  sync?(previous: string, next: string): void;
+  focus?(): void;
 }
 
 export interface AgentPrefillState {
@@ -81,7 +81,7 @@ export function createPrefillController(
       const next = insert ? current.prompt : text;
       if (insert && (next === previous || !next.includes(text))) return "failed";
       if (current.prompt !== next && current.prompt !== previous) return "failed";
-      if (input && previous !== next && input.read() === previous) {
+      if (input?.sync && previous !== next && input.read() === previous) {
         input.sync(previous, next);
         current = getComposer(agentId);
       }
@@ -93,7 +93,7 @@ export function createPrefillController(
     if (action === "select" || action === "cycle") {
       beforeFocus?.();
       try {
-        if (input) input.focus();
+        if (input?.focus) input.focus();
         else {
           const selection = { start: text.length, end: text.length };
           void current.focus?.(insert ? undefined : { selection }).catch(() => undefined);
