@@ -222,7 +222,7 @@ test("P5 calibration stays within bounds and seeded usage never becomes a timing
     const tokens = rng.int(30, 200);
     return {
       tokens,
-      validChars: rng.int(2 * tokens, 8 * tokens),
+      validChars: rng.int(Math.ceil(2.4 * tokens), 8 * tokens),
       extreme: { chars: rng.pick([rng.int(0, 39), rng.int(1_000, 500_000)]), tokens: rng.int(0, 10) },
       prior: rng.pick([null, rng.int(-100, 100)]),
       observedDelay: rng.int(1_000, 40_000),
@@ -259,8 +259,10 @@ test("P5 calibration stays within bounds and seeded usage never becomes a timing
       tracker.dispatch({ t: "turn_started", at: clock, turnId,
         ...(partial ? { observedFrom: startedAt + observedDelay } : {}) });
       clock += partial ? observedDelay + 1 : 1;
+      tracker.dispatch({ t: "text", at: clock, key: turnId, text: "a".repeat(Math.floor(validChars / 2)) });
+      clock += 1_000;
       tracker.dispatch({ t: "text", at: clock, key: turnId, text: "a".repeat(validChars) });
-      clock += 2_000;
+      clock += 1_000;
       const usage = { output: partial ? 2 * tokens : tokens };
       if (observedDelay % 2 === 0) tracker.dispatch({ t: "usage", at: clock, usage });
       tracker.dispatch({ t: "turn_ended", at: clock, kind: "completed", turnId, usage });
@@ -695,3 +697,50 @@ test("P11 empty root sets finish with empty backfill coverage", async (t) => {
     assert.equal(repeated.changed, false);
   });
 });
+
+test("short bursts never gain stream evidence from silence or overlapping waits", () =>
+  checkProperty(0xcae4f119, 200, (rng) => ({
+    span: rng.int(100, 300), frames: rng.int(2, 12), length: rng.int(1, 2_000),
+    silence: rng.int(0, 5_000), wait: rng.int(0, 4_000),
+  }), ({ span, frames, length, silence, wait }) => {
+    const tracker = new AgentTurnTracker({ agentId: "pulse", provider: "antigravity" }, {
+      charsPerToken: () => CAL_MIN, learnedCharsPerToken: () => undefined, onCalibration: () => assert.fail(),
+    });
+    tracker.dispatch({ t: "turn_started", at: NOW });
+    for (let i = 0; i < frames; i++) {
+      tracker.dispatch({ t: "text", key: "m", text: "x".repeat(length * (i + 1)),
+        at: NOW + Math.floor(span * i / (frames - 1)) });
+    }
+    const end = NOW + span;
+    assert.equal(tracker.liveTokPerSec(3, 2_000, end), null);
+    assert.equal(tracker.summary(end + silence).decodeTokPerSec, null);
+    tracker.dispatch({ t: "tool_started", at: end + silence });
+    tracker.dispatch({ t: "user_wait_started", at: end + silence + Math.floor(wait / 2) });
+    const summary = tracker.summary(end + silence + wait);
+    assert.equal(summary.decodeMs, span + silence);
+    assert.equal(summary.decodeTokPerSec, null);
+  }));
+
+test("same-key revisions count only high-water growth and hidden output cannot train calibration", () =>
+  checkProperty(0x7a0c3fee, 180, (rng) => ({
+    lengths: Array.from({ length: 15 }, () => rng.int(10, 500)),
+    tokens: rng.int(50, 200), ratio: rng.int(150, 239) / 100,
+  }), ({ lengths, tokens, ratio }) => {
+    let state = reduceMeter(initialMeterState(), { t: "turn_started", at: NOW });
+    for (const [i, length] of lengths.entries()) {
+      const text = (i % 2 === 0 ? "x" : "y").repeat(length - 2) + (i % 3 === 0 ? "  " : "\n*");
+      state = reduceMeter(state, { t: "text", at: NOW + i * 100, key: "m", text });
+      assert.equal(state.totalChars, Math.max(...lengths.slice(0, i + 1)));
+    }
+    const chars = Math.floor(ratio * tokens);
+    assert.equal(calibrate(DEFAULT_CHARS_PER_TOKEN, chars, tokens), null);
+    const actions: MeterAction[] = [
+      { t: "turn_started", at: NOW },
+      { t: "text", at: NOW, key: "m", text: "x".repeat(40) },
+      { t: "text", at: NOW + 1_000, key: "m", text: "x".repeat(chars) },
+      { t: "usage", at: NOW + 2_000, usage: { output: tokens } },
+    ];
+    const settled = actions.reduce(reduceMeter, initialMeterState());
+    assert.equal(settled.calibInput, null);
+    assert.equal(settled.steps[0]!.outTokens, tokens);
+  }));
