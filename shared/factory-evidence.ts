@@ -48,7 +48,7 @@ export function canSupplementEvidence(run: FactoryRun): boolean {
     !!getVerificationBlockReason(run);
 }
 
-export function latestCheckRunsByCommand(checks: readonly FactoryCheckRun[]): FactoryCheckRun[] {
+function latestRawCheckRunIndices(checks: readonly FactoryCheckRun[]): number[] {
   const latest = new Map<string, number>();
   for (const [index, check] of checks.entries()) {
     const key = JSON.stringify([check.repoId?.trim() ?? "", check.command.trim() || check.id]);
@@ -57,21 +57,49 @@ export function latestCheckRunsByCommand(checks: readonly FactoryCheckRun[]): Fa
       latest.set(key, index);
     }
   }
-  return [...latest.values()].sort((a, b) => a - b).filter(index => {
-    const check = checks[index];
-    if (check.exitCode !== 124 || check.failed) return true;
-    const scope = goScope(check);
-    if (!scope || scope.packages.length < 2) return true;
-    const covered = new Set<string>();
-    for (const result of checks.slice(index + 1)) {
-      if (result.repoId !== check.repoId || result.executionId !== check.executionId ||
-          !result.passed || getCheckIssue(result) || !parseTimestamp(check.at) ||
-          parseTimestamp(result.at) < parseTimestamp(check.at)) continue;
-      const part = goScope(result);
-      if (part?.flags === scope.flags && part.packages.length === 1) covered.add(part.packages[0]);
+  return [...latest.values()].sort((a, b) => a - b);
+}
+
+export function latestRawCheckRunsByCommand(checks: readonly FactoryCheckRun[]): FactoryCheckRun[] {
+  return latestRawCheckRunIndices(checks).map(index => checks[index]);
+}
+
+function collectGoTimeoutWaiverPasses(
+  checks: readonly FactoryCheckRun[],
+  timeoutIndex: number,
+): FactoryCheckRun[] | null {
+  const check = checks[timeoutIndex];
+  if (check.exitCode !== 124 || check.failed) return null;
+  const scope = goScope(check);
+  if (!scope || scope.packages.length < 2) return null;
+  const covered = new Map<string, FactoryCheckRun>();
+  for (const result of checks.slice(timeoutIndex + 1)) {
+    if (result.repoId !== check.repoId || result.executionId !== check.executionId ||
+        !result.passed || getCheckIssue(result) || !parseTimestamp(check.at) ||
+        parseTimestamp(result.at) < parseTimestamp(check.at)) continue;
+    if ((check.worktreeFingerprint ?? null) !== (result.worktreeFingerprint ?? null)) continue;
+    const part = goScope(result);
+    if (part?.flags === scope.flags && part.packages.length === 1 && scope.packages.includes(part.packages[0])) {
+      covered.set(part.packages[0], result);
     }
-    return !scope.packages.every(pkg => covered.has(pkg));
-  }).map(index => checks[index]);
+  }
+  return scope.packages.every(pkg => covered.has(pkg)) ? [...covered.values()] : null;
+}
+
+export function goWaiverEvidenceChecks(checks: readonly FactoryCheckRun[]): Set<FactoryCheckRun> {
+  const evidence = new Set<FactoryCheckRun>();
+  for (const index of latestRawCheckRunIndices(checks)) {
+    const passes = collectGoTimeoutWaiverPasses(checks, index);
+    if (!passes) continue;
+    for (const pass of passes) evidence.add(pass);
+  }
+  return evidence;
+}
+
+export function latestCheckRunsByCommand(checks: readonly FactoryCheckRun[]): FactoryCheckRun[] {
+  return latestRawCheckRunIndices(checks)
+    .filter(index => collectGoTimeoutWaiverPasses(checks, index) === null)
+    .map(index => checks[index]);
 }
 
 export function getVerificationBlockReason(

@@ -52,6 +52,7 @@ import {
   runProjectDisplayLabel,
   runTitle,
   safeUrl,
+  summarizeParallelReview,
   type RunSessionItem,
   describeLocalBranchCleanup,
 } from "./model";
@@ -590,7 +591,12 @@ function pipelineStageLabel(run: FactoryRun): string {
       : "";
   if (run.phase === "prepare") return `阶段 1/3 · 调研与规划${modeSuffix}`;
   if (run.phase === "build") {
-    if (run.activeSlot === "reviewer") return `阶段 2/3 · 独立复核${modeSuffix}`;
+    if (run.activeSlot === "reviewer") {
+      const parallel = summarizeParallelReview(run);
+      return parallel
+        ? `阶段 2/3 · 并行独立复核 (${parallel.completed}/${parallel.total})${modeSuffix}`
+        : `阶段 2/3 · 独立复核${modeSuffix}`;
+    }
     if (run.reworkRound > 0) return `阶段 2/3 · 自动返工 (${run.reworkRound}/${run.maxRework})${modeSuffix}`;
     return `阶段 2/3 · 编码与实跑校验${modeSuffix}`;
   }
@@ -644,6 +650,7 @@ function calloutMetaForRun(
       detail: "暂时不用操作。",
     };
   }
+  const parallelReview = run.activeSlot === "reviewer" ? summarizeParallelReview(run) : null;
   return {
     icon: "Cpu",
     toneColorKey: "muted",
@@ -652,7 +659,9 @@ function calloutMetaForRun(
       run.activeSlot === "planner"
         ? "正在只读调研代码与环境前提，无需手动干预。"
         : run.activeSlot === "reviewer"
-          ? "正在以独立复核模型核验改动与检查证据。"
+          ? parallelReview
+            ? `正在以 ${parallelReview.running || parallelReview.total} 路独立复核分片并行核验验收项与共享检查证据（已完成 ${parallelReview.completed}/${parallelReview.total}）。`
+            : "正在以独立复核模型核验改动与检查证据。"
           : "正在隔离环境中自动实现改动并执行宿主检查。",
   };
 }

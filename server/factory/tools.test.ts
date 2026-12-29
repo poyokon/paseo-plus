@@ -2773,3 +2773,104 @@ test("waiting status and batch discard enforce Bot ownership and notification re
   assert.equal((await archive.execute({ runIds: ["bot"] }, botLabeledCtx)).isError, true);
   assert.equal((await archive.execute({ runIds: ["waiting"] }, ctx)).isError, true);
 });
+
+test("factory_autopilot_status includes concise reviewShards summary when present and omits when absent", async () => {
+  const { handlers } = makeRecordingHandlers();
+  const sample = [
+    {
+      id: "run-sharded",
+      revision: 3,
+      title: "Sharded task",
+      phase: "build",
+      status: "running",
+      activeSlot: "reviewer",
+      reworkRound: 0,
+      maxRework: 2,
+      originAgentId: "lead-1",
+      originWorkspaceId: "ws-1",
+      prUrl: null,
+      preview: null,
+      stagingDeployment: null,
+      delivery: null,
+      lastError: null,
+      updatedAt: "2026-12-20T00:00:00.000Z",
+      reviewShards: [
+        {
+          id: "shard-1",
+          executionId: "11111111-1111-4111-8111-111111111111",
+          agentId: "ag-s1",
+          workspaceId: "ws-factory",
+          requirementRevision: 1,
+          reworkRound: 0,
+          itemIds: ["M1"],
+          status: "approved",
+          received: true,
+          verdict: "approved",
+          summary: "M1 verified",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: null,
+          startedAt: "2026-12-20T00:00:00.000Z",
+          finishedAt: "2026-12-20T00:01:00.000Z",
+          error: null,
+        },
+        {
+          id: "shard-2",
+          executionId: "22222222-2222-4222-8222-222222222222",
+          agentId: "ag-s2",
+          workspaceId: "ws-factory",
+          requirementRevision: 1,
+          reworkRound: 0,
+          itemIds: ["M2"],
+          status: "rework",
+          received: true,
+          verdict: "rework",
+          summary: "M2 blocked",
+          blockers: ["  P1: edge bug  "],
+          advisories: [],
+          unverified: [],
+          commitSha: null,
+          startedAt: "2026-12-20T00:00:00.000Z",
+          finishedAt: "2026-12-20T00:01:00.000Z",
+          error: null,
+        },
+      ],
+    },
+    {
+      id: "run-serial",
+      revision: 1,
+      title: "Serial task",
+      phase: "build",
+      status: "running",
+      activeSlot: "reviewer",
+      reworkRound: 0,
+      maxRework: 2,
+      originAgentId: "lead-1",
+      originWorkspaceId: "ws-1",
+      prUrl: null,
+      preview: null,
+      stagingDeployment: null,
+      delivery: null,
+      lastError: null,
+      updatedAt: "2026-12-20T00:00:00.000Z",
+    },
+  ];
+  handlers.autopilot = {
+    onLaunchAutopilot: async () => assert.fail("unused"),
+    onDeployStaging: async () => assert.fail("unused"),
+    onListDockerEnvs: async () => [],
+    onGetStatus: async () => sample as never,
+  };
+  const statusTool = createFactoryTools(handlers).autopilotTools.find(
+    (tool) => tool.name === FACTORY_TOOL_NAMES.autopilotStatus,
+  )!;
+  const res = await statusTool.execute({}, makeToolContext("lead-1", "ws-1"));
+  assert.equal(res.isError, undefined);
+  const parsed = JSON.parse(res.text ?? "{}") as { runs: Array<Record<string, unknown>> };
+  assert.deepEqual(parsed.runs[0]?.reviewShards, [
+    { id: "shard-1", itemIds: ["M1"], status: "approved", summary: "M1 verified" },
+    { id: "shard-2", itemIds: ["M2"], status: "rework", summary: "M2 blocked", blockers: ["P1: edge bug"] },
+  ]);
+  assert.equal("reviewShards" in parsed.runs[1]!, false);
+});

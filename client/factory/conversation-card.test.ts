@@ -1107,3 +1107,115 @@ test("返工切到验收确认时隐藏表单，取消验收后可重新打开�
   assert.equal(input()?.props.value, "保留这份反馈");
   assert.deepEqual(h.calls.acceptRun, []);
 });
+
+test("会话卡并行复核实时展示各条目复核中、已验收与未通过进度", () => {
+  const plan = sharedFactory.FactoryPlanSchema.parse({
+    summary: "三项并行复核",
+    steps: ["实现三项"],
+    acceptance: ["A", "B", "C"],
+    items: [
+      { id: "M1", criterion: "验证鉴权", state: "verified" },
+      { id: "M2", criterion: "验证分页", state: "reviewing" },
+      { id: "M3", criterion: "验证导出", state: "reviewing" },
+    ],
+  });
+  const run = makeReviewRun({
+    phase: "build",
+    status: "running",
+    activeSlot: "reviewer",
+    activeAgentId: "rev-2",
+    review: null,
+    plan,
+    reviewShards: [
+      {
+        id: "shard-1",
+        executionId: "11111111-1111-4111-8111-111111111111",
+        agentId: "rev-1",
+        workspaceId: "ws-1",
+        requirementRevision: 1,
+        reworkRound: 0,
+        itemIds: ["M1"],
+        status: "approved",
+        received: true,
+        verdict: "approved",
+        summary: "M1 通过",
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: "abc1234",
+        startedAt: "2026-12-16T15:00:00.000Z",
+        finishedAt: "2026-12-16T15:00:20.000Z",
+        error: null,
+      },
+      {
+        id: "shard-2",
+        executionId: "22222222-2222-4222-8222-222222222222",
+        agentId: "rev-2",
+        workspaceId: "ws-1",
+        requirementRevision: 1,
+        reworkRound: 0,
+        itemIds: ["M2"],
+        status: "running",
+        received: false,
+        verdict: null,
+        summary: null,
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: null,
+        startedAt: "2026-12-16T15:00:02.000Z",
+        finishedAt: null,
+        error: null,
+      },
+      {
+        id: "shard-3",
+        executionId: "33333333-3333-4333-8333-333333333333",
+        agentId: "rev-3",
+        workspaceId: "ws-1",
+        requirementRevision: 1,
+        reworkRound: 0,
+        itemIds: ["M3"],
+        status: "running",
+        received: false,
+        verdict: null,
+        summary: null,
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: null,
+        startedAt: "2026-12-16T15:00:03.000Z",
+        finishedAt: null,
+        error: null,
+      },
+    ],
+  });
+  const cardSummary = conversationModel.conversationCard(run);
+  assert.equal(cardSummary.status, "并行复核 1/3");
+  assert.match(cardSummary.detail, /并行独立复核中（已完成 1\/3，2 路进行中）/);
+
+  const h = createHarness({ runs: [run] });
+  const tree = h.renderCard("agent-main");
+  const text = collectText(tree);
+  assert.match(text, /正在并行复核（1\/3，2 路进行中）/);
+  assert.match(text, /1\/3 · 2 复核中/);
+  assert.match(text, /M2 · 复核中/);
+  assert.match(text, /M3 · 复核中/);
+
+  const withFailure = {
+    ...run,
+    revision: run.revision + 1,
+    plan: {
+      ...plan,
+      items: [
+        { id: "M1", criterion: "验证鉴权", state: "verified" as const },
+        { id: "M2", criterion: "验证分页", state: "failed" as const, detail: "分页边界溢出" },
+        { id: "M3", criterion: "验证导出", state: "reviewing" as const },
+      ],
+    },
+  };
+  h.feed.runs = [withFailure];
+  const failedText = collectText(h.rerender());
+  assert.match(failedText, /1\/3 · 1 未通过/);
+  assert.match(failedText, /M2 · 未通过/);
+  assert.match(failedText, /分页边界溢出/);
+});

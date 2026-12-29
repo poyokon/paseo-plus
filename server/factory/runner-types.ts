@@ -70,10 +70,20 @@ export type SubmissionTracker = {
   received: boolean;
 };
 
+export type ShardSubmissionTracker = {
+  shardId: string;
+  executionId: string;
+  agentId: string | null;
+  turnToken: number;
+  received: boolean;
+};
+
 export type AgentBinding = {
   runId: string;
   slot: FactorySlot;
   turnToken: number;
+  shardId?: string;
+  executionId?: string;
 };
 
 export type CriticalRemoteStep = "pr_opening" | "pr_merging" | "push_pr";
