@@ -43,14 +43,83 @@ function countLines(text: string | undefined, maximum: number): number {
   return count + (start < text.length ? 1 : 0);
 }
 
+const isBreak = (char: string) => char === "\r" || char === "\n";
+
+function firstLine(text: string, start: number) {
+  let end = start;
+  while (end < text.length && !isBreak(text[end])) end++;
+  const next = end === text.length ? end : end + (text.startsWith("\r\n", end) ? 2 : 1);
+  return { value: text.slice(start, end), next };
+}
+
+function lastLine(text: string, end: number) {
+  if (text[end - 1] === "\n") {
+    end--;
+    if (text[end - 1] === "\r") end--;
+  } else if (text[end - 1] === "\r") end--;
+  let start = end;
+  while (start > 0 && !isBreak(text[start - 1])) start--;
+  return { value: text.slice(start, end), start };
+}
+
+function blockLines(text: string) {
+  const lines = text.split(/\r\n?|\n/, MAX_ITEM_LINES + 1);
+  if (lines.length <= MAX_ITEM_LINES && lines.at(-1) === "") lines.pop();
+  return lines;
+}
+
+function boundedMyers(before: string[], after: string[]) {
+  const limit = 512, offset = limit + 1;
+  if (Math.abs(before.length - after.length) > limit) return null;
+  const furthest = new Int32Array(2 * limit + 3);
+  let comparisons = 1_000_000;
+  for (let edits = 0; edits <= limit; edits++) {
+    for (let diagonal = -edits; diagonal <= edits; diagonal += 2) {
+      const index = offset + diagonal;
+      const insert = diagonal === -edits || (diagonal !== edits && furthest[index - 1] < furthest[index + 1]);
+      let x = insert ? furthest[index + 1] : furthest[index - 1] + 1;
+      let y = x - diagonal;
+      while (x < before.length && y < after.length) {
+        if (--comparisons < 0) return null;
+        if (before[x] !== after[y]) break;
+        x++; y++;
+      }
+      furthest[index] = x;
+      if (x >= before.length && y >= after.length) {
+        const removed = (edits + before.length - after.length) / 2;
+        return { removed, added: edits - removed };
+      }
+    }
+  }
+  return null;
+}
+
+function editLines(before = "", after = "") {
+  if (before === after) return { added: 0, removed: 0 };
+  let left = 0, right = 0, oldEnd = before.length, newEnd = after.length;
+  while (left < oldEnd && right < newEnd) {
+    const a = firstLine(before, left), b = firstLine(after, right);
+    if (a.value !== b.value) break;
+    left = a.next; right = b.next;
+  }
+  while (oldEnd > left && newEnd > right) {
+    const a = lastLine(before, oldEnd), b = lastLine(after, newEnd);
+    if (a.value !== b.value) break;
+    oldEnd = a.start; newEnd = b.start;
+  }
+  const oldBlock = blockLines(before.slice(left, oldEnd)), newBlock = blockLines(after.slice(right, newEnd));
+  if (oldBlock.length && newBlock.length && Math.max(oldBlock.length, newBlock.length) <= MAX_ITEM_LINES) {
+    const result = boundedMyers(oldBlock, newBlock);
+    if (result) return result;
+  }
+  const removed = Math.min(oldBlock.length, MAX_ITEM_LINES);
+  return { removed, added: Math.min(newBlock.length, MAX_ITEM_LINES - removed) };
+}
+
 function changedLines(detail: Extract<ToolCallDetail, { type: "edit" | "write" }>): { added: number; removed: number } {
   let added = 0, removed = 0;
   if (detail.type === "write") return { added: countLines(detail.content, MAX_ITEM_LINES), removed };
-  if (typeof detail.unifiedDiff !== "string") {
-    removed = countLines(detail.oldString, MAX_ITEM_LINES);
-    added = countLines(detail.newString, MAX_ITEM_LINES - removed);
-    return { added, removed };
-  }
+  if (!detail.unifiedDiff) return editLines(detail.oldString, detail.newString);
   const diff = detail.unifiedDiff;
   for (let start = 0; start < diff.length;) {
     if (diff[start] === "+" && !diff.startsWith("+++", start)) added++;

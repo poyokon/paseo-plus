@@ -10,7 +10,10 @@ export function FactoryPlanDisclosure({ theme, run, view = "full", summaryVisibl
   view?: "full" | "conversation-list" | "details";
   summaryVisible?: boolean;
   theme: PluginHostProps["theme"];
-  run: Pick<FactoryRun, "plan" | "phase" | "status"> & { activeSlot?: FactoryRun["activeSlot"] };
+  run: Pick<FactoryRun, "plan" | "phase" | "status"> & {
+    activeSlot?: FactoryRun["activeSlot"];
+    reviewShards?: FactoryRun["reviewShards"];
+  };
 }) {
   const { plan } = run;
   const [collapsed, setCollapsed] = useState(false);
@@ -22,19 +25,52 @@ export function FactoryPlanDisclosure({ theme, run, view = "full", summaryVisibl
   const items = plan?.items ?? [];
   const isTerminal = run.phase === "done" || run.phase === "canceled" || run.status === "done" || run.status === "canceled";
   const inBuild = run.phase === "build" && run.activeSlot !== "reviewer" && !isTerminal;
+  const inReview = !isTerminal && run.activeSlot === "reviewer";
   const verified = items.filter(item => item.state === "verified").length;
-  const developed = items.filter(item => item.state === "ready" || item.state === "verified").length;
+  const reviewing = items.filter(item => item.state === "reviewing").length;
+  const failed = items.filter(item => item.state === "failed").length;
+  const developed = items.filter(item => item.state !== "pending").length;
   const showDeveloped = inBuild && developed > verified;
+  const showReviewing = !showDeveloped && (reviewing > 0 || (inReview && ((run.reviewShards?.length ?? 0) > 1 || failed > 0)));
   const remainingDeveloped = items.length - developed;
   const remainingVerified = items.length - verified;
+  const remainingReview = Math.max(0, items.length - verified - reviewing - failed);
   const progressLabel = showDeveloped
     ? verified > 0
       ? `已开发 ${developed}/${items.length} · 已验收 ${verified} · 剩余 ${remainingDeveloped} 项`
       : `已开发 ${developed}/${items.length} · 剩余 ${remainingDeveloped} 项`
-    : `已验收 ${verified}/${items.length} · 剩余 ${remainingVerified} 项`;
-  const badgeText = showDeveloped ? `已开发 ${developed}/${items.length}` : `${verified}/${items.length}`;
-  const badgeBase = showDeveloped ? t.statusInfo : t.success;
+    : showReviewing
+      ? [
+          `已核验 ${verified}/${items.length}`,
+          reviewing > 0 ? `复核中 ${reviewing}` : null,
+          failed > 0 ? `未通过 ${failed}` : null,
+          remainingReview > 0 ? `待复核 ${remainingReview} 项` : null,
+        ].filter(Boolean).join(" · ")
+      : failed > 0
+        ? `已验收 ${verified}/${items.length} · 未通过 ${failed} · 剩余 ${remainingVerified} 项`
+        : `已验收 ${verified}/${items.length} · 剩余 ${remainingVerified} 项`;
+  const badgeText = showDeveloped
+    ? `已开发 ${developed}/${items.length}`
+    : failed > 0
+      ? `${verified}/${items.length} · ${failed} 未通过`
+      : reviewing > 0
+        ? `${verified}/${items.length} · ${reviewing} 复核中`
+        : `${verified}/${items.length}`;
+  const badgeBase = showDeveloped
+    ? t.statusInfo
+    : failed > 0
+      ? t.danger
+      : reviewing > 0
+        ? t.statusInfo
+        : t.success;
   const badgeColor = readableTextColor(badgeBase, t.surface0, t.surface1);
+  const progressTone = showDeveloped
+    ? "info"
+    : failed > 0
+      ? "danger"
+      : reviewing > 0
+        ? "info"
+        : "success";
   const visible = !compact && collapsed ? items.filter(item => item.state !== "verified") : items;
   const current = inBuild && run.status === "running"
     ? items.find(item => item.state === "pending") : undefined;
@@ -46,16 +82,61 @@ export function FactoryPlanDisclosure({ theme, run, view = "full", summaryVisibl
         {visible.map((item, index) => {
           const active = item === current;
           const accepted = item.state === "verified";
+          const reviewingItem = item.state === "reviewing";
+          const failedItem = item.state === "failed";
           const ready = item.state === "ready";
           const developedItem = ready && inBuild;
           const detail = item.detail?.trim();
-          const label = accepted ? "已验收" : developedItem ? "已开发" : ready ? "待复核" : active ? "当前" : "未开始";
-          const color = accepted ? t.success : developedItem ? t.statusInfo : ready ? t.warning : active ? t.accent : t.muted;
+          const label = accepted
+            ? "已验收"
+            : failedItem
+              ? "未通过"
+              : reviewingItem
+                ? "复核中"
+                : developedItem
+                  ? "已开发"
+                  : ready
+                    ? "待复核"
+                    : active
+                      ? "当前"
+                      : "未开始";
+          const color = accepted
+            ? t.success
+            : failedItem
+              ? t.danger
+              : reviewingItem
+                ? t.statusInfo
+                : developedItem
+                  ? t.statusInfo
+                  : ready
+                    ? t.warning
+                    : active
+                      ? t.accent
+                      : t.muted;
           const line = compact && accepted ? t.success : connector;
-          const icon = accepted ? "CheckCircle2" : developedItem ? "Check" : ready ? "Clock" : active ? "CircleDot" : "Circle";
+          const icon = accepted
+            ? "CheckCircle2"
+            : failedItem
+              ? "AlertTriangle"
+              : reviewingItem
+                ? "Loader"
+                : developedItem
+                  ? "Check"
+                  : ready
+                    ? "Clock"
+                    : active
+                      ? "CircleDot"
+                      : "Circle";
+          const rowBackground = active
+            ? t.accentSoft
+            : reviewingItem
+              ? t.tint(t.statusInfo)
+              : failedItem
+                ? t.tint(t.danger)
+                : "transparent";
           return (
             <View key={item.id} style={{ flexDirection: "row", gap: space.sm, paddingHorizontal: space.sm,
-              borderRadius: radius.medium, backgroundColor: active ? t.accentSoft : "transparent" }}>
+              borderRadius: radius.medium, backgroundColor: rowBackground }}>
               <View style={{ width: 18, alignItems: "center" }}>
                 <View style={{ width: stroke.thin, height: space.sm + (compact && accepted ? 2 : 1),
                   backgroundColor: !index ? "transparent" : compact && visible[index - 1]?.state === "verified" ? t.success : connector }} />
@@ -67,10 +148,10 @@ export function FactoryPlanDisclosure({ theme, run, view = "full", summaryVisibl
                   {`${item.id} · ${label}`}
                 </Text> : null}
                 <Text selectable accessibilityLabel={compact && accepted ? `${item.id} · ${label} · ${item.criterion}` : undefined}
-                  style={{ ...body, color: active || ready || accepted && compact ? t.foreground : t.muted, fontWeight: active ? "600" : "400" }}>
+                  style={{ ...body, color: active || ready || reviewingItem || failedItem || (accepted && compact) ? t.foreground : t.muted, fontWeight: active || reviewingItem ? "600" : "400" }}>
                   {item.criterion}
                 </Text>
-                {developedItem && detail ? (
+                {(developedItem || failedItem || reviewingItem) && detail ? (
                   <Text selectable numberOfLines={compact ? 2 : 3} style={{ ...caption, marginTop: 2 }}>
                     {detail}
                   </Text>
@@ -135,7 +216,7 @@ export function FactoryPlanDisclosure({ theme, run, view = "full", summaryVisibl
             <CompactProgressBar
               theme={theme}
               percent={100 * (showDeveloped ? developed : verified) / items.length}
-              tone={showDeveloped ? "info" : "success"}
+              tone={progressTone}
             />
           </View>
           {timeline}

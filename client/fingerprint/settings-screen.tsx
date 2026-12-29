@@ -86,7 +86,7 @@ export function FingerprintSettingsScreen({ host, theme, layout }: PluginSurface
   });
   return <SettingsPage theme={theme} layout={layout}>
     {settings.status !== "ready" && <SettingsFeedback theme={theme} source={settings} />}
-    {settings.status === "ready" && <FingerprintSettingsForm key={settings.revision} theme={theme}
+    {settings.status === "ready" && <FingerprintSettingsForm key={`${host.id}:${settings.revision}`} theme={theme}
       catalog={catalogQuery.data ?? {}} catalogReady={!catalogQuery.isPending}
       values={settings.values} saving={settings.saving} save={(values) => settings.save(values, settings.revision)} />}
   </SettingsPage>;

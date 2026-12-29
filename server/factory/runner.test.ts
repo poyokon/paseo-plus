@@ -62,7 +62,7 @@ class FactoryRunner extends ProductionRunner {
 const { HostChecksManager: RealHostChecksManager } = await import("./host-checks");
 const { ConversationNotificationQueue, createFileConversationNotificationStorage } = await import("./conversation-notifications");
 const { sanitizeSlug } = await import("./local-preview");
-const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, createRun, discardRun, markInterrupted, recordPlan, recordProgress, pauseRun, resumeRun } = await import("./state-machine");
+const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, changeConversationRequirement, createRun, discardRun, markInterrupted, recordPlan, recordProgress, recordReview, pauseRun, resumeRun } = await import("./state-machine");
 const { routeSlot, availableQuota } = await import("./routing");
 const { FactoryStore } = await import("./store");
 const { RemoteDeliveryDriftError, deliverRun } = await import("./delivery");
@@ -380,6 +380,7 @@ function createFakeHostChecks(overrides: {
     signal?: AbortSignal;
   }) => Promise<FactoryPreview>;
   collectWorktreeDiff?: (opts: { cwd: string; baseSha?: string | null }) => Promise<FactoryDiff>;
+  collectWorktreeFingerprint?: (opts: { cwd: string }) => Promise<string>;
 } = {}) {
   const releasedRunIds: string[] = [];
   let closed = false;
@@ -446,6 +447,10 @@ function createFakeHostChecks(overrides: {
         truncated: false,
       };
     },
+    collectWorktreeFingerprint: async (opts: { cwd: string }): Promise<string> => {
+      if (overrides.collectWorktreeFingerprint) return overrides.collectWorktreeFingerprint(opts);
+      return `fp-${opts.cwd}`;
+    },
     close: async () => {
       closed = true;
     },
@@ -502,6 +507,93 @@ async function makeTempDir(t: TestContext, close?: () => Promise<void> | undefin
   return dir;
 }
 
+test("restart restores pending and retained Preview leases before cleanup, including late settings", async t => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const settings = FactorySettingsSchema.parse({
+    dockerEnvironments: [{ id: "test", name: "Test", sshHost: "preview.test", previewDomain: "preview.test" }],
+  });
+  await writeFile(join(dir, "compose.yaml"), "services: {}\n");
+  await writeFile(join(dir, ".paseo-factory.json"), JSON.stringify({
+    version: 1, target: "remote-docker", preview: { composeFile: "compose.yaml" },
+  }));
+  const now = makeClock()();
+  const original = new RealHostChecksManager({ execFile: async () => ({ stdout: "", stderr: "" }) });
+  const pending = async (id: string) => {
+    const preview = await original.syncHybridPreview({ runId: id, cwd: dir, settings });
+    assert.ok(preview.remoteLease);
+    return FactoryRunSchema.parse({
+      ...createRun({ id, projectId: id, projectName: id, workspaceId: id, workspaceName: id,
+        cwd: dir, requirement: "Preview", previewEnvId: "test" }, now),
+      phase: "review", status: "ready", preview,
+    });
+  };
+  const accept = await pending("accept");
+  const discard = await pending("discard");
+  const retained = await pending("retained");
+  const released = await pending("released");
+  const repos = await Promise.all(["api", "web"].map(async alias => {
+    const preview = await original.syncHybridPreview({
+      runId: "multi", leaseKey: buildRepoLeaseKey("preview", "multi", alias), cwd: dir, settings,
+    });
+    assert.ok(preview.remoteLease);
+    return FactoryRepoTargetSchema.parse({ projectId: alias, projectName: alias, alias,
+      workspaceId: alias, workspaceName: alias, cwd: dir, preview });
+  }));
+  await original.close();
+  const multi = { ...accept, id: "multi", workspaceId: "multi", repos, preview: repos[0]!.preview };
+  const delivery: FactoryDelivery = { mode: "keep-branch", targetBranch: null, prUrl: null,
+    commitSha: null, worktreeCleaned: false, summary: "kept", at: now };
+  await store.save([accept, discard, multi, ...[retained, released].map(run => FactoryRunSchema.parse({
+    ...run, phase: "done", status: "done", delivery: { ...delivery, previewReleased: run === released },
+  }))]);
+  for (const late of [false, true]) {
+    const commands: string[] = [];
+    const hostChecks = new RealHostChecksManager({ reportsRoot: join(dir, "reports"), execFile: async (file, args) => {
+      assert.equal(file, "ssh");
+      commands.push(args.at(-1)!);
+      return { stdout: "", stderr: "" };
+    } });
+    const restore = t.mock.method(hostChecks, "restorePreviewLease");
+    const runner = new FactoryRunner({
+      store, hostChecks, settings: async () => {
+        if (late) throw new Error("settings pending");
+        return settings;
+      },
+      deliver: async input => { await input.onReleasePreview?.(); return delivery; },
+    });
+    t.after(() => runner.close());
+    const current = await runner.getRun(accept.id);
+    assert.equal(current?.preview?.url, accept.preview?.url);
+    assert.match(current?.preview?.note ?? "", /尚未重新验证/);
+    if (late) {
+      assert.equal(restore.mock.callCount(), 0);
+      runner.updateSettings(settings);
+    }
+    assert.deepEqual(restore.mock.calls.map(call => call.arguments[1]).sort(), [
+      accept.id, discard.id, retained.id, ...repos.map(repo => buildRepoLeaseKey("preview", multi.id, repo.alias)),
+    ].sort());
+    assert.equal(commands.length, 0);
+    if (!late) {
+      await runner.close();
+      assert.equal(commands.length, 0);
+      continue;
+    }
+    const { paseo } = createFakePaseo(() => runner.getToolHandlers(), async () => {});
+    await runner.releaseWorkspacePreviews(retained.workspaceId);
+    await runner.releaseWorkspacePreviews(retained.workspaceId);
+    assert.equal((await runner.getRun(retained.id))?.preview?.url, null);
+    await runner.releaseWorkspacePreviews("api");
+    await runner.discardRun({ runId: discard.id, expectedRevision: discard.revision }, paseo);
+    const done = await runner.acceptRun({ runId: accept.id, expectedRevision: accept.revision, mode: "keep-branch" }, paseo);
+    assert.equal(done.delivery?.previewReleased, true);
+    assert.equal(commands.length, 5);
+    for (const { preview } of [accept, discard, retained, ...repos]) {
+      assert.equal(commands.filter(cmd => cmd.includes("# factory-lease " + preview!.remoteLease!.marker)).length, 1);
+    }
+  }
+});
+
 test("workspace archive hook releases matching previews and contains corrupt-store rejection", { timeout: 5000 }, async (t) => {
   const dir = await makeTempDir(t);
   const dataDir = process.env.PASEO_PLUS_DATA_DIR;
@@ -545,7 +637,7 @@ test("workspace archive hook releases matching previews and contains corrupt-sto
   });
   await archiveHook(event);
   await released;
-  assert.deepEqual(release.mock.calls.map(({ arguments: args }) => args), [[run.id]]);
+  assert.deepEqual(release.mock.calls.map(({ arguments: args }) => args), [[run.id, []]]);
 
   const corruptBytes = '[{"id":';
   await writeFile(store.filePath, corruptBytes);
@@ -1231,7 +1323,7 @@ test("auto-rework reuses builder session, enforces hard cap at 2, and requestCha
       if (feedback.length === 1) throw new Error("storage unavailable");
       return Promise.reject(new Error("analysis unavailable"));
     },
-    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, reviewConcurrency: 1 }),
     store,
     hostChecks: hostChecks.manager,
     prepareInvestigation: makeFakePrepareInvestigation(dir),
@@ -7362,6 +7454,7 @@ async function checkConversationNotificationRecovery(
   runner2 = new FactoryRunner({
     settings: async () => DEFAULT_FACTORY_SETTINGS,
     store: restartStore,
+    shutdownDrainTimeoutMs: 30,
     exec: async (_command, args) => ({
       stdout: args.includes("rev-parse") ? "a".repeat(40) : "", stderr: "",
     }),
@@ -8917,6 +9010,22 @@ function shutdownBarrier() {
   return { promise, open };
 }
 
+test("close bounds a stuck remote step and fences its late receipt", { timeout: 2_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const runner = new FactoryRunner({ store, settings: async () => DEFAULT_FACTORY_SETTINGS, shutdownDrainTimeoutMs: 30 });
+  const release = shutdownBarrier();
+  const pending = runner["trackRemoteReceipt"]("late", async () => release.promise, () => assert.fail("late receipt"));
+  const closing = runner.close();
+  assert.equal(runner["shutdownAbort"].signal.aborted, false);
+  assert.equal(runner.close(), closing);
+  await closing;
+  assert.equal(runner["shutdownAbort"].signal.aborted, true);
+  release.open();
+  await assert.rejects(pending, /回执已失效/);
+  assert.equal(runner["pendingRemoteReceipts"].size, 0);
+});
+
 for (const failSave of [false, true]) {
   test(`close drains active and queued archive saves (active failure: ${failSave})`, { timeout: 5_000 }, async (t) => {
     const dir = await makeTempDir(t);
@@ -9081,7 +9190,7 @@ test("close preserves confirmed PR evidence while preview release is blocked", {
   await store.save([ready]);
   const prUrl = "https://example.invalid/demo/pull/42";
   const runner = new FactoryRunner({
-    store, hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store, hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS, shutdownDrainTimeoutMs: 30,
     deliver: async () => ({
       mode: "push-pr", targetBranch: "main", prUrl, prNumber: 42, prPlatform: "github",
       commitSha: "a".repeat(40), worktreeCleaned: false, summary: "PR confirmed", at: timestamp,
@@ -9286,7 +9395,7 @@ for (const kind of [
       cleanupWorktreeOnFinish: automaticCleanup,
     }) };
     const runner = new FactoryRunner({
-      ...options, store, deliver: cleanup && !automatic ? async (input) => {
+      ...options, store, shutdownDrainTimeoutMs: blockedPreview ? 30 : undefined, deliver: cleanup && !automatic ? async (input) => {
         assert.equal(input.cleanupWorktree, true);
         await input.onConfirmed?.(receipt);
         assert.ok(input.onCleanup);
@@ -9359,6 +9468,7 @@ for (const kind of [
       } else {
         await setImmediate();
         assert.equal(closed, false);
+        assert.equal(runner["shutdownAbort"].signal.aborted, false);
       }
     } finally {
       release.open();
@@ -9382,6 +9492,10 @@ for (const kind of [
     try {
       const persisted = await reloaded.getRun(ready.id);
       assert.ok(persisted);
+      if (kind === "manual-single") {
+        assert.equal(persisted.status, "done");
+        assert.equal((await settled)[0]?.status, "fulfilled");
+      }
       if (blockedPreview) assert.equal(Boolean(persisted.delivery?.previewReleased), false);
       if (failSave) {
         await assert.rejects(operation, /receipt disk failure/);
@@ -13148,30 +13262,32 @@ test("syncPrStatus and closeExternalPr support legacy pre-#91 runs with missing 
   }
 });
 
-async function recoveryFixture(t: TestContext, originalSlot: "builder" | "planner" = "builder") {
+async function recoveryFixture(t: TestContext, originalSlot: FactorySlot = "builder") {
   const dir = await makeTempDir(t);
-  const cwd = join(dir, "wt");
+  const planning = originalSlot === "planner";
+  const cwd = join(dir, planning ? "main" : "wt");
+  const workspaceId = planning ? "ws-inv-proj-1" : "ws-proj-1";
   await mkdir(cwd);
   const file = join(cwd, "work.txt");
   const executionId = "eba879cb-77df-44f4-ab8c-20e3ccd92cd8";
-  const agentId = "original-builder";
+  const agentId = "original-" + originalSlot;
   const original = FactoryRunSchema.parse({
     ...createRun({
       id: "recover-agent", projectId: "proj-1", projectName: "Recovery",
-      workspaceId: "ws-proj-1", workspaceName: "Recovery", cwd,
-      branch: "factory/recover-agent", baseSha: "a".repeat(40), worktreeIsolated: true,
+      workspaceId, workspaceName: "Recovery", cwd, skipPlanConfirm: planning,
+      branch: planning ? "main" : "factory/recover-agent", baseSha: "a".repeat(40), worktreeIsolated: !planning,
       requirement: "Keep the approved requirement", stopAt: "preview",
     }, makeClock()()),
-    phase: "build", status: "running", activeSlot: "builder", activeAgentId: agentId,
-    slotAgentIds: { builder: agentId },
+    phase: planning ? "prepare" : "build", status: "running", activeSlot: originalSlot, activeAgentId: agentId,
+    slotAgentIds: { [originalSlot]: agentId },
     dispatches: [{
-      executionId, agentId, slot: "builder", requirementRevision: 1, reworkRound: 0,
-      profileId: "prof-builder", role: "开发", provider: "codex", model: "gpt-5-codex", modeId: "default",
+      executionId, agentId, slot: originalSlot, requirementRevision: 1, reworkRound: 0,
+      profileId: "prof-" + originalSlot, role: FACTORY_SLOT_LABELS[originalSlot], provider: "codex", model: "gpt-5-codex", modeId: "default",
       effort: "medium", observedEffort: null, observedModel: null, complexity: "routine", quotaPct: null,
       reason: "test", startedAt: makeClock()(),
     }],
     slotExecution: {
-      id: executionId, agentId, workspaceId: "ws-proj-1", slot: "builder",
+      id: executionId, agentId, workspaceId, slot: originalSlot,
       requirementRevision: 1, reworkRound: 0, received: false,
     },
   });
@@ -13182,8 +13298,12 @@ async function recoveryFixture(t: TestContext, originalSlot: "builder" | "planne
   t.after(() => turnEnded.open());
   let state: "running" | "permission" | "idle" | "unknown" = "running";
   let queued = false;
+  let lastError: string | null = null;
+  const rescuePrompts: string[] = [];
+  let rescue: ((prompt: string) => Promise<void>) | undefined;
   let owner = original.workspaceId;
   let baselineValid = true;
+  let headSha = original.baseSha!;
   let observationGate: Promise<void> | undefined;
   let runner: InstanceType<typeof FactoryRunner>;
   const fake = createFakePaseo(
@@ -13203,7 +13323,7 @@ async function recoveryFixture(t: TestContext, originalSlot: "builder" | "planne
   );
   const hostRef = fake.paseo.agents.ref.bind(fake.paseo.agents);
   const snapshot = () => ({
-    id: agentId, cwd, workspaceId: owner, background: false, status: state === "permission" ? "running" : state,
+    id: agentId, cwd, workspaceId: owner, lastError, background: false, status: state === "permission" ? "running" : state,
     labels: { [FACTORY_RUN_LABEL]: original.id, [FACTORY_SLOT_LABEL]: originalSlot },
     model: "gpt-5-codex", effectiveThinkingOptionId: "medium", lastUsage: { inputTokens: 51, outputTokens: 17 },
     pendingPermissions: state === "permission" ? [{ id: "permission", name: "test" }] : [],
@@ -13225,7 +13345,11 @@ async function recoveryFixture(t: TestContext, originalSlot: "builder" | "planne
       await turnEnded.promise;
       return { status: "idle" };
     },
-    send: async () => assert.fail("must not send a replacement prompt to the original writer"),
+    send: async (prompt: string) => {
+      rescuePrompts.push(prompt);
+      if (!rescue) throw new Error("unexpected rescue");
+      await rescue(prompt);
+    },
     reload: async () => assert.fail("must not reload the original writer"),
   };
   fake.paseo.agents.ref = ((id: string) => id === agentId ? handle : hostRef(id)) as typeof hostRef;
@@ -13233,7 +13357,7 @@ async function recoveryFixture(t: TestContext, originalSlot: "builder" | "planne
     entries: [{ agent: snapshot() }], pageInfo: { hasMore: false },
   })) as unknown as typeof fake.paseo.agents.list;
 
-  function boot(turnTimeoutMs?: number) {
+  function boot(turnTimeoutMs?: number, options: Partial<import("./runner").FactoryRunnerOptions> = {}) {
     runner = new FactoryRunner({
       settings: async () => DEFAULT_FACTORY_SETTINGS,
       store: new FactoryStore(path),
@@ -13241,12 +13365,12 @@ async function recoveryFixture(t: TestContext, originalSlot: "builder" | "planne
       hostChecks: createFakeHostChecks().manager,
       detectCommands: async () => [],
       exec: async (_bin, args, at) => {
-        assert.equal(at, cwd);
+        assert.ok(at === cwd || (planning && at === join(dir, "wt")));
         if (args.includes("merge-base")) {
           if (!baselineValid) throw new Error("recorded baseline is no longer an ancestor");
           return { stdout: "", stderr: "" };
         }
-        if (args.includes("rev-parse")) return { stdout: "a".repeat(40), stderr: "" };
+        if (args.includes("rev-parse")) return { stdout: headSha, stderr: "" };
         if (args.includes("status")) {
           const dirty = await readFile(file).then(() => true, () => false);
           return { stdout: dirty ? "?? work.txt" : "", stderr: "" };
@@ -13257,6 +13381,7 @@ async function recoveryFixture(t: TestContext, originalSlot: "builder" | "planne
       openOrUpdatePr: async () => assert.fail("must respect stopAt=preview"),
       mergePrAndCleanup: async () => assert.fail("must respect stopAt=preview"),
       now: makeClock(),
+      ...options,
     });
     const instance = runner;
     t.after(() => instance.close());
@@ -13271,13 +13396,16 @@ async function recoveryFixture(t: TestContext, originalSlot: "builder" | "planne
   }
 
   return {
-    original, dir, path, file, fake, boot, submit, turnEnded,
+    original, dir, path, file, fake, boot, submit, turnEnded, rescuePrompts,
+    onRescue: (next: typeof rescue) => { rescue = next; },
+    error: (value: string | null) => { lastError = value; },
     finishAfterRefresh: () => { idleAfterRefresh = true; },
     setWait: (next: typeof wait) => { wait = next; },
     state: (next: typeof state) => { state = next; },
     owner: (next: string) => { owner = next; },
     queue: (next: boolean) => { queued = next; },
     gate: (next: Promise<void>) => { observationGate = next; },
+    head: (sha: string) => { headSha = sha; },
     baseline: (valid: boolean) => { baselineValid = valid; },
   };
 }
@@ -13353,12 +13481,15 @@ test("reload holds dirty work and rejects busy, queued, unknown and foreign writ
   const f = await recoveryFixture(t);
   await writeFile(f.file, "original changes");
   f.state("idle");
+  f.error("original turn failed");
   const runner = f.boot();
   await runner.observeHost(f.fake.paseo);
   await runner.waitForIdle(f.original.id);
   const held = (await runner.getRun(f.original.id))!;
   assert.equal(held.status, "interrupted");
   assert.match(held.lastError ?? "", /保留改动继续/);
+  assert.equal(f.rescuePrompts.length, 0);
+  f.error(null);
   const preserve = async (run: FactoryRun) => runner.controlRun({
     runId: run.id, expectedRevision: run.revision, action: "resume", preserveChanges: true,
   }, f.fake.paseo);
@@ -13434,6 +13565,384 @@ test("reload auto-starts a clean pre-dispatch checkpoint and leaves paused and c
   assert.equal((await runner.getRun(canceled.id))?.revision, canceled.revision);
   assert.deepEqual(f.fake.sentPrompts.map((p) => p.slot), ["builder", "reviewer"]);
 });
+
+function submittedCheckpoint(run: FactoryRun) {
+  const headSha = "b".repeat(40);
+  return FactoryRunSchema.parse({
+    ...run, activeAgentId: null, activeSlot: "reviewer", slotExecution: null,
+    build: {
+      summary: "Committed", changedFiles: ["work.txt"], at: makeClock()(), commitSha: headSha,
+      commitEvidence: { "proj-1": { requirementRevision: 1, headSha } },
+    },
+  });
+}
+
+function previewCheckpoint(run: FactoryRun) {
+  return recordReview(run, {
+    verdict: "approved", summary: "Approved", blockers: [], advisories: [], unverified: [],
+    commitSha: run.build!.commitSha, at: makeClock()(),
+  }, makeClock()());
+}
+
+for (const scenario of ["legacy", "builder", "planner", "missing-build", "missing-preview", "preview-drift", "stale-revision"] as const) {
+  test(`host checkpoint holds an unverified advance (${scenario})`, async t => {
+    const f = await recoveryFixture(t);
+    f.state("idle");
+    const submitted = submittedCheckpoint(f.original);
+    const run = scenario.includes("preview") ? previewCheckpoint(submitted) : submitted;
+    if (scenario === "legacy" || scenario === "builder" || scenario === "planner") {
+      run.build = null;
+      run.activeSlot = scenario === "planner" ? "planner" : "builder";
+      if (scenario === "planner") run.phase = "prepare";
+      if (scenario === "legacy") delete run.slotExecution;
+    } else if (scenario.startsWith("missing")) {
+      delete run.build!.commitEvidence;
+      run.build!.commitSha = "bbbbbbb";
+    } else if (scenario === "stale-revision") {
+      run.requirementRevision++;
+    }
+    f.head((scenario === "preview-drift" ? "c" : "b").repeat(40));
+    await new FactoryStore(f.path).save([run]);
+    const runner = f.boot();
+    await runner.observeHost(f.fake.paseo);
+    await runner.waitForIdle();
+    const held = (await runner.getRun(run.id))!;
+    assert.equal(held.status, "interrupted", held.lastError ?? "");
+    assert.equal(held.recoveryPending, true);
+    assert.equal(held.autoResume, undefined);
+    assert.equal(held.preview, null);
+    assert.deepEqual(held.build, run.build);
+    assert.deepEqual(held.review, run.review);
+    assert.equal(f.fake.sentPrompts.length, 0);
+  });
+}
+
+for (const scenario of ["revision", "rework"] as const) {
+  test(`host checkpoint resumes a clean builder handoff after ${scenario}`, async t => {
+    const f = await recoveryFixture(t);
+    f.state("idle");
+    const submitted = submittedCheckpoint(f.original);
+    f.head(submitted.build!.commitSha!);
+    const run = scenario === "revision"
+      ? changeConversationRequirement(submitted, submitted.revision, "Revised", makeClock()())
+      : recordReview(submitted, {
+          verdict: "rework", summary: "Fix", blockers: ["Fix"], advisories: [], unverified: [],
+          commitSha: submitted.build!.commitSha, at: makeClock()(),
+        }, makeClock()());
+    await new FactoryStore(f.path).save([run]);
+    const runner = f.boot();
+    await runner.observeHost(f.fake.paseo);
+    await runner.waitForIdle();
+    const saved = (await runner.getRun(run.id))!;
+    assert.equal(saved.status, "ready", saved.lastError ?? "");
+    assert.equal(saved.autoResume?.attempts, 1);
+    assert.deepEqual(f.fake.sentPrompts.map(p => p.slot), ["builder", "reviewer"]);
+  });
+}
+
+for (const scenario of ["advanced", "dirty", "busy", "foreign", "drift", "limit", "new-round"] as const) {
+  test(`host checkpoint reload preserves submitted evidence (${scenario})`, async t => {
+    const f = await recoveryFixture(t);
+    const run = submittedCheckpoint(f.original);
+    if (scenario === "limit" || scenario === "new-round") {
+      run.autoResume = { requirementRevision: 1, reworkRound: 0, attempts: 2 };
+      if (scenario === "new-round") run.reworkRound++;
+    }
+    f.head(scenario === "drift" ? "c".repeat(40) : run.build!.commitSha!);
+    if (scenario === "dirty") await writeFile(f.file, "original changes");
+    if (scenario !== "busy") f.state("idle");
+    await new FactoryStore(f.path).save([markInterrupted(run, "服务重启", makeClock()())]);
+    const runner = f.boot(undefined, scenario === "foreign" ? { verifyWorkspace: async () => "legacy" } : {});
+    await runner.observeHost(f.fake.paseo);
+    await runner.waitForIdle();
+    const [saved] = await new FactoryStore(f.path).load();
+    assert.deepEqual(saved!.build, run.build);
+    const resumed = scenario === "advanced" || scenario === "new-round";
+    assert.equal(saved!.status, resumed ? "ready" : "interrupted", saved!.lastError ?? "");
+    assert.deepEqual(f.fake.sentPrompts.map(p => p.slot), resumed ? ["reviewer"] : []);
+    if (resumed) assert.equal(saved!.autoResume?.attempts, 1);
+    if (scenario === "limit") assert.match(saved!.lastError!, /自动续跑上限/);
+  });
+}
+
+test("reload restarts pre-review host checks before any reviewer dispatch", { timeout: 5_000 }, async t => {
+  const f = await recoveryFixture(t);
+  f.state("idle");
+  const run = submittedCheckpoint(f.original);
+  f.head(run.build!.commitSha!);
+  await new FactoryStore(f.path).save([FactoryRunSchema.parse({
+    ...run,
+    plan: {
+      summary: "Check", steps: ["Verify"], acceptance: ["Pass"], commands: ["npm test"],
+      items: ["M1", "M2"].map(id => ({ id, criterion: id, state: "ready" })),
+    },
+  })]);
+  const commands: string[] = [];
+  for (const attempt of [1, 2]) {
+    const started = shutdownBarrier();
+    const runner = f.boot(undefined, {
+      settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, reviewConcurrency: 2 }),
+      hostChecks: createFakeHostChecks({ runHostCheck: async ({ signal, command }) => {
+        commands.push(command);
+        started.open();
+        return new Promise((_, reject) => signal?.addEventListener("abort", () => reject(new Error("abort"))));
+      } }).manager,
+    });
+    await runner.observeHost(f.fake.paseo);
+    await Promise.race([started.promise, runner.waitForIdle().then(() => assert.fail("missing check"))]);
+    await runner.close();
+    const [saved] = await new FactoryStore(f.path).load();
+    assert.equal(saved!.autoResume?.attempts, attempt);
+    assert.deepEqual(saved!.build, run.build);
+  }
+  assert.deepEqual(commands, ["npm test", "npm test"]);
+  assert.equal(f.fake.sentPrompts.length, 0);
+});
+
+test("reload retries interrupted preview twice per round and then holds without redispatch", async t => {
+  const f = await recoveryFixture(t);
+  f.state("idle");
+  const run = submittedCheckpoint(f.original);
+  f.head(run.build!.commitSha!);
+  const ready = previewCheckpoint(run);
+  await new FactoryStore(f.path).save([ready]);
+  for (let attempts = 1; attempts <= 2; attempts++) {
+    const started = shutdownBarrier();
+    const runner = f.boot(undefined, {
+      hostChecks: createFakeHostChecks({ syncHybridPreview: async ({ signal }) => {
+        started.open();
+        return new Promise((_, reject) => signal?.addEventListener("abort", () => reject(new Error("abort"))));
+      } }).manager,
+    });
+    await runner.observeHost(f.fake.paseo);
+    await Promise.race([started.promise, runner.waitForIdle().then(() => assert.fail("missing preview"))]);
+    await runner.close();
+    const [saved] = await new FactoryStore(f.path).load();
+    assert.equal(saved!.autoResume?.attempts, attempts);
+    assert.deepEqual(saved!.review, ready.review);
+  }
+  const final = f.boot();
+  await final.observeHost(f.fake.paseo);
+  await final.waitForIdle();
+  const held = (await final.getRun(run.id))!;
+  assert.equal(held.status, "interrupted");
+  assert.match(held.lastError!, /自动续跑上限/);
+  assert.equal(f.fake.sentPrompts.length, 0);
+});
+
+for (const action of ["resume", "retry"] as const) {
+  test(`manual ${action} syncs a pending preview once after the reload limit`, async t => {
+    const f = await recoveryFixture(t);
+    f.state("idle");
+    const run = previewCheckpoint(submittedCheckpoint(f.original));
+    run.autoResume = { requirementRevision: 1, reworkRound: 0, attempts: 2 };
+    f.head(run.build!.commitSha!);
+    await new FactoryStore(f.path).save([run]);
+    let syncs = 0;
+    const runner = f.boot(undefined, {
+      hostChecks: createFakeHostChecks({ syncHybridPreview: async () => {
+        syncs++;
+        return { status: "ready", source: "local-host", url: "http://preview.test", note: null, updatedAt: makeClock()() };
+      } }).manager,
+    });
+    await runner.observeHost(f.fake.paseo);
+    await runner.waitForIdle();
+    const held = (await runner.getRun(run.id))!;
+    assert.match(held.lastError!, /自动续跑上限/);
+    assert.equal(syncs, 0);
+    await runner.controlRun({ action, runId: run.id, expectedRevision: held.revision }, f.fake.paseo);
+    await runner.waitForIdle();
+    assert.equal(syncs, 1);
+    await runner.close();
+    const restarted = f.boot();
+    await restarted.observeHost(f.fake.paseo);
+    await restarted.waitForIdle();
+    const saved = (await restarted.getRun(run.id))!;
+    assert.equal(saved.status, "ready", saved.lastError ?? "");
+    assert.equal(saved.preview?.status, "ready");
+    assert.equal(saved.previewPending, undefined);
+    assert.equal(saved.recoveryPending, false);
+    assert.deepEqual(saved.review, run.review);
+    assert.deepEqual(saved.build, run.build);
+    assert.equal(f.fake.sentPrompts.length, 0);
+  });
+}
+
+const recoveryPlan = {
+  summary: "Plan", steps: ["Build"], acceptance: ["Pass"], commands: [], affectedAreas: [], questions: [],
+};
+
+for (const slot of ["planner", "reviewer"] as const) {
+  test(`lost receipt rescue drains the original ${slot} before continuing`, { timeout: 5_000 }, async t => {
+    const f = await recoveryFixture(t, slot);
+    const run = f.original;
+    if (slot === "reviewer") {
+      run.build = submittedCheckpoint(run).build;
+      f.head(run.build!.commitSha!);
+      await new FactoryStore(f.path).save([run]);
+    }
+    f.state("idle");
+    const runner = f.boot(undefined, { prepareWorktree: makeFakePrepareWorktree(f.dir) });
+    let receipt: FactoryRun | null = null;
+    f.onRescue(async prompt => {
+      const tools = createFactoryTools(runner.getToolHandlers());
+      const caller = await testSlotCaller(runner, run.activeAgentId!, f.fake.paseo);
+      const executionId = executionIdFromPrompt(prompt);
+      const result = slot === "planner"
+        ? await tools.submitPlan.execute({ ...recoveryPlan, executionId }, caller)
+        : await tools.submitReview.execute({ verdict: "approved", summary: "Reviewed", executionId }, caller);
+      if (!result.isError) receipt = await runner.getRun(run.id);
+      f.turnEnded.open();
+    });
+    await runner.observeHost(f.fake.paseo);
+    await runner.waitForIdle();
+    const saved = (await runner.getRun(run.id))!;
+    assert.equal(f.rescuePrompts.length, 1);
+    assert.ok(f.rescuePrompts[0]!.includes(slot === "planner" ? "factory_submit_plan" : "factory_submit_review"));
+    assert.equal(executionIdFromPrompt(f.rescuePrompts[0]!), run.slotExecution!.id);
+    assert.ok(receipt, saved.lastError ?? "");
+    assert.equal(saved.status, "ready", saved.lastError ?? "");
+    assert.equal(saved.recoveryPending, false);
+    assert.equal(saved.slotExecution, null);
+    assert.equal(saved.events.filter(e => e.kind === "execution_drained").length, 1);
+    assert.equal(saved.dispatches![0]!.completionRecovered, true);
+    assert.equal(saved.review?.verdict, "approved");
+    assert.equal(runner["pendingSubmissions"].size, 0);
+    assert.equal(runner["recoveredAgents"].size, 0);
+    if (slot === "planner") {
+      assert.equal(saved.worktreeIsolated, true);
+      assert.notEqual(saved.workspaceId, run.workspaceId);
+      assert.equal(saved.events.filter(e => e.kind === "worktree_attached").length, 1);
+      assert.ok(saved.events.findIndex(e => e.kind === "execution_drained") <
+        saved.events.findIndex(e => e.kind === "worktree_preparing"));
+      assert.deepEqual(f.fake.sentPrompts.map(p => p.slot), ["builder", "reviewer"]);
+      assert.ok(f.fake.createdAgents.every(agent => agent.workspaceId === saved.workspaceId));
+    } else {
+      assert.deepEqual(saved.build, run.build);
+      assert.equal(f.fake.sentPrompts.length, 0);
+    }
+  });
+}
+
+for (const scenario of ["received", "drained", "dirty", "foreign", "writer"] as const) {
+  test(`reload checks the planner handoff before creating a worktree (${scenario})`, async t => {
+    const f = await recoveryFixture(t, "planner");
+    f.state("idle");
+    const run = recordPlan(f.original, recoveryPlan, makeClock()());
+    if (scenario === "received") run.slotExecution!.received = true;
+    else if (scenario === "writer") {
+      run.slotAgentIds = { builder: run.slotExecution!.agentId };
+      run.slotExecution!.slot = "builder";
+    } else run.slotExecution = null;
+    if (scenario === "dirty") await writeFile(f.file, "original changes");
+    await new FactoryStore(f.path).save([run]);
+    let preparations = 0;
+    const runner = f.boot(undefined, {
+      verifyWorkspace: async () => scenario === "foreign" ? "legacy" : "owned",
+      prepareWorktree: async input => {
+        preparations++;
+        return makeFakePrepareWorktree(f.dir)(input);
+      },
+    });
+    await runner.observeHost(f.fake.paseo);
+    await runner.waitForIdle();
+    const saved = (await runner.getRun(run.id))!;
+    const resumed = scenario === "received" || scenario === "drained";
+    assert.equal(saved.status, resumed ? "ready" : "interrupted", saved.lastError ?? "");
+    assert.equal(preparations, resumed ? 1 : 0);
+    assert.equal(saved.worktreeIsolated, resumed);
+    assert.deepEqual(f.fake.sentPrompts.map(p => p.slot), resumed ? ["builder", "reviewer"] : []);
+    assert.equal(f.rescuePrompts.length, 0);
+    if (scenario === "dirty") assert.match(saved.lastError!, /原工作树已有改动/);
+    if (scenario === "writer") assert.match(saved.lastError!, /工作树尚未核实/);
+  });
+}
+
+test("lost receipt rescue binds the original execution before send and accepts one callback", { timeout: 5_000 }, async t => {
+  const f = await recoveryFixture(t);
+  f.state("idle");
+  await writeFile(f.file, "original changes");
+  const runner = f.boot();
+  const results: boolean[] = [];
+  let reserved: number | undefined;
+  f.onRescue(async prompt => {
+    const [persisted] = await new FactoryStore(f.path).load();
+    reserved = persisted!.slotExecution?.rescueAttempts;
+    const id = executionIdFromPrompt(prompt);
+    for (const candidate of ["99e2a0bf-3810-426f-9759-fdfdc702d4e5", id, id]) {
+      results.push(Boolean((await f.submit(runner, candidate)).isError));
+    }
+    f.turnEnded.open();
+  });
+  await runner.observeHost(f.fake.paseo);
+  await runner.waitForIdle();
+  assert.equal(reserved, 1);
+  assert.equal(f.rescuePrompts.length, 1);
+  assert.match(f.rescuePrompts[0]!, /保留已写代码.*factory_submit_build/);
+  assert.equal(executionIdFromPrompt(f.rescuePrompts[0]!), f.original.slotExecution!.id);
+  assert.deepEqual(results, [true, false, true]);
+  const saved = (await runner.getRun(f.original.id))!;
+  assert.equal(saved.status, "ready", saved.lastError ?? "");
+  assert.equal(saved.events.filter(event => event.kind === "build_submitted").length, 1);
+  assert.equal(saved.slotExecution, null);
+  assert.equal(await readFile(f.file, "utf8"), "original changes");
+  assert.deepEqual(f.fake.sentPrompts.map(p => p.slot), ["reviewer"]);
+});
+
+test("closing during receipt rescue does not wake the same execution again", { timeout: 5_000 }, async t => {
+  const f = await recoveryFixture(t);
+  f.state("idle");
+  const sending = shutdownBarrier();
+  const release = shutdownBarrier();
+  f.onRescue(async () => {
+    sending.open();
+    await release.promise;
+  });
+  const first = f.boot();
+  await first.observeHost(f.fake.paseo);
+  await sending.promise;
+  await first.close();
+  await first.waitForIdle();
+  release.open();
+  const second = f.boot();
+  await second.observeHost(f.fake.paseo);
+  await second.waitForIdle();
+  const held = (await second.getRun(f.original.id))!;
+  assert.equal(held.status, "interrupted");
+  assert.equal(held.slotExecution?.rescueAttempts, 1);
+  assert.equal(f.rescuePrompts.length, 1);
+  assert.equal(f.fake.sentPrompts.length, 0);
+});
+
+for (const scenario of ["missing", "send-error", "queued", "error", "foreign", "timeout"] as const) {
+  test(`lost receipt rescue holds safely across restarts (${scenario})`, { timeout: 5_000 }, async t => {
+    const f = await recoveryFixture(t);
+    f.state("idle");
+    f.turnEnded.open();
+    if (scenario === "queued") f.queue(true);
+    if (scenario === "error") f.error("turn failed");
+    if (scenario === "foreign") f.owner("other");
+    f.onRescue(async () => {
+      if (scenario === "send-error") throw new Error("cannot send");
+      if (scenario === "timeout") await new Promise<void>(() => {});
+    });
+    const eligible = ["missing", "send-error", "timeout"].includes(scenario);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const runner = f.boot(undefined, { reconcileTimeoutMs: 200 });
+      await runner.observeHost(f.fake.paseo);
+      await runner.waitForIdle();
+      const held = (await runner.getRun(f.original.id))!;
+      assert.equal(held.status, "interrupted");
+      assert.equal(held.recoveryPending, true);
+      assert.equal(held.slotExecution?.rescueAttempts, eligible ? 1 : undefined);
+      assert.equal(runner["pendingSubmissions"].size, 0);
+      assert.equal(runner["recoveredAgents"].size, 0);
+      assert.equal(f.rescuePrompts.length, eligible ? 1 : 0);
+      assert.equal(f.fake.sentPrompts.length, 0);
+      await runner.close();
+    }
+  });
+}
 
 test("an authorized receipt that arrives just after the original turn goes idle is still consumed once", async (t) => {
   const f = await recoveryFixture(t);
@@ -15676,7 +16185,7 @@ test("project scope gates dispatch, persists one current item and reconciles act
   const dir = await makeTempDir(t);
   const store = new FactoryStore(join(dir, "runs.json"));
   const runner = new FactoryRunner({
-    settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, projectMvps: [
+    settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, reviewConcurrency: 1, projectMvps: [
       { projectId: "proj-1", loop: "借阅", milestones: ["登记"], deferred: ["预约"], budget: "2小时" },
       { projectId: "proj-2", loop: "盘点", milestones: [], deferred: [] },
     ] }),

@@ -696,8 +696,8 @@ function mapValidationIssues(issues: readonly { path: readonly PropertyKey[]; me
   return { fields, hasAdvanced, banner };
 }
 
-export function CompanionPicker({ theme, role, accent, busy, direct, onApply }: Theme & {
-  role: string; accent: string; busy: boolean; direct?: boolean; onApply(id: string): void | Promise<void>;
+export function CompanionPicker({ theme, hostId, role, accent, busy, direct, onApply }: Theme & {
+  hostId?: string; role: string; accent: string; busy: boolean; direct?: boolean; onApply(id: string): void | Promise<void>;
 }) {
   const generate = useRpc(generateAvatarRpc);
   const preview = useRpc(previewAvatarRpc);
@@ -709,7 +709,7 @@ export function CompanionPicker({ theme, role, accent, busy, direct, onApply }: 
   const [error, setError] = useState("");
   const [loaded, setLoaded] = useState("");
   const result = useQuery({
-    queryKey: ["bot-avatar-preview", job], enabled: !!job, queryFn: () => preview({ id: job }),
+    queryKey: ["bot-avatar-preview", hostId, job], enabled: !!job, queryFn: () => preview({ id: job }),
     refetchInterval: (query) => query.state.data?.state === "pending" ? 2000 : false,
     retry: 1, staleTime: Infinity,
   });
@@ -723,7 +723,7 @@ export function CompanionPicker({ theme, role, accent, busy, direct, onApply }: 
     try {
       if (usePreview && data?.state === "ready") {
         await apply({ id: job });
-        cache.setQueryData(["bot-avatar", job], { image: data.image });
+        cache.setQueryData(["bot-avatar", hostId, job], { image: data.image });
         await onApply(job);
         setJob("");
       } else {
@@ -959,7 +959,7 @@ export function BotForm({
           onChangeText={(value) => { set("avatar", { ...draft.avatar, value }); clearErrors("avatarValue"); }}
         />
       )}
-      <CompanionPicker theme={theme} role={draft.roleTitle} accent={safeAccent} busy={busy}
+      <CompanionPicker theme={theme} hostId={hostId} role={draft.roleTitle} accent={safeAccent} busy={busy}
         onApply={(value) => {
           setDraft((current) => ({ ...current, avatar: { ...current.avatar, kind: "generated", value } }));
           clearErrors("avatarValue");

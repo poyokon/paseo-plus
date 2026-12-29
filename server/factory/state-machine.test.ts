@@ -18,7 +18,7 @@ import type { CreateRunInput } from "./state-machine";
 
 const loader = registerLocalTs();
 
-const { FACTORY_MAX_REWORK, FactoryRunSchema } = await import("../../shared/factory");
+const { FACTORY_MAX_REWORK, FactoryRunSchema, isFactoryPermissionWaiting } = await import("../../shared/factory");
 const {
   startEvidenceReview,
   NO_CHECK_RUNS_UNVERIFIED_NOTE,
@@ -27,11 +27,17 @@ const {
   attachRepoWorktrees,
   attachWorktree,
   bindSlotAgent,
+  cancelActiveReviewShards,
   changeConversationRequirement,
+  clearPermissionWaiting,
   completeDelivery,
   createRun,
   discardRun,
+  failReviewShard,
   failRun,
+  finalizeParallelReview,
+  initParallelReviewShards,
+  invalidateStaleEvidence,
   isServiceInterruptedRun,
   markInterrupted,
   pauseRun,
@@ -39,21 +45,26 @@ const {
   recordBuild,
   recordCheckRun,
   recordDiffStats,
+  recordPermissionWaiting,
   recordPlan,
   recordPrOpened,
   recordPreview,
   recordProgress, recordItemProgress,
   recordReconcileHold,
   recordReview,
+  recordReviewShard,
   recordStagingDeployment,
+  requeueForCiFailure,
   requestChangesFromReview,
   resumeRun,
   retryRun,
   revisePlan,
+  startReviewShard,
 } = await import("./state-machine");
 const { FactoryStore, retainRuns } = await import("./store");
-const { buildSlotPrompt } = await import("./runner-prompts");
+const { buildReviewShardPrompt, buildShardReminderPrompt, buildSlotPrompt } = await import("./runner-prompts");
 const { latestCheckRunsByCommand, getVerificationBlockReason } = await import("../../shared/factory-evidence");
+const { applyFingerprintCheckEvidenceGate } = await import("./runner-parallel-review");
 const { LocalReportServer } = await import("./local-preview");
 loader.deregister();
 
@@ -239,16 +250,40 @@ test("a reviewer reads a task index and host log while builder claims remain sep
   t.after(() => reports.close());
   const ready = toStage3Ready({}, { unverified: ["Docker"] });
   ready.build!.proofs = [{ label: "Browser", excerpt: "31 passed" }];
+  ready.preview = {
+    status: "ready",
+    source: "remote-docker",
+    url: "http://run-1.preview.lan",
+    note: "Docker Preview ready",
+    updatedAt: T5,
+    remoteLease: {
+      marker: "11111111-1111-4111-8111-111111111111",
+      composeFile: "docker-compose.preview.yml",
+      binding: "a".repeat(64),
+    },
+  };
   const logUrl = await reports.writeTextReport(ready.id, "chk_a1.txt", "host result");
   ready.checkRuns = [makeCheck({ id: "chk_a1", logUrl })];
   const index = await reports.writeEvidenceIndex(FactoryRunSchema.parse(ready));
   assert.ok(index);
   const data = await (await fetch(index)).json() as {
-    runId: string; builderClaims: unknown; gaps: string[]; checks: { report: string }[];
+    runId: string;
+    builderClaims: unknown;
+    gaps: string[];
+    checks: { report: string }[];
+    preview: { status: string; source: string; url: string | null; note: string | null; updatedAt: string; remoteLease?: unknown } | null;
   };
   assert.equal(data.runId, ready.id);
   assert.deepEqual(data.builderClaims, ready.build!.proofs);
   assert.deepEqual(data.gaps, ["Docker"]);
+  assert.deepEqual(data.preview, {
+    status: "ready",
+    source: "remote-docker",
+    url: "http://run-1.preview.lan",
+    note: "Docker Preview ready",
+    updatedAt: T5,
+  });
+  assert.equal("remoteLease" in (data.preview ?? {}), false);
   assert.equal(await (await fetch(data.checks[0].report)).text(), "host result");
   await assert.rejects(reports.writeTextReport(ready.id, "../bad.txt", "escape"));
   await reports.removeRunReports(ready.id);
@@ -766,6 +801,44 @@ test("recordCheckRun and recordPreview bound history arrays while keeping unique
   assert.equal(new Set(manyEvents.events.map((event) => event.id)).size, 50);
   assert.match(manyEvents.events[0]?.detail ?? "", /tick 160/);
   assert.match(manyEvents.events.at(-1)?.detail ?? "", /tick 209/);
+});
+
+test("legacy execution records load unchanged and recovery limits survive a store round trip", async t => {
+  const path = join(await makeTempDir(t), "factory-runs.json");
+  const run = toBuildReadyForReview();
+  const execution = {
+    id: "eba879cb-77df-44f4-ab8c-20e3ccd92cd8", agentId: "reviewer-1", slot: "reviewer",
+    workspaceId: run.workspaceId, requirementRevision: run.requirementRevision, reworkRound: 0, received: false,
+  };
+  await writeFile(path, JSON.stringify([{ ...run, slotExecution: execution }, { ...run, id: "legacy" }]));
+  const store = new FactoryStore(path);
+  const [loaded, legacy] = await store.load();
+  assert.equal(store.storageWarning, null);
+  assert.deepEqual(loaded!.slotExecution, execution);
+  assert.equal(legacy!.slotExecution, undefined);
+  assert.equal(loaded!.autoResume, undefined);
+  assert.equal(loaded!.previewPending, undefined);
+  const interrupted = markInterrupted(loaded!, "restart", T5);
+  interrupted.autoResume = { requirementRevision: run.requirementRevision, reworkRound: 0, attempts: 2 };
+  interrupted.slotExecution!.rescueAttempts = 1;
+  await store.save([interrupted, legacy!]);
+  const reloaded = await new FactoryStore(path).load();
+  assert.deepEqual(reloaded.find(item => item.id === run.id), interrupted);
+  assert.deepEqual(reloaded.find(item => item.id === "legacy"), legacy);
+  assert.equal(FactoryRunSchema.safeParse({ ...run, slotExecution: { ...execution, rescueAttempts: -1 } }).success, false);
+  assert.equal(FactoryRunSchema.safeParse({
+    ...run, autoResume: { ...interrupted.autoResume, attempts: 0.5 },
+  }).success, false);
+});
+
+test("preview checkpoint survives serialization and clears on synchronization or a requirement change", () => {
+  const ready = FactoryRunSchema.parse(toStage3Ready());
+  assert.equal(ready.previewPending, true);
+  assert.equal(recordPreview(ready, makePreview(), T6).previewPending, undefined);
+  assert.equal(recordCheckRun(ready, makeCheck(), makePreview(), T6).previewPending, undefined);
+  assert.equal(requestChangesFromReview(ready, ready.revision, "Add tests", [], T6).previewPending, undefined);
+  const built = recordPreview(toBuildReadyForReview(), makePreview(), T4);
+  assert.equal(recordReview(built, makeReview(), T5).previewPending, undefined);
 });
 
 test("FactoryStore persists atomically, retains active runs over terminal ones, and guards corrupt files", async (t) => {
@@ -2298,6 +2371,429 @@ test("plain feedback stays unstructured and partial edits preserve approved chec
   assert.equal(next.planNote, "unrelated");
 });
 
+test("parallel review shard lifecycle updates item states live, aggregates coverage/scopeNotes, and enforces file ownership", () => {
+  const built = toBuildReadyForReview();
+  const exec1 = "11111111-1111-4111-8111-111111111111";
+  const exec2 = "22222222-2222-4222-8222-222222222222";
+
+  const initialized = assertValid(
+    initParallelReviewShards(
+      built,
+      [
+        { id: "shard-1", executionId: exec1, itemIds: ["M1"] },
+        { id: "shard-2", executionId: exec2, itemIds: ["M2"] },
+      ],
+      T5,
+    ),
+    built.revision + 1,
+  );
+  assert.equal(initialized.reviewShards?.length, 2);
+  assert.deepEqual(initialized.plan?.items?.map((item) => item.state), ["ready", "ready"]);
+
+  const started1 = assertValid(
+    startReviewShard(
+      initialized,
+      {
+        shardId: "shard-1",
+        executionId: exec1,
+        agentId: "ag-shard-1",
+        dispatch: {
+          executionId: exec1,
+          agentId: "ag-shard-1",
+          slot: "reviewer",
+          shardId: "shard-1",
+          itemIds: ["M1"],
+          requirementRevision: 1,
+          reworkRound: 0,
+          profileId: "prof-rev",
+          role: "评审",
+          provider: "claude",
+          model: "claude-opus-4",
+          modeId: "plan",
+          effort: "high",
+          observedModel: "claude-opus-4",
+          observedEffort: "high",
+          reason: "独立复核",
+          complexity: "routine",
+          quotaPct: 90,
+          startedAt: T5,
+        },
+      },
+      T5,
+    ),
+    initialized.revision + 1,
+  );
+  assert.deepEqual(started1.plan?.items?.map((item) => item.state), ["reviewing", "ready"]);
+  assert.equal(started1.activeAgentId, "ag-shard-1");
+  assert.equal(started1.dispatches?.at(-1)?.shardId, "shard-1");
+
+  const started2 = assertValid(
+    startReviewShard(started1, { shardId: "shard-2", executionId: exec2, agentId: "ag-shard-2" }, T5),
+    started1.revision + 1,
+  );
+  assert.deepEqual(started2.plan?.items?.map((item) => item.state), ["reviewing", "reviewing"]);
+  assert.equal(started2.activeAgentId, "ag-shard-1");
+
+  const startedWithPreview = FactoryRunSchema.parse({
+    ...started2,
+    preview: {
+      status: "ready",
+      source: "remote-docker",
+      url: "http://run-1.preview.lan",
+      note: "Docker Preview ready",
+      updatedAt: T5,
+    },
+  });
+  const prompt = buildReviewShardPrompt(startedWithPreview, { id: "shard-1", itemIds: ["M1"] }, ["npm run check"], null, null, {
+    observedFiles: ["src/export.ts", "src/export.test.ts"],
+    evidenceIndex: "http://127.0.0.1:1234/reports/run-1/evidence.json",
+  });
+  assert.match(prompt, /本分片（shard-1）专属复核必做项/);
+  assert.match(prompt, /其他并行分片负责的必做项/);
+  assert.match(prompt, /src\/export\.ts/);
+  assert.match(prompt, /evidence\.json/);
+  assert.match(prompt, /宿主已记录的隔离预览状态.*status=ready.*URL=http:\/\/run-1\.preview\.lan/);
+  assert.match(
+    buildSlotPrompt(startedWithPreview, "reviewer", ["npm run check"], null, null),
+    /宿主已记录的隔离预览状态.*status=ready.*URL=http:\/\/run-1\.preview\.lan/,
+  );
+  assert.doesNotMatch(
+    buildReviewShardPrompt(started2, { id: "shard-1", itemIds: ["M1"] }, ["npm run check"], null, null),
+    /宿主已记录的隔离预览状态/,
+  );
+  assert.match(buildShardReminderPrompt({ id: "shard-1", itemIds: ["M1"] }), /factory_submit_review/);
+
+  assert.throws(
+    () =>
+      recordReviewShard(
+        started2,
+        "shard-1",
+        makeReview({
+          coverage: {
+            outsideScope: [],
+            items: [{ id: "M2", passed: true, evidence: "wrong shard item", files: ["src/export.test.ts"] }],
+          },
+        }),
+        T5,
+      ),
+    /不属于本分片/,
+  );
+
+  const afterShard1 = assertValid(
+    recordReviewShard(
+      started2,
+      "shard-1",
+      makeReview({
+        summary: "M1 序列化转义通过",
+        advisories: ["建议补充边界用例"],
+        scopeNotes: [
+          { kind: "later-stage", detail: "PR 创建后执行远端 CI" },
+          { kind: "out-of-scope", detail: "不含流式导入" },
+          { kind: "out-of-scope", detail: "不含多语言表头" },
+        ],
+        coverage: {
+          outsideScope: [],
+          items: [{ id: "M1", passed: true, evidence: "CSV 转义单测通过", files: ["src/export.ts"] }],
+        },
+      }),
+      T5,
+    ),
+    started2.revision + 1,
+  );
+  assert.deepEqual(afterShard1.plan?.items?.map((item) => item.state), ["verified", "reviewing"]);
+  assert.equal(afterShard1.activeAgentId, "ag-shard-2");
+
+  const afterShard2 = assertValid(
+    recordReviewShard(
+      afterShard1,
+      "shard-2",
+      makeReview({
+        summary: "M2 全量单测通过",
+        scopeNotes: [
+          { kind: "later-stage", detail: "PR 创建后执行远端 CI" },
+          { kind: "later-stage", detail: "合并前人工核对变更日志" },
+          { kind: "out-of-scope", detail: "超出的第五条说明会被裁剪" },
+        ],
+        coverage: {
+          outsideScope: [],
+          items: [{ id: "M2", passed: true, evidence: "12 passed", files: ["src/export.test.ts"] }],
+        },
+      }),
+      T5,
+    ),
+    afterShard1.revision + 1,
+  );
+  assert.deepEqual(afterShard2.plan?.items?.map((item) => item.state), ["verified", "verified"]);
+  assert.equal(afterShard2.activeAgentId, null);
+
+  const finalized = assertValid(
+    finalizeParallelReview(afterShard2, T6, ["src/export.ts", "src/export.test.ts"]),
+    afterShard2.revision + 1,
+  );
+  assert.equal(finalized.phase, "review");
+  assert.equal(finalized.status, "ready");
+  assert.equal(finalized.activeSlot, null);
+  assert.equal(finalized.review?.verdict, "approved");
+  assert.equal(finalized.review?.scopeNotes?.length, 4);
+  assert.deepEqual(finalized.plan?.items?.map((item) => item.state), ["verified", "verified"]);
+  assert.equal(finalized.reviewShards?.length, 2);
+
+  const missingFileRework = assertValid(
+    finalizeParallelReview(afterShard2, T6, ["src/export.ts", "src/export.test.ts", "src/unclaimed.ts"]),
+    afterShard2.revision + 1,
+  );
+  assert.equal(missingFileRework.phase, "build");
+  assert.equal(missingFileRework.activeSlot, "builder");
+  assert.equal(missingFileRework.reworkRound, 1);
+  assert.equal(missingFileRework.review?.verdict, "rework");
+  assert.ok(missingFileRework.review?.blockers.some((item) => item.includes("src/unclaimed.ts")));
+  assert.ok(missingFileRework.review?.coverage?.outsideScope.includes("src/unclaimed.ts"));
+});
+
+test("parallel review rework, maxRework cap, pause/resume shard reuse, retry reset, and advisor merge", () => {
+  const built = toBuildReadyForReview({ maxRework: 1 });
+  const exec1 = "33333333-3333-4333-8333-333333333333";
+  const exec2 = "44444444-4444-4444-8444-444444444444";
+  const initialized = initParallelReviewShards(
+    built,
+    [
+      { id: "shard-1", executionId: exec1, itemIds: ["M1"] },
+      { id: "shard-2", executionId: exec2, itemIds: ["M2"] },
+    ],
+    T5,
+  );
+  const running = startReviewShard(
+    startReviewShard(initialized, { shardId: "shard-1", executionId: exec1, agentId: "ag-1" }, T5),
+    { shardId: "shard-2", executionId: exec2, agentId: "ag-2" },
+    T5,
+  );
+  const shard1Passed = recordReviewShard(
+    running,
+    "shard-1",
+    makeReview({
+      summary: "M1 ok",
+      coverage: { outsideScope: [], items: [{ id: "M1", passed: true, evidence: "ok", files: ["src/export.ts"] }] },
+    }),
+    T5,
+  );
+
+  const paused = assertValid(pauseRun(shard1Passed, shard1Passed.revision, "暂停核对", T5), shard1Passed.revision + 1);
+  assert.equal(paused.reviewShards?.[0]?.status, "approved");
+  assert.equal(paused.reviewShards?.[1]?.status, "canceled");
+  assert.deepEqual(paused.plan?.items?.map((item) => item.state), ["verified", "ready"]);
+
+  const resumed = assertValid(resumeRun(paused, paused.revision, undefined, T5), paused.revision + 1);
+  const exec2b = "55555555-5555-4555-8555-555555555555";
+  const reused = assertValid(
+    initParallelReviewShards(
+      resumed,
+      [
+        { id: "shard-1", executionId: exec1, itemIds: ["M1"] },
+        { id: "shard-2", executionId: exec2b, itemIds: ["M2"] },
+      ],
+      T5,
+      { reuseCompleted: true },
+    ),
+    resumed.revision + 1,
+  );
+  assert.equal(reused.reviewShards?.length, 2);
+  assert.equal(reused.reviewShards?.[0]?.status, "approved");
+  assert.equal(reused.reviewShards?.[1]?.status, "queued");
+  assert.equal(reused.reviewShards?.[1]?.executionId, exec2b);
+
+  const running2 = startReviewShard(reused, { shardId: "shard-2", executionId: exec2b, agentId: "ag-2b" }, T5);
+  const shard2Rework = assertValid(
+    recordReviewShard(
+      running2,
+      "shard-2",
+      makeReview({
+        verdict: "rework",
+        summary: "边界逻辑缺陷",
+        blockers: ["缺少引号转义"],
+        failureKind: "reasoning",
+        coverage: {
+          outsideScope: [],
+          items: [{ id: "M2", passed: false, evidence: "单测缺失引号场景", files: ["src/export.test.ts"] }],
+        },
+      }),
+      T5,
+    ),
+    running2.revision + 1,
+  );
+  assert.deepEqual(shard2Rework.plan?.items?.map((item) => item.state), ["verified", "failed"]);
+
+  const rework = assertValid(
+    finalizeParallelReview(shard2Rework, T6, ["src/export.ts", "src/export.test.ts"]),
+    shard2Rework.revision + 1,
+  );
+  assert.equal(rework.phase, "build");
+  assert.equal(rework.activeSlot, "builder");
+  assert.equal(rework.reworkRound, 1);
+  assert.equal(rework.review?.failureKind, "reasoning");
+  assert.deepEqual(rework.review?.blockers, ["[M2] 缺少引号转义"]);
+  assert.deepEqual(rework.plan?.items?.map((item) => item.state), ["ready", "pending"]);
+
+  const progressed = assertValid(
+    recordItemProgress(rework, { id: "M2", detail: "已补引号转义单测", ready: true }, T6),
+    rework.revision + 1,
+  );
+  assert.equal(progressed.plan?.items?.[1]?.state, "ready");
+
+  const capRun = { ...shard2Rework, reworkRound: 1, maxRework: 1 };
+  const hitCap = assertValid(
+    finalizeParallelReview(capRun, T6, ["src/export.ts", "src/export.test.ts"]),
+    capRun.revision + 1,
+  );
+  assert.equal(hitCap.phase, "review");
+  assert.equal(hitCap.status, "ready");
+  assert.deepEqual(hitCap.plan?.items?.map((item) => item.state), ["ready", "failed"]);
+
+  const changedAfterCap = assertValid(
+    changeConversationRequirement(hitCap, hitCap.revision, "补充说明", T6),
+    hitCap.revision + 1,
+  );
+  assert.equal(changedAfterCap.reviewShards, undefined);
+  assert.deepEqual(changedAfterCap.plan?.items?.map((item) => item.state), ["pending", "pending"]);
+
+  const failedShard = assertValid(failReviewShard(running, "shard-2", "分片超时", T5), running.revision + 1);
+  assert.equal(failedShard.reviewShards?.[1]?.status, "failed");
+  assert.equal(failedShard.plan?.items?.[1]?.state, "failed");
+  const canceled = assertValid(cancelActiveReviewShards(failedShard, "中止", T5), failedShard.revision + 1);
+  assert.equal(canceled.reviewShards?.[0]?.status, "canceled");
+  assert.equal(canceled.plan?.items?.[0]?.state, "ready");
+
+  const retried = assertValid(
+    retryRun(failRun(running, "boom", T5), running.revision + 1, undefined, T6),
+    running.revision + 2,
+  );
+  assert.equal(retried.reviewShards, undefined);
+  assert.deepEqual(retried.plan?.items?.map((item) => item.state), ["ready", "ready"]);
+});
+
+test("parallel review edge cases: rework shard without coverage preserves passing sibling, failRun/completeDelivery/reconcile cancel shards, detail clamping, and partition completeness", () => {
+  const built = toBuildReadyForReview({ maxRework: 1 });
+  const exec1 = "66666666-6666-4666-8666-666666666666";
+  const exec2 = "77777777-7777-4777-8777-777777777777";
+
+  assert.throws(
+    () => initParallelReviewShards(built, [{ id: "shard-1", executionId: exec1, itemIds: ["M1"] }], T5),
+    /缺少必做项：M2/,
+  );
+
+  const initialized = initParallelReviewShards(
+    built,
+    [
+      { id: "shard-1", executionId: exec1, itemIds: ["M1"] },
+      { id: "shard-2", executionId: exec2, itemIds: ["M2"] },
+    ],
+    T5,
+  );
+  const running = startReviewShard(
+    startReviewShard(initialized, { shardId: "shard-1", executionId: exec1, agentId: "ag-1" }, T5),
+    { shardId: "shard-2", executionId: exec2, agentId: "ag-2" },
+    T5,
+  );
+
+  const longError = "E".repeat(4500);
+  const failedShard = assertValid(failReviewShard(running, "shard-1", longError, T5), running.revision + 1);
+  assert.equal(failedShard.plan?.items?.[0]?.detail?.length, 4000);
+
+  const failedRun = assertValid(failRun(running, "runner crashed", T5), running.revision + 1);
+  assert.deepEqual(failedRun.reviewShards?.map((shard) => shard.status), ["canceled", "canceled"]);
+  assert.deepEqual(failedRun.plan?.items?.map((item) => item.state), ["ready", "ready"]);
+
+  const externalDone = assertValid(
+    completeDelivery(failedRun, failedRun.revision, makeDelivery(), T6, { allowExternalClosure: true }),
+    failedRun.revision + 1,
+  );
+  assert.equal(externalDone.phase, "done");
+
+  const interrupted = markInterrupted(running, "service restart", T5);
+  assert.deepEqual(interrupted.reviewShards?.map((shard) => shard.status), ["running", "running"]);
+  const reconciled = assertValid(
+    reconcileInterruptedPr(
+      interrupted,
+      {
+        platform: "github",
+        prNumber: 99,
+        prUrl: "https://github.com/org/repo/pull/99",
+        branch: "factory/demo-1234",
+        targetBranch: "main",
+        baseSha: "a".repeat(40),
+        headSha: "b".repeat(40),
+        commitCount: 1,
+        changedFiles: ["src/export.ts"],
+        mergeStateStatus: "CLEAN",
+        ciState: "passed",
+        ciSummary: "ok",
+        reviewDecision: null,
+        gaps: [],
+      },
+      T6,
+    ),
+    interrupted.revision + 1,
+  );
+  assert.equal(reconciled.reviewShards, undefined);
+  assert.deepEqual(reconciled.plan?.items?.map((item) => item.state), ["ready", "ready"]);
+
+  const shard1BlankBlocker = assertValid(
+    recordReviewShard(
+      running,
+      "shard-1",
+      makeReview({
+        verdict: "rework",
+        summary: "M1 逻辑错误",
+        blockers: ["   ", "B".repeat(4500)],
+        coverage: undefined,
+      }),
+      T5,
+    ),
+    running.revision + 1,
+  );
+  assert.equal(shard1BlankBlocker.plan?.items?.[0]?.state, "failed");
+  assert.equal(shard1BlankBlocker.plan?.items?.[0]?.detail?.length, 4000);
+
+  const shard2Approved = assertValid(
+    recordReviewShard(
+      shard1BlankBlocker,
+      "shard-2",
+      makeReview({
+        summary: "M2 passed",
+        coverage: {
+          outsideScope: [],
+          items: [{ id: "M2", passed: true, evidence: "M2 tests green", files: ["src/export.test.ts"] }],
+        },
+      }),
+      T5,
+    ),
+    shard1BlankBlocker.revision + 1,
+  );
+
+  const rework = assertValid(
+    finalizeParallelReview(shard2Approved, T6, ["src/export.ts", "src/export.test.ts"]),
+    shard2Approved.revision + 1,
+  );
+  assert.equal(rework.phase, "build");
+  assert.equal(rework.activeSlot, "builder");
+  assert.deepEqual(rework.plan?.items?.map((item) => item.state), ["pending", "ready"]);
+
+  const atCap = { ...shard2Approved, reworkRound: 1, maxRework: 1 };
+  const capReady = assertValid(
+    finalizeParallelReview(atCap, T6, ["src/export.ts", "src/export.test.ts"]),
+    atCap.revision + 1,
+  );
+  assert.equal(capReady.phase, "review");
+  assert.equal(capReady.status, "ready");
+  assert.deepEqual(capReady.plan?.items?.map((item) => item.state), ["failed", "ready"]);
+
+  const failedBuilderRun = failRun({ ...rework, plan: { ...rework.plan!, items: [
+    { id: "M1", criterion: "c1", state: "failed" },
+    { id: "M2", criterion: "c2", state: "ready" },
+  ] } }, "build fail", T6);
+  const retriedBuilder = assertValid(retryRun(failedBuilderRun, failedBuilderRun.revision, undefined, T6), failedBuilderRun.revision + 1);
+  assert.deepEqual(retriedBuilder.plan?.items?.map((item) => item.state), ["pending", "ready"]);
+});
+
 test("evidence review attributes only current host paths and preserves repo identity", () => {
   const run = toBuildReadyForReview();
   run.evidenceOnly = true;
@@ -2309,4 +2805,962 @@ test("evidence review attributes only current host paths and preserves repo iden
   assert.equal(recordReview(run, makeReview({ coverage }), T5, files).status, "ready");
   coverage.items[1]!.files = ["src/a.ts"];
   assert.throws(() => recordReview(run, makeReview({ coverage }), T5, files), /归属/);
+});
+
+test("multi-shard permissionWaitingAgentIds focus and clearing across state-machine transitions", () => {
+  const built = toBuildReadyForReview();
+  const exec1 = "11111111-1111-4111-8111-111111111111";
+  const exec2 = "22222222-2222-4222-8222-222222222222";
+  const initialized = initParallelReviewShards(
+    built,
+    [
+      { id: "shard-1", executionId: exec1, itemIds: ["M1"] },
+      { id: "shard-2", executionId: exec2, itemIds: ["M2"] },
+    ],
+    T5,
+  );
+  const s1Started = startReviewShard(initialized, { shardId: "shard-1", executionId: exec1, agentId: "ag-1" }, T5);
+  const s1Waiting = assertValid(
+    recordPermissionWaiting(s1Started, "reviewer", "ag-1", "等待 shard-1 授权", T5),
+    s1Started.revision + 1,
+  );
+  assert.deepEqual(s1Waiting.permissionWaitingAgentIds, ["ag-1"]);
+  assert.equal(s1Waiting.activeAgentId, "ag-1");
+  assert.equal(isFactoryPermissionWaiting(s1Waiting), true);
+
+  // Starting sibling shard keeps activeAgentId focused on waiting shard-1
+  const s2Started = assertValid(
+    startReviewShard(s1Waiting, { shardId: "shard-2", executionId: exec2, agentId: "ag-2" }, T5),
+    s1Waiting.revision + 1,
+  );
+  assert.deepEqual(s2Started.permissionWaitingAgentIds, ["ag-1"]);
+  assert.equal(s2Started.activeAgentId, "ag-1");
+  assert.equal(isFactoryPermissionWaiting(s2Started), true);
+
+  // Both shards waiting; clearing shard-1 shifts focus to shard-2
+  const bothWaiting = assertValid(
+    recordPermissionWaiting(s2Started, "reviewer", "ag-2", "等待 shard-2 授权", T5),
+    s2Started.revision + 1,
+  );
+  assert.deepEqual(bothWaiting.permissionWaitingAgentIds, ["ag-1", "ag-2"]);
+  assert.equal(bothWaiting.activeAgentId, "ag-1");
+
+  const afterClear1 = assertValid(
+    clearPermissionWaiting(bothWaiting, "reviewer", "ag-1", "shard-1 授权结束", T5),
+    bothWaiting.revision + 1,
+  );
+  assert.deepEqual(afterClear1.permissionWaitingAgentIds, ["ag-2"]);
+  assert.equal(afterClear1.activeAgentId, "ag-2");
+  assert.equal(isFactoryPermissionWaiting(afterClear1), true);
+
+  // Completing shard-1 while shard-2 waits keeps activeAgentId on ag-2 and permission waiting true
+  const s1DoneWhileS2Waits = assertValid(
+    recordReviewShard(
+      afterClear1,
+      "shard-1",
+      makeReview({
+        summary: "M1 ok",
+        coverage: { outsideScope: [], items: [{ id: "M1", passed: true, evidence: "ok", files: ["src/export.ts"] }] },
+      }),
+      T5,
+    ),
+    afterClear1.revision + 1,
+  );
+  assert.deepEqual(s1DoneWhileS2Waits.permissionWaitingAgentIds, ["ag-2"]);
+  assert.equal(s1DoneWhileS2Waits.activeAgentId, "ag-2");
+  assert.equal(isFactoryPermissionWaiting(s1DoneWhileS2Waits), true);
+
+  // Failing shard-2 removes ag-2 from permissionWaitingAgentIds
+  const s2Failed = assertValid(failReviewShard(s1DoneWhileS2Waits, "shard-2", "timeout", T5), s1DoneWhileS2Waits.revision + 1);
+  assert.equal(s2Failed.permissionWaitingAgentIds, undefined);
+  assert.equal(s2Failed.activeAgentId, null);
+  assert.equal(isFactoryPermissionWaiting(s2Failed), false);
+
+  // Completing shard-1 while both shards wait removes ag-1 and focuses ag-2
+  const s1DoneBothWaiting = assertValid(
+    recordReviewShard(
+      bothWaiting,
+      "shard-1",
+      makeReview({
+        summary: "M1 ok",
+        coverage: { outsideScope: [], items: [{ id: "M1", passed: true, evidence: "ok", files: ["src/export.ts"] }] },
+      }),
+      T5,
+    ),
+    bothWaiting.revision + 1,
+  );
+  assert.deepEqual(s1DoneBothWaiting.permissionWaitingAgentIds, ["ag-2"]);
+  assert.equal(s1DoneBothWaiting.activeAgentId, "ag-2");
+
+  // Completing shard-2 clears permissionWaitingAgentIds; finalizeParallelReview clears it as well
+  const s2Done = assertValid(
+    recordReviewShard(
+      s1DoneBothWaiting,
+      "shard-2",
+      makeReview({
+        summary: "M2 ok",
+        coverage: { outsideScope: [], items: [{ id: "M2", passed: true, evidence: "ok", files: ["src/export.test.ts"] }] },
+      }),
+      T5,
+    ),
+    s1DoneBothWaiting.revision + 1,
+  );
+  assert.equal(s2Done.permissionWaitingAgentIds, undefined);
+  assert.equal(s2Done.activeAgentId, null);
+
+  // Clearing transitions: pauseRun, markInterrupted, discardRun, failRun, cancelActiveReviewShards, resumeRun, retryRun, recordReview, recordBuild, startEvidenceReview, completeDelivery, reconcileInterruptedPr, requeueForCiFailure, invalidateStaleEvidence
+  const paused = pauseRun(bothWaiting, bothWaiting.revision, "暂停", T5);
+  assert.equal(paused.permissionWaitingAgentIds, undefined);
+  assert.equal(markInterrupted(bothWaiting, "restart", T5).permissionWaitingAgentIds, undefined);
+  assert.equal(discardRun(bothWaiting, bothWaiting.revision, "drop", T5).permissionWaitingAgentIds, undefined);
+  assert.equal(failRun(bothWaiting, "err", T5).permissionWaitingAgentIds, undefined);
+  assert.equal(cancelActiveReviewShards(bothWaiting, "cancel", T5).permissionWaitingAgentIds, undefined);
+  assert.equal(resumeRun({ ...paused, permissionWaitingAgentIds: ["ag-stale"] }, paused.revision, undefined, T5).permissionWaitingAgentIds, undefined);
+  assert.equal(retryRun({ ...paused, permissionWaitingAgentIds: ["ag-stale"] }, paused.revision, undefined, T5).permissionWaitingAgentIds, undefined);
+  assert.equal(recordReview({ ...built, permissionWaitingAgentIds: ["ag-rev"] }, makeReview(), T5).permissionWaitingAgentIds, undefined);
+
+  const builderWaiting: FactoryRun = { ...toBuildReadyForReview(), activeSlot: "builder", permissionWaitingAgentIds: ["ag-b"] };
+  assert.equal(recordBuild(builderWaiting, makeBuild(), T5).permissionWaitingAgentIds, undefined);
+
+  const finalizedReady = finalizeParallelReview({ ...s2Done, permissionWaitingAgentIds: ["ag-stale"] }, T6, ["src/export.ts", "src/export.test.ts"]);
+  assert.equal(finalizedReady.permissionWaitingAgentIds, undefined);
+  assert.equal(completeDelivery({ ...finalizedReady, permissionWaitingAgentIds: ["ag-stale"] }, finalizedReady.revision, makeDelivery(), T6).permissionWaitingAgentIds, undefined);
+
+  const unverifiedReady = recordReview(
+    { ...built, checkRuns: [], permissionWaitingAgentIds: ["ag-stale"] },
+    makeReview({ unverified: ["缺少证据"] }),
+    T5,
+  );
+  assert.equal(
+    startEvidenceReview({ ...unverifiedReady, permissionWaitingAgentIds: ["ag-stale"] }, unverifiedReady.revision, T6).permissionWaitingAgentIds,
+    undefined,
+  );
+
+  const ciRequeued = requeueForCiFailure({ ...finalizedReady, permissionWaitingAgentIds: ["ag-stale"] }, "CI failed", T6);
+  assert.equal(ciRequeued.permissionWaitingAgentIds, undefined);
+
+  const reconciled = reconcileInterruptedPr(
+    { ...paused, permissionWaitingAgentIds: ["ag-stale"] },
+    {
+      platform: "github",
+      prNumber: 77,
+      prUrl: "https://github.com/org/repo/pull/77",
+      branch: "factory/demo-1234",
+      targetBranch: "main",
+      baseSha: "a".repeat(40),
+      headSha: "b".repeat(40),
+      commitCount: 1,
+      changedFiles: ["src/export.ts"],
+      mergeStateStatus: "CLEAN",
+      ciState: "passed",
+      ciSummary: "ok",
+      reviewDecision: null,
+      gaps: [],
+    },
+    T6,
+  );
+  assert.equal(reconciled.permissionWaitingAgentIds, undefined);
+
+  const staleCopy = structuredClone(bothWaiting);
+  invalidateStaleEvidence(staleCopy);
+  assert.equal(staleCopy.permissionWaitingAgentIds, undefined);
+});
+
+test("reviewBaselineFingerprints preserves across pause/interrupt/resume and clears on reset/invalidation transitions", () => {
+  const baseline = { "proj-1": "a".repeat(64) };
+  const built: FactoryRun = { ...toBuildReadyForReview(), reviewBaselineFingerprints: baseline };
+  const exec1 = "11111111-1111-4111-8111-111111111111";
+  const exec2 = "22222222-2222-4222-8222-222222222222";
+  const initialized = initParallelReviewShards(
+    built,
+    [
+      { id: "shard-1", executionId: exec1, itemIds: ["M1"] },
+      { id: "shard-2", executionId: exec2, itemIds: ["M2"] },
+    ],
+    T5,
+  );
+  const running = startReviewShard(
+    startReviewShard(initialized, { shardId: "shard-1", executionId: exec1, agentId: "ag-1" }, T5),
+    { shardId: "shard-2", executionId: exec2, agentId: "ag-2" },
+    T5,
+  );
+
+  // Preserved across pauseRun, markInterrupted, resumeRun
+  const paused = pauseRun(running, running.revision, "暂停", T5);
+  assert.deepEqual(paused.reviewBaselineFingerprints, baseline);
+  const resumed = resumeRun(paused, paused.revision, undefined, T5);
+  assert.deepEqual(resumed.reviewBaselineFingerprints, baseline);
+  const interrupted = markInterrupted(running, "service restart", T5);
+  assert.deepEqual(interrupted.reviewBaselineFingerprints, baseline);
+  const resumedAfterInterrupt = resumeRun(interrupted, interrupted.revision, undefined, T5);
+  assert.deepEqual(resumedAfterInterrupt.reviewBaselineFingerprints, baseline);
+
+  // Cleared on retryRun (full reset)
+  const retried = retryRun(paused, paused.revision, undefined, T6);
+  assert.equal(retried.reviewBaselineFingerprints, undefined);
+
+  // Cleared on finalizeParallelReview
+  const s1 = recordReviewShard(
+    running,
+    "shard-1",
+    makeReview({
+      summary: "M1 ok",
+      coverage: { outsideScope: [], items: [{ id: "M1", passed: true, evidence: "ok", files: ["src/export.ts"] }] },
+    }),
+    T5,
+  );
+  const s2 = recordReviewShard(
+    s1,
+    "shard-2",
+    makeReview({
+      summary: "M2 ok",
+      coverage: { outsideScope: [], items: [{ id: "M2", passed: true, evidence: "ok", files: ["src/export.test.ts"] }] },
+    }),
+    T5,
+  );
+  assert.deepEqual(s2.reviewBaselineFingerprints, baseline);
+  const finalized = finalizeParallelReview(s2, T6, ["src/export.ts", "src/export.test.ts"]);
+  assert.equal(finalized.reviewBaselineFingerprints, undefined);
+
+  // Cleared on invalidateStaleEvidence, recordBuild, startEvidenceReview, reconcileInterruptedPr, requeueForCiFailure
+  const staleCopy = structuredClone(running);
+  invalidateStaleEvidence(staleCopy);
+  assert.equal(staleCopy.reviewBaselineFingerprints, undefined);
+
+  const rebuilt = recordBuild({ ...built, activeSlot: "builder" }, makeBuild(), T5);
+  assert.equal(rebuilt.reviewBaselineFingerprints, undefined);
+
+  const unverifiedReady = recordReview({ ...built, checkRuns: [] }, makeReview({ unverified: ["缺少证据"] }), T5);
+  assert.equal(
+    startEvidenceReview({ ...unverifiedReady, reviewBaselineFingerprints: baseline }, unverifiedReady.revision, T6)
+      .reviewBaselineFingerprints,
+    undefined,
+  );
+
+  const reconciled = reconcileInterruptedPr(
+    interrupted,
+    {
+      platform: "github",
+      prNumber: 88,
+      prUrl: "https://github.com/org/repo/pull/88",
+      branch: "factory/demo-1234",
+      targetBranch: "main",
+      baseSha: "a".repeat(40),
+      headSha: "b".repeat(40),
+      commitCount: 1,
+      changedFiles: ["src/export.ts"],
+      mergeStateStatus: "CLEAN",
+      ciState: "passed",
+      ciSummary: "ok",
+      reviewDecision: null,
+      gaps: [],
+    },
+    T6,
+  );
+  assert.equal(reconciled.reviewBaselineFingerprints, undefined);
+
+  const ciRequeued = requeueForCiFailure({ ...finalized, reviewBaselineFingerprints: baseline }, "CI failed", T6);
+  assert.equal(ciRequeued.reviewBaselineFingerprints, undefined);
+});
+
+test("failRun prevents failed + recoveryPending deadlock and retryRun/resumeRun guard interrupted recoveryPending", () => {
+  const running = toBuildReadyForReview();
+  const normalFailed = assertValid(failRun(running, "boom", T5), running.revision + 1);
+  assert.equal(normalFailed.status, "failed");
+  assert.equal(normalFailed.recoveryPending, undefined);
+
+  // failRun clears recoveryPending to false so failed + recoveryPending=true cannot occur
+  const withPending: FactoryRun = { ...running, recoveryPending: true };
+  const failedFromPending = assertValid(failRun(withPending, "routing error", T5), withPending.revision + 1);
+  assert.equal(failedFromPending.status, "failed");
+  assert.equal(failedFromPending.recoveryPending, false);
+  const retriedAfterFail = assertValid(
+    retryRun(failedFromPending, failedFromPending.revision, undefined, T6),
+    failedFromPending.revision + 1,
+  );
+  assert.equal(retriedAfterFail.status, "running");
+
+  // interrupted + recoveryPending=true must go through recovery, not blind resumeRun/retryRun
+  const interruptedPending: FactoryRun = { ...markInterrupted(running, "restart", T5), recoveryPending: true };
+  assert.throws(() => resumeRun(interruptedPending, interruptedPending.revision, undefined, T6), /恢复核对/);
+  assert.throws(() => retryRun(interruptedPending, interruptedPending.revision, undefined, T6), /恢复核对/);
+
+  // Legacy broken persisted failed + recoveryPending=true remains retryable and clears recoveryPending
+  const legacyDeadlocked: FactoryRun = { ...normalFailed, recoveryPending: true };
+  const unlocked = assertValid(
+    retryRun(legacyDeadlocked, legacyDeadlocked.revision, undefined, T6),
+    legacyDeadlocked.revision + 1,
+  );
+  assert.equal(unlocked.status, "running");
+  assert.equal(unlocked.recoveryPending, false);
+
+  // pauseRun cleanly cancels all in-flight reviewShards even when recoveryPending is true
+  const exec1 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const exec2 = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const initialized = initParallelReviewShards(
+    { ...running, reviewBaselineFingerprints: { "proj-1": "f".repeat(64) } },
+    [
+      { id: "shard-1", executionId: exec1, itemIds: ["M1"] },
+      { id: "shard-2", executionId: exec2, itemIds: ["M2"] },
+    ],
+    T5,
+  );
+  const shardRunning: FactoryRun = {
+    ...startReviewShard(initialized, { shardId: "shard-1", executionId: exec1, agentId: "ag-1" }, T5),
+    recoveryPending: true,
+    permissionWaitingAgentIds: ["ag-1"],
+  };
+  const pausedDuringRecovery = assertValid(
+    pauseRun(shardRunning, shardRunning.revision, "暂停恢复", T6),
+    shardRunning.revision + 1,
+  );
+  assert.equal(pausedDuringRecovery.status, "interrupted");
+  assert.deepEqual(pausedDuringRecovery.reviewShards?.map((s) => s.status), ["canceled", "canceled"]);
+  assert.deepEqual(pausedDuringRecovery.plan?.items?.map((i) => i.state), ["ready", "ready"]);
+  assert.equal(pausedDuringRecovery.permissionWaitingAgentIds, undefined);
+  assert.deepEqual(pausedDuringRecovery.reviewBaselineFingerprints, { "proj-1": "f".repeat(64) });
+});
+
+test("Go sub-package timeout waiver requires matching worktreeFingerprint even across 50/51-item checkRuns pruning", () => {
+  const approvedShard = {
+    id: "shard-1",
+    executionId: "11111111-1111-4111-8111-111111111111",
+    agentId: null,
+    workspaceId: null,
+    requirementRevision: 1,
+    reworkRound: 0,
+    itemIds: ["M1"],
+    status: "approved" as const,
+    received: true,
+    verdict: "approved" as const,
+    summary: "ok",
+    blockers: [],
+    advisories: [],
+    unverified: [],
+    commitSha: null,
+    startedAt: null,
+    finishedAt: null,
+    error: null,
+  };
+  const currentFingerprints = { "proj-1": "fp-B" };
+
+  const buildAt50 = (
+    timeoutFp: string | null,
+    pkgAFp: string | null,
+    fillerCount = 48,
+    extraBeforeTimeout?: FactoryCheckRun,
+  ): FactoryRun => {
+    let run = toStage3Ready();
+    run.checkRuns = [];
+    run.reviewShards = [approvedShard];
+    for (let i = 0; i < fillerCount; i += 1) {
+      run = recordCheckRun(
+        run,
+        makeCheck({
+          id: `filler-${i}`,
+          repoId: "proj-1",
+          executionId: "turn-1",
+          command: `npm run check-${i}`,
+          at: T2,
+          worktreeFingerprint: "fp-B",
+        }),
+        undefined,
+        T2,
+      );
+    }
+    if (extraBeforeTimeout) {
+      run = recordCheckRun(run, extraBeforeTimeout, undefined, T2);
+    }
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-agg-timeout",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./a ./b",
+        exitCode: 124,
+        passed: 0,
+        at: T3,
+        worktreeFingerprint: timeoutFp,
+      }),
+      undefined,
+      T3,
+    );
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-pkg-a",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./a",
+        exitCode: 0,
+        passed: 3,
+        at: T4,
+        worktreeFingerprint: pkgAFp,
+      }),
+      undefined,
+      T4,
+    );
+    assert.equal(run.checkRuns.length, 50);
+    return run;
+  };
+
+  const runCombo = (
+    label: string,
+    timeoutFp: string | null,
+    pkgAFp: string | null,
+    pkgBFp: string | null,
+    expectPass: boolean,
+  ) => {
+    const at50 = buildAt50(timeoutFp, pkgAFp);
+    assert.match(
+      getVerificationBlockReason(applyFingerprintCheckEvidenceGate(at50, currentFingerprints)) ?? "",
+      /go test -race \.\/a \.\/b \(exit 124\)/,
+      `${label}: at 50 items timeout must block`,
+    );
+    const at51 = recordCheckRun(
+      at50,
+      makeCheck({
+        id: "go-pkg-b",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./b",
+        exitCode: 0,
+        passed: 2,
+        at: T5,
+        worktreeFingerprint: pkgBFp,
+      }),
+      undefined,
+      T5,
+    );
+    assert.equal(at51.checkRuns.length, 50);
+    const gated = applyFingerprintCheckEvidenceGate(at51, currentFingerprints);
+    if (expectPass) {
+      assert.equal(getVerificationBlockReason(at51), null, `${label}: raw checkRuns should pass`);
+      assert.equal(getVerificationBlockReason(gated), null, `${label}: gated checkRuns should pass`);
+    } else {
+      assert.equal(
+        at51.checkRuns.some((item) => item.id === "go-agg-timeout"),
+        true,
+        `${label}: timeout must be preserved in checkRuns after 51st check`,
+      );
+      assert.match(getVerificationBlockReason(at51) ?? "", /go test -race \.\/a \.\/b \(exit 124\)/, `${label}: raw blocks`);
+      assert.match(getVerificationBlockReason(gated) ?? "", /go test -race \.\/a \.\/b \(exit 124\)/, `${label}: gated blocks`);
+    }
+  };
+
+  // 1. timeout(fp B) + ./a(fp B) + ./b(null | fp A) -> 50 & 51 both block
+  runCombo("timeout(B)+a(B)+b(null)", "fp-B", "fp-B", null, false);
+  runCombo("timeout(B)+a(B)+b(A)", "fp-B", "fp-B", "fp-A", false);
+
+  // 2. timeout(fp B) + ./a(fp B) + ./b(fp B) -> 50 & 51 waive & pass
+  runCombo("timeout(B)+a(B)+b(B)", "fp-B", "fp-B", "fp-B", true);
+
+  // 3. timeout(null) + ./a(fp B) + ./b(null | fp A) -> symmetric equality prevents waiver, 50 & 51 both block
+  runCombo("timeout(null)+a(B)+b(null)", null, "fp-B", null, false);
+  runCombo("timeout(null)+a(B)+b(A)", null, "fp-B", "fp-A", false);
+
+  // 4. timeout(null) + ./a(null) + ./b(null) alongside passing npm test(fp B) -> 51 preserves timeout(null) and gate blocks delivery
+  const at50AllNull = buildAt50(
+    null,
+    null,
+    47,
+    makeCheck({
+      id: "npm-test-fp-b",
+      repoId: "proj-1",
+      executionId: "turn-1",
+      command: "npm test",
+      exitCode: 0,
+      passed: 5,
+      at: T2,
+      worktreeFingerprint: "fp-B",
+    }),
+  );
+  const at51AllNull = recordCheckRun(
+    at50AllNull,
+    makeCheck({
+      id: "go-pkg-b-null",
+      repoId: "proj-1",
+      executionId: "turn-1",
+      command: "go test -race ./b",
+      exitCode: 0,
+      passed: 2,
+      at: T5,
+      worktreeFingerprint: null,
+    }),
+    undefined,
+    T5,
+  );
+  assert.equal(at51AllNull.checkRuns.length, 50);
+  assert.equal(
+    at51AllNull.checkRuns.some((item) => item.id === "go-agg-timeout"),
+    true,
+    "unfingerprinted aggregate timeout must not be evicted as obsolete at 51st check",
+  );
+  const gatedAllNull = applyFingerprintCheckEvidenceGate(at51AllNull, currentFingerprints);
+  assert.equal(gatedAllNull.checkRuns.some((item) => item.id === "go-agg-timeout"), true);
+  assert.match(getVerificationBlockReason(gatedAllNull) ?? "", /go test -race \.\/a \.\/b \(exit 124\)/);
+
+  // 5. timeout(null) + same-command retry pass(null) alongside npm test(fp B) -> both 50 & 51 preserve timeout and block
+  const buildSameCmdRetry = (fillerCount: number): FactoryRun => {
+    let run = toStage3Ready();
+    run.checkRuns = [];
+    run.reviewShards = [approvedShard];
+    for (let i = 0; i < fillerCount; i += 1) {
+      run = recordCheckRun(
+        run,
+        makeCheck({
+          id: `retry-filler-${i}`,
+          repoId: "proj-1",
+          executionId: "turn-1",
+          command: `npm run check-${i}`,
+          at: T2,
+          worktreeFingerprint: "fp-B",
+        }),
+        undefined,
+        T2,
+      );
+    }
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "npm-test-b",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "npm test",
+        exitCode: 0,
+        passed: 5,
+        at: T2,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T2,
+    );
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-agg-timeout-null",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./a ./b",
+        exitCode: 124,
+        passed: 0,
+        at: T3,
+        worktreeFingerprint: null,
+      }),
+      undefined,
+      T3,
+    );
+    return recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-agg-retry-pass-null",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./a ./b",
+        exitCode: 0,
+        passed: 5,
+        at: T4,
+        worktreeFingerprint: null,
+      }),
+      undefined,
+      T4,
+    );
+  };
+  for (const [label, fillerCount] of [["50 entries", 47], ["51 entries", 48]] as const) {
+    const run = buildSameCmdRetry(fillerCount);
+    assert.equal(run.checkRuns.length, 50);
+    assert.equal(
+      run.checkRuns.some((item) => item.id === "go-agg-timeout-null"),
+      true,
+      `same-command retry (${label}) must preserve unfingerprinted timeout`,
+    );
+    const gated = applyFingerprintCheckEvidenceGate(run, currentFingerprints);
+    assert.equal(gated.checkRuns.some((item) => item.id === "go-agg-timeout-null"), true);
+    assert.match(getVerificationBlockReason(gated) ?? "", /go test -race \.\/a \.\/b \(exit 124\)/);
+  }
+
+  // 6. timeout(fp A) + ./a(fp A) + ./b(fp A) alongside npm test(fp B) -> both 50 & 51 preserve timeout and block
+  const buildStaleFpA = (fillerCount: number): FactoryRun => {
+    let run = toStage3Ready();
+    run.checkRuns = [];
+    run.reviewShards = [approvedShard];
+    for (let i = 0; i < fillerCount; i += 1) {
+      run = recordCheckRun(
+        run,
+        makeCheck({
+          id: `stale-a-filler-${i}`,
+          repoId: "proj-1",
+          executionId: "turn-1",
+          command: `npm run check-${i}`,
+          at: T2,
+          worktreeFingerprint: "fp-B",
+        }),
+        undefined,
+        T2,
+      );
+    }
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "npm-test-b-stale-a",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "npm test",
+        exitCode: 0,
+        passed: 5,
+        at: T2,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T2,
+    );
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-agg-timeout-a",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./a ./b",
+        exitCode: 124,
+        passed: 0,
+        at: T3,
+        worktreeFingerprint: "fp-A",
+      }),
+      undefined,
+      T3,
+    );
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-pkg-a-stale",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./a",
+        exitCode: 0,
+        passed: 3,
+        at: T4,
+        worktreeFingerprint: "fp-A",
+      }),
+      undefined,
+      T4,
+    );
+    return recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-pkg-b-stale",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./b",
+        exitCode: 0,
+        passed: 2,
+        at: T5,
+        worktreeFingerprint: "fp-A",
+      }),
+      undefined,
+      T5,
+    );
+  };
+  for (const [label, fillerCount] of [["50 entries", 46], ["51 entries", 47]] as const) {
+    const run = buildStaleFpA(fillerCount);
+    assert.equal(run.checkRuns.length, 50);
+    assert.equal(
+      run.checkRuns.some((item) => item.id === "go-agg-timeout-a"),
+      true,
+      `stale fp-A waived timeout (${label}) must preserve timeout`,
+    );
+    const gated = applyFingerprintCheckEvidenceGate(run, currentFingerprints);
+    assert.equal(gated.checkRuns.some((item) => item.id === "go-agg-timeout-a"), true);
+    assert.match(getVerificationBlockReason(gated) ?? "", /go test -race \.\/a \.\/b \(exit 124\)/);
+  }
+
+  // 7. 1 Go timeout + 60 unrelated `go test ./p1..p60` passes strictly respects 50-item cap
+  let cappedRun = toStage3Ready();
+  cappedRun.checkRuns = [];
+  cappedRun = recordCheckRun(
+    cappedRun,
+    makeCheck({
+      id: "go-cap-timeout",
+      repoId: "proj-1",
+      executionId: "turn-1",
+      command: "go test -race ./a ./b",
+      exitCode: 124,
+      passed: 0,
+      at: T2,
+      worktreeFingerprint: "fp-B",
+    }),
+    undefined,
+    T2,
+  );
+  for (let i = 1; i <= 60; i += 1) {
+    cappedRun = recordCheckRun(
+      cappedRun,
+      makeCheck({
+        id: `go-unrelated-${i}`,
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: `go test -race ./p${i}`,
+        exitCode: 0,
+        passed: 1,
+        at: T3,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T3,
+    );
+    assert.ok(cappedRun.checkRuns.length <= 50, `checkRuns length must stay <= 50 at step ${i}`);
+  }
+  assert.equal(cappedRun.checkRuns.length, 50);
+  assert.equal(cappedRun.checkRuns.some((item) => item.id === "go-cap-timeout"), true);
+
+  // 8. 48 unrelated `go test ./pN (fp-B)` + timeout(null)+retry pass(null) and timeout(fp-A)+./a(fp-A)+./b(fp-A) + 51st npm test(fp-B) preserve timeout and block
+  {
+    let run = toStage3Ready();
+    run.checkRuns = [];
+    run.reviewShards = [approvedShard];
+    for (let i = 1; i <= 48; i += 1) {
+      run = recordCheckRun(
+        run,
+        makeCheck({
+          id: `go-p-${i}`,
+          repoId: "proj-1",
+          executionId: "turn-1",
+          command: `go test -race ./p${i}`,
+          exitCode: 0,
+          passed: 1,
+          at: T2,
+          worktreeFingerprint: "fp-B",
+        }),
+        undefined,
+        T2,
+      );
+    }
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-timeout-null-vs-go",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./a ./b",
+        exitCode: 124,
+        passed: 0,
+        at: T3,
+        worktreeFingerprint: null,
+      }),
+      undefined,
+      T3,
+    );
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-retry-pass-null-vs-go",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./a ./b",
+        exitCode: 0,
+        passed: 4,
+        at: T4,
+        worktreeFingerprint: null,
+      }),
+      undefined,
+      T4,
+    );
+    assert.equal(run.checkRuns.length, 50);
+    const after51 = recordCheckRun(
+      run,
+      makeCheck({
+        id: "npm-test-51-a",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "npm test",
+        exitCode: 0,
+        passed: 5,
+        at: T5,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T5,
+    );
+    assert.equal(after51.checkRuns.length, 50);
+    assert.equal(after51.checkRuns.some((item) => item.id === "go-timeout-null-vs-go"), true);
+    const gated = applyFingerprintCheckEvidenceGate(after51, currentFingerprints);
+    assert.match(getVerificationBlockReason(gated) ?? "", /go test -race \.\/a \.\/b \(exit 124\)/);
+  }
+  {
+    let run = toStage3Ready();
+    run.checkRuns = [];
+    run.reviewShards = [approvedShard];
+    for (let i = 1; i <= 47; i += 1) {
+      run = recordCheckRun(
+        run,
+        makeCheck({
+          id: `go-p-stale-${i}`,
+          repoId: "proj-1",
+          executionId: "turn-1",
+          command: `go test -race ./p${i}`,
+          exitCode: 0,
+          passed: 1,
+          at: T2,
+          worktreeFingerprint: "fp-B",
+        }),
+        undefined,
+        T2,
+      );
+    }
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-timeout-a-vs-go",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./a ./b",
+        exitCode: 124,
+        passed: 0,
+        at: T3,
+        worktreeFingerprint: "fp-A",
+      }),
+      undefined,
+      T3,
+    );
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-a-stale-vs-go",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./a",
+        exitCode: 0,
+        passed: 2,
+        at: T4,
+        worktreeFingerprint: "fp-A",
+      }),
+      undefined,
+      T4,
+    );
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-b-stale-vs-go",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "go test -race ./b",
+        exitCode: 0,
+        passed: 2,
+        at: T4,
+        worktreeFingerprint: "fp-A",
+      }),
+      undefined,
+      T4,
+    );
+    assert.equal(run.checkRuns.length, 50);
+    const after51 = recordCheckRun(
+      run,
+      makeCheck({
+        id: "npm-test-51-b",
+        repoId: "proj-1",
+        executionId: "turn-1",
+        command: "npm test",
+        exitCode: 0,
+        passed: 5,
+        at: T5,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T5,
+    );
+    assert.equal(after51.checkRuns.length, 50);
+    assert.equal(after51.checkRuns.some((item) => item.id === "go-timeout-a-vs-go"), true);
+    const gated = applyFingerprintCheckEvidenceGate(after51, currentFingerprints);
+    assert.match(getVerificationBlockReason(gated) ?? "", /go test -race \.\/a \.\/b \(exit 124\)/);
+  }
+
+  // 9. Cross-execution waiver protection: 47 passes + timeout(B)+./a(B)+./b(B) (exec-1) + 51st ./a(B) (exec-2) preserves exec-1 waiver evidence and stays waived
+  {
+    let run = toStage3Ready();
+    run.checkRuns = [];
+    run.reviewShards = [approvedShard];
+    for (let i = 1; i <= 47; i += 1) {
+      run = recordCheckRun(
+        run,
+        makeCheck({
+          id: `cross-exec-filler-${i}`,
+          repoId: "proj-1",
+          executionId: "exec-1",
+          command: `npm run check-${i}`,
+          exitCode: 0,
+          passed: 1,
+          at: T2,
+          worktreeFingerprint: "fp-B",
+        }),
+        undefined,
+        T2,
+      );
+    }
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-cross-timeout",
+        repoId: "proj-1",
+        executionId: "exec-1",
+        command: "go test -race ./a ./b",
+        exitCode: 124,
+        passed: 0,
+        at: T3,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T3,
+    );
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-cross-a-exec1",
+        repoId: "proj-1",
+        executionId: "exec-1",
+        command: "go test -race ./a",
+        exitCode: 0,
+        passed: 3,
+        at: T4,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T4,
+    );
+    run = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-cross-b-exec1",
+        repoId: "proj-1",
+        executionId: "exec-1",
+        command: "go test -race ./b",
+        exitCode: 0,
+        passed: 2,
+        at: T4,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T4,
+    );
+    assert.equal(run.checkRuns.length, 50);
+    const after51 = recordCheckRun(
+      run,
+      makeCheck({
+        id: "go-cross-a-exec2",
+        repoId: "proj-1",
+        executionId: "exec-2",
+        command: "go test -race ./a",
+        exitCode: 0,
+        passed: 3,
+        at: T5,
+        worktreeFingerprint: "fp-B",
+      }),
+      undefined,
+      T5,
+    );
+    assert.equal(after51.checkRuns.length, 50);
+    assert.equal(after51.checkRuns.some((item) => item.id === "go-cross-a-exec1"), true);
+    assert.equal(getVerificationBlockReason(after51), null);
+    const gated = applyFingerprintCheckEvidenceGate(after51, currentFingerprints);
+    assert.equal(getVerificationBlockReason(gated), null);
+  }
 });

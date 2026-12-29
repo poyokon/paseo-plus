@@ -62,7 +62,19 @@ function areSettingsEqual(a: NextPromptSettingsValues, b: NextPromptSettingsValu
   );
 }
 
-export function NextPromptSettingsScreen({ theme, layout }: PluginSurfaceProps) {
+export function NextPromptSettingsScreen({ host, theme, layout }: PluginSurfaceProps) {
+  return <NextPromptSettingsBody key={host.id} hostId={host.id} theme={theme} layout={layout} />;
+}
+
+function NextPromptSettingsBody({
+  hostId,
+  theme,
+  layout,
+}: {
+  hostId: string;
+  theme: PluginSurfaceProps["theme"];
+  layout: PluginSurfaceProps["layout"];
+}) {
   const settings = useSettings(nextPromptSettings);
   const toast = useToast();
 
@@ -82,16 +94,17 @@ export function NextPromptSettingsScreen({ theme, layout }: PluginSurfaceProps) 
     if (!readyRevision || !readyValues) {
       return;
     }
-    if (lastSyncedRevisionRef.current === readyRevision) {
+    const syncKey = `${hostId}:${readyRevision}`;
+    if (lastSyncedRevisionRef.current === syncKey) {
       return;
     }
-    lastSyncedRevisionRef.current = readyRevision;
+    lastSyncedRevisionRef.current = syncKey;
     setDraft(readyValues);
     setValidationError(null);
     modelInputRef.current?.replaceText(readyValues.model);
     apiBaseUrlInputRef.current?.replaceText(readyValues.apiBaseUrl);
     apiKeyInputRef.current?.replaceText(readyValues.apiKey);
-  }, [readyRevision, readyValues]);
+  }, [hostId, readyRevision, readyValues]);
 
   const isDirty = readyValues ? !areSettingsEqual(draft, readyValues) : false;
 

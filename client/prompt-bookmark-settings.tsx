@@ -21,8 +21,20 @@ import {
 
 type Theme = PluginSurfaceProps["theme"];
 
-export function PromptBookmarkSettings({ theme, layout }: PluginSurfaceProps) {
-  const store = usePromptBookmarks();
+export function PromptBookmarkSettings({ host, theme, layout }: PluginSurfaceProps) {
+  return <PromptBookmarkSettingsBody key={host.id} hostId={host.id} theme={theme} layout={layout} />;
+}
+
+function PromptBookmarkSettingsBody({
+  hostId,
+  theme,
+  layout,
+}: {
+  hostId: string;
+  theme: Theme;
+  layout: PluginSurfaceProps["layout"];
+}) {
+  const store = usePromptBookmarks(hostId);
   const [editing, setEditing] = useState<PromptBookmark | null | undefined>(undefined);
 
   return (

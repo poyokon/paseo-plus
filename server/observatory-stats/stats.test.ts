@@ -9,10 +9,32 @@ import { registerLocalTs } from "../../test-support/local-ts.mjs";
 
 const loader = registerLocalTs();
 const { registerObservatoryStats } = await import("./service");
+const { extractTurnContent } = await import("./turn-content");
 const { StatsStore } = await import("./stats-store");
-const { statsResponseSchema } = await import("../../shared/observatory-stats");
+const { statsResponseSchema, emptyStatsMetrics } = await import("../../shared/observatory-stats");
 const { statsZone } = await import("./stats-types");
 loader.deregister();
+
+test("edits without unified diffs ignore shared lines, including distant unchanged blocks, and cap work", () => {
+  const lines = (oldString: string, newString: string, unifiedDiff?: string) => {
+    const { metrics } = extractTurnContent([{ type: "tool_call", name: "edit", status: "completed",
+      detail: { type: "edit", oldString, newString, unifiedDiff } }] as unknown as AgentTimelineItem[]);
+    return [metrics.linesAdded, metrics.linesRemoved];
+  };
+  const body = "unchanged\n".repeat(4586);
+  assert.deepEqual(lines(body, body), [0, 0]);
+  assert.deepEqual(lines("start\n" + body + "end", "replacement\n" + body + "added\n".repeat(34)), [35, 2]);
+  assert.deepEqual(lines(body + "old\nend", body + "new\nextra\nend"), [2, 1]);
+  assert.deepEqual(lines("a\r\nb\r\n", "a\nb\n"), [0, 0]);
+  assert.deepEqual(lines("a\r\nb\r\n", "a\r\n\r\nb\r\n"), [1, 0]);
+  assert.deepEqual(lines("a\n\nb", "a\nb"), [0, 1]);
+  assert.deepEqual(lines("", "a\nb"), [2, 0]);
+  assert.deepEqual(lines("a\nb", ""), [0, 2]);
+  assert.deepEqual(lines("same", "same", "-old\n+new"), [1, 1]);
+  const huge = "unchanged\n".repeat(21000);
+  assert.deepEqual(lines(huge + "old\n" + huge, huge + "new\n" + huge), [1, 1]);
+  assert.deepEqual(lines("old\n".repeat(12000), "new\n".repeat(12000)), [8000, 12000]);
+});
 
 test("IANA offsets follow DST and invalid or mismatched zones use the device offset", () => {
   const now = Date.parse("2026-03-09T12:00Z");
@@ -131,6 +153,128 @@ async function temporaryStore(t: TestContext, now = Date.now) {
   await store.ready;
   return store;
 }
+
+test("ACP aliases share labels, vendor and counts with tuples and unknown tuples use the last nonempty name", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "observatory-labels-"));
+  await writeFile(join(directory, "acp-providers.json"), JSON.stringify({
+    entries: [{ provider: { id: "custom", models: [{ id: '["gateway","custom-model"]', label: "Custom Model" }] } }],
+  }));
+  const now = Date.parse("2026-03-01T12:00Z");
+  const store = new StatsStore({ directory, now: () => now });
+  t.after(async () => { await store.close(); await rm(directory, { recursive: true, force: true }); });
+  await store.ready;
+  const models = ["deepseek-flash", '["deepseek-official","deepseek-flash"]', '["gateway","custom-model"]', '["openai"," qwen-next "," "]'];
+  for (const [index, model] of models.entries()) {
+    const agentId = String(index), metadata = { model, provider: index < 2 ? "dsh" : "custom" };
+    store.record({ type: "turn_started", agentId, turnId: agentId, metadata }, now - (index === 1 ? 2000 : 1000));
+    store.record({ type: "turn_ended", agentId, turnId: agentId, outcome: "completed" }, now);
+  }
+  const stats = statsResponseSchema.parse(await store.read(readWeek, { agents: { list: emptyList } } as unknown as PaseoApi));
+  assert.equal(stats.mode, "full");
+  assert.deepEqual(stats.models.map(row => [row.key, row.label, row.turns, row.vendor]), [
+    ["deepseek-flash", "DeepSeek-V4.1-Flash", 2, "deepseek"],
+    ["custom-model", "Custom Model", 1, "other"],
+    ["qwen-next", "qwen-next", 1, "alibaba"],
+  ]);
+  assert.equal(stats.records.longestTurn?.model, "DeepSeek-V4.1-Flash");
+});
+
+test("same-hour switches keep running work, late content and longest turn with the original model across restarts", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "observatory-switch-"));
+  let now = Date.parse("2026-03-01T12:00Z");
+  const create = () => new StatsStore({ directory, now: () => now });
+  let store = create();
+  t.after(async () => { await store.close(); await rm(directory, { recursive: true, force: true }); });
+  const agentId = "switch";
+  const first = { provider: "codex", model: "gpt-6.3-astra" };
+  const second = { provider: "dsh", model: '["deepseek-official","deepseek-flash"]' };
+  const agent = { id: agentId, ...second, status: "running", createdAt: new Date(now).toISOString() };
+  const api = { agents: { list: async () => ({ entries: [{ agent }], pageInfo: { hasMore: false } }) } } as unknown as PaseoApi;
+  const edit = (unifiedDiff: string) => [{ type: "tool_call", name: "edit", status: "completed",
+    detail: { type: "edit", unifiedDiff } }] as unknown as AgentTimelineItem[];
+  await store.record({ type: "turn_started", agentId, turnId: "one", metadata: first });
+  now += 1000;
+  await store.read(readWeek, api);
+  await store.close();
+  store = create();
+  now += 2000;
+  const ended = await store.record({ type: "turn_ended", agentId, turnId: "one", outcome: "completed", metadata: second });
+  assert.ok(ended);
+  store.record({ type: "turn_started", agentId, turnId: "two", metadata: second });
+  store.recordContent(agentId, now, edit("-a\n+b\n+c"), second, ended);
+  now += 1000;
+  store.record({ type: "turn_ended", agentId, turnId: "two", outcome: "completed", metadata: second });
+  store.recordContent(agentId, now, [...edit("-a\n-b\n+c"), ...edit("+d")], second);
+  agent.status = "idle";
+  const verify = async () => {
+    const result = statsResponseSchema.parse(await store.read(readWeek, api));
+    assert.equal(result.mode, "full");
+    for (const [dimension, keys] of [
+      ["models", [first.model, "deepseek-flash"]], ["providers", ["codex", "dsh"]], ["vendors", ["openai", "deepseek"]],
+    ] as const) {
+      assert.equal(result[dimension].length, 2);
+      const rows: StatsBreakdownRow[] = keys.map(key => result[dimension].find(row => row.key === key)!);
+      assert.deepEqual(rows.map(row => [row.turns, row.completed, row.runMs, row.busyMs, row.peakParallel,
+        row.toolCalls, row.linesAdded, row.linesRemoved]), [[1, 1, 3000, 3000, 1, 1, 2, 1], [1, 1, 1000, 1000, 1, 2, 2, 2]]);
+    }
+    assert.equal(result.totals.runMs, 4000);
+    assert.equal(result.totals.toolCalls, 3);
+    assert.equal(result.records.longestTurn?.model, first.model);
+    assert.equal(result.records.busiestSession?.turns, 2);
+  };
+  await verify();
+  await store.close();
+  const saved = JSON.parse(await readFile(join(directory, "observatory-stats.json"), "utf8"));
+  assert.equal(saved.version, 1);
+  assert.equal(saved.agentHours.length, 2);
+  store = create();
+  await verify();
+});
+
+test("all 92 days of legacy v1 hours survive mixed writes without assigning models to old buckets", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "observatory-history-"));
+  const path = join(directory, "observatory-stats.json");
+  const now = Date.parse("2026-06-01T23:00Z"), count = 92 * 24;
+  const hours = Array.from({ length: count }, (_, index) => ({
+    ...emptyStatsMetrics(), hour: new Date(now - (count - 1 - index) * 3_600_000).toISOString(), turns: 1, toolCalls: 2,
+  }));
+  const agentHours = hours.map(({ hour, turns, toolCalls }) => ({ agentId: "legacy", hour, lastActiveAt: hour, turns, toolCalls }));
+  const start = hours[0].hour;
+  await writeFile(path, JSON.stringify({
+    version: 1, change: 0, observedSince: start, contentSince: start, hours, agentHours,
+    records: [{ agentId: "legacy", lastKey: null, maxTurnMs: 0, maxTurnAt: null, updatedAt: now,
+      provider: "codex", model: "gpt-old" }], running: [], permissions: [],
+  }));
+  const create = () => new StatsStore({ directory, now: () => now });
+  let store = create();
+  t.after(async () => { await store.close(); await rm(directory, { recursive: true, force: true }); });
+  const input = { ...readWeek, range: "90d", forceRefresh: true } as const;
+  const api = (model: string | null) => ({ agents: { list: async () => ({
+    entries: [{ agent: { id: "legacy", createdAt: start, status: "idle", provider: "codex", model } }],
+    pageInfo: { hasMore: false },
+  }) } }) as unknown as PaseoApi;
+  const before = await store.read(input, api(null));
+  assert.equal(before.mode, "full");
+  assert.equal(before.allTime.turns, count);
+  assert.equal(before.models[0].key, "gpt-old");
+  assert.equal(before.models[0].turns, 90 * 24);
+  for (const type of ["turn_started", "turn_ended"] as const) {
+    store.record({ type, agentId: "legacy", turnId: "new", outcome: "completed", metadata: { provider: "dsh", model: "deepseek-flash" } });
+  }
+  await store.close();
+  const saved = JSON.parse(await readFile(path, "utf8"));
+  assert.equal(saved.version, 1);
+  assert.equal(saved.hours.length, count);
+  assert.equal(saved.agentHours.length, count + 1);
+  assert.deepEqual(saved.agentHours.filter((row: { model?: string }) => !row.model), agentHours);
+  store = create();
+  const after = await store.read(input, api("gpt-listed"));
+  assert.equal(after.mode, "full");
+  assert.equal(after.observedSince, start);
+  assert.equal(after.allTime.turns, count + 1);
+  assert.equal(after.allTime.toolCalls, count * 2);
+  assert.deepEqual(after.models.map(row => [row.key, row.turns]), [["gpt-listed", 90 * 24], ["deepseek-flash", 1]]);
+});
 
 test("version 1 records without ref fall back to unknown, then recover sanitized metadata across restarts", async t => {
   const directory = await mkdtemp(join(tmpdir(), "observatory-legacy-"));

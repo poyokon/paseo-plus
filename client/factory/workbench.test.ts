@@ -20,7 +20,8 @@ const inbox = await import("../../shared/design-inbox");
 const columns = await import("../bots/columns");
 const sharedFactory = await import("../../shared/factory");
 const factoryModel = await import("./model");
-const hostRegistry = await import("../host-registry");
+const factoryHostRegistry = await import("./host-registry");
+const factoryStore = await import("./store");
 const botModel = await import("../bots/model");
 const uiTokens = await import("../ui/tokens");
 const componentRenderer = await import("../../test-support/component-renderer");
@@ -549,6 +550,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       const id = typeof ref === "string" ? ref : ref?.id ?? "";
       return options.liveAgents?.[id] ?? null;
     },
+    useHosts: () => [],
     useWorkspace: () => ({ id: "ws-1", projectId: "proj-alpha", name: "ws-1" }),
     useWorkspaceLayout: () => ({
       open() {},
@@ -584,7 +586,11 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       calls.openPanel.push({ runId });
     },
     factoryPanelRunId: () => null,
+    disconnectedFactoryStore: factoryStore.disconnectedFactoryStore,
+    FactoryStoreProvider: ({ children }: { children: unknown }) => children,
     useFactoryFeed: () => feed,
+    useFactoryStore: () => null,
+    useFactoryHosts: () => new Map(),
     useWorkspaceFactoryRun: (workspaceId: string) =>
       factoryModel.pickWorkspaceRun(feedState.runs, workspaceId),
     useFactoryClock: () => currentClockMs,
@@ -613,6 +619,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     "../ui/tokens": uiTokens,
     "./tokens": uiTokens,
     "./model": factoryModel,
+    "./host-registry": factoryHostRegistry,
     "./store": storeStub,
   };
 
@@ -1637,11 +1644,13 @@ test("3-slot Settings Screen distinguishes adaptive routing from fixed dual-mode
 
   let tree = renderSettings();
   const selects = findAll(tree, (vnode) => vnode.type === "SettingsSelect");
-  assert.equal(selects.length, 4);
+  assert.equal(selects.length, 5);
   assert.equal(selects[0]!.props.label, "规划 (planner)");
   assert.equal(selects[1]!.props.label, "编码 (builder)");
   assert.equal(selects[2]!.props.label, "独立复核 (reviewer)");
-  assert.equal(selects[3]!.props.label, "PR 合并方式");
+  assert.equal(selects[3]!.props.label, "独立复核并行上限");
+  assert.equal(selects[3]!.props.value, "3");
+  assert.equal(selects[4]!.props.label, "PR 合并方式");
 
   const initText = collectText(tree);
   assert.ok(initText.includes("自动交付与收尾"));
@@ -1699,6 +1708,19 @@ test("3-slot Settings Screen distinguishes adaptive routing from fixed dual-mode
     collectText(tree).includes("复核不能使用编码岗位"),
     `Expected an independent review warning after binding reviewer=builder, text=${collectText(tree)}`,
   );
+
+  const concurrencySelect = findAll(
+    tree,
+    (vnode) => vnode.type === "SettingsSelect" && vnode.props.label === "独立复核并行上限",
+  )[0]!;
+  (concurrencySelect.props.onValueChange as (v: string) => void)("1");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(h.calls.settingsSave.length, 4);
+  assert.equal(h.calls.settingsSave[3]!.values.reviewConcurrency, 1);
+
+  (concurrencySelect.props.onValueChange as (v: string) => void)("99");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(h.calls.settingsSave.length, 4);
 });
 
 test("Workbench surfaces the conversation action and /factory slash command starts investigation + opens sidecar panel", async () => {
@@ -1788,9 +1810,14 @@ test("Workbench surfaces the conversation action and /factory slash command star
     "./client/fingerprint/panel": { FingerprintAgentPanel: () => null },
     "./client/fingerprint/pills": { mountFingerprintPills: () => () => {} },
     "./client/fingerprint/settings-screen": { FingerprintSettingsScreen: () => null },
-    "./client/fingerprint/store": { connectFingerprintStore: () => () => {} },
+    "./client/fingerprint/store": {
+      connectFingerprintStore: () => () => {},
+      withFingerprintStore: (_c: unknown, Comp: unknown) => Comp,
+    },
+    "./client/live-speed/host-registry": { connectLiveSpeedHost: () => () => {} },
     "./client/live-speed/screen": { LiveSpeedScreen: () => null },
     "./client/live-speed/sidebar": { LiveSpeedSidebarItem: () => null },
+    "./client/todos/host-registry": { connectTodoHost: () => () => {} },
     "./client/next-prompt/pills": { mountNextPromptPills: () => () => {} },
     "./client/next-prompt/settings-screen": { NextPromptSettingsScreen: () => null },
     "./client/next-prompt/store": { connectNextPromptStore: () => () => {} },
@@ -3021,7 +3048,7 @@ test("session detail channels reuse recent idle data and release evicted, expire
       case "@getpaseo/plugin": return { settingsRpc: () => ({}) };
       case "../../shared/factory": return sharedFactory;
       case "./model": return factoryModel;
-      case "../host-registry": return hostRegistry;
+      case "./host-registry": return factoryHostRegistry;
       case "react": return {
         createContext: () => ({}),
         useContext: () => store,
@@ -3588,4 +3615,265 @@ test("design inbox handles subscription states, layout threshold, drafts and gua
   press("工作台");
   press("设计学习");
   assert.equal(findInputByLabel(render(), "搜索提案").props.value, "");
+});
+
+test("并行复核展示实时条目状态、多路执行中调度记录与分片会话切换", () => {
+  const exec1 = "11111111-1111-4111-8111-111111111111";
+  const exec2 = "22222222-2222-4222-8222-222222222222";
+  const exec3 = "33333333-3333-4333-8333-333333333333";
+  const plan = sharedFactory.FactoryPlanSchema.parse({
+    goal: "并行复核验收闭环",
+    summary: "多验收项并行核验",
+    steps: ["实现模块"],
+    acceptance: ["M1 通过", "M2 复核中", "M3 阻塞", "M4 待排队"],
+    items: [
+      { id: "M1", criterion: "登录鉴权校验", state: "verified" },
+      { id: "M2", criterion: "分页查询一致性", state: "reviewing", detail: "正在核对边界测试" },
+      { id: "M3", criterion: "导出权限隔离", state: "failed", detail: "缺少越权拒绝用例" },
+      { id: "M4", criterion: "审计日志落库", state: "ready" },
+    ],
+  });
+  const parallelRun = makeRun("parallel-1", {
+    phase: "build",
+    status: "running",
+    activeSlot: "reviewer",
+    activeAgentId: "rev-m2",
+    slotAgentIds: { planner: "plan-1", builder: "build-1" },
+    plan,
+    dispatches: [
+      {
+        executionId: exec1,
+        agentId: "rev-m1",
+        slot: "reviewer",
+        shardId: "shard-1",
+        itemIds: ["M1"],
+        requirementRevision: 1,
+        reworkRound: 0,
+        profileId: "prof-reviewer",
+        role: "独立复核",
+        provider: "google",
+        model: "gemini-2.5-pro",
+        modeId: null,
+        effort: "medium",
+        observedModel: "gemini-2.5-pro",
+        observedEffort: "medium",
+        reason: "并行复核 M1",
+        complexity: "complex",
+        quotaPct: 80,
+        startedAt: "2026-12-16T15:00:00.000Z",
+        finishedAt: "2026-12-16T15:00:30.000Z",
+      },
+      {
+        executionId: exec2,
+        agentId: "rev-m2",
+        slot: "reviewer",
+        shardId: "shard-2",
+        itemIds: ["M2"],
+        requirementRevision: 1,
+        reworkRound: 0,
+        profileId: "prof-reviewer",
+        role: "独立复核",
+        provider: "google",
+        model: "gemini-2.5-pro",
+        modeId: null,
+        effort: "medium",
+        observedModel: "gemini-2.5-pro",
+        observedEffort: "medium",
+        reason: "并行复核 M2",
+        complexity: "complex",
+        quotaPct: 79,
+        startedAt: "2026-12-16T15:00:05.000Z",
+      },
+      {
+        executionId: exec3,
+        agentId: "rev-m3",
+        slot: "reviewer",
+        shardId: "shard-3",
+        itemIds: ["M3"],
+        requirementRevision: 1,
+        reworkRound: 0,
+        profileId: "prof-reviewer",
+        role: "独立复核",
+        provider: "google",
+        model: "gemini-2.5-pro",
+        modeId: null,
+        effort: "medium",
+        observedModel: "gemini-2.5-pro",
+        observedEffort: "medium",
+        reason: "并行复核 M3",
+        complexity: "complex",
+        quotaPct: 78,
+        startedAt: "2026-12-16T15:00:06.000Z",
+      },
+    ],
+    reviewShards: [
+      {
+        id: "shard-1",
+        executionId: exec1,
+        agentId: "rev-m1",
+        workspaceId: "ws-parallel-1",
+        requirementRevision: 1,
+        reworkRound: 0,
+        itemIds: ["M1"],
+        status: "approved",
+        received: true,
+        verdict: "approved",
+        summary: "登录鉴权校验完整通过",
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: "abc1234",
+        startedAt: "2026-12-16T15:00:00.000Z",
+        finishedAt: "2026-12-16T15:00:30.000Z",
+        error: null,
+      },
+      {
+        id: "shard-2",
+        executionId: exec2,
+        agentId: "rev-m2",
+        workspaceId: "ws-parallel-1",
+        requirementRevision: 1,
+        reworkRound: 0,
+        itemIds: ["M2"],
+        status: "running",
+        received: false,
+        verdict: null,
+        summary: null,
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: null,
+        startedAt: "2026-12-16T15:00:05.000Z",
+        finishedAt: null,
+        error: null,
+      },
+      {
+        id: "shard-3",
+        executionId: exec3,
+        agentId: "rev-m3",
+        workspaceId: "ws-parallel-1",
+        requirementRevision: 1,
+        reworkRound: 0,
+        itemIds: ["M3"],
+        status: "running",
+        received: false,
+        verdict: null,
+        summary: null,
+        blockers: ["导出接口缺少租户权限断言"],
+        advisories: [],
+        unverified: [],
+        commitSha: null,
+        startedAt: "2026-12-16T15:00:06.000Z",
+        finishedAt: null,
+        error: null,
+      },
+      {
+        id: "shard-4",
+        executionId: "44444444-4444-4444-8444-444444444444",
+        agentId: null,
+        workspaceId: null,
+        requirementRevision: 1,
+        reworkRound: 0,
+        itemIds: ["M4"],
+        status: "queued",
+        received: false,
+        verdict: null,
+        summary: null,
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: null,
+        startedAt: null,
+        finishedAt: null,
+        error: null,
+      },
+    ],
+  });
+
+  const h = createWorkbenchHarness({ runs: [parallelRun] });
+  const selectedSessions: string[] = [];
+  const tree = h.renderer.render({
+    type: h.artifactBenchMod.FactoryArtifactBench,
+    key: parallelRun.id,
+    props: {
+      theme: baseTheme,
+      run: parallelRun,
+      readOnly: true,
+      workbench: true,
+      onSelectSession: (id: string) => selectedSessions.push(id),
+      onOpenAgent() {},
+    },
+  });
+
+  const topText = collectText(tree);
+  assert.match(topText, /正在并行复核（1\/4，2 路进行中）/);
+  assert.match(topText, /已核验 1\/4 · 复核中 1 · 未通过 1 · 待复核 1 项/);
+  assert.match(topText, /M1 · 已验收/);
+  assert.match(topText, /M2 · 复核中/);
+  assert.match(topText, /正在核对边界测试/);
+  assert.match(topText, /M3 · 未通过/);
+  assert.match(topText, /缺少越权拒绝用例/);
+  assert.match(topText, /M4 · 待复核/);
+
+  (findPressableByText(tree, "技术详情").props.onPress as () => void)();
+  const expanded = h.renderer.rerender();
+  const detailText = collectText(expanded);
+  assert.match(detailText, /并行 2 路/);
+  assert.match(detailText, /独立复核 · M1/);
+  assert.match(detailText, /独立复核 · M2/);
+  assert.match(detailText, /独立复核 · M3/);
+  assert.match(detailText, /阶段 2\/3 · 并行独立复核 \(1\/4\)/);
+
+  (findPressableByText(expanded, "调度记录").props.onPress as () => void)();
+  const dispatchExpanded = collectText(h.renderer.rerender());
+  assert.match(dispatchExpanded, /独立复核 \[M2\]/);
+  assert.match(dispatchExpanded, /独立复核 \[M3\]/);
+  assert.equal(dispatchExpanded.match(/执行中/g)?.length ?? 0, 2);
+  assert.doesNotMatch(dispatchExpanded, /耗时未知/);
+
+  const sessions = factoryModel.buildRunSessions(parallelRun, makeProfiles(), {
+    planner: "prof-planner",
+    builder: "prof-builder",
+    reviewer: "prof-reviewer",
+  });
+  const shard1Session = sessions.find((s) => s.agentId === "rev-m1")!;
+  const shard2Session = sessions.find((s) => s.agentId === "rev-m2")!;
+  const switchedTo: string[] = [];
+  const sessionTree1 = h.renderer.render({
+    type: h.sessionDetailMod.FactorySessionDetailView,
+    key: shard1Session.agentId,
+    props: {
+      theme: baseTheme,
+      run: parallelRun,
+      session: shard1Session,
+      allSessions: sessions,
+      readOnly: true,
+      onBackToRun() {},
+      onSelectSession: (id: string) => switchedTo.push(id),
+      onOpenAgent() {},
+    },
+  });
+  const s1Text = collectText(sessionTree1);
+  assert.match(s1Text, /独立复核分片 · M1/);
+  assert.match(s1Text, /登录鉴权校验完整通过/);
+  (findPressableByText(sessionTree1, "独立复核 · M2").props.onPress as () => void)();
+  assert.deepEqual(switchedTo, ["rev-m2"]);
+
+  const sessionTree2 = h.renderer.render({
+    type: h.sessionDetailMod.FactorySessionDetailView,
+    key: shard2Session.agentId,
+    props: {
+      theme: baseTheme,
+      run: parallelRun,
+      session: shard2Session,
+      allSessions: sessions,
+      readOnly: true,
+      onBackToRun() {},
+      onSelectSession: (id: string) => switchedTo.push(id),
+      onOpenAgent() {},
+    },
+  });
+  const s2Text = collectText(sessionTree2);
+  assert.match(s2Text, /独立复核分片 · M2/);
+  assert.match(s2Text, /正在只读核验负责验收项与共享检查证据/);
 });

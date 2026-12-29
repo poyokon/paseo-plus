@@ -68,6 +68,15 @@ export type SubmissionTracker = {
   agentId: string | null;
   turnToken: number;
   expectedTool: FactoryToolName;
+  rescueReceipt?: boolean;
+  received: boolean;
+};
+
+export type ShardSubmissionTracker = {
+  shardId: string;
+  executionId: string;
+  agentId: string | null;
+  turnToken: number;
   received: boolean;
 };
 
@@ -75,6 +84,8 @@ export type AgentBinding = {
   runId: string;
   slot: FactorySlot;
   turnToken: number;
+  shardId?: string;
+  executionId?: string;
 };
 
 export type CriticalRemoteStep = "pr_opening" | "pr_merging" | "push_pr";
@@ -96,6 +107,7 @@ export type FactoryRunnerOptions = {
   store?: FactoryStore;
   conversationNotificationStorage?: ConversationNotificationStorage;
   notificationTimeoutMs?: number;
+  shutdownDrainTimeoutMs?: number;
   hostChecks?: HostChecksManager;
   verifyWorkspace?: typeof verifyFactoryWorkspace;
   prepareInvestigation?: typeof prepareInvestigationWorkspace;

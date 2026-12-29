@@ -1,8 +1,9 @@
-import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const LIVE_SPEED_SCREEN_ID = "live-speed";
 export const LIVE_SPEED_BUCKET_MS = 10_000;
+export const MAX_AGENT_TOK_PER_SEC = 500;
 export const LIVE_SPEED_WINDOWS = [30, 60] as const;
 
 export const LiveSpeedWindowSchema = z.union([z.literal(30), z.literal(60)]);
@@ -125,6 +126,26 @@ export const watchLiveSpeedSummary = defineSubscription({
   event: LiveSpeedSummarySchema,
 });
 
+export const LIVE_SPEED_VIEW_SETTINGS_ID = "live-speed-view";
+export const SidebarRateModeSchema = z.enum(["combined", "split"]);
+export type SidebarRateMode = z.infer<typeof SidebarRateModeSchema>;
+
+export const liveSpeedViewSettingsSchema = z.object({
+  sidebarRateMode: SidebarRateModeSchema.default("combined"),
+});
+export type LiveSpeedViewSettings = z.infer<typeof liveSpeedViewSettingsSchema>;
+
+export const DEFAULT_LIVE_SPEED_VIEW_SETTINGS: LiveSpeedViewSettings = {
+  sidebarRateMode: "combined",
+};
+
+export const liveSpeedViewSettings = defineSettings({
+  id: LIVE_SPEED_VIEW_SETTINGS_ID,
+  scope: "device",
+  version: 1,
+  schema: liveSpeedViewSettingsSchema,
+});
+
 export interface LiveSpeedHeadlineRate {
   rate: number;
   mode: "live" | "idle";
@@ -152,13 +173,14 @@ export function resolveAgentDisplayRate(
   if (agent.waiting === "tool" && now !== undefined && (outputAt === null || now - outputAt > TOOL_BRIDGE_MS)) {
     return { rate: 0, mode: "idle" };
   }
-  if (agent.waiting === null && agent.liveTokPerSec !== null && agent.liveTokPerSec > 0) {
+  if (agent.waiting === null && agent.liveTokPerSec !== null &&
+    agent.liveTokPerSec > 0 && agent.liveTokPerSec <= MAX_AGENT_TOK_PER_SEC) {
     if (now !== undefined && (outputAt === null || now - outputAt > DECODE_BRIDGE_MS)) {
       return { rate: 0, mode: "idle" };
     }
     return { rate: agent.liveTokPerSec, mode: "live" };
   }
-  if (agent.decodeTokPerSec !== null && agent.decodeTokPerSec > 0) {
+  if (agent.decodeTokPerSec !== null && agent.decodeTokPerSec > 0 && agent.decodeTokPerSec <= MAX_AGENT_TOK_PER_SEC) {
     if (now !== undefined && (outputAt === null || now - outputAt > DECODE_BRIDGE_MS)) {
       return { rate: 0, mode: "idle" };
     }

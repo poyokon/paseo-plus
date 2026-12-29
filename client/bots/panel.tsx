@@ -362,7 +362,7 @@ export function BotsPanel({ title, theme, store, launcher, initialId, chatId, aw
     {editing && editor?.kind === "avatar" && <Modal open title={`${editing.name} · AI 生成头像`}
       onOpenChange={next => { if (!next && !busy) close(); }}>
       <Modal.Content>
-        <CompanionPicker theme={theme} role={editing.roleTitle} accent={editing.avatar.accent} busy={busy}
+        <CompanionPicker theme={theme} hostId={hostId ?? undefined} role={editing.roleTitle} accent={editing.avatar.accent} busy={busy}
           direct onApply={async value => {
             setBusy(true);
             try {
