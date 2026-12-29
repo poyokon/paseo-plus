@@ -824,7 +824,9 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
   const toTokens = () => showTab("tokens");
   const tightest = quota?.accounts.flatMap(account => account.windows.map(item => ({
     item,
-    source: isAllHosts && account.hostLabel ? `${account.hostLabel} · ${account.source}` : account.source,
+    source: isAllHosts && account.hostLabel && (account.hostLabels?.length ?? 0) <= 1
+      ? `${account.hostLabel} · ${account.source}`
+      : account.source,
     current: !quota.error && currentReading(account, item, Date.now()),
   }))).filter(entry => entry.item.usedPct !== null).sort((a, b) => Number(b.current) - Number(a.current)
     || Number(b.item.alarm) - Number(a.item.alarm) || b.item.usedPct! - a.item.usedPct!)[0];

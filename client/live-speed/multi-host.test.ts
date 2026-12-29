@@ -1073,6 +1073,76 @@ test("mergeLiveSpeedSnapshots normalizes agent timestamps across 8s clock skew a
   assert.equal(liveSpeedShared.isAgentActivelyOutputting(staggerMerged.agents[0]!, staggerMerged.generatedAt), true);
 });
 
+function quotaInput(
+  hostId: string,
+  account: Partial<import("../../shared/quota").QuotaAccount> = {},
+  error: string | null = null,
+): import("./multi-host").HostQuotaSnapshot {
+  return {
+    hostId,
+    hostLabel: hostId.toUpperCase(),
+    snapshot: {
+      generatedAt: Date.now(),
+      refreshing: false,
+      error,
+      accounts: [{
+        key: "codex-1",
+        providerId: "codex",
+        source: "Codex",
+        maskedAccount: "a***@x",
+        plan: "Pro",
+        status: "available",
+        fetchedAt: 100,
+        windows: [makeQuotaWindow({ readingAt: 100 })],
+        ...account,
+      }],
+    },
+  };
+}
+
+test("mergeQuotaSnapshots takes the newest complete available reading and fills missing windows from healthy hosts", () => {
+  const extra = makeQuotaWindow({ id: "extra", readingAt: 100 });
+  const latest = makeQuotaWindow({
+    readingAt: 200, usedPct: 95, tone: "danger", pace: 0.9, alarm: true,
+    ahead: true, projectedDepleteAt: 400,
+  });
+  const failed = quotaInput("d", {
+    fetchedAt: 400,
+    windows: [makeQuotaWindow({ id: "failed", readingAt: 400 })],
+  }, "timeout");
+  const unavailable = quotaInput("c", { status: "unavailable", fetchedAt: 300 });
+  const inputs = [
+    quotaInput("a", { fetchedAt: null, windows: [makeQuotaWindow({ readingAt: 100 }), extra] }),
+    quotaInput("b", { fetchedAt: null, windows: [latest] }),
+    unavailable,
+    failed,
+  ];
+  const merged = mergeQuotaSnapshots(inputs)!;
+  assert.equal(merged.accounts.length, 1);
+  assert.equal(merged.accounts[0]?.status, "available");
+  assert.deepEqual(merged.accounts[0]?.windows, [latest, extra]);
+  assert.equal(merged.accounts[0]?.hostId, "b");
+  assert.equal(merged.error, null);
+  assert.deepEqual(merged.hostErrors, [{ hostId: "d", hostLabel: "D", error: "timeout" }]);
+  const allFailed = mergeQuotaSnapshots([quotaInput("a", { windows: [extra] }, "503"), failed])!;
+  assert.equal(allFailed.accounts.length, 1);
+  assert.equal(allFailed.accounts[0]?.status, "error");
+  assert.deepEqual(allFailed.accounts[0]?.windows, failed.snapshot.accounts[0]?.windows);
+  assert.equal(allFailed.error, "A：503；D：timeout");
+});
+
+test("mergeQuotaSnapshots keeps cached windows when a newer failed host has no cache", () => {
+  const cached = makeQuotaWindow({ readingAt: 100 });
+  const merged = mergeQuotaSnapshots([
+    quotaInput("a", { windows: [cached] }, "timeout"),
+    quotaInput("b", { status: "error", fetchedAt: 200, windows: [] }),
+  ])!;
+
+  assert.equal(merged.accounts.length, 1);
+  assert.equal(merged.accounts[0]?.status, "error");
+  assert.deepEqual(merged.accounts[0]?.windows, [cached]);
+});
+
 test("mergeQuotaSnapshots labels accounts per host and isolates single-host errors without poisoning healthy hosts", () => {
   const now = 1_750_000_000_000;
   const merged = mergeQuotaSnapshots([
@@ -1106,7 +1176,7 @@ test("mergeQuotaSnapshots labels accounts per host and isolates single-host erro
         error: null,
         accounts: [
           {
-            key: "codex-1",
+            key: "codex-2",
             providerId: "codex",
             source: "Codex",
             maskedAccount: "b***@y",
@@ -1125,13 +1195,63 @@ test("mergeQuotaSnapshots labels accounts per host and isolates single-host erro
   assert.equal(merged.hostErrors?.[0]?.hostId, "host-a");
   assert.equal(merged.accounts.length, 2);
   // Distinct keys & host labels
-  assert.equal(merged.accounts[0]?.key, "host-a:codex-1");
+  assert.equal(merged.accounts[0]?.key, "codex-1");
   assert.equal(merged.accounts[0]?.hostLabel, "Alpha");
   assert.equal(merged.accounts[0]?.status, "error");
   // Healthy host B stays available!
-  assert.equal(merged.accounts[1]?.key, "host-b:codex-1");
+  assert.equal(merged.accounts[1]?.key, "codex-2");
   assert.equal(merged.accounts[1]?.hostLabel, "Beta");
   assert.equal(merged.accounts[1]?.status, "available");
+});
+
+test("mergeQuotaSnapshots only groups anonymous accounts with matching plans and comparable resets", () => {
+  const resetsAt = 1_750_000_000_000;
+  const anonymous: Partial<import("../../shared/quota").QuotaAccount> = {
+    key: "antigravity-1",
+    providerId: "antigravity",
+    source: "Antigravity",
+    maskedAccount: null,
+    plan: null,
+  };
+  const first = quotaInput("a", {
+    ...anonymous,
+    windows: [makeQuotaWindow({ resetsAt, readingAt: 100 }), makeQuotaWindow({ id: "weekly", resetsAt, readingAt: 100 })],
+  });
+  const aligned = quotaInput("b", {
+    ...anonymous,
+    fetchedAt: 200,
+    windows: [makeQuotaWindow({ resetsAt: resetsAt + 120_000, readingAt: 100 })],
+  });
+  const merged = mergeQuotaSnapshots([first, aligned])!;
+  assert.equal(merged.accounts.length, 1);
+  assert.equal(merged.accounts[0]?.hostId, "b");
+  assert.deepEqual(merged.accounts[0]?.hostLabels, ["A", "B"]);
+  assert.equal(merged.accounts[0]?.key, mergeQuotaSnapshots([aligned, first])?.accounts[0]?.key);
+  const namedPlan = quotaInput("a", { ...first.snapshot.accounts[0], plan: "Pro" });
+  const matchingPlan = quotaInput("b", { ...aligned.snapshot.accounts[0], plan: "Pro" });
+  assert.equal(mergeQuotaSnapshots([namedPlan, matchingPlan])?.accounts.length, 1);
+
+  for (const [reason, overrides] of Object.entries({
+    "plan differs": { plan: "Pro" },
+    "no windows": { windows: [] },
+    "no shared ids": { windows: [makeQuotaWindow({ id: "other", resetsAt })] },
+    "no shared reset times": { windows: [makeQuotaWindow({ resetsAt: null })] },
+    "one of two common resets differs": {
+      windows: [makeQuotaWindow({ resetsAt }), makeQuotaWindow({ id: "weekly", resetsAt: resetsAt + 120_001 })],
+    },
+  })) {
+    const other = quotaInput("b", { ...aligned.snapshot.accounts[0], ...overrides });
+    const accounts = mergeQuotaSnapshots([first, other])!.accounts;
+    assert.equal(accounts.length, 2, reason);
+    assert.equal(new Set(accounts.map(account => account.key)).size, 2, reason);
+  }
+
+  const farther = quotaInput("c", {
+    ...anonymous,
+    windows: [makeQuotaWindow({ resetsAt: resetsAt + 120_001 })],
+  });
+  const accounts = mergeQuotaSnapshots([farther, aligned, first])!.accounts;
+  assert.deepEqual(accounts.map(account => account.hostLabels), [["A", "B"], ["C"]]);
 });
 
 test("buildHostLabels disambiguates duplicate labels and resolveOpenAgentTarget always resolves serverId", () => {
@@ -1528,6 +1648,80 @@ test("StatsBoard, LiveRateCard, TopSessionsCard, and QuotaCard display host labe
   const quotaText = collectText(quotaTree);
   assert.match(quotaText, /部分主机额度同步失败：\s*Alpha（503）/);
   assert.match(quotaText, /Codex.*Beta.*Pro/s);
+});
+
+test("QuotaCard shows one host, two hosts, or a folded host count only in all-host view", () => {
+  const { renderer, load } = createUiTestHarness({ hosts: [] });
+  const { QuotaCard } = load("live-speed/quota-card");
+  const inputs = ["a", "b", "c", "d"].map(hostId => quotaInput(hostId));
+  const render = (snapshot: NonNullable<ReturnType<typeof mergeQuotaSnapshots>>, showHostBadge: boolean) =>
+    collectText(renderer.render(renderer.reactRuntime.jsx(QuotaCard, {
+      theme: lightTheme, compact: false, snapshot, showHostBadge, loading: false, onRefresh: () => {},
+    })));
+
+  for (const [index, label] of ["A", "A · B", "A · B +1", "A · B +2"].entries()) {
+    const snapshot = mergeQuotaSnapshots(inputs.slice(0, index + 1), { showHostLabel: true })!;
+    assert.equal(snapshot.accounts[0]?.key, "codex-1");
+    assert.ok(render(snapshot, true).replace(/\s+/g, " ").includes(`Codex ${label} a***@x`));
+  }
+  const single = mergeQuotaSnapshots(inputs.slice(0, 1), { showHostLabel: true })!;
+  assert.ok(render(single, false).replace(/\s+/g, " ").includes("Codex a***@x"));
+  delete single.accounts[0]!.hostLabels;
+  assert.ok(render(single, true).replace(/\s+/g, " ").includes("Codex A a***@x"));
+});
+
+test("LiveSpeedScreen shows a host prefix on the tightest quota only for an unshared account", async (t) => {
+  const registry = createLiveSpeedHostRegistry();
+  const now = Date.now();
+  const window = makeQuotaWindow({ usedPct: 85, readingAt: now, resetsAt: now + 60_000 });
+  const shared = quotaInput("host-a", { fetchedAt: now, windows: [window] }).snapshot;
+  let secondQuota = shared;
+  const hostB = makeFakeHostClient({
+    serverId: "host-b",
+    label: "Beta",
+    rpcHandler: async (contract) => {
+      if (contract === quotaShared.readQuotaRpc) return secondQuota;
+      throw new Error("unexpected rpc");
+    },
+  });
+  t.after(connectLiveSpeedHost(hostB.client, { registry, hostId: "host-b", label: "Beta" }));
+  const harness = createUiTestHarness({
+    hosts: [
+      { serverId: "host-a", label: "Alpha", status: "online" },
+      { serverId: "host-b", label: "Beta", status: "online" },
+    ],
+    registryMap: registry.read(),
+    rpcMap: new Map([[quotaShared.readQuotaRpc, async () => shared]]),
+  });
+  harness.modules["@tanstack/react-query"] = {
+    useQuery: () => ({
+      data: { snapshot: makeStatsSnapshot(), failedHosts: [] },
+      isFetching: false, error: null, refetch: async () => {},
+    }),
+  };
+  const Screen = harness.load("live-speed/screen").LiveSpeedScreen;
+  let tree = harness.renderer.render(harness.renderer.reactRuntime.jsx(Screen, {
+    theme: lightTheme,
+    host: { id: "host-a", label: "Alpha" },
+    layout: { compact: false, platform: "web" },
+    params: { tab: "board" },
+    navigation: { openAgent: () => {}, openWorkspace: () => {} },
+  }));
+
+  const refresh = async () => {
+    const button = findPressables(tree, /刷新/)[0];
+    assert.ok(button);
+    (button.props.onPress as () => void)();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    tree = harness.renderer.rerender();
+    return findPressables(tree, /额度 ·/).map(node => node.props.accessibilityLabel);
+  };
+  assert.deepEqual(await refresh(), ["额度 · Codex 85%"]);
+  secondQuota = quotaInput("host-b", {
+    key: "codex-2", maskedAccount: "b***@x", fetchedAt: now,
+    windows: [{ ...window, usedPct: 92 }],
+  }).snapshot;
+  assert.deepEqual(await refresh(), ["额度 · Beta · Codex 92%"]);
 });
 
 test("LiveSpeedScreen hides host selector on single host and shows multi-host selector + forwards hostId to FingerprintOverviewTab", () => {

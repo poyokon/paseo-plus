@@ -59,6 +59,13 @@ interface FixtureOptions {
   initialFeed?: ScheduleFeedPayload;
   subscriptionStatus?: "live" | "error" | "closed";
   readResult?: ScheduleFeedPayload | ((input: { resetBaseline?: boolean }) => Promise<ScheduleFeedPayload>);
+  scriptRpcHandlers?: Partial<{
+    upsert: (input: unknown) => Promise<unknown>;
+    toggle: (input: unknown) => Promise<unknown>;
+    runNow: (input: unknown) => Promise<unknown>;
+    del: (input: unknown) => Promise<unknown>;
+  }>;
+  bots?: readonly { id: string; name: string }[];
   clipboardShouldFail?: boolean;
   copyTextImpl?: (text: string) => Promise<void>;
 }
@@ -70,10 +77,24 @@ function mountSchedulesFixture(options: FixtureOptions = {}) {
   let subStatus: "live" | "error" | "closed" = options.subscriptionStatus ?? "live";
   const watchInputs: Array<{ generation?: number }> = [];
   const rpcCalls: Array<{ resetBaseline?: boolean }> = [];
+  const scriptRpcCalls: Array<{ name: string; input: unknown }> = [];
+  const openedAgents: Array<{ agentId: string; serverId?: string }> = [];
   const copiedTexts: string[] = [];
   const toasts: Array<{ kind: "show" | "error"; message: string }> = [];
   let pushFeed: ((payload: ScheduleFeedPayload) => void) | null = null;
   let initialSent = false;
+  let currentFeed: ScheduleFeedPayload = options.initialFeed ?? {
+    seq: 10,
+    datasetKind: "live",
+    asOf: "2026-12-29T09:30:00Z",
+    lastTrustedAsOf: "2026-12-29T09:30:00Z",
+    sourceDirLabel: "~/.paseo/schedules",
+    tasks: [],
+  };
+
+  const botHostsMap = new Map(
+    options.bots ? [[host.id, { bots: options.bots }]] : [],
+  );
 
   const modules: Record<string, unknown> = {
     react: renderer.react,
@@ -103,22 +124,123 @@ function mountSchedulesFixture(options: FixtureOptions = {}) {
         }
         return { status: subStatus };
       },
-      useRpc: () => async (input: { resetBaseline?: boolean }) => {
-        rpcCalls.push(input ?? {});
+      useRpc: (contract: { name?: string }) => async (input: unknown) => {
+        if (contract === sharedSchedules.upsertScriptSchedule) {
+          scriptRpcCalls.push({ name: "upsert", input });
+          if (options.scriptRpcHandlers?.upsert) return options.scriptRpcHandlers.upsert(input);
+          const parsed = sharedSchedules.ScriptScheduleUpsertInputSchema.parse(input);
+          const cfg = {
+            ...parsed,
+            id: parsed.id ?? "script.created",
+            revision: 1,
+            createdAt: "2026-12-29T09:30:00Z",
+            updatedAt: "2026-12-29T09:30:00Z",
+          };
+          const nextFeed: ScheduleFeedPayload = {
+            ...currentFeed,
+            seq: currentFeed.seq + 1,
+            tasks: [
+              ...currentFeed.tasks.filter((t) => t.id !== cfg.id),
+              {
+                id: cfg.id,
+                title: cfg.title,
+                mode: "declared",
+                owner: cfg.owner,
+                source: "script.timer",
+                native_id: cfg.id,
+                revision: cfg.revision,
+                plan: cfg.plan,
+                trigger: cfg.trigger,
+                next_at: cfg.plan === "active" ? "2026-12-29T09:35:00Z" : null,
+                policy: cfg.policy,
+                steps: [],
+                runs: [],
+              },
+            ],
+            scriptTasks: {
+              ...(currentFeed.scriptTasks ?? {}),
+              [cfg.id]: {
+                config: cfg,
+                runMetaByKey: {},
+                escalationState: sharedModel.createInitialEscalationTrackerState(),
+              },
+            },
+          };
+          currentFeed = nextFeed;
+          return { ok: true as const, config: cfg, feed: nextFeed };
+        }
+        if (contract === sharedSchedules.toggleScriptSchedule) {
+          scriptRpcCalls.push({ name: "toggle", input });
+          if (options.scriptRpcHandlers?.toggle) return options.scriptRpcHandlers.toggle(input);
+          const { id, plan } = input as { id: string; plan: "active" | "paused" };
+          const prevMeta = currentFeed.scriptTasks![id]!;
+          const cfg = { ...prevMeta.config, plan };
+          const nextFeed: ScheduleFeedPayload = {
+            ...currentFeed,
+            seq: currentFeed.seq + 1,
+            tasks: currentFeed.tasks.map((t) => (t.id === id ? { ...t, plan } : t)),
+            scriptTasks: {
+              ...(currentFeed.scriptTasks ?? {}),
+              [id]: { ...prevMeta, config: cfg },
+            },
+          };
+          currentFeed = nextFeed;
+          return { ok: true as const, config: cfg, feed: nextFeed };
+        }
+        if (contract === sharedSchedules.runScriptScheduleNow) {
+          scriptRpcCalls.push({ name: "run-now", input });
+          if (options.scriptRpcHandlers?.runNow) return options.scriptRpcHandlers.runNow(input);
+          const { id } = input as { id: string; suppressEscalation?: boolean };
+          const run = {
+            id: "manual-run-1",
+            attempt: 1,
+            origin: "manual" as const,
+            scheduled_at: "2026-12-29T09:31:00Z",
+            started_at: "2026-12-29T09:31:00Z",
+            ended_at: "2026-12-29T09:31:01Z",
+            state: "succeeded" as const,
+            health: "ok" as const,
+          };
+          const meta = { exitCode: 0, durationMs: 42, summary: "试跑正常" };
+          const prevMeta = currentFeed.scriptTasks![id]!;
+          const nextFeed: ScheduleFeedPayload = {
+            ...currentFeed,
+            seq: currentFeed.seq + 1,
+            tasks: currentFeed.tasks.map((t) =>
+              t.id === id ? { ...t, runs: [run, ...t.runs] } : t,
+            ),
+            scriptTasks: {
+              ...(currentFeed.scriptTasks ?? {}),
+              [id]: {
+                ...prevMeta,
+                runMetaByKey: { ...prevMeta.runMetaByKey, "manual-run-1#1": meta },
+              },
+            },
+          };
+          currentFeed = nextFeed;
+          return { ok: true as const, run, meta, feed: nextFeed };
+        }
+        if (contract === sharedSchedules.deleteScriptSchedule) {
+          scriptRpcCalls.push({ name: "delete", input });
+          if (options.scriptRpcHandlers?.del) return options.scriptRpcHandlers.del(input);
+          const { id } = input as { id: string };
+          const nextScriptTasks = { ...(currentFeed.scriptTasks ?? {}) };
+          delete nextScriptTasks[id];
+          const nextFeed: ScheduleFeedPayload = {
+            ...currentFeed,
+            seq: currentFeed.seq + 1,
+            tasks: currentFeed.tasks.filter((t) => t.id !== id),
+            scriptTasks: nextScriptTasks,
+          };
+          currentFeed = nextFeed;
+          return { ok: true as const, deletedId: id, feed: nextFeed };
+        }
+        rpcCalls.push((input ?? {}) as { resetBaseline?: boolean });
         if (typeof options.readResult === "function") {
-          return options.readResult(input ?? {});
+          return options.readResult((input ?? {}) as { resetBaseline?: boolean });
         }
         if (options.readResult) return options.readResult;
-        return (
-          options.initialFeed ?? {
-            seq: 10,
-            datasetKind: "live" as const,
-            asOf: "2026-12-29T09:30:00Z",
-            lastTrustedAsOf: "2026-12-29T09:30:00Z",
-            sourceDirLabel: "~/.paseo/schedules",
-            tasks: [],
-          }
-        );
+        return currentFeed;
       },
     },
     "@getpaseo/plugin/client/ui": {
@@ -147,6 +269,7 @@ function mountSchedulesFixture(options: FixtureOptions = {}) {
     },
     "../../shared/schedules": sharedSchedules,
     "../../shared/schedules-model": sharedModel,
+    "../bots/store": { useBotHosts: () => botHostsMap },
     "../ui/tokens": uiTokens,
     "./tokens": uiTokens,
     "./model": clientModel,
@@ -177,6 +300,26 @@ function mountSchedulesFixture(options: FixtureOptions = {}) {
         host,
         params: {},
         layout: { compact, platform: compact ? "ios" : "web" },
+        navigation: {
+          openAgent(target: { agentId: string; serverId?: string }) {
+            openedAgents.push(target);
+          },
+          openWorkspace() {},
+        },
+      }),
+    );
+  };
+
+  const renderSidebar = (overrideHost = host) => {
+    host = overrideHost;
+    return renderer.render(
+      renderer.reactRuntime.jsx(SchedulesSidebarItem, {
+        theme: lightTheme,
+        host,
+        layout: { compact, platform: compact ? "ios" : "web" },
+        currentScreen: { screenId: "schedules", params: {} },
+        openScreen() {},
+        openPopover() {},
       }),
     );
   };
@@ -187,10 +330,13 @@ function mountSchedulesFixture(options: FixtureOptions = {}) {
   return {
     renderer,
     renderScreen,
+    renderSidebar,
     tree,
     SchedulesSidebarItem,
     watchInputs,
     rpcCalls,
+    scriptRpcCalls,
+    openedAgents,
     copiedTexts,
     toasts,
     setSubStatus(next: "live" | "error" | "closed") {
@@ -231,7 +377,7 @@ test("H2 compact mode enforces >=44px touch targets across main screen, sidebar 
   t = fx.tree();
   assertCompactTouchTargets(t, "compact-incident-inspector");
 
-  const newBtn = findAll(t, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "新建定时任务草稿")[0]!;
+  const newBtn = findAll(t, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "新建脚本定时或规范草稿")[0]!;
   (newBtn.props.onPress as () => void)();
   t = fx.tree();
   assertCompactTouchTargets(t, "compact-draft-modal");
@@ -335,8 +481,12 @@ test("M7 + S3 + L12 DraftSheetModal blocks invalid preview, clears manualCopyTex
   const fx = mountSchedulesFixture({ compact: false, clipboardShouldFail: true });
   let t = fx.tree();
 
-  const openBtn = findAll(t, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "新建定时任务草稿")[0]!;
+  const openBtn = findAll(t, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "新建脚本定时或规范草稿")[0]!;
   (openBtn.props.onPress as () => void)();
+  t = fx.tree();
+
+  const specModeBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "规范草稿")[0]!;
+  (specModeBtn.props.onPress as () => void)();
   t = fx.tree();
 
   const copyBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "复制草稿 JSON")[0]!;
@@ -615,8 +765,12 @@ test("S3 async clipboard rejection arriving after draft edit never reveals stale
   });
 
   let t = fx.tree();
-  const openBtn = findAll(t, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "新建定时任务草稿")[0]!;
+  const openBtn = findAll(t, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "新建脚本定时或规范草稿")[0]!;
   (openBtn.props.onPress as () => void)();
+  t = fx.tree();
+
+  const specModeBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "规范草稿")[0]!;
+  (specModeBtn.props.onPress as () => void)();
   t = fx.tree();
 
   const copyBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "复制草稿 JSON")[0]!;
@@ -714,4 +868,650 @@ test("I2 retired instance A(6) late RPC after subscription switched A(5)->B(1) n
   assert.ok(textAfter.includes("新实例B任务"), "New instance B task must remain displayed");
   assert.ok(!textAfter.includes("迟到旧实例A6任务"), "Retired instance A(6) late RPC must not resurface");
   assert.equal(fx.toasts.length, 0, "Retired instance A(6) late RPC must not fire toast");
+});
+
+function makeManagedScriptFeed(): ScheduleFeedPayload {
+  const policy = {
+    access: "read" as const,
+    timeout_s: 60,
+    grace_s: 60,
+    max_attempts: 1 as const,
+    overlap: "skip" as const,
+    misfire: "skip" as const,
+    notify: "changes" as const,
+    cooldown_s: 1800,
+    dedupe_by: "slot" as const,
+  };
+  return {
+    seq: 1,
+    instanceId: "inst-script-1",
+    datasetKind: "live",
+    asOf: "2026-12-29T09:30:00Z",
+    lastTrustedAsOf: "2026-12-29T09:30:00Z",
+    sourceDirLabel: "~/.paseo/schedules",
+    tasks: [
+      {
+        id: "script.probe",
+        title: "本地巡检脚本",
+        mode: "declared",
+        owner: "值班组",
+        source: "script.timer",
+        native_id: "script.probe",
+        revision: 1,
+        plan: "active",
+        trigger: { type: "interval", value: "PT5M", tz: "Asia/Singapore" },
+        next_at: "2026-12-29T09:35:00Z",
+        policy,
+        steps: [],
+        runs: [
+          {
+            id: "sr-1",
+            attempt: 1,
+            origin: "scheduled",
+            scheduled_at: "2026-12-29T09:25:00Z",
+            started_at: "2026-12-29T09:25:00Z",
+            ended_at: "2026-12-29T09:25:02Z",
+            state: "succeeded",
+            health: "warning",
+            code: "RATE_LIMIT",
+          },
+        ],
+      },
+      {
+        id: "paseo.schedule.readonly1",
+        title: "只读Paseo计划",
+        mode: "observed",
+        owner: null,
+        source: "paseo.schedule",
+        native_id: "readonly1",
+        plan: "active",
+        trigger: { type: "cron", value: "0 21 * * *", tz: "Asia/Singapore" },
+        next_at: "2026-12-29T13:00:00Z",
+        runs: [],
+      },
+      {
+        id: "paseo.heartbeat.readonly2",
+        title: "只读Paseo心跳",
+        mode: "observed",
+        owner: null,
+        source: "paseo.heartbeat",
+        native_id: "readonly2",
+        plan: "active",
+        trigger: { type: "cron", value: "*/5 * * * *", tz: "Asia/Singapore" },
+        next_at: "2026-12-29T09:35:00Z",
+        runs: [],
+      },
+    ],
+    scriptTasks: {
+      "script.probe": {
+        config: {
+          id: "script.probe",
+          title: "本地巡检脚本",
+          owner: "值班组",
+          revision: 1,
+          plan: "active",
+          trigger: { type: "interval", value: "PT5M", tz: "Asia/Singapore" },
+          command: "python3",
+          args: ["probe.py", "--json"],
+          cwd: ".",
+          outputMode: "json",
+          policy,
+          recoveryThreshold: 2,
+          escalation: { kind: "bot", botId: "bot-ops", triagePrompt: "排查限流", notifyDesktop: true },
+          createdAt: "2026-12-29T08:00:00Z",
+          updatedAt: "2026-12-29T08:00:00Z",
+        },
+        runMetaByKey: {
+          "sr-1#1": {
+            exitCode: 0,
+            durationMs: 180,
+            summary: "检测到上游限流 429",
+            escalationKind: "opened",
+            escalatedAgentId: "agent-triage-42",
+            escalatedBotId: "bot-ops",
+            escalatedAt: "2026-12-29T09:25:02Z",
+            escalationStatus: "queued",
+          },
+        },
+        escalationState: {
+          activeIncidentCode: "RATE_LIMIT",
+          activeSeverity: "warning",
+          consecutiveOkCount: 0,
+          lastAlertAt: "2026-12-29T09:25:02Z",
+          lastEscalatedAgentId: "agent-triage-42",
+          lastEscalatedBotId: "bot-ops",
+        },
+      },
+    },
+  };
+}
+
+test("managed script inspector shows toggle, safe runNow, edit, two-step delete, and opens escalated agent while read-only Paseo task has zero write controls", async () => {
+  const fx = mountSchedulesFixture({
+    compact: false,
+    initialFeed: makeManagedScriptFeed(),
+    bots: [{ id: "bot-ops", name: "值班 Bot" }],
+  });
+  let t = fx.tree();
+  const txt = collectText(t);
+  assert.ok(txt.includes("检测到上游限流 429"));
+  assert.ok(txt.includes("值班 Bot (bot-ops)"));
+  assert.ok(txt.includes("打开排查会话"));
+
+  const openAgentBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "打开排查会话")[0]!;
+  (openAgentBtn.props.onPress as () => void)();
+  assert.deepEqual(fx.openedAgents, [{ agentId: "agent-triage-42", serverId: "host-a" }]);
+
+  const runBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "试跑")[0]!;
+  (runBtn.props.onPress as () => void)();
+  for (let i = 0; i < 4; i += 1) await Promise.resolve();
+  assert.deepEqual(fx.scriptRpcCalls[0], {
+    name: "run-now",
+    input: { id: "script.probe", suppressEscalation: true },
+  });
+
+  t = fx.tree();
+  const pauseBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "暂停")[0]!;
+  (pauseBtn.props.onPress as () => void)();
+  for (let i = 0; i < 4; i += 1) await Promise.resolve();
+  assert.deepEqual(fx.scriptRpcCalls[1], {
+    name: "toggle",
+    input: { id: "script.probe", plan: "paused" },
+  });
+
+  t = fx.tree();
+  const readonlyRow = findAll(
+    t,
+    (n) => n.type === "Pressable" && String(n.props.accessibilityLabel ?? "").includes("只读Paseo计划"),
+  )[0]!;
+  (readonlyRow.props.onPress as () => void)();
+  t = fx.tree();
+  assert.equal(findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "试跑").length, 0);
+  assert.equal(findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "编辑").length, 0);
+  assert.equal(findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "删除").length, 0);
+
+  const scriptRow = findAll(
+    t,
+    (n) => n.type === "Pressable" && String(n.props.accessibilityLabel ?? "").includes("本地巡检脚本"),
+  )[0]!;
+  (scriptRow.props.onPress as () => void)();
+  t = fx.tree();
+  const deleteBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "删除")[0]!;
+  (deleteBtn.props.onPress as () => void)();
+  t = fx.tree();
+  assert.equal(fx.scriptRpcCalls.length, 2, "First delete tap must open ConfirmBar without deleting");
+  const confirmBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "确认删除")[0]!;
+  (confirmBtn.props.onPress as () => void)();
+  for (let i = 0; i < 4; i += 1) await Promise.resolve();
+  assert.deepEqual(fx.scriptRpcCalls[2], { name: "delete", input: { id: "script.probe" } });
+});
+
+test("script schedule create/edit modal validates inputs, submits upsertScriptSchedule, and passes compact >=44px touch audit", async () => {
+  const fx = mountSchedulesFixture({
+    compact: true,
+    initialFeed: makeManagedScriptFeed(),
+    bots: [{ id: "bot-ops", name: "值班 Bot" }],
+  });
+  let t = fx.tree();
+
+  const insBtn = findAll(t, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "切换检视器")[0]!;
+  (insBtn.props.onPress as () => void)();
+  t = fx.tree();
+  assertCompactTouchTargets(t, "compact-script-inspector");
+
+  const delBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "删除")[0]!;
+  (delBtn.props.onPress as () => void)();
+  t = fx.tree();
+  assertCompactTouchTargets(t, "compact-script-confirm-delete");
+
+  const editBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "编辑")[0]!;
+  (editBtn.props.onPress as () => void)();
+  t = fx.tree();
+  assertCompactTouchTargets(t, "compact-script-edit-modal");
+  assert.ok(collectText(t).includes("保存修改"));
+  assert.ok(!collectText(t).includes("规范草稿"), "Edit mode must hide mode toggle");
+
+  const cmdInput = findAll(t, (n) => n.type === "TextInput" && n.props.accessibilityLabel === "执行命令")[0]!;
+  (cmdInput.props.onChangeText as (v: string) => void)("");
+  t = fx.tree();
+  const disabledSave = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "保存修改")[0]!;
+  assert.equal(disabledSave.props.disabled, true, "Invalid empty command must disable submit");
+
+  (cmdInput.props.onChangeText as (v: string) => void)("python3");
+  t = fx.tree();
+  const saveBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "保存修改")[0]!;
+  assert.equal(saveBtn.props.disabled, false);
+  (saveBtn.props.onPress as () => void)();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(fx.scriptRpcCalls[0]?.name, "upsert");
+});
+
+test("QA regressions: delete cancel=0 RPC, heartbeat read-only, live scriptError + truncated banner, compact SearchField clear >=44px, args.i inline error", () => {
+  const feedWithErrors: ScheduleFeedPayload = {
+    ...makeManagedScriptFeed(),
+    datasetKind: "live",
+    scriptError: "script-schedules.json 语法损坏，已隔离原文件",
+    mergedTruncatedCount: 4,
+  };
+  const fx = mountSchedulesFixture({
+    compact: true,
+    initialFeed: feedWithErrors,
+    bots: [{ id: "bot-ops", name: "值班 Bot" }],
+  });
+  let t = fx.tree();
+  const mainText = collectText(t);
+  assert.ok(mainText.includes("本地脚本配置异常：script-schedules.json 语法损坏"), "live scriptError must be rendered");
+  assert.ok(mainText.includes("已截断 4 条记录"), "mergedTruncatedCount warning must be rendered");
+
+  const searchInput = findAll(t, (n) => n.type === "TextInput" && n.props.placeholder === "搜索任务、原因码")[0]!;
+  (searchInput.props.onChangeText as (v: string) => void)("心跳");
+  t = fx.tree();
+  assertCompactTouchTargets(t, "compact-search-non-empty-with-clear-button");
+
+  const hbRow = findAll(
+    t,
+    (n) => n.type === "Pressable" && String(n.props.accessibilityLabel ?? "").includes("只读Paseo心跳"),
+  )[0]!;
+  (hbRow.props.onPress as () => void)();
+  t = fx.tree();
+  assert.equal(findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "试跑").length, 0);
+  assert.equal(findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "删除").length, 0);
+
+  const clearBtn = findAll(t, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "清空搜索")[0]!;
+  (clearBtn.props.onPress as () => void)();
+  t = fx.tree();
+
+  const scriptRow = findAll(
+    t,
+    (n) => n.type === "Pressable" && String(n.props.accessibilityLabel ?? "").includes("本地巡检脚本"),
+  )[0]!;
+  (scriptRow.props.onPress as () => void)();
+  t = fx.tree();
+  const delBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "删除")[0]!;
+  (delBtn.props.onPress as () => void)();
+  t = fx.tree();
+  const cancelConfirmBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "取消")[0]!;
+  (cancelConfirmBtn.props.onPress as () => void)();
+  t = fx.tree();
+  assert.equal(fx.scriptRpcCalls.length, 0, "Canceling ConfirmBar must issue 0 delete RPCs");
+  assert.equal(findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "确认删除").length, 0);
+
+  const editBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "编辑")[0]!;
+  (editBtn.props.onPress as () => void)();
+  t = fx.tree();
+  const arg2Input = findAll(t, (n) => n.type === "TextInput" && n.props.accessibilityLabel === "命令参数 2")[0]!;
+  (arg2Input.props.onChangeText as (v: string) => void)("bad\u0000value");
+  t = fx.tree();
+  assert.ok(collectText(t).includes("不能包含 NUL 空字节"), "Must display per-row args.1 error inline");
+  assertCompactTouchTargets(t, "compact-row-args-editor");
+});
+
+test("P1-2 + I5 concurrent runScriptScheduleNow and upsertScriptSchedule do not lock each other out", async () => {
+  let resolveRun!: (v: unknown) => void;
+  let resolveUpsert!: (v: unknown) => void;
+  const baseFeed = makeManagedScriptFeed();
+  const fx = mountSchedulesFixture({
+    compact: false,
+    initialFeed: baseFeed,
+    scriptRpcHandlers: {
+      runNow: () => new Promise((r) => { resolveRun = r; }),
+      upsert: () => new Promise((r) => { resolveUpsert = r; }),
+    },
+  });
+
+  let t = fx.tree();
+  const runBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "试跑")[0]!;
+  (runBtn.props.onPress as () => void)();
+  t = fx.tree();
+  assert.equal(
+    findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "试跑")[0]!.props.disabled,
+    true,
+    "runNow must disable inspector action bar while in flight",
+  );
+
+  const newBtn = findAll(t, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "新建脚本定时或规范草稿")[0]!;
+  (newBtn.props.onPress as () => void)();
+  t = fx.tree();
+  const saveBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "保存脚本定时")[0]!;
+  (saveBtn.props.onPress as () => void)();
+  t = fx.tree();
+
+  resolveRun({
+    ok: true,
+    run: baseFeed.tasks[0]!.runs[0]!,
+    meta: { exitCode: 0, durationMs: 20 },
+    feed: { ...baseFeed, seq: 2 },
+  });
+  resolveUpsert({
+    ok: true,
+    config: baseFeed.scriptTasks!["script.probe"]!.config,
+    feed: { ...baseFeed, seq: 3 },
+  });
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  t = fx.tree();
+
+  const runBtnAfter = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "试跑")[0]!;
+  assert.equal(runBtnAfter.props.disabled, false, "Inspector busy state must cleanly unlock after concurrent upsert");
+});
+
+test("host switch during in-flight script write RPC suppresses stale feed mutation and toast", async () => {
+  let resolveToggle!: (v: unknown) => void;
+  const baseFeed = makeManagedScriptFeed();
+  const fx = mountSchedulesFixture({
+    compact: false,
+    host: { id: "host-a", label: "主机甲" },
+    initialFeed: baseFeed,
+    scriptRpcHandlers: {
+      toggle: () => new Promise((r) => { resolveToggle = r; }),
+    },
+  });
+
+  const t = fx.tree();
+  const pauseBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "暂停")[0]!;
+  (pauseBtn.props.onPress as () => void)();
+  fx.tree();
+
+  fx.renderScreen({ id: "host-b", label: "主机乙" });
+  fx.tree();
+
+  resolveToggle({
+    ok: true,
+    config: { ...baseFeed.scriptTasks!["script.probe"]!.config, plan: "paused" },
+    feed: { ...baseFeed, seq: 2 },
+  });
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  const hostBText = collectText(fx.tree());
+  assert.ok(!hostBText.includes("本地巡检脚本"), "Stale host-a toggle response must not pollute host-b");
+  assert.equal(fx.toasts.length, 0, "Stale host-a toggle response must emit 0 toasts");
+});
+
+test("I3 + R2-P2-2 UI keeps failed incident unrecovered after suppressed dry-run ok and surfaces OUTPUT_TRUNCATED protocol anomaly", () => {
+  const policy = {
+    access: "read" as const,
+    timeout_s: 60,
+    grace_s: 60,
+    max_attempts: 1 as const,
+    overlap: "skip" as const,
+    misfire: "skip" as const,
+    notify: "changes" as const,
+    cooldown_s: 1800,
+    dedupe_by: "slot" as const,
+  };
+  const feed: ScheduleFeedPayload = {
+    seq: 1,
+    instanceId: "inst-proto-1",
+    datasetKind: "live",
+    asOf: "2026-12-29T09:20:00Z",
+    lastTrustedAsOf: "2026-12-29T09:20:00Z",
+    sourceDirLabel: "~/.paseo/schedules",
+    tasks: [
+      {
+        id: "script.dryrun-ui",
+        title: "失败后试跑任务",
+        mode: "declared",
+        owner: "值班组",
+        source: "script.timer",
+        native_id: "script.dryrun-ui",
+        revision: 1,
+        plan: "active",
+        trigger: { type: "interval", value: "PT5M", tz: "Asia/Singapore" },
+        next_at: "2026-12-29T09:25:00Z",
+        policy,
+        steps: [],
+        runs: [
+          {
+            id: "r1",
+            attempt: 1,
+            origin: "scheduled",
+            scheduled_at: "2026-12-29T09:05:00Z",
+            started_at: "2026-12-29T09:05:00Z",
+            ended_at: "2026-12-29T09:05:01Z",
+            state: "failed",
+            health: "unknown",
+            code: "SCRIPT_EXIT_NONZERO",
+          },
+          {
+            id: "r2",
+            attempt: 1,
+            origin: "manual",
+            scheduled_at: "2026-12-29T09:10:00Z",
+            started_at: "2026-12-29T09:10:00Z",
+            ended_at: "2026-12-29T09:10:01Z",
+            state: "succeeded",
+            health: "ok",
+          },
+        ],
+      },
+      {
+        id: "script.trunc-ui",
+        title: "输出截断任务",
+        mode: "declared",
+        owner: "值班组",
+        source: "script.timer",
+        native_id: "script.trunc-ui",
+        revision: 1,
+        plan: "active",
+        trigger: { type: "interval", value: "PT5M", tz: "Asia/Singapore" },
+        next_at: "2026-12-29T09:25:00Z",
+        policy,
+        steps: [],
+        runs: [
+          {
+            id: "rt1",
+            attempt: 1,
+            origin: "scheduled",
+            scheduled_at: "2026-12-29T09:15:00Z",
+            started_at: "2026-12-29T09:15:00Z",
+            ended_at: "2026-12-29T09:15:01Z",
+            state: "succeeded",
+            health: "unknown",
+            code: "OUTPUT_TRUNCATED",
+          },
+        ],
+      },
+    ],
+    scriptTasks: {
+      "script.dryrun-ui": {
+        config: {
+          id: "script.dryrun-ui",
+          title: "失败后试跑任务",
+          owner: "值班组",
+          revision: 1,
+          plan: "active",
+          trigger: { type: "interval", value: "PT5M", tz: "Asia/Singapore" },
+          command: "node",
+          args: [],
+          cwd: ".",
+          outputMode: "json",
+          policy,
+          recoveryThreshold: 1,
+          escalation: { kind: "none", notifyDesktop: false },
+          createdAt: "2026-12-29T08:00:00Z",
+          updatedAt: "2026-12-29T08:00:00Z",
+        },
+        runMetaByKey: {
+          "r1#1": { exitCode: 1, durationMs: 30 },
+          "r2#1": { exitCode: 0, durationMs: 25, suppressEscalation: true },
+        },
+        escalationState: {
+          activeIncidentCode: "SCRIPT_EXIT_NONZERO",
+          activeSeverity: "failed",
+          consecutiveOkCount: 0,
+          lastAlertAt: "2026-12-29T09:05:01Z",
+          lastEscalatedAgentId: null,
+          lastEscalatedBotId: null,
+        },
+      },
+      "script.trunc-ui": {
+        config: {
+          id: "script.trunc-ui",
+          title: "输出截断任务",
+          owner: "值班组",
+          revision: 1,
+          plan: "active",
+          trigger: { type: "interval", value: "PT5M", tz: "Asia/Singapore" },
+          command: "node",
+          args: [],
+          cwd: ".",
+          outputMode: "json",
+          policy,
+          recoveryThreshold: 2,
+          escalation: { kind: "none", notifyDesktop: false },
+          createdAt: "2026-12-29T08:00:00Z",
+          updatedAt: "2026-12-29T08:00:00Z",
+        },
+        runMetaByKey: {
+          "rt1#1": { exitCode: 0, durationMs: 40 },
+        },
+        escalationState: {
+          activeIncidentCode: "OUTPUT_TRUNCATED",
+          activeSeverity: "warning",
+          consecutiveOkCount: 0,
+          lastAlertAt: "2026-12-29T09:15:01Z",
+          lastEscalatedAgentId: null,
+          lastEscalatedBotId: null,
+        },
+      },
+    },
+  };
+
+  const fx = mountSchedulesFixture({ compact: false, initialFeed: feed });
+  let t = fx.tree();
+  const incNav = findAll(t, (n) => n.type === "Pressable" && String(n.props.accessibilityLabel ?? "").startsWith("异常事件"))[0]!;
+  assert.ok(String(incNav.props.accessibilityLabel).includes("2"), "Both failed+dryrun and OUTPUT_TRUNCATED must remain unverified incidents");
+  (incNav.props.onPress as () => void)();
+  t = fx.tree();
+  const incText = collectText(t);
+  assert.ok(incText.includes("失败后试跑任务"));
+  assert.ok(incText.includes("OUTPUT_TRUNCATED"));
+});
+
+test("I3 + R3-P2-1 SchedulesSidebarItem keeps badge 1 after two suppressed dry-run ok runs and flags scriptError as broken", () => {
+  const policy = {
+    access: "read" as const,
+    timeout_s: 60,
+    grace_s: 60,
+    max_attempts: 1 as const,
+    overlap: "skip" as const,
+    misfire: "skip" as const,
+    notify: "changes" as const,
+    cooldown_s: 1800,
+    dedupe_by: "slot" as const,
+  };
+  const feed: ScheduleFeedPayload = {
+    seq: 1,
+    instanceId: "inst-sb-1",
+    datasetKind: "live",
+    asOf: "2026-12-29T09:20:00Z",
+    lastTrustedAsOf: "2026-12-29T09:20:00Z",
+    sourceDirLabel: "~/.paseo/schedules",
+    tasks: [
+      {
+        id: "script.sb-dryrun",
+        title: "侧边栏试跑守护任务",
+        mode: "declared",
+        owner: "值班组",
+        source: "script.timer",
+        native_id: "script.sb-dryrun",
+        revision: 1,
+        plan: "active",
+        trigger: { type: "interval", value: "PT5M", tz: "Asia/Singapore" },
+        next_at: "2026-12-29T09:25:00Z",
+        policy,
+        steps: [],
+        runs: [
+          {
+            id: "s1",
+            attempt: 1,
+            origin: "scheduled",
+            scheduled_at: "2026-12-29T09:00:00Z",
+            started_at: "2026-12-29T09:00:00Z",
+            ended_at: "2026-12-29T09:00:01Z",
+            state: "failed",
+            health: "unknown",
+            code: "SCRIPT_EXIT_NONZERO",
+          },
+          {
+            id: "s2",
+            attempt: 1,
+            origin: "manual",
+            scheduled_at: "2026-12-29T09:05:00Z",
+            started_at: "2026-12-29T09:05:00Z",
+            ended_at: "2026-12-29T09:05:01Z",
+            state: "succeeded",
+            health: "ok",
+          },
+          {
+            id: "s3",
+            attempt: 1,
+            origin: "manual",
+            scheduled_at: "2026-12-29T09:10:00Z",
+            started_at: "2026-12-29T09:10:00Z",
+            ended_at: "2026-12-29T09:10:01Z",
+            state: "succeeded",
+            health: "ok",
+          },
+        ],
+      },
+    ],
+    scriptTasks: {
+      "script.sb-dryrun": {
+        config: {
+          id: "script.sb-dryrun",
+          title: "侧边栏试跑守护任务",
+          owner: "值班组",
+          revision: 1,
+          plan: "active",
+          trigger: { type: "interval", value: "PT5M", tz: "Asia/Singapore" },
+          command: "node",
+          args: [],
+          cwd: ".",
+          outputMode: "json",
+          policy,
+          recoveryThreshold: 2,
+          escalation: { kind: "none", notifyDesktop: false },
+          createdAt: "2026-12-29T08:00:00Z",
+          updatedAt: "2026-12-29T08:00:00Z",
+        },
+        runMetaByKey: {
+          "s1#1": { exitCode: 1, durationMs: 30 },
+          "s2#1": { exitCode: 0, durationMs: 20, suppressEscalation: true },
+          "s3#1": { exitCode: 0, durationMs: 20, suppressEscalation: true },
+        },
+        escalationState: {
+          activeIncidentCode: "SCRIPT_EXIT_NONZERO",
+          activeSeverity: "failed",
+          consecutiveOkCount: 0,
+          lastAlertAt: "2026-12-29T09:00:01Z",
+          lastEscalatedAgentId: null,
+          lastEscalatedBotId: null,
+        },
+      },
+    },
+  };
+
+  const fx = mountSchedulesFixture({ compact: false });
+  fx.renderSidebar();
+  fx.emitFeed(feed);
+  let sbTree = fx.tree();
+  let row = findAll(sbTree, (n) => n.type === "SidebarRow")[0]!;
+  assert.ok(row, "SchedulesSidebarItem must render SidebarRow");
+  const trailingBadge = row.props.trailing as { type?: unknown; props?: Record<string, unknown> } | null;
+  assert.ok(trailingBadge && trailingBadge.type === "Text", "Sidebar badge must remain visible after 2 suppressed dry-run ok runs");
+  assert.equal(collectText(trailingBadge).trim(), "1", "Sidebar attention badge count must stay 1");
+  assert.equal(trailingBadge.props?.accessibilityLabel, "1 项需关注");
+
+  fx.emitFeed({
+    ...feed,
+    seq: 2,
+    scriptError: "script-schedules.json 语法损坏",
+  });
+  sbTree = fx.tree();
+  row = findAll(sbTree, (n) => n.type === "SidebarRow")[0]!;
+  const trailingError = row.props.trailing as { type?: unknown; props?: Record<string, unknown> } | null;
+  assert.ok(
+    trailingError && trailingError.type === "Icon" && trailingError.props?.name === "AlertCircle",
+    "Sidebar must show broken AlertCircle icon when feed.scriptError is present",
+  );
 });

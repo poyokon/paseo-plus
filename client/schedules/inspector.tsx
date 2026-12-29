@@ -1,7 +1,13 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
-import type { ScheduleRun } from "../../shared/schedules";
+import type {
+  ScheduleRun,
+  ScriptScheduleConfig,
+  ScriptSchedulePlan,
+  ScriptTaskMeta,
+} from "../../shared/schedules";
 import {
   ACCESS_LABELS,
   CATEGORY_LABELS,
@@ -12,6 +18,9 @@ import {
   NOTIFY_LABELS,
   OVERLAP_LABELS,
   PLAN_LABELS,
+  SCRIPT_ESCALATION_EVENT_LABELS,
+  SCRIPT_ESCALATION_STATUS_LABELS,
+  SCRIPT_OUTPUT_MODE_LABELS,
   STATE_LABELS,
   analyzeSteps,
   buildVerdictSentence,
@@ -27,12 +36,14 @@ import {
   type ScheduleTaskViewModel,
   type ScheduleViewModel,
 } from "../../shared/schedules-model";
-import { Button, row } from "../ui/primitives";
+import { Button, ConfirmBar, row } from "../ui/primitives";
 import { createUiTokens, font, radius, space, stroke } from "../ui/tokens";
 import {
   buildHistoryEntries,
   eventToneColor,
   incidentStatusTone,
+  resolveEscalatedAgentId,
+  resolveScriptRunMeta,
   shortSlotKindLabel,
   type ScheduleUiState,
   type ScheduleUiTokens,
@@ -165,6 +176,9 @@ export function ScheduleInspector({
   selectedSlot,
   selectedRun,
   selectedIncident,
+  scriptMeta,
+  botNameMap,
+  scriptBusyAction,
   compact,
   onStepSlot,
   onPickAttempt,
@@ -174,6 +188,11 @@ export function ScheduleInspector({
   onChangeHistPage,
   onLocateIncident,
   onReturnToIncidents,
+  onToggleScriptPlan,
+  onRunScriptNow,
+  onEditScript,
+  onDeleteScript,
+  onOpenEscalatedAgent,
 }: {
   theme: PluginTheme;
   vm: ScheduleViewModel;
@@ -183,6 +202,9 @@ export function ScheduleInspector({
   selectedSlot: ScheduleSlotEntry | null;
   selectedRun: ScheduleRun | null;
   selectedIncident: ScheduleIncident | null;
+  scriptMeta?: ScriptTaskMeta;
+  botNameMap?: ReadonlyMap<string, string>;
+  scriptBusyAction?: "toggle" | "run" | "delete" | null;
   compact: boolean;
   onStepSlot(slotKey: string, attempt?: number | null): void;
   onPickAttempt(attempt: number): void;
@@ -197,7 +219,13 @@ export function ScheduleInspector({
     attempt: number | null,
   ): void;
   onReturnToIncidents?(): void;
+  onToggleScriptPlan?(id: string, nextPlan: ScriptSchedulePlan): void;
+  onRunScriptNow?(id: string): void;
+  onEditScript?(config: ScriptScheduleConfig): void;
+  onDeleteScript?(id: string): void;
+  onOpenEscalatedAgent?(agentId: string): void;
 }) {
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const t = createUiTokens(theme);
   const compactTarget = compact ? 44 : undefined;
 
@@ -387,6 +415,35 @@ export function ScheduleInspector({
         ["模式", "observed（只读观察，未声明统一策略）"],
       ];
 
+  const runMeta = resolveScriptRunMeta(scriptMeta, selectedRun);
+  const escalatedAgentId = resolveEscalatedAgentId(scriptMeta, runMeta);
+  const confirmingDelete = Boolean(scriptMeta && confirmDeleteId === scriptMeta.config.id);
+  const scriptBusy = Boolean(scriptBusyAction);
+
+  const scriptCommandText = scriptMeta
+    ? [scriptMeta.config.command, ...scriptMeta.config.args].join(" ")
+    : "";
+  const scriptBotId = scriptMeta?.config.escalation.botId;
+  const scriptBotLabel = scriptBotId
+    ? botNameMap?.get(scriptBotId)
+      ? `${botNameMap.get(scriptBotId)} (${scriptBotId})`
+      : scriptBotId
+    : "";
+  const scriptInfoRows: (readonly [string, string])[] = scriptMeta
+    ? [
+        ["命令", scriptCommandText],
+        ["工作目录", scriptMeta.config.cwd],
+        ["输出模式", lookupLabel(SCRIPT_OUTPUT_MODE_LABELS, scriptMeta.config.outputMode)],
+        ["连续恢复", `连续 ${scriptMeta.config.recoveryThreshold} 轮正常确认`],
+        [
+          "异常唤醒",
+          scriptMeta.config.escalation.kind === "bot"
+            ? `${scriptBotLabel} · 冷却 ${fmtSecShort(scriptMeta.config.policy.cooldown_s)}${scriptMeta.config.escalation.notifyDesktop ? " · 桌面通知" : ""}`
+            : `仅记录不唤醒${scriptMeta.config.escalation.notifyDesktop ? " · 桌面通知" : ""}`,
+        ],
+      ]
+    : [];
+
   return (
     <ScrollView
       style={{
@@ -561,7 +618,126 @@ export function ScheduleInspector({
             关注项：{selectedTask.issues.join(" · ")}
           </Text>
         ) : null}
+
+        {scriptMeta ? (
+          <View style={{ gap: space.sm, paddingTop: space.xs }}>
+            <View style={{ ...row, gap: space.xs }}>
+              <Button
+                theme={theme}
+                size="sm"
+                icon={scriptMeta.config.plan === "active" ? "Pause" : "Play"}
+                label={scriptMeta.config.plan === "active" ? "暂停" : "启用"}
+                busy={scriptBusyAction === "toggle"}
+                showBusyIndicator
+                disabled={scriptBusy}
+                minTargetSize={compactTarget}
+                onPress={() =>
+                  onToggleScriptPlan?.(
+                    scriptMeta.config.id,
+                    scriptMeta.config.plan === "active" ? "paused" : "active",
+                  )
+                }
+              />
+              <Button
+                theme={theme}
+                size="sm"
+                icon="PlayCircle"
+                label="试跑"
+                accessibilityLabel="立即试跑脚本（仅抑制自动唤 Bot）"
+                busy={scriptBusyAction === "run"}
+                showBusyIndicator
+                disabled={scriptBusy}
+                minTargetSize={compactTarget}
+                onPress={() => onRunScriptNow?.(scriptMeta.config.id)}
+              />
+              <Button
+                theme={theme}
+                size="sm"
+                icon="Pencil"
+                label="编辑"
+                disabled={scriptBusy}
+                minTargetSize={compactTarget}
+                onPress={() => onEditScript?.(scriptMeta.config)}
+              />
+              <Button
+                theme={theme}
+                size="sm"
+                variant="danger"
+                icon="Trash2"
+                label="删除"
+                disabled={scriptBusy}
+                minTargetSize={compactTarget}
+                onPress={() => setConfirmDeleteId(scriptMeta.config.id)}
+              />
+            </View>
+
+            <Text style={{ fontSize: 11, color: t.muted, lineHeight: 16 }}>
+              试跑将立即执行脚本（仅抑制自动唤 Bot，不屏蔽脚本自身副作用）。
+            </Text>
+
+            {confirmingDelete ? (
+              <ConfirmBar
+                theme={theme}
+                message={`确认删除脚本定时「${scriptMeta.config.title}」及运行记录？此操作不可撤销。`}
+                label="确认删除"
+                disabled={scriptBusyAction === "delete"}
+                onCancel={() => setConfirmDeleteId(null)}
+                onConfirm={() => {
+                  setConfirmDeleteId(null);
+                  onDeleteScript?.(scriptMeta.config.id);
+                }}
+              />
+            ) : null}
+          </View>
+        ) : null}
       </Section>
+
+      {scriptMeta && (runMeta || escalatedAgentId) ? (
+        <Section t={t} title="脚本执行与异常唤醒">
+          {runMeta?.summary ? (
+            <Text selectable style={{ fontSize: font.small, color: t.foreground, lineHeight: 19 }}>
+              {runMeta.summary}
+            </Text>
+          ) : null}
+          <KvList
+            t={t}
+            rows={[
+              ...(runMeta
+                ? ([
+                    ["退出码", runMeta.exitCode === null ? "无（超时或未启动）" : String(runMeta.exitCode)],
+                    ["脚本耗时", `${runMeta.durationMs} ms`],
+                  ] as const)
+                : []),
+              ...(runMeta?.escalationKind
+                ? ([["唤醒事件", lookupLabel(SCRIPT_ESCALATION_EVENT_LABELS, runMeta.escalationKind)]] as const)
+                : []),
+              ...(runMeta?.escalationStatus
+                ? ([["唤醒结果", lookupLabel(SCRIPT_ESCALATION_STATUS_LABELS, runMeta.escalationStatus)]] as const)
+                : []),
+            ]}
+            monoValue
+          />
+          {escalatedAgentId ? (
+            <View style={{ alignItems: "flex-start", paddingTop: space.xs }}>
+              <Button
+                theme={theme}
+                size="sm"
+                variant="primary"
+                icon="ArrowUpRight"
+                label="打开排查会话"
+                minTargetSize={compactTarget}
+                onPress={() => onOpenEscalatedAgent?.(escalatedAgentId)}
+              />
+            </View>
+          ) : null}
+        </Section>
+      ) : null}
+
+      {scriptMeta ? (
+        <Section t={t} title="脚本与唤醒配置">
+          <KvList t={t} rows={scriptInfoRows} monoValue />
+        </Section>
+      ) : null}
 
       <Section t={t} title="本轮信息">
         <KvList t={t} rows={kvRows} />
