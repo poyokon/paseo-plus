@@ -64,6 +64,8 @@ import { CaptureAnchor, type CaptureOpeners, type CaptureTarget } from "./client
 import { TODOS_SCREEN_ID } from "./shared/todos";
 import { SchedulesScreen, SchedulesSidebarItem } from "./client/schedules/screen";
 import { SCHEDULES_SCREEN_ID } from "./shared/schedules";
+import { DesignInboxScreen, DesignInboxSidebarItem } from "./client/design-inbox/screen";
+import { DESIGN_INBOX_SCREEN_ID } from "./shared/design-inbox";
 import { autoReviewSettings } from "./shared/auto-review";
 import { AUTO_TITLE_SETTINGS_ID, renameAgentTitleRpc } from "./shared/auto-title";
 import {
@@ -281,10 +283,6 @@ export default function contribute(client: PluginClientContext) {
     id: "open-software-factory-overview", title: "打开软件工厂总览", icon: "Factory", context: "global",
     onSelect: ({ openScreen }) => openScreen({ screenId: FACTORY_SCREEN_ID }),
   });
-  const removeDesignInbox = client.addCommandCenterItem({
-    id: "open-design-inbox", title: "打开设计学习收件箱", icon: "Inbox", context: "global",
-    onSelect: ({ openScreen }) => openScreen({ screenId: FACTORY_SCREEN_ID, params: { tab: "design", openId: String(Date.now()) } }),
-  });
   const removeFactorySlashCommand = client.addSlashCommand({
     name: "factory",
     description: "在当前工作区启动软件工厂负责人调查并打开成果单",
@@ -478,6 +476,25 @@ export default function contribute(client: PluginClientContext) {
       context: "global",
       icon: "CalendarClock",
       onSelect: ({ openScreen }) => openScreen({ screenId: SCHEDULES_SCREEN_ID }),
+    }),
+  ];
+  const removeDesignInbox = [
+    client.addSidebarHeaderItem({
+      id: DESIGN_INBOX_SCREEN_ID,
+      title: "设计学习",
+      Component: DesignInboxSidebarItem,
+    }),
+    client.addScreen({
+      id: DESIGN_INBOX_SCREEN_ID,
+      title: "设计学习",
+      Component: DesignInboxScreen,
+    }),
+    client.addCommandCenterItem({
+      id: "open-design-inbox",
+      title: "打开设计学习收件箱",
+      context: "global",
+      icon: "BookOpen",
+      onSelect: ({ openScreen }) => openScreen({ screenId: DESIGN_INBOX_SCREEN_ID }),
     }),
   ];
   const openBotsScreen = launcher.openScreen;
@@ -692,7 +709,7 @@ export default function contribute(client: PluginClientContext) {
     stopFactoryStore();
     removeWorkspaceHeaderButtons();
     removeFactorySlashCommand();
-    removeDesignInbox();
+    for (const remove of removeDesignInbox) remove();
     removeFactoryOverviewCommand();
     removeFactoryWorkspaceCommand();
     removeFactorySettings();

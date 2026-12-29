@@ -680,7 +680,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     push: (_snapshot: unknown) => {},
     calls: [] as { name: string; input: unknown }[],
   };
-  baseModules["../design-inbox/screen"] = loadMod(loadInbox, {
+  const inboxMod = loadMod(loadInbox, {
     "../../shared/design-inbox": inbox,
     "../bots/columns": columns,
     "../bots/BotsSurface": loadMod(loadSurface, { "./native": { nativeTokens: () => ({}) } }),
@@ -693,6 +693,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       useRpc: ({ name }: { name: string }) => async (input: unknown) => { inboxFeed.calls.push({ name, input }); },
     },
   });
+  baseModules["../design-inbox/screen"] = inboxMod;
   const screenMod = loadMod(loadScreen);
   const panelMod = loadMod(loadPanel);
   const badgeMod = loadMod(loadBadge);
@@ -720,6 +721,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       }
     },
     screenMod,
+    inboxMod,
     inboxFeed,
     sessionDetailMod,
     startModalMod,
@@ -1788,6 +1790,8 @@ test("Workbench surfaces the conversation action and /factory slash command star
     "./client/provider-settings": { ProviderSettings: () => null },
     "react/jsx-runtime": h.renderer.reactRuntime,
     "./shared/todos": { TODOS_SCREEN_ID: "todos" },
+    "./shared/design-inbox": { DESIGN_INBOX_SCREEN_ID: inbox.DESIGN_INBOX_SCREEN_ID },
+    "./client/design-inbox/screen": { DesignInboxScreen: () => null, DesignInboxSidebarItem: () => null },
     "./client/bots/panel-header": { BotsSidebarItem: () => null },
     "./client/bots/store": { createBotListScope: () => ({ Provider: "BotList", dispose() {} }) },
     "./client/bots/launch": { BOTS_SCREEN_ID: "bots", createBotLauncher: () => ({}) },
@@ -1917,9 +1921,9 @@ test("Workbench surfaces the conversation action and /factory slash command star
   });
 
   assert.equal(designRoutes.length, 1);
-  const designRoute = designRoutes[0] as { screenId: string; params: { tab: string } };
-  assert.equal(designRoute.screenId, sharedFactory.FACTORY_SCREEN_ID);
-  assert.equal(designRoute.params.tab, "design");
+  const designRoute = designRoutes[0] as { screenId: string };
+  assert.equal(designRoute.screenId, inbox.DESIGN_INBOX_SCREEN_ID);
+  assert.ok(headerIds.includes(inbox.DESIGN_INBOX_SCREEN_ID));
   await t.test("outline header resolves focused, visible, then other open agents at click time", async () => {
     await yieldToEventLoop();
     workspaces.snapshot({ entries: [{ id: "ws" }] });
@@ -3578,11 +3582,41 @@ test("workbench points to the current worker for authorization and keeps save lo
     cleanupWorktree: h.feedState.settings.cleanupWorktreeOnFinish }]);
 });
 
-test("design inbox handles subscription states, layout threshold, drafts and guarded writes", async () => {
+test("design inbox handles standalone sidebar, subscription states, layout threshold, drafts and guarded writes", async () => {
   const h = createWorkbenchHarness();
   const theme = { colors: { ...baseTheme.colors, accent: baseTheme.colors.surface0 } };
-  const render = () => h.renderer.render({ type: h.screenMod.FactoryScreen, key: null,
-    props: h.screenProps({ theme, params: { tab: "design" } }) });
+  const opened: unknown[] = [];
+  const renderSidebar = (active = false) => h.renderer.render({
+    type: h.inboxMod.DesignInboxSidebarItem as (props: Record<string, unknown>) => unknown,
+    key: "sidebar",
+    props: {
+      theme,
+      currentScreen: active ? { screenId: inbox.DESIGN_INBOX_SCREEN_ID } : null,
+      openScreen: (route: unknown) => opened.push(route),
+    },
+  });
+  const sidebarTree = renderSidebar();
+  const sidebarRow = findAll(sidebarTree, node => node.type === "SidebarRow")[0];
+  assert.equal(sidebarRow.props.label, "设计学习");
+  assert.equal(sidebarRow.props.icon, "BookOpen");
+  assert.equal(sidebarRow.props.trailing, null);
+  (sidebarRow.props.onPress as () => void)();
+  assert.deepEqual(opened, [{ screenId: inbox.DESIGN_INBOX_SCREEN_ID }]);
+  const settings = { enabled: true, intervalHours: 24, target: "~/anti-patterns.jsonl" };
+  const item = inbox.proposal.parse({
+    id: "ap-review", revision: 0, createdAt: new Date().toISOString(), fingerprint: "fingerprint",
+    status: "pending", source: { kind: "factory-rework", runId: "r1" }, diffSummary: "列表被裁切",
+    draft: { id: "ap-review", title: "处理溢出", category: "layout", platforms: ["web"], components: ["list"],
+      severity: "P1", dont: "固定宽度", do: "自适应", enforcement: "gate3_visual", graduation_hint: "检查窄屏" },
+  });
+  h.inboxFeed.push({ settings, items: [item], radar: {} });
+  assert.equal(collectText(findAll(renderSidebar(true), node => node.type === "SidebarRow")[0].props.trailing).trim(), "1");
+  h.inboxFeed.state = { status: "error", error: new Error("storage failed") };
+  assert.equal((findAll(renderSidebar(), node => node.type === "SidebarRow")[0].props.trailing as { props: { name: string } }).props.name, "AlertCircle");
+
+  h.inboxFeed.state = { status: "live" };
+  const render = () => h.renderer.render({ type: h.inboxMod.DesignInboxScreen as (props: Record<string, unknown>) => unknown, key: "screen",
+    props: h.screenProps({ theme }) });
   const button = (label: string) => findPressableByText(render(), label === "抛弃" ? /^\s*抛弃\s*$/ : label === "待审" ? /^\s*待审\s*$/ : label);
   const press = (label: string) => (button(label).props.onPress as () => void)();
   const type = (label: string, text: string) =>
@@ -3591,7 +3625,6 @@ test("design inbox handles subscription states, layout threshold, drafts and gua
     const view = findAll(render(), node => typeof node.props.onLayout === "function")[0];
     (view.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width } } });
   };
-  const settings = { enabled: true, intervalHours: 24, target: "~/anti-patterns.jsonl" };
   assert.ok(findAll(render(), node => node.props.accessibilityLabel === "正在加载设计提案").length);
   h.inboxFeed.state = { status: "error", error: new Error("storage failed") };
   assert.match(collectText(render()), /storage failed/);
@@ -3602,23 +3635,12 @@ test("design inbox handles subscription states, layout threshold, drafts and gua
   press("重试");
   h.inboxFeed.push({ settings, items: [], radar: {} });
   assert.doesNotMatch(collectText(render()), /无法读取设计收件箱/);
-  assert.equal(collectText(button("设计学习")).trim(), "设计学习");
-  for (const label of ["设计学习", "待审"]) {
-    const [text] = findAll(button(label), node => node.type === "Text");
-    assert.equal((text.props.style as { color: string }).color, theme.colors.statusSuccess);
-  }
-  assert.equal(findAll(render(), node => node.type === "Text" && collectText(node).trim() === "0").length, 0);
+  const [tabText] = findAll(button("待审"), node => node.type === "Text");
+  assert.equal((tabText.props.style as { color: string }).color, theme.colors.statusSuccess);
   press("立即扫描");
   assert.equal(button("立即扫描").props.disabled, true);
   await yieldToEventLoop();
-  const item = inbox.proposal.parse({
-    id: "ap-review", revision: 0, createdAt: new Date().toISOString(), fingerprint: "fingerprint",
-    status: "pending", source: { kind: "factory-rework", runId: "r1" }, diffSummary: "列表被裁切",
-    draft: { id: "ap-review", title: "处理溢出", category: "layout", platforms: ["web"], components: ["list"],
-      severity: "P1", dont: "固定宽度", do: "自适应", enforcement: "gate3_visual", graduation_hint: "检查窄屏" },
-  });
   h.inboxFeed.push({ settings, items: [item], radar: {} });
-  assert.equal(collectText(button("设计学习")).trim(), "设计学习 (1)");
   resize(839);
   assert.doesNotMatch(collectText(render()), /应用到规范库/);
   press("处理溢出");
@@ -3664,9 +3686,6 @@ test("design inbox handles subscription states, layout threshold, drafts and gua
   press("保存设置");
   await yieldToEventLoop();
   assert.deepEqual(h.inboxFeed.calls.at(-1)?.input, { ...settings, intervalHours: 12 });
-  press("工作台");
-  press("设计学习");
-  assert.equal(findInputByLabel(render(), "搜索提案").props.value, "");
 });
 
 test("并行复核展示实时条目状态、多路执行中调度记录与分片会话切换", () => {

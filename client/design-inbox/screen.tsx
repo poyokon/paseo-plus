@@ -1,15 +1,15 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { openExternalUrl, useRpc, useSubscription } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { openExternalUrl, useRpc, useSubscription, type PluginScreenProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import { Icon, ScrollView, SidebarRow, TextInput } from "@getpaseo/plugin/client/ui";
 import { useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import {
-  applyProposal, discardProposal, refineProposal, designSettings, scanInbox, updateInbox, watchInbox, type InboxEvent, type InboxSnapshot, type Proposal, type Rule,
+  applyProposal, DESIGN_INBOX_SCREEN_ID, discardProposal, refineProposal, designSettings, scanInbox, updateInbox, watchInbox, type InboxEvent, type InboxSnapshot, type Proposal, type Rule,
 } from "../../shared/design-inbox";
 import { BotsSurface } from "../bots/BotsSurface";
 import { botColumns, LIST_WIDTH, PANEL_HEADER_HEIGHT } from "../bots/columns";
 import { Badge, Button, Card, ConfirmBar, Notice, SearchField, SegmentedControl, row } from "../ui/primitives";
-import { createUiTokens, fieldStyle, font, radius, readableTextColor, space, stroke } from "../ui/tokens";
+import { createUiTokens, fieldStyle, font, radius, readableSurfaceTheme, readableTextColor, space, stroke } from "../ui/tokens";
 
 type Themed = { theme: PluginTheme };
 const filters = [["pending", "待审"], ["applied", "已应用"], ["discarded", "已抛弃"]] as const;
@@ -246,5 +246,28 @@ export function DesignInbox({ theme, feed, width }: Controls & { width: number }
           </View>}
       </>}
     </BotsSurface>
+  </View>;
+}
+
+export function DesignInboxSidebarItem({ theme, currentScreen, openScreen }: PluginSidebarItemProps) {
+  const { offline, count } = useDesignInbox();
+  const t = createUiTokens(inboxSelectionTheme(theme));
+  return <SidebarRow label="设计学习" icon="BookOpen" active={currentScreen?.screenId === DESIGN_INBOX_SCREEN_ID}
+    onPress={() => openScreen({ screenId: DESIGN_INBOX_SCREEN_ID })}
+    trailing={offline ? <Icon name="AlertCircle" color={t.danger} size={16} /> : count > 0 ?
+      <Text accessibilityLabel={count + " 条待审"} style={{ color: t.foreground, fontWeight: "700", fontSize: font.small,
+        paddingHorizontal: space.sm, lineHeight: 20, borderRadius: radius.large, backgroundColor: t.accentSoft }}>{count}</Text> : null} />;
+}
+
+export function DesignInboxScreen(props: PluginScreenProps) {
+  const theme = readableSurfaceTheme(props.theme);
+  const t = createUiTokens(theme);
+  const feed = useDesignInbox();
+  const [width, setWidth] = useState(0);
+  return <View onLayout={event => {
+    const next = Math.round(event.nativeEvent.layout.width);
+    if (next > 0 && next !== width) setWidth(next);
+  }} style={{ ...fill, backgroundColor: t.surface0 }}>
+    <DesignInbox theme={theme} feed={feed} width={width} />
   </View>;
 }
