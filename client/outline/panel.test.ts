@@ -124,3 +124,112 @@ test("settings defaults and all three changes use the shared preferences", () =>
   ui.action("Switch", "启用", "onValueChange", false);
   assert.deepEqual(ui.values, { threshold: 4, newestFirst: false, enabled: false });
 });
+
+test("native footer registers optionally, opens one chapter at a time and follows the visible chat only", () => {
+  const renderer = createRenderer();
+  const values = shared.outlinePreferences.parse({});
+  let focused = "a";
+  let panelId = "paseo/agent";
+  let send!: (value: import("../../shared/outline").OutlineFooter) => void;
+  let sendTurns!: (value: import("../../shared/outline").Turn[]) => void;
+  const opened: number[] = [];
+  const requests: { agentId: string; expanded: boolean }[] = [];
+  let online = true;
+  const modules: Record<string, unknown> = {
+    react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
+    "react-native": { View: "View", Text: "Text", Pressable: "Pressable" },
+    "@getpaseo/plugin/client": {
+      useSettings: () => ({ status: "ready", values }),
+      useWorkspaceLayout: (_: string, select: (state: unknown) => boolean) => select({
+        focusedTabId: "other", panes: [{ activeTabId: "chat" }], tabs: [{ id: "chat", params: { agentId: focused }, panelId }],
+      }),
+      useSubscription: (contract: unknown, input: typeof requests[number] & { seq: number }, publish: typeof send & typeof sendTurns) => {
+        if (contract === shared.watchOutlineChapter) {
+          assert.equal(input.agentId, "a");
+          opened.push(input.seq);
+          sendTurns = publish;
+          return { status: "live" };
+        }
+        assert.equal(contract, shared.watchOutlineFooter);
+        requests.push(input);
+        send = publish;
+        return { status: online ? "live" : "error" };
+      },
+    },
+    "@getpaseo/plugin/client/ui": { Icon: "Icon" },
+    "../../shared/outline": shared, "../ui/primitives": { Button: "Button" }, "../ui/tokens": tokens,
+  };
+  const footer: Record<string, unknown> = {};
+  compileTsx(new URL("./footer.tsx", import.meta.url))(footer, id => modules[id]);
+  type Entry = { id: string; Component: unknown };
+  const register = footer.registerOutlineFooter as (client: { addChatFooterItem?(item: Entry): () => void }) => () => void;
+  register({})();
+  let entry!: Entry;
+  let removed = false;
+  const dispose = register({ addChatFooterItem(item) { entry = item; return () => { removed = true; }; } });
+  assert.equal(entry.id, "session-outline");
+  const theme = { colors: { surface0: "#181818", surface1: "#222", surface2: "#333", statusSuccess: "#8bd8ac" } };
+  const render = () => renderer.render({ type: entry.Component, key: null,
+    props: { workspaceId: "ws", agentId: focused, theme, host: { id: "host" } } });
+  let tree = render();
+  const text = () => collectText(tree);
+  function click(label: string) {
+    const node = findAll(tree, n => n.type === "Pressable" && collectText(n).includes(label) ||
+      n.type === "Button" && n.props.label === label)[0];
+    assert.ok(node, label);
+    (node.props.onPress as () => void)();
+    tree = render();
+  }
+  assert.equal(text(), "");
+  assert.deepEqual(requests.at(-1), { agentId: "a", expanded: false });
+  const state = { agentId: "a", count: 9, title: "原生工作区接入", error: "", chapters: [] };
+  send(state);
+  tree = render();
+  assert.match(text(), /原生工作区接入.*9.*全部章节/);
+  click("全部章节");
+  assert.equal(requests.at(-1)?.expanded, true);
+  const chapters = Array.from({ length: 9 }, (_, i) => ({ seq: i, title: "话题" + i, summary: "结论" + i }));
+  function read(i: number) {
+    assert.equal(opened.at(-1), i);
+    sendTurns([{ seq: i, question: "问题" + i, answer: "回答" + i + "字".repeat(620) + "末尾" }]);
+    tree = render();
+  }
+  send({ ...state, chapters });
+  tree = render();
+  assert.match(text(), /话题1.*结论1.*话题8.*结论8/);
+  assert.doesNotMatch(text(), /话题0|问题/);
+  click("显示更早的 1 章");
+  assert.deepEqual(opened, []);
+  click("话题0");
+  read(0);
+  assert.match(text(), /问题0.*回答0/);
+  assert.doesNotMatch(text(), /末尾/);
+  click("查看完整问答");
+  assert.match(text(), /末尾/);
+  click("话题8");
+  assert.doesNotMatch(text(), /问题0|末尾/);
+  read(8);
+  assert.match(text(), /问题8/);
+  click("收起目录");
+  assert.doesNotMatch(text(), /结论8|问题8/);
+  assert.equal(requests.at(-1)?.expanded, false);
+  focused = "b";
+  tree = render();
+  send(state);
+  tree = render();
+  assert.equal(text(), "");
+  online = false;
+  tree = render();
+  online = true;
+  click("重新加载会话大纲");
+  assert.equal(text(), "");
+  const count = requests.length;
+  panelId = "paseo-plus/bot-profile";
+  tree = render();
+  panelId = "paseo/agent";
+  values.enabled = false;
+  tree = render();
+  assert.equal(requests.length, count);
+  dispose();
+  assert.ok(removed);
+});

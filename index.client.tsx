@@ -1,3 +1,4 @@
+import { registerOutlineFooter } from "./client/outline/footer";
 import { OutlineSettings } from "./client/outline/settings";
 import { OutlineAgentPanel } from "./client/outline/panel";
 import { OUTLINE_ID } from "./shared/outline";
@@ -519,6 +520,7 @@ export default function contribute(client: PluginClientContext) {
     openOutlineBeside(workspaceLayout, agent.id);
   }
   const removeOutline = [
+    registerOutlineFooter(client),
     client.addSettingsScreen({ id: OUTLINE_ID, title: "会话大纲", icon: "ListTree", Component: OutlineSettings }),
     client.addAgentPanel({ id: OUTLINE_ID, title: "会话大纲", icon: "ListTree",
       locations: ["explorer", "workspace"], Component: withFactoryStore(client, (props: PluginAgentPanelProps) =>

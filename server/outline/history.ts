@@ -10,6 +10,23 @@ export type Timeline = Handle["timeline"];
 type Page = Awaited<ReturnType<Timeline["refetch"]>>;
 type Message = Pick<Page["entries"][number], "seqStart" | "seqEnd" | "turnId" | "item">;
 
+type IndexedTimeline = Timeline & {
+  listPrompts?(): Promise<{ prompts: { seq: number; preview: string }[] }>;
+};
+
+export async function previewTurns(timeline: IndexedTimeline, signal: AbortSignal): Promise<Turn[] | undefined> {
+  if (!timeline.listPrompts) return;
+  try {
+    const { prompts } = await withAbort(timeline.listPrompts(), signal);
+    const truncatedHistory = prompts.some(({ preview }) => /^\s*<chat-history-summary>/.test(preview) &&
+      !preview.includes("</chat-history-summary>"));
+    if (truncatedHistory) return;
+    return prompts.map(({ seq, preview }) => ({ seq, question: userPrompt(preview), answer: "" }));
+  } catch {
+    signal.throwIfAborted();
+  }
+}
+
 export class History {
   cursor: Page["endCursor"] = null;
   private messages: Message[] = [];
