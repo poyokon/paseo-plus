@@ -977,8 +977,6 @@ export function registerLiveSpeed(
     ledger.reconcileTurn(turn, usage);
     if ("spans" in usage && ledger.applyNativeTiming(turn, usage)) return;
     if (provisionalIdle || ledger.needsTiming(turn)) {
-      // A first idle reading without a baseline can still belong to the previous turn.
-      // Keep its signature so replays are inert and a different reading can replace it.
       const pending = provisionalIdle
         ? { ...turn, provisionalIdle: true, baseline: usageSig(usage) }
         : { ...turn, provisionalIdle: false, timingOnly: true };
