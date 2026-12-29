@@ -15,7 +15,7 @@ import {
   type FactoryRunSafety,
   type FactoryRun,
 } from "../../shared/factory";
-import { Button, ConfirmBar, Notice, SearchField, StatusDot } from "../ui/primitives";
+import { Button, ConfirmBar, Notice, SearchField, StatusDot, row } from "../ui/primitives";
 import { alphaHex, createUiTokens, readableTextColor, readableSurfaceTheme, font, radius, space, stroke } from "../ui/tokens";
 import { FactoryArtifactBench } from "./artifact-bench";
 import { ConversationSample } from "./conversation-sample";
@@ -534,11 +534,15 @@ function BatchCleanupDialog({ theme, feed, inspection, readOnly, onClose }: {
               label="确认永久删除" disabled={blocked || !ids.length} onConfirm={() => void submit(true)}
               onCancel={() => setConfirmDelete(false)} />
           ) : (
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
-              <Button theme={theme} variant="primary" label="放弃并归档（保留代码）"
-                disabled={blocked || !ids.length} onPress={() => void submit(false)} />
-              <Button theme={theme} variant="danger" label="永久删除记录（保留代码）"
-                disabled={blocked || !ids.length} onPress={() => setConfirmDelete(true)} />
+            <View style={{ ...row, justifyContent: "space-between" }}>
+              <View style={row}>
+                <Button theme={theme} variant="primary" label="放弃并归档（保留代码）" busy={busy} showBusyIndicator
+                  disabled={blocked || !ids.length} onPress={() => void submit(false)} />
+              </View>
+              <View style={row}>
+                <Button theme={theme} variant="danger" label="永久删除记录（保留代码）"
+                  disabled={blocked || !ids.length} onPress={() => setConfirmDelete(true)} />
+              </View>
             </View>
           )}
         </View>

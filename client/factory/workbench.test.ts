@@ -2957,6 +2957,16 @@ test("workbench batch cleanup preselects safe rows, reports actual skips and con
   press(checkbox("delete"));
   press(button(render(), "永久删除记录（保留代码）"));
   assert.deepEqual(h.calls.deleteRuns, []);
+  tree = render();
+  assert.equal(button(tree, "放弃并归档（保留代码）"), undefined);
+  assert.ok(button(tree, "取消"));
+  assert.ok(button(tree, "确认永久删除"));
+  press(button(tree, "取消"));
+  assert.deepEqual(h.calls.deleteRuns, []);
+  tree = render();
+  assert.ok(button(tree, "放弃并归档（保留代码）"));
+  assert.ok(button(tree, "永久删除记录（保留代码）"));
+  press(button(tree, "永久删除记录（保留代码）"));
   press(button(render(), "确认永久删除"));
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(h.calls.deleteRuns, [{ runIds: ["delete"], protectPendingWorktrees: true }]);
