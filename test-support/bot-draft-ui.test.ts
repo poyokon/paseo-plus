@@ -480,6 +480,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   load("./DispatchProgress", "../client/bots/DispatchProgress.tsx");
   load("./chat-pane", "../client/bots/chat-pane.tsx");
   for (const name of ["BotPanel", "BotSidebar", "BotsSurface"]) load("./" + name, "../client/bots/" + name + ".tsx");
+  mods["../outline/panel"] = { OutlinePanel: widget("OutlinePanel") };
   load("./panel", "../client/bots/panel.tsx");
   load("./use-upstream", "../client/bots/use-upstream.ts");
   load("./upstream-settings", "../client/bots/upstream-settings.tsx");
@@ -3048,4 +3049,27 @@ test("avatar key settings isolates clear confirmation with ConfirmBar before del
   await tick(0);
   assert.deepEqual(h.avatarKeyCalls, [null]);
   assert.equal(h.button("清除密钥"), undefined);
+});
+
+test("outline tab follows the current Bot topic and collapses without changing chat", async t => {
+  const h = await inlineFixture(t);
+  h.navigate(h.params);
+  await h.ready();
+  const panel = () => findAll(h.render(), node => node.type === "OutlinePanel")[0]?.props;
+  h.press("Bot 档案与配置");
+  assert.equal(panel(), undefined);
+  h.press("会话大纲");
+  assert.equal(panel()?.agentId, h.a.agentId);
+  assert.equal(panel()?.hostId, h.host.id);
+  const second = await h.service.createThread({ id: h.bot.id }, h.provider.paseo);
+  Object.assign(h.bot, (await h.service.list()).bots[0]);
+  h.navigate({ ...h.params, chatId: second.agentId });
+  await h.ready();
+  assert.equal(panel()?.agentId, second.agentId);
+  h.press("Bot 档案");
+  assert.equal(panel(), undefined);
+  h.press("会话大纲");
+  h.press("收起会话大纲");
+  assert.equal(panel(), undefined);
+  assert.equal(h.getParams().chatId, second.agentId);
 });
