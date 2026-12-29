@@ -73,18 +73,27 @@ function resolveHostDisplayLabels(
   hostLabels?: Readonly<Record<string, string>>,
 ): Map<string, string> {
   const baseLabels = new Map<string, string>();
-  const counts = new Map<string, number>();
+  const baseCounts = new Map<string, number>();
   for (const entry of entries) {
     const base = hostLabels?.[entry.hostId]?.trim() || entry.label.trim() || entry.hostId;
     baseLabels.set(entry.hostId, base);
-    counts.set(base, (counts.get(base) ?? 0) + 1);
+    baseCounts.set(base, (baseCounts.get(base) ?? 0) + 1);
+  }
+  const provisionalLabels = new Map<string, string>();
+  const provisionalCounts = new Map<string, number>();
+  for (const entry of entries) {
+    const base = baseLabels.get(entry.hostId) ?? entry.hostId;
+    const provisional = (baseCounts.get(base) ?? 0) > 1 ? `${base} (${entry.hostId.slice(0, 6)})` : base;
+    provisionalLabels.set(entry.hostId, provisional);
+    provisionalCounts.set(provisional, (provisionalCounts.get(provisional) ?? 0) + 1);
   }
   const resolved = new Map<string, string>();
   for (const entry of entries) {
     const base = baseLabels.get(entry.hostId) ?? entry.hostId;
+    const provisional = provisionalLabels.get(entry.hostId) ?? base;
     resolved.set(
       entry.hostId,
-      (counts.get(base) ?? 0) > 1 ? `${base} (${entry.hostId.slice(0, 6)})` : base,
+      (provisionalCounts.get(provisional) ?? 0) > 1 ? `${base} (${entry.hostId})` : provisional,
     );
   }
   return resolved;
@@ -363,7 +372,7 @@ export function FingerprintOverviewTab({
       return <Text style={muted}>正在连接指纹监控…</Text>;
     }
     cards = live.items.map((item) => ({
-      key: targetKey(item.target),
+      key: `${specificHostId ?? "local"}:${targetKey(item.target)}`,
       item,
       executor: specificHostEntry?.run,
     }));

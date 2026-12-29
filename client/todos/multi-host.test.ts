@@ -15,6 +15,7 @@ const todoText = await import("../../shared/todo-text");
 const todoModel = await import("./model");
 const todoHostRegistry = await import("./host-registry");
 const botContracts = await import("../../shared/bots");
+const botLaunch = await import("../bots/launch");
 const deviceQueue = await import("../sidebar-view/device-queue");
 const uiTokens = await import("../ui/tokens");
 const previewExamples = await import("../observatory/preview");
@@ -29,6 +30,7 @@ const loadDialogs = compileTsx("./dialogs.tsx");
 const loadView = compileTsx("./view.tsx");
 const loadOverview = compileTsx("./overview.tsx");
 const loadScreen = compileTsx("./screen.tsx");
+const loadBotsScreen = compileTsx("../bots/screen.tsx");
 
 const baseTheme = {
   colors: {
@@ -237,6 +239,8 @@ function mountMultiHostTodos(options: {
     openWorkspace: [] as { workspaceId: string; serverId?: string }[],
   };
   const draftCalls: unknown[][] = [];
+  const toastErrors: string[] = [];
+  const toastMessages: string[] = [];
 
   const botHostMap = new Map(
     Object.entries(options.botsByHost ?? {}).map(([hostId, bots]) => [
@@ -279,7 +283,10 @@ function mountMultiHostTodos(options: {
       ({ open, title, children }: { open: boolean; title?: string; children: unknown }) => (open ? [title, children] : null),
       { Content: ({ children }: { children: unknown }) => children },
     ),
-    useToast: () => ({ show() {}, error() {} }),
+    useToast: () => ({
+      show(message: string) { toastMessages.push(message); },
+      error(message: string) { toastErrors.push(message); },
+    }),
   };
 
   const reactNative = {
@@ -340,7 +347,7 @@ function mountMultiHostTodos(options: {
     TodosScreen: (props: Record<string, unknown>) => unknown;
   };
 
-  return { renderer, screenMod, navigationCalls, draftCalls };
+  return { renderer, screenMod, navigationCalls, draftCalls, toastErrors, toastMessages };
 }
 
 test("TodosSidebarItem sums open todos across online hosts and shows alert without masking count when one host errors", async (t) => {
@@ -349,8 +356,13 @@ test("TodosSidebarItem sums open todos across online hosts and shows alert witho
   const hostB = createFakeTodoClient("host-b");
   const hostC = createFakeTodoClient("host-c");
 
+  const hostBDraftCalls: unknown[][] = [];
   const stopA = todoHostRegistry.connectTodoHost(hostA.client, { registry, baseRetryDelayMs: 5000 });
-  const stopB = todoHostRegistry.connectTodoHost(hostB.client, { registry, baseRetryDelayMs: 5000 });
+  const stopB = todoHostRegistry.connectTodoHost(hostB.client, {
+    registry,
+    baseRetryDelayMs: 5000,
+    openDraft: (...args: unknown[]) => { hostBDraftCalls.push(args); },
+  });
   const stopC = todoHostRegistry.connectTodoHost(hostC.client, { registry, baseRetryDelayMs: 5000 });
   t.after(() => { stopA(); stopB(); stopC(); });
   await yieldToEventLoop();
@@ -396,8 +408,13 @@ test("TodosScreen aggregates multi-host todos and deletions, routes all CRUD/wor
   const hostA = createFakeTodoClient("host-a");
   const hostB = createFakeTodoClient("host-b");
 
+  const hostBDraftCalls: unknown[][] = [];
   const stopA = todoHostRegistry.connectTodoHost(hostA.client, { registry, baseRetryDelayMs: 5000 });
-  const stopB = todoHostRegistry.connectTodoHost(hostB.client, { registry, baseRetryDelayMs: 5000 });
+  const stopB = todoHostRegistry.connectTodoHost(hostB.client, {
+    registry,
+    baseRetryDelayMs: 5000,
+    openDraft: (...args: unknown[]) => { hostBDraftCalls.push(args); },
+  });
   t.after(() => { stopA(); stopB(); });
   await yieldToEventLoop();
 
@@ -544,9 +561,10 @@ test("TodosScreen aggregates multi-host todos and deletions, routes all CRUD/wor
   assert.ok(betaBotBtn, "should list Host B's Bot");
   assert.equal(findAll(tree, (n) => n.type === "Pressable" && collectText(n).trim() === "Alpha Bot").length, 0, "must not list Host A's Bot");
   (betaBotBtn.props.onPress as () => void)();
-  assert.equal(harness.draftCalls.length, 1);
-  assert.equal(harness.draftCalls[0]?.[0], "host-b");
-  assert.equal(harness.draftCalls[0]?.[1], "bot-b");
+  assert.equal(harness.draftCalls.length, 0, "must not call Host A launcher for Host B todo");
+  assert.equal(hostBDraftCalls.length, 1, "must invoke Host B registered openDraft");
+  assert.equal(hostBDraftCalls[0]?.[0], "host-b");
+  assert.equal(hostBDraftCalls[0]?.[1], "bot-b");
 
   // 5. Create new todo in "全部主机" view -> switch target host to Host B -> routes createTodo to hostB!
   const newBtn = findAll(tree, (n) => n.type === "Pressable" && collectText(n).trim() === "新建待办")[0];
@@ -590,8 +608,13 @@ test("TodosScreen hides stale deletion actions when a host deletion subscription
   const registry = todoHostRegistry.createTodoHostRegistry();
   const hostA = createFakeTodoClient("host-a");
   const hostB = createFakeTodoClient("host-b");
+  const hostBDraftCalls: unknown[][] = [];
   const stopA = todoHostRegistry.connectTodoHost(hostA.client, { registry, baseRetryDelayMs: 5000 });
-  const stopB = todoHostRegistry.connectTodoHost(hostB.client, { registry, baseRetryDelayMs: 5000 });
+  const stopB = todoHostRegistry.connectTodoHost(hostB.client, {
+    registry,
+    baseRetryDelayMs: 5000,
+    openDraft: (...args: unknown[]) => { hostBDraftCalls.push(args); },
+  });
   t.after(() => { stopA(); stopB(); });
   await yieldToEventLoop();
 
@@ -644,4 +667,334 @@ test("TodosScreen hides stale deletion actions when a host deletion subscription
   assert.ok(text.includes("待办 ID todo-a"), "must keep healthy Host A deletion request visible");
   const confirmBtns = findAll(tree, (n) => n.type === "Pressable" && collectText(n).trim() === "确认删除");
   assert.equal(confirmBtns.length, 1, "only Host A's live deletion confirm button should render");
+});
+
+test("TodosScreen cross-host Plus Bot resume routes to Host B launcher/openScreen, passes BotsScreen guard, and errors when remote openDraft is unregistered", async (t) => {
+  const registry = todoHostRegistry.createTodoHostRegistry();
+  const hostA = createFakeTodoClient("host-a");
+  const hostB = createFakeTodoClient("host-b");
+  const hostC = createFakeTodoClient("host-c");
+
+  const openScreenCallsA: { screenId: string; params?: Record<string, string> }[] = [];
+  const openScreenCallsB: { screenId: string; params?: Record<string, string> }[] = [];
+  const launcherA = botLaunch.createBotLauncher((input) => {
+    openScreenCallsA.push(input as { screenId: string; params?: Record<string, string> });
+  });
+  const launcherB = botLaunch.createBotLauncher((input) => {
+    openScreenCallsB.push(input as { screenId: string; params?: Record<string, string> });
+  });
+
+  const stopA = todoHostRegistry.connectTodoHost(hostA.client, {
+    registry,
+    baseRetryDelayMs: 5000,
+    openDraft: launcherA.openDraft,
+  });
+  const stopB = todoHostRegistry.connectTodoHost(hostB.client, {
+    registry,
+    baseRetryDelayMs: 5000,
+    openDraft: launcherB.openDraft,
+  });
+  const stopC = todoHostRegistry.connectTodoHost(hostC.client, {
+    registry,
+    baseRetryDelayMs: 5000,
+  });
+  t.after(() => { stopA(); stopB(); stopC(); });
+  await yieldToEventLoop();
+
+  const botA = { id: "bot-a", name: "Alpha Bot", runtime: { provider: "codex", model: "m-a" }, threads: [], activeAgentId: null } as unknown as BotRecord;
+  const botB = { id: "bot-b", name: "Beta Bot", runtime: { provider: "codex", model: "m-b" }, threads: [], activeAgentId: null } as unknown as BotRecord;
+  const botC = { id: "bot-c", name: "Gamma Bot", runtime: { provider: "codex", model: "m-c" }, threads: [], activeAgentId: null } as unknown as BotRecord;
+
+  const todoBBot = makeTodo({
+    id: "todo-b-bot",
+    title: "Beta Plus Bot Task",
+    status: "open",
+    source: { kind: "bot", botId: "bot-b", botName: "Beta Bot" },
+    note: "Continue deployment verification",
+  });
+  const todoCBot = makeTodo({
+    id: "todo-c-bot",
+    title: "Gamma Unregistered Task",
+    status: "open",
+    source: { kind: "bot", botId: "bot-c", botName: "Gamma Bot" },
+  });
+
+  hostA.pushTodos([]);
+  hostB.pushTodos([todoBBot]);
+  hostC.pushTodos([todoCBot]);
+
+  const harness = mountMultiHostTodos({
+    hosts: [
+      { serverId: "host-a", label: "Mac Studio", status: "online" },
+      { serverId: "host-b", label: "Linux Server", status: "online" },
+      { serverId: "host-c", label: "Legacy Box", status: "online" },
+    ],
+    currentHostId: "host-a",
+    registry,
+    botsByHost: {
+      "host-a": [botA],
+      "host-b": [botB],
+      "host-c": [botC],
+    },
+  });
+
+  let tree = harness.renderer.render({
+    type: harness.screenMod.TodosScreen,
+    key: null,
+    props: {
+      theme: baseTheme,
+      host: { id: "host-a", label: "Mac Studio" },
+      layout: { compact: false },
+      params: {},
+      launcher: launcherA,
+      navigation: { openWorkspace() {} },
+      clearCapture() {},
+    },
+  });
+
+  const openBeta = findAll(tree, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "详情 · Beta Plus Bot Task")[0];
+  assert.ok(openBeta);
+  (openBeta.props.onPress as () => void)();
+  tree = harness.renderer.rerender();
+
+  const resumeBeta = findAll(tree, (n) => n.type === "Pressable" && collectText(n).trim() === "继续处理")[0];
+  assert.ok(resumeBeta, "Host B Plus Bot todo should show 继续处理 button");
+  (resumeBeta.props.onPress as () => void)();
+
+  assert.equal(openScreenCallsA.length, 0, "Host A openScreen must NEVER be called for Host B Plus Bot resume");
+  assert.equal(openScreenCallsB.length, 1, "Host B openScreen must be called once");
+  assert.equal(openScreenCallsB[0]?.screenId, "bots");
+  assert.equal(openScreenCallsB[0]?.params?.hostId, "host-b");
+  assert.equal(openScreenCallsB[0]?.params?.botId, "bot-b");
+  const draftId = openScreenCallsB[0]?.params?.draftId;
+  assert.ok(draftId, "openScreen params must include draftId");
+  assert.equal(launcherA.getDraft("host-b", "bot-b", draftId), undefined, "Host A launcher must not hold Host B draft");
+  const draftOnB = launcherB.getDraft("host-b", "bot-b", draftId);
+  assert.ok(draftOnB, "Host B launcher must hold the created draft");
+  assert.ok(draftOnB.text.includes("Beta Plus Bot Task"), "draft text should carry todo continuation");
+  assert.ok(draftOnB.text.includes("Continue deployment verification"));
+
+  // Verify real BotsScreen guard: rendering on Host B with launcherB succeeds without mismatch/expiry errors
+  function renderRealBotsScreen(targetHostId: string, targetLauncher: typeof launcherA, targetBots: BotRecord[], params: Record<string, string>) {
+    const botsRenderer = createTestRenderer();
+    const botsMods: Record<string, unknown> = {
+      "react": {
+        ...botsRenderer.react,
+        useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
+      },
+      "react/jsx-runtime": botsRenderer.reactRuntime,
+      "react-native": {
+        Platform: { OS: "web" },
+        StyleSheet: { create: (s: unknown) => s, hairlineWidth: 1 },
+        View: "View",
+        Text: "Text",
+        Pressable: "Pressable",
+        useWindowDimensions: () => ({ width: 1200, height: 800 }),
+      },
+      "@getpaseo/plugin/client/ui": {
+        Icon: "Icon",
+        useToast: () => ({ show() {}, error() {} }),
+      },
+      "../ui/tokens": uiTokens,
+      "./tokens": uiTokens,
+      "./panel-header": { useBotsTitle: () => "Bots" },
+      "./panel": {
+        BotsPanel: (props: Record<string, unknown>) => ({
+          type: "BotsPanelStub",
+          key: null,
+          props,
+        }),
+      },
+      "./store": {
+        useBots: () => ({
+          loading: false,
+          error: null,
+          hostId: targetHostId,
+          bots: targetBots,
+          retry() {},
+        }),
+      },
+    };
+    const primitivesExp: Record<string, unknown> = {};
+    loadPrimitives(primitivesExp, (id: string) => botsMods[id]);
+    botsMods["../ui/primitives"] = primitivesExp;
+    const screenExp: Record<string, unknown> = {};
+    loadBotsScreen(screenExp, (id: string) => {
+      if (id in botsMods) return botsMods[id];
+      throw new Error(`Unexpected require in BotsScreen guard test: ${id}`);
+    });
+    const BotsScreenComp = screenExp.BotsScreen as (props: Record<string, unknown>) => unknown;
+    return botsRenderer.render({
+      type: BotsScreenComp,
+      key: null,
+      props: {
+        theme: baseTheme,
+        host: { id: targetHostId, label: targetHostId },
+        layout: { compact: false },
+        params,
+        launcher: targetLauncher,
+        openScreen() {},
+        openSettings() {},
+        composers: () => [],
+      },
+    });
+  }
+
+  const hostBBotsTree = renderRealBotsScreen("host-b", launcherB, [botB], openScreenCallsB[0]!.params!);
+  assert.equal(collectText(hostBBotsTree).includes("此话题属于其他宿主"), false, "Host B BotsScreen must accept Host B draft");
+  assert.equal(collectText(hostBBotsTree).includes("草稿或话题链接已失效"), false, "Host B BotsScreen must find the draft in launcherB");
+  const panelNode = findAll(hostBBotsTree, (n) => n.type === "BotsPanelStub")[0];
+  assert.ok(panelNode, "Host B BotsScreen should render BotsPanel");
+  assert.equal((panelNode.props.draft as { id?: string } | undefined)?.id, draftId);
+
+  // Confirm that Host A's BotsScreen would have rejected Host B's params
+  const hostABotsTree = renderRealBotsScreen("host-a", launcherA, [botA], openScreenCallsB[0]!.params!);
+  assert.ok(collectText(hostABotsTree).includes("此话题属于其他宿主"), "Host A BotsScreen blocks remote host params");
+
+  // Remote Host C without openDraft -> shows explicit toast error, NEVER calls local launcherA
+  const openGamma = findAll(tree, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "详情 · Gamma Unregistered Task")[0];
+  assert.ok(openGamma);
+  (openGamma.props.onPress as () => void)();
+  tree = harness.renderer.rerender();
+  const resumeGamma = findAll(tree, (n) => n.type === "Pressable" && collectText(n).trim() === "继续处理")[0];
+  assert.ok(resumeGamma);
+  (resumeGamma.props.onPress as () => void)();
+
+  assert.equal(openScreenCallsA.length, 0, "must never fall back to local launcherA when remote openDraft is missing");
+  assert.equal(harness.toastErrors.length, 1, "should toast error when remote host lacks openDraft");
+  assert.ok(harness.toastErrors[0]?.includes("跨主机"), "error toast should clearly explain cross-host limitation");
+});
+
+test("TodosScreen preserves initialCapture and CaptureDialog when todoHosts finishes connecting after mount", async (t) => {
+  const registry = todoHostRegistry.createTodoHostRegistry();
+  let resolveHostId: ((value: { self: { serverId: string } }) => void) | null = null;
+  const hostA = createFakeTodoClient("host-a");
+  (hostA.client as unknown as { paseo: { hosts: { list: () => Promise<{ self: { serverId: string } }> } } }).paseo = {
+    hosts: {
+      list: () => new Promise((resolve) => { resolveHostId = resolve; }),
+    },
+  };
+  const stopA = todoHostRegistry.connectTodoHost(hostA.client, { registry, baseRetryDelayMs: 5000 });
+  t.after(() => stopA());
+
+  // Registry is still empty while hosts.list() is pending
+  assert.equal(registry.read().size, 0);
+
+  const harness = mountMultiHostTodos({
+    hosts: [{ serverId: "host-a", label: "Mac Studio", status: "online" }],
+    currentHostId: "host-a",
+    registry,
+  });
+
+  let pendingCapture: { hostId: string; agentId: string; workspaceId: string; title: string; note: string } | undefined = {
+    hostId: "host-a",
+    agentId: "agent-a1",
+    workspaceId: "ws-a1",
+    title: "Pending Capture Session",
+    note: "Remember edge case",
+  };
+  let clearedCount = 0;
+  const clearCapture = () => {
+    clearedCount += 1;
+    pendingCapture = undefined;
+  };
+
+  let tree = harness.renderer.render({
+    type: harness.screenMod.TodosScreen,
+    key: null,
+    props: {
+      theme: baseTheme,
+      host: { id: "host-a", label: "Mac Studio" },
+      layout: { compact: false },
+      params: { capture: "1" },
+      launcher: { openDraft() {} },
+      navigation: { openWorkspace() {} },
+      initialCapture: pendingCapture,
+      clearCapture,
+    },
+  });
+
+  assert.equal(clearedCount, 1, "clearCapture should be called on first commit");
+  assert.equal(pendingCapture, undefined);
+  assert.ok(collectText(tree).includes("转入待办"), "CaptureDialog should open on first frame");
+  const titleInputBefore = findAll(tree, (n) => n.type === "TextInput" && n.props.accessibilityLabel === "待办标题")[0];
+  assert.equal(titleInputBefore?.props.value, "Pending Capture Session", "CaptureDialog should initialize with pendingCapture title");
+
+  // Now hosts.list() resolves -> registry gains host-a (registered.has("host-a") flips false -> true)
+  resolveHostId!({ self: { serverId: "host-a" } });
+  await yieldToEventLoop();
+  hostA.pushTodos([makeTodo({ id: "t-a", title: "Live Registered Todo" })]);
+  assert.equal(registry.read().has("host-a"), true);
+
+  // Re-render with initialCapture now undefined (consumed on mount)
+  tree = harness.renderer.render({
+    type: harness.screenMod.TodosScreen,
+    key: null,
+    props: {
+      theme: baseTheme,
+      host: { id: "host-a", label: "Mac Studio" },
+      layout: { compact: false },
+      params: { capture: "1" },
+      launcher: { openDraft() {} },
+      navigation: { openWorkspace() {} },
+      initialCapture: pendingCapture,
+      clearCapture,
+    },
+  });
+
+  const textAfterFlip = collectText(tree);
+  assert.ok(textAfterFlip.includes("转入待办"), "CaptureDialog must survive fallback-to-registry transition without remount loss");
+  const titleInputAfter = findAll(tree, (n) => n.type === "TextInput" && n.props.accessibilityLabel === "待办标题")[0];
+  assert.equal(titleInputAfter?.props.value, "Pending Capture Session", "CaptureDialog must retain captured title after transition");
+  assert.ok(textAfterFlip.includes("Live Registered Todo"), "registered host todos should render after transition");
+});
+
+test("TodosScreen all-hosts view retains error notices for status=error hosts without aggregating stale todos", async (t) => {
+  const registry = todoHostRegistry.createTodoHostRegistry();
+  const hostA = createFakeTodoClient("host-a");
+  const hostB = createFakeTodoClient("host-b");
+  const hostC = createFakeTodoClient("host-c");
+
+  const stopA = todoHostRegistry.connectTodoHost(hostA.client, { registry, baseRetryDelayMs: 5000 });
+  const stopB = todoHostRegistry.connectTodoHost(hostB.client, { registry, baseRetryDelayMs: 5000 });
+  const stopC = todoHostRegistry.connectTodoHost(hostC.client, { registry, baseRetryDelayMs: 5000 });
+  t.after(() => { stopA(); stopB(); stopC(); });
+  await yieldToEventLoop();
+
+  hostA.pushTodos([makeTodo({ id: "a1", title: "Healthy Host A Todo" })]);
+  hostB.pushTodos([makeTodo({ id: "b1", title: "Stale Host B Todo" })]);
+  hostC.pushTodos([makeTodo({ id: "c1", title: "Offline Host C Todo" })]);
+
+  const harness = mountMultiHostTodos({
+    hosts: [
+      { serverId: "host-a", label: "Mac Studio", status: "online" },
+      { serverId: "host-b", label: "Linux Errored", status: "error" },
+      { serverId: "host-c", label: "Offline Mini", status: "offline" },
+      { serverId: "host-d", label: "Unregistered Errored", status: "error" },
+    ],
+    currentHostId: "host-a",
+    registry,
+  });
+
+  const tree = harness.renderer.render({
+    type: harness.screenMod.TodosScreen,
+    key: null,
+    props: {
+      theme: baseTheme,
+      host: { id: "host-a", label: "Mac Studio" },
+      layout: { compact: false },
+      params: {},
+      launcher: { openDraft() {} },
+      navigation: { openWorkspace() {} },
+      clearCapture() {},
+    },
+  });
+
+  const text = collectText(tree);
+  assert.ok(text.includes("Healthy Host A Todo"), "online host todos should render");
+  assert.equal(text.includes("Stale Host B Todo"), false, "errored host stale todos must not be aggregated");
+  assert.equal(text.includes("Offline Host C Todo"), false, "offline host todos must be skipped");
+  assert.ok(text.includes("[Linux Errored]"), "status=error registered host must display error notice in all-hosts view");
+  assert.ok(text.includes("[Unregistered Errored]"), "status=error unregistered host must also display error notice");
+  assert.equal(text.includes("[Offline Mini]"), false, "offline host should not produce error notice");
 });

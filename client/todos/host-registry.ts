@@ -1,6 +1,7 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginHostSummary } from "@getpaseo/plugin/client";
 import { useSyncExternalStore } from "react";
+import type { BotLauncher } from "../bots/launch";
 import {
   captureTodo,
   createTodo,
@@ -28,6 +29,7 @@ export type TodoHost = TodoHostActions & {
   error: string | null;
   deletionRequests: readonly TodoDeletion[];
   deletionError: string | null;
+  openDraft?: BotLauncher["openDraft"];
 };
 
 export type TodoHostSource = {
@@ -113,6 +115,7 @@ export type TodoHostClient = Pick<PluginClientContext, "rpc" | "subscribe"> & {
 export type ConnectTodoHostOptions = {
   registry?: TodoHostRegistry;
   hostId?: string;
+  openDraft?: BotLauncher["openDraft"];
   baseRetryDelayMs?: number;
   maxRetryDelayMs?: number;
 };
@@ -122,6 +125,7 @@ export function connectTodoHost(
   options: ConnectTodoHostOptions = {},
 ): () => void {
   const registry = options.registry ?? todoHosts;
+  const openDraft = options.openDraft;
   const baseRetryDelayMs = options.baseRetryDelayMs ?? 500;
   const maxRetryDelayMs = options.maxRetryDelayMs ?? 30_000;
   const source = registry.register();
@@ -167,6 +171,7 @@ export function connectTodoHost(
         error,
         deletionRequests,
         deletionError,
+        ...(openDraft ? { openDraft } : {}),
       },
     });
   }

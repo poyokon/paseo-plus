@@ -81,6 +81,10 @@ function AvatarKeySettings({ theme, hostId }: Pick<PluginSurfaceProps, "theme"> 
 }
 
 export function BotsSettingsScreen({ theme, host }: PluginSurfaceProps) {
+  return <BotsSettingsBody key={host.id} theme={theme} host={host} />;
+}
+
+function BotsSettingsBody({ theme, host }: Pick<PluginSurfaceProps, "theme" | "host">) {
   const settings = useSettings(botsSettings);
   const toast = useToast();
   const [error, setError] = useState<string | null>(null);
@@ -200,7 +204,7 @@ export function BotsSettingsScreen({ theme, host }: PluginSurfaceProps) {
   const errorMessage = error ?? (settings.saveError ? formatBotRpcError(settings.saveError, "保存 Bot 设置失败，请稍后重试。") : null);
 
   return <View style={{ width: "100%", gap: space.lg, paddingTop: space.sm, paddingBottom: 24 }}>
-    <AvatarKeySettings key={host.id} theme={theme} hostId={host.id} />
+    <AvatarKeySettings theme={theme} hostId={host.id} />
     {hasExternalUpdate && <Notice theme={theme} tone="warning" message="设置已在其他位置更新，当前已保留你的未保存修改。">
       <Button theme={theme} label="放弃并重新加载" disabled={settings.saving} onPress={reload} />
     </Notice>}

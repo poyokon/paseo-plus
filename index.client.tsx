@@ -378,7 +378,7 @@ export default function contribute(client: PluginClientContext) {
       openScreen({ screenId: WORKTREES_SCREEN_ID });
     },
   });
-  const stopTodoHost = connectTodoHost(client);
+  const stopTodoHost = connectTodoHost(client, { openDraft: launcher.openDraft });
   const captureOpeners: CaptureOpeners = new Map();
   let pendingCapture: CaptureTarget | undefined;
   let request = 0;

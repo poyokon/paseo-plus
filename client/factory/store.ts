@@ -211,6 +211,21 @@ const emptyFeed: FactoryFeed = {
 const readEmpty = () => emptyFeed;
 const subscribeEmpty = () => () => {};
 
+const disconnectedFeed: FactoryFeed = {
+  ...emptyFeed,
+  connectionState: "error",
+  error: "软件工厂尚未连接到主机",
+};
+
+export const disconnectedFactoryStore: FactoryStore = {
+  read: () => disconnectedFeed,
+  subscribe: subscribeEmpty,
+  dispose() {},
+  applyRun() {},
+  removeRuns() {},
+  actions: emptyActions,
+};
+
 export function conversationSampleStore(run: FactoryRun, onSampleAction: () => void): FactoryStore {
   const feed: FactoryFeed = {
     ...emptyFeed, connectionState: "connected", runs: [run], onSampleAction,

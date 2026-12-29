@@ -338,10 +338,30 @@ function DeletionRequests({ theme, items, errors, showHostBadge }: Pick<PageProp
   </>;
 }
 
-function LocalFallbackTodosScreen(props: PageProps & {
+type TodosScreenSharedProps = PageProps & {
   registered: ReadonlyMap<string, TodoHost>;
   hosts: readonly PluginHostSummary[];
-}) {
+  preview: boolean;
+  theme: PluginTheme;
+  dialogTheme: PluginTheme;
+  demo: keyof typeof previewThemes;
+  setDemo(next: keyof typeof previewThemes): void;
+  todoView: ReturnType<typeof useTodoView>;
+  query: string;
+  search(next: string): void;
+  editor: ScopedTodo | "new" | undefined;
+  edit(next: ScopedTodo | "new" | undefined): void;
+  manualCopy: string;
+  showPrompt(next: string): void;
+  hostFilter: string;
+  setHostFilter(next: string): void;
+  selectedKey: string | undefined;
+  selectKey(next: string | undefined): void;
+  width: number;
+  resize(next: number): void;
+};
+
+function LocalFallbackTodosScreen(props: TodosScreenSharedProps) {
   const { todos, loading, error } = useTodos();
   const [deletionRequests, setDeletionRequests] = useState<TodoDeletion[]>([]);
   const deletionSub = useSubscription(watchTodoDeletions, {}, event => setDeletionRequests(event.requests));
@@ -372,34 +392,35 @@ function LocalFallbackTodosScreen(props: PageProps & {
 }
 
 function TodosScreenBody({
-  theme: hostTheme,
   host,
   layout,
   navigation,
-  params,
   launcher,
-  initialCapture,
-  clearCapture,
   registered,
   hosts,
+  preview,
+  theme,
+  dialogTheme,
+  demo,
+  setDemo,
+  todoView,
+  query,
+  search,
+  editor,
+  edit,
+  manualCopy,
+  showPrompt,
+  hostFilter,
+  setHostFilter,
+  selectedKey,
+  selectKey,
+  width,
+  resize,
   localHostEntry,
-}: PageProps & {
-  registered: ReadonlyMap<string, TodoHost>;
-  hosts: readonly PluginHostSummary[];
+}: TodosScreenSharedProps & {
   localHostEntry: TodoHost | null;
 }) {
-  const [demo, setDemo] = useState<keyof typeof previewThemes>("light");
-  const preview = host.id === PREVIEW_SERVER_ID;
-  const theme = readableSurfaceTheme(preview ? previewThemes[demo] : hostTheme);
-  const dialogTheme = preview ? readableSurfaceTheme(hostTheme) : theme;
-  const { view, change, reset: resetView, warning } = useTodoView();
-  const [query, search] = useState("");
-  const [editor, edit] = useState<ScopedTodo | "new">();
-  const [manualCopy, showPrompt] = useState("");
-  const [pending] = useState(initialCapture);
-  useLayoutEffect(() => { if (initialCapture) clearCapture(); }, [initialCapture, clearCapture]);
-  const [capture, setCapture] = useState(!!params.agentId || !!pending);
-  const agent = useAgent(params.agentId || "");
+  const { view, change, reset: resetView, warning } = todoView;
   const { snapshot: localBotSnapshot } = useBotList();
   const botHosts = useBotHosts();
   const toast = useToast();
@@ -415,7 +436,6 @@ function TodosScreenBody({
 
   const isMultiHost = hosts.length > 1 && !preview;
   const hostLabels = useMemo(() => buildTodoHostLabels(hosts, host), [hosts, host]);
-  const [hostFilter, setHostFilter] = useState<string>(() => params.hostId ?? "all");
 
   const hostOptions = useMemo<HostOption[]>(() => {
     const map = new Map<string, HostOption>();
@@ -464,12 +484,21 @@ function TodosScreenBody({
     if (effectiveHostFilter === "all") {
       let anyLoading = false;
       let anyLoaded = false;
+      const hostStatusById = new Map(hosts.map(item => [item.serverId, item.status]));
+      const erroredHostIds = new Set<string>();
       for (const [hostId, entry] of allTodoHosts) {
-        if (!isTodoHostOnline(hosts, hostId)) continue;
+        const status = hostStatusById.get(hostId);
+        if (status === "offline") continue;
         const hostLabel = hostLabels.get(hostId) ?? hostId;
+        if (status === "error") {
+          erroredHostIds.add(hostId);
+          todoErrors.push({ hostId, hostLabel, message: entry.error ?? `主机「${hostLabel}」连接异常，无法同步待办。` });
+          continue;
+        }
         if (entry.loading) anyLoading = true;
         else anyLoaded = true;
         if (entry.error) {
+          erroredHostIds.add(hostId);
           todoErrors.push({ hostId, hostLabel, message: entry.error });
         }
         for (const todo of entry.todos) {
@@ -489,6 +518,16 @@ function TodosScreenBody({
           }
         }
       }
+      for (const summary of hosts) {
+        if (summary.status === "error" && !erroredHostIds.has(summary.serverId)) {
+          const hostLabel = hostLabels.get(summary.serverId) ?? summary.label?.trim() ?? summary.serverId;
+          todoErrors.push({
+            hostId: summary.serverId,
+            hostLabel,
+            message: `主机「${hostLabel}」连接异常，无法同步待办。`,
+          });
+        }
+      }
       return {
         scopedEntries: entries,
         deletionItems: deletions,
@@ -500,13 +539,20 @@ function TodosScreenBody({
 
     const hostLabel = hostLabels.get(effectiveHostFilter) ?? effectiveHostFilter;
     const entry = allTodoHosts.get(effectiveHostFilter);
+    const summaryStatus = hosts.find(item => item.serverId === effectiveHostFilter)?.status;
     const online = isTodoHostOnline(hosts, effectiveHostFilter);
     if (!entry || (!online && effectiveHostFilter !== host.id)) {
       return {
         scopedEntries: entries,
         deletionItems: deletions,
         deletionErrors: delErrors,
-        hostErrors: [{ hostId: effectiveHostFilter, hostLabel, message: `主机「${hostLabel}」当前离线或未连接待办服务。` }],
+        hostErrors: [{
+          hostId: effectiveHostFilter,
+          hostLabel,
+          message: summaryStatus === "error"
+            ? (entry?.error ?? `主机「${hostLabel}」连接异常，无法同步待办。`)
+            : `主机「${hostLabel}」当前离线或未连接待办服务。`,
+        }],
         loading: false,
       };
     }
@@ -579,9 +625,17 @@ function TodosScreenBody({
       () => showPrompt(continuation(todo)));
   }
 
+  function resumeOnHost(targetHostId: string, bot: BotRecord, todo: Todo) {
+    const targetOpenDraft = allTodoHosts.get(targetHostId)?.openDraft
+      ?? (targetHostId === host.id ? launcher.openDraft : undefined);
+    if (!targetOpenDraft) {
+      toast.error("无法跨主机打开该 Plus Bot 草稿，请切换到目标主机后重试。");
+      return;
+    }
+    resumeDraft({ openDraft: targetOpenDraft }, targetHostId, bot, todo);
+  }
+
   const reset = () => { resetView(); search(""); };
-  const [selectedKey, selectKey] = useState<string>();
-  const [width, resize] = useState(layout.compact ? 375 : 1200);
   const detail = scopedEntries.find(entry => entry.key === selectedKey);
   const split = !layout.compact && width >= 960;
   const compact = layout.compact || width - (detail && split ? 384 : 0) < 850;
@@ -658,7 +712,7 @@ function TodosScreenBody({
           close={() => selectKey(undefined)}
           edit={() => edit(detail)}
           copy={() => copy(detail.todo)}
-          resume={bot => resumeDraft(launcher, detail.hostId, bot, detail.todo)}
+          resume={bot => resumeOnHost(detail.hostId, bot, detail.todo)}
         />
       </View>}
     </View>
@@ -681,16 +735,57 @@ function TodosScreenBody({
         <Text selectable style={{ color: dialogTheme.colors.foreground, lineHeight: 22 }}>{manualCopy}</Text>
       </Modal.Content>
     </Modal>}
-    {capture && <CaptureDialog theme={dialogTheme} target={pending ?? { hostId: host.id, agentId: params.agentId, workspaceId: params.workspaceId,
-      title: agent?.title || "未命名会话" }} close={() => setCapture(false)} />}
   </View>;
 }
 
 export function TodosScreen(props: PageProps) {
   const registered = useTodoHosts();
   const hosts = useHosts();
-  if (!registered.has(props.host.id)) {
-    return <LocalFallbackTodosScreen {...props} registered={registered} hosts={hosts} />;
-  }
-  return <TodosScreenBody {...props} registered={registered} hosts={hosts} localHostEntry={null} />;
+  const [demo, setDemo] = useState<keyof typeof previewThemes>("light");
+  const preview = props.host.id === PREVIEW_SERVER_ID;
+  const theme = readableSurfaceTheme(preview ? previewThemes[demo] : props.theme);
+  const dialogTheme = preview ? readableSurfaceTheme(props.theme) : theme;
+  const todoView = useTodoView();
+  const [query, search] = useState("");
+  const [editor, edit] = useState<ScopedTodo | "new">();
+  const [manualCopy, showPrompt] = useState("");
+  const [pending] = useState(props.initialCapture);
+  useLayoutEffect(() => { if (props.initialCapture) props.clearCapture(); }, [props.initialCapture, props.clearCapture]);
+  const [capture, setCapture] = useState(!!props.params.agentId || !!pending);
+  const agent = useAgent(props.params.agentId || "");
+  const [hostFilter, setHostFilter] = useState<string>(() => props.params.hostId ?? "all");
+  const [selectedKey, selectKey] = useState<string>();
+  const [width, resize] = useState(props.layout.compact ? 375 : 1200);
+
+  const shared: TodosScreenSharedProps = {
+    ...props,
+    registered,
+    hosts,
+    preview,
+    theme,
+    dialogTheme,
+    demo,
+    setDemo,
+    todoView,
+    query,
+    search,
+    editor,
+    edit,
+    manualCopy,
+    showPrompt,
+    hostFilter,
+    setHostFilter,
+    selectedKey,
+    selectKey,
+    width,
+    resize,
+  };
+
+  return <>
+    {!registered.has(props.host.id)
+      ? <LocalFallbackTodosScreen {...shared} />
+      : <TodosScreenBody {...shared} localHostEntry={null} />}
+    {capture && <CaptureDialog theme={dialogTheme} target={pending ?? { hostId: props.host.id, agentId: props.params.agentId, workspaceId: props.params.workspaceId,
+      title: agent?.title || "未命名会话" }} close={() => setCapture(false)} />}
+  </>;
 }

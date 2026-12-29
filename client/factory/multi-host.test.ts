@@ -101,11 +101,18 @@ function makeSnapshot(hostId: string | null, runs: FactoryRun[], settings?: Part
   });
 }
 
-function createFakeClient(serverId: string) {
+function createFakeClient(
+  serverId: string,
+  behavior?: {
+    deleteError?: Error;
+    discardError?: Error;
+  },
+) {
   const rpcCalls: { name: string; input: unknown }[] = [];
   let pushEvent: ((snapshot: FactorySnapshot) => void) | null = null;
   let onClosed: ((info: { error?: Error }) => void) | null = null;
   let released = 0;
+  const knownRuns = new Map<string, FactoryRun>();
 
   const client = {
     paseo: {
@@ -128,7 +135,16 @@ function createFakeClient(serverId: string) {
       }
       if (contract.name === sharedFactory.factoryApprovePlanRpc.name) {
         const req = input as { runId: string; expectedRevision: number };
-        return { run: makeRun({ id: req.runId, revision: req.expectedRevision + 1, phase: "build", status: "running" }) };
+        const existing = knownRuns.get(req.runId);
+        return {
+          run: makeRun({
+            ...(existing ?? {}),
+            id: req.runId,
+            revision: req.expectedRevision + 1,
+            phase: "build",
+            status: "running",
+          }),
+        };
       }
       if (contract.name === sharedFactory.factoryAcceptRunRpc.name) {
         const req = input as { runId: string; expectedRevision: number };
@@ -149,6 +165,30 @@ function createFakeClient(serverId: string) {
           })),
           archivedIds: req.runIds,
           skippedIds: [],
+        };
+      }
+      if (contract.name === sharedFactory.factoryInspectRunWorktreesRpc.name) {
+        const req = input as { runIds: string[] };
+        return {
+          items: req.runIds.map((runId) => ({
+            runId,
+            worktreeStatus: "clean" as const,
+          })),
+        };
+      }
+      if (contract.name === sharedFactory.factoryDeleteRunsRpc.name) {
+        if (behavior?.deleteError) throw behavior.deleteError;
+        const req = input as { runIds: string[] };
+        return { deletedIds: req.runIds, skippedIds: [], skipped: [] };
+      }
+      if (contract.name === sharedFactory.factoryDiscardRunsRpc.name) {
+        if (behavior?.discardError) throw behavior.discardError;
+        const req = input as { runIds: string[] };
+        return {
+          runs: req.runIds.map((id) => makeRun({ id, phase: "canceled", status: "canceled", archivedAt: "2026-12-29T11:00:00.000Z" })),
+          discardedIds: req.runIds,
+          skippedIds: [],
+          skipped: [],
         };
       }
       if (contract.name === sharedFactory.factoryGetSessionDetailRpc.name) {
@@ -183,6 +223,7 @@ function createFakeClient(serverId: string) {
     rpcCalls,
     get released() { return released; },
     push(snapshot: FactorySnapshot) {
+      for (const run of snapshot.runs) knownRuns.set(run.id, run);
       pushEvent?.(snapshot);
     },
     close(error?: Error) {
@@ -314,6 +355,7 @@ function mountMultiHostFactoryScreen(options: {
   currentHostId: string;
   hostStores: Map<string, ReturnType<typeof factoryStore.createFactoryStore>>;
   projectsByHost?: Record<string, PluginProjectSnapshot[]>;
+  useAgent?: (ref: unknown) => unknown;
 }) {
   const renderer = createTestRenderer();
   let activeStore: ReturnType<typeof factoryStore.createFactoryStore> =
@@ -326,28 +368,38 @@ function mountMultiHostFactoryScreen(options: {
   };
   const openPanelCalls: { runId?: string }[] = [];
   const sessionDetailCalls: { hostId: string; runId: string; agentId: string }[] = [];
+  const useAgentCalls: unknown[] = [];
 
   const registry = factoryHostRegistry.createFactoryHostRegistry();
-  const sources: ReturnType<typeof registry.register>[] = [];
-  for (const [hostId, store] of options.hostStores) {
-    const src = registry.register();
-    sources.push(src);
-    const feed = store.read();
-    if (feed.connectionState === "connected" && feed.error === null) {
-      src.update({
-        hostId,
-        value: {
+  const sourcesByHost = new Map<string, ReturnType<typeof registry.register>>();
+  function syncRegistry() {
+    for (const [hostId, store] of options.hostStores) {
+      let src = sourcesByHost.get(hostId);
+      if (!src) {
+        src = registry.register();
+        sourcesByHost.set(hostId, src);
+      }
+      const feed = store.read();
+      if (feed.connectionState === "connected" && feed.error === null) {
+        src.update({
           hostId,
-          snapshot: feed.snapshot,
-          connectionState: feed.connectionState,
-          error: feed.error,
-          store,
-          feed,
-          actions: store.actions,
-        },
-      });
+          value: {
+            hostId,
+            snapshot: feed.snapshot,
+            connectionState: feed.connectionState,
+            error: feed.error,
+            store,
+            feed,
+            actions: store.actions,
+          },
+        });
+      } else {
+        src.update(null);
+      }
     }
   }
+  syncRegistry();
+  const storeUnsubs = [...options.hostStores.values()].map((store) => store.subscribe(syncRegistry));
 
   const projectsByHost = options.projectsByHost ?? {};
   const allProjects = Object.entries(projectsByHost).flatMap(([hostId, items]) =>
@@ -365,7 +417,10 @@ function mountMultiHostFactoryScreen(options: {
     },
     useProject: (ref: { id: string; hostId?: string } | null) =>
       ref ? allProjects.find(({ item }) => item.ref.id === ref.id && (!ref.hostId || item.ref.hostId === ref.hostId))?.item ?? null : null,
-    useAgent: () => null,
+    useAgent: (ref: unknown) => {
+      useAgentCalls.push(ref);
+      return options.useAgent ? options.useAgent(ref) : null;
+    },
     useWorkspaceLayout: () => ({ open() {}, tabs: [] }),
   };
 
@@ -421,6 +476,7 @@ function mountMultiHostFactoryScreen(options: {
   }
 
   const storeStub = {
+    disconnectedFactoryStore: factoryStore.disconnectedFactoryStore,
     FactoryStoreProvider,
     openFactoryPanel: (_layout: unknown, runId?: string) => {
       openPanelCalls.push({ runId });
@@ -433,7 +489,13 @@ function mountMultiHostFactoryScreen(options: {
       const hostId = storeHostIdByStore.get(activeStore) ?? "unknown";
       sessionDetailCalls.push({ hostId, runId, agentId });
       return {
-        detail: { runId, agentId, messages: [], error: null },
+        detail: {
+          runId,
+          agentId,
+          entries: [],
+          stats: { shellCommands: 0, fileEdits: 0, toolCalls: 0, assistantMessages: 0, errors: 0 },
+          error: null,
+        },
         loading: false,
         error: null,
         refresh: async () => {},
@@ -482,11 +544,15 @@ function mountMultiHostFactoryScreen(options: {
   return {
     renderer,
     screenMod,
+    sessionDetailMod: mods["./session-detail"] as { useLiveSession: (session: unknown, hostId?: string) => unknown },
     navigationCalls,
     openPanelCalls,
     sessionDetailCalls,
+    useAgentCalls,
+    syncRegistry,
     dispose() {
-      for (const src of sources) src.dispose();
+      for (const unsub of storeUnsubs) unsub();
+      for (const src of sourcesByHost.values()) src.dispose();
     },
   };
 }
@@ -799,4 +865,436 @@ test("FactoryScreen all-hosts archive-all routes archiveRuns per owning host", a
     hostB.rpcCalls.filter((c) => c.name === sharedFactory.factoryArchiveRunsRpc.name).map((c) => c.input),
     [{ runIds: ["done-b"], archived: true }],
   );
+});
+
+test("FactoryStartModal locks target host on disconnect while open and MaybeFactoryStoreProvider blocks outer store leakage", async (t) => {
+  const hostA = createFakeClient("host-a");
+  const hostB = createFakeClient("host-b");
+  const storeA = factoryStore.createFactoryStore(hostA.client);
+  const storeB = factoryStore.createFactoryStore(hostB.client);
+  const unsubA = storeA.subscribe(() => {});
+  const unsubB = storeB.subscribe(() => {});
+  t.after(() => {
+    unsubA();
+    unsubB();
+    storeA.dispose();
+    storeB.dispose();
+  });
+
+  const makeProj = (hostId: string, id: string, displayName: string): PluginProjectSnapshot => ({
+    ref: { kind: "project", hostId, id, key: `${hostId}:${id}` },
+    kind: "git",
+    displayName,
+    rootPath: `/repo/${id}`,
+    defaultBranch: "main",
+  } as unknown as PluginProjectSnapshot);
+
+  hostA.push(makeSnapshot("host-a", [], {
+    projectGroups: [sharedFactory.FactoryProjectGroupSchema.parse({
+      id: "grp-a",
+      name: "Host A Secret Group",
+      description: "Only on Host A",
+      members: [{ projectId: "proj-a", alias: "app-a", role: "service", order: 0 }],
+    })],
+    dockerEnvironments: [sharedFactory.FactoryDockerEnvSchema.parse({
+      id: "env-a",
+      name: "Host A Preview Env",
+      role: "preview",
+      mode: "local",
+      composeFile: "docker-compose.yml",
+    })],
+  }));
+  hostB.push(makeSnapshot("host-b", [], {
+    projectGroups: [sharedFactory.FactoryProjectGroupSchema.parse({
+      id: "grp-b",
+      name: "Host B Group",
+      description: "Only on Host B",
+      members: [{ projectId: "proj-b", alias: "app-b", role: "service", order: 0 }],
+    })],
+  }));
+
+  const harness = mountMultiHostFactoryScreen({
+    hosts: [
+      { serverId: "host-a", label: "Mac Studio", status: "online" },
+      { serverId: "host-b", label: "Linux Server", status: "online" },
+    ],
+    currentHostId: "host-a",
+    hostStores: new Map([["host-a", storeA], ["host-b", storeB]]),
+    projectsByHost: {
+      "host-a": [makeProj("host-a", "proj-a", "Repo A")],
+      "host-b": [makeProj("host-b", "proj-b", "Repo B")],
+    },
+  });
+  t.after(() => harness.dispose());
+
+  let tree = harness.renderer.render({
+    type: harness.screenMod.FactoryScreen,
+    key: null,
+    props: {
+      theme: baseTheme,
+      host: { id: "host-a", label: "Mac Studio" },
+      layout: { compact: false },
+      params: {},
+      navigation: { openAgent() {}, openWorkspace() {} },
+    },
+  });
+  const rootView = findAll(tree, (n) => typeof n.props.onLayout === "function")[0];
+  (rootView.props.onLayout as (e: unknown) => void)({ nativeEvent: { layout: { width: 1200, height: 800 } } });
+  tree = harness.renderer.rerender();
+
+  // Open New Task in all-hosts view and pick Host B
+  const newTaskBtn = findAll(tree, (n) => n.type === "Pressable" && collectText(n).trim() === "新建任务")[0];
+  assert.ok(newTaskBtn);
+  (newTaskBtn.props.onPress as () => void)();
+  tree = harness.renderer.rerender();
+  const pickHostB = findAll(tree, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "在主机 Linux Server 新建任务")[0];
+  assert.ok(pickHostB);
+  (pickHostB.props.onPress as () => void)();
+  tree = harness.renderer.rerender();
+
+  assert.ok(collectText(tree).includes("新建任务 · Linux Server"), "modal title should display locked target host");
+  assert.ok(collectText(tree).includes("Host B Group"), "modal should show Host B project group");
+  assert.equal(collectText(tree).includes("Host A Secret Group"), false, "modal must not show Host A project group");
+
+  // Type a requirement before Host B drops
+  const reqInput = findAll(tree, (n) => n.type === "TextInput" && n.props.accessibilityLabel === "任务需求")[0];
+  assert.ok(reqInput);
+  (reqInput.props.onChangeText as (v: string) => void)("Ship feature on Host B");
+  tree = harness.renderer.rerender();
+
+  // Host B disconnects while modal is open
+  hostB.close(new Error("socket dropped"));
+  tree = harness.renderer.rerender();
+
+  const disconnectedText = collectText(tree);
+  assert.ok(disconnectedText.includes("新建任务 · Linux Server"), "modal must stay locked on Host B after disconnect");
+  assert.equal(disconnectedText.includes("新建任务 · Mac Studio"), false, "modal must NOT silently switch to Host A");
+  assert.ok(disconnectedText.includes("目标主机「Linux Server」已断连或未就绪"), "modal must display Host B disconnected notice");
+  assert.equal(disconnectedText.includes("Host A Secret Group"), false, "MaybeFactoryStoreProvider must NOT leak Host A projectGroups when store is null");
+  assert.equal(disconnectedText.includes("Host A Preview Env"), false, "MaybeFactoryStoreProvider must NOT leak Host A dockerEnvironments when store is null");
+  assert.equal(disconnectedText.includes("Repo A"), false, "modal must NOT switch to Host A projects");
+
+  const reqInputAfter = findAll(tree, (n) => n.type === "TextInput" && n.props.accessibilityLabel === "任务需求")[0];
+  assert.equal(reqInputAfter?.props.value, "Ship feature on Host B", "form input must not be wiped by host switch/remount");
+  assert.equal(reqInputAfter?.props.editable, false, "form should become read-only when target host disconnects");
+
+  const submitBtn = findAll(tree, (n) => n.type === "Pressable" && collectText(n).includes("开始调查"))[0];
+  assert.ok(submitBtn);
+  assert.equal(submitBtn.props.disabled, true, "submit button must be disabled after target host disconnects");
+  assert.equal(hostA.rpcCalls.some((c) => c.name === sharedFactory.factoryStartRunRpc.name), false, "Host A must never receive startRun");
+});
+
+test("resolveScopedWorkbenchSelection never falls back to another host on duplicate runId and FactoryScreen resets remote hostFilter on local params.runId", (t) => {
+  const run1A = makeRun({ id: "run-1", title: "Host A Shared", phase: "build", status: "running" });
+  const run2A = makeRun({ id: "run-2", title: "Host A Attention", phase: "review", status: "ready" });
+  const run1B = makeRun({ id: "run-1", title: "Host B Shared", phase: "build", status: "running" });
+
+  // Unit check: Host B disconnected -> only Host A entries remain, selectedHostId="host-b"
+  const onlyHostA = [
+    { key: factoryModel.scopedFactoryRunKey("host-a", run1A.id), hostId: "host-a", hostLabel: "Mac Studio", run: run1A },
+    { key: factoryModel.scopedFactoryRunKey("host-a", run2A.id), hostId: "host-a", hostLabel: "Mac Studio", run: run2A },
+  ];
+  const queue = { needsYou: [onlyHostA[1]], active: [onlyHostA[0]], completed: [] };
+
+  const sessionSelection = factoryModel.resolveScopedWorkbenchSelection(
+    factoryModel.sessionSelectionId("run-1", "agent-b"),
+    "host-b",
+    onlyHostA,
+    queue,
+  );
+  assert.equal(sessionSelection?.kind, "run", "must NOT graft Host B agentId onto Host A run-1");
+  assert.equal(sessionSelection?.entry.run.id, "run-2", "must fall back to triage queue instead of cross-host same runId");
+
+  const runSelection = factoryModel.resolveScopedWorkbenchSelection("run-1", "host-b", onlyHostA, queue);
+  assert.equal(runSelection?.kind, "run");
+  assert.equal(runSelection?.entry.run.id, "run-2", "must NOT cross-match Host A run-1 when selectedHostId=host-b");
+
+  // Unscoped selectedHostId=null still matches by runId for backward compatibility
+  const unscoped = factoryModel.resolveScopedWorkbenchSelection("run-1", null, onlyHostA, queue);
+  assert.equal(unscoped?.kind, "run");
+  assert.equal(unscoped?.entry.run.id, "run-1");
+
+  // Screen check: hostFilter on remote Host B -> incoming params={ runId: "run-1" } without hostId resets filter and selects Host A run-1
+  const hostA = createFakeClient("host-a");
+  const hostB = createFakeClient("host-b");
+  const storeA = factoryStore.createFactoryStore(hostA.client);
+  const storeB = factoryStore.createFactoryStore(hostB.client);
+  const unsubA = storeA.subscribe(() => {});
+  const unsubB = storeB.subscribe(() => {});
+  t.after(() => {
+    unsubA();
+    unsubB();
+    storeA.dispose();
+    storeB.dispose();
+  });
+
+  hostA.push(makeSnapshot("host-a", [run1A]));
+  hostB.push(makeSnapshot("host-b", [run1B]));
+
+  const harness = mountMultiHostFactoryScreen({
+    hosts: [
+      { serverId: "host-a", label: "Mac Studio", status: "online" },
+      { serverId: "host-b", label: "Linux Server", status: "online" },
+    ],
+    currentHostId: "host-a",
+    hostStores: new Map([["host-a", storeA], ["host-b", storeB]]),
+  });
+  t.after(() => harness.dispose());
+
+  const baseProps = {
+    theme: baseTheme,
+    host: { id: "host-a", label: "Mac Studio" },
+    layout: { compact: false },
+    navigation: { openAgent() {}, openWorkspace() {} },
+  };
+
+  let tree = harness.renderer.render({
+    type: harness.screenMod.FactoryScreen,
+    key: null,
+    props: { ...baseProps, params: {} },
+  });
+  const rootView = findAll(tree, (n) => typeof n.props.onLayout === "function")[0];
+  (rootView.props.onLayout as (e: unknown) => void)({ nativeEvent: { layout: { width: 1200, height: 800 } } });
+  tree = harness.renderer.rerender();
+
+  // Filter exclusively to Host B
+  const filterHostB = findAll(tree, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "筛选主机 · Linux Server")[0];
+  assert.ok(filterHostB);
+  (filterHostB.props.onPress as () => void)();
+  tree = harness.renderer.rerender();
+  assert.equal(collectText(tree).includes("Host A Shared"), false);
+  assert.ok(collectText(tree).includes("Host B Shared"));
+
+  // Receive local openOverview("run-1") -> params.runId="run-1" without params.hostId
+  tree = harness.renderer.render({
+    type: harness.screenMod.FactoryScreen,
+    key: null,
+    props: { ...baseProps, params: { runId: "run-1" } },
+  });
+  // Flush state updates triggered during render
+  tree = harness.renderer.rerender();
+
+  assert.ok(collectText(tree).includes("Host A Shared"), "Host A run-1 must become visible after hostFilter reset");
+  const selectedRows = findAll(tree, (n) => n.type === "Pressable" && (n.props.accessibilityState as { selected?: boolean } | undefined)?.selected === true && collectText(n).includes("Host A Shared"));
+  assert.equal(selectedRows.length, 1, "Host A run-1 must be selected, not Host B run-1");
+});
+
+test("BatchCleanupDialog commits succeeded host results and retains failed host items on cross-host partial failure", async (t) => {
+  const hostA = createFakeClient("host-a");
+  const hostB = createFakeClient("host-b", { deleteError: new Error("Host B RPC timeout") });
+  const storeA = factoryStore.createFactoryStore(hostA.client);
+  const storeB = factoryStore.createFactoryStore(hostB.client);
+  const unsubA = storeA.subscribe(() => {});
+  const unsubB = storeB.subscribe(() => {});
+  t.after(() => {
+    unsubA();
+    unsubB();
+    storeA.dispose();
+    storeB.dispose();
+  });
+
+  hostA.push(makeSnapshot("host-a", [
+    makeRun({ id: "wait-a", title: "Wait Task A", phase: "review", status: "ready" }),
+  ]));
+  hostB.push(makeSnapshot("host-b", [
+    makeRun({ id: "wait-b", title: "Wait Task B", phase: "review", status: "ready" }),
+  ]));
+
+  const harness = mountMultiHostFactoryScreen({
+    hosts: [
+      { serverId: "host-a", label: "Mac Studio", status: "online" },
+      { serverId: "host-b", label: "Linux Server", status: "online" },
+    ],
+    currentHostId: "host-a",
+    hostStores: new Map([["host-a", storeA], ["host-b", storeB]]),
+  });
+  t.after(() => harness.dispose());
+
+  let tree = harness.renderer.render({
+    type: harness.screenMod.FactoryScreen,
+    key: null,
+    props: {
+      theme: baseTheme,
+      host: { id: "host-a", label: "Mac Studio" },
+      layout: { compact: false },
+      params: {},
+      navigation: { openAgent() {}, openWorkspace() {} },
+    },
+  });
+  const rootView = findAll(tree, (n) => typeof n.props.onLayout === "function")[0];
+  (rootView.props.onLayout as (e: unknown) => void)({ nativeEvent: { layout: { width: 1200, height: 800 } } });
+  tree = harness.renderer.rerender();
+
+  // Open BatchCleanupDialog and await worktree inspection
+  const cleanupBtn = findAll(tree, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "批量清理")[0];
+  assert.ok(cleanupBtn, "should expose batch cleanup button");
+  await (cleanupBtn.props.onPress as () => Promise<void>)();
+  await yieldToEventLoop();
+  tree = harness.renderer.rerender();
+
+  // Trigger permanent delete across both hosts -> Host A succeeds, Host B throws
+  const deleteTrigger = findAll(tree, (n) => n.type === "Pressable" && collectText(n).includes("永久删除记录"))[0];
+  assert.ok(deleteTrigger);
+  (deleteTrigger.props.onPress as () => void)();
+  tree = harness.renderer.rerender();
+  const confirmDeleteBtn = findAll(tree, (n) => n.type === "Pressable" && collectText(n).trim() === "确认永久删除")[0];
+  assert.ok(confirmDeleteBtn);
+  await (confirmDeleteBtn.props.onPress as () => Promise<void>)();
+  await yieldToEventLoop();
+  tree = harness.renderer.rerender();
+
+  const text = collectText(tree);
+  assert.ok(text.includes("已永久删除记录 1 项，跳过 0 项，失败 1 项"), "should display partial-success receipt");
+  assert.ok(text.includes("[Linux Server]") && text.includes("Host B RPC timeout"), "should display failed host error notice");
+
+  const checkboxes = findAll(tree, (n) => n.type === "Pressable" && n.props.accessibilityRole === "checkbox");
+  assert.equal(checkboxes.length, 1, "succeeded Host A row must be removed from dialog");
+  assert.equal(checkboxes[0]?.props.accessibilityLabel, "Wait Task B", "failed Host B row must remain visible for retry");
+  assert.equal((checkboxes[0]?.props.accessibilityState as { checked?: boolean } | undefined)?.checked, true, "failed Host B row should remain checked");
+});
+
+test("useLiveSession forwards hostId as AgentRef for remote runs in ArtifactBench and SessionDetailView while preserving bare string fallback", (t) => {
+  const hostA = createFakeClient("host-a");
+  const hostB = createFakeClient("host-b");
+  const storeA = factoryStore.createFactoryStore(hostA.client);
+  const storeB = factoryStore.createFactoryStore(hostB.client);
+  const unsubA = storeA.subscribe(() => {});
+  const unsubB = storeB.subscribe(() => {});
+  t.after(() => {
+    unsubA();
+    unsubB();
+    storeA.dispose();
+    storeB.dispose();
+  });
+
+  const remoteRun = makeRun({
+    id: "run-b-live",
+    title: "Remote Live Run",
+    phase: "build",
+    status: "running",
+    activeSlot: "builder",
+    activeAgentId: "agent-shared-1",
+    slotAgentIds: { builder: "agent-shared-1" },
+    events: [
+      {
+        id: "ev-1",
+        at: "2026-12-29T10:01:00.000Z",
+        phase: "build",
+        kind: "stage",
+        slot: "builder",
+        detail: "Builder started",
+      },
+    ],
+  });
+
+  hostA.push(makeSnapshot("host-a", []));
+  hostB.push(makeSnapshot("host-b", [remoteRun]));
+
+  const harness = mountMultiHostFactoryScreen({
+    hosts: [
+      { serverId: "host-a", label: "Mac Studio", status: "online" },
+      { serverId: "host-b", label: "Linux Server", status: "online" },
+    ],
+    currentHostId: "host-a",
+    hostStores: new Map([["host-a", storeA], ["host-b", storeB]]),
+    useAgent: (ref: unknown) => {
+      if (
+        typeof ref === "object" &&
+        ref !== null &&
+        (ref as { kind?: string; id?: string; hostId?: string; key?: string }).kind === "agent" &&
+        (ref as { id?: string }).id === "agent-shared-1" &&
+        (ref as { hostId?: string }).hostId === "host-b"
+      ) {
+        return {
+          id: "agent-shared-1",
+          status: "running",
+          requiresAttention: true,
+          attentionReason: "permission",
+          title: "Live Builder Title",
+        };
+      }
+      if (ref === "agent-shared-1") {
+        return {
+          id: "agent-shared-1",
+          status: "error",
+          attentionReason: "error",
+          title: "Wrong Local Agent",
+        };
+      }
+      return null;
+    },
+  });
+  t.after(() => harness.dispose());
+
+  let tree = harness.renderer.render({
+    type: harness.screenMod.FactoryScreen,
+    key: null,
+    props: {
+      theme: baseTheme,
+      host: { id: "host-a", label: "Mac Studio" },
+      layout: { compact: false },
+      params: {},
+      navigation: { openAgent() {}, openWorkspace() {} },
+    },
+  });
+  const rootView = findAll(tree, (n) => typeof n.props.onLayout === "function")[0];
+  (rootView.props.onLayout as (e: unknown) => void)({ nativeEvent: { layout: { width: 1200, height: 800 } } });
+  tree = harness.renderer.rerender();
+
+  // Expand 技术详情 so FactoryArtifactBench renders ArtifactBenchSessionRow
+  const techDetailsBtn = findAll(tree, (n) => n.type === "Pressable" && collectText(n).includes("技术详情"))[0];
+  assert.ok(techDetailsBtn, "should render 技术详情 toggle");
+  (techDetailsBtn.props.onPress as () => void)();
+  tree = harness.renderer.rerender();
+
+  const expectedRef = {
+    kind: "agent",
+    id: "agent-shared-1",
+    hostId: "host-b",
+    key: JSON.stringify(["host-b", "agent-shared-1"]),
+  };
+
+  assert.ok(
+    harness.useAgentCalls.some((call) => JSON.stringify(call) === JSON.stringify(expectedRef)),
+    "FactoryArtifactBench must query useAgent with remote AgentRef",
+  );
+  assert.ok(collectText(tree).includes("待审批"), "ArtifactBench session row should overlay live permission state from Host B");
+  assert.equal(collectText(tree).includes("出错"), false, "must not misread local Host A agent with the same agentId");
+
+  // Open SessionDetailView for the remote session -> both main detail and switcher pill must pass AgentRef
+  harness.useAgentCalls.length = 0;
+  const viewDetailBtn = findAll(tree, (n) => n.type === "Pressable" && collectText(n).trim() === "看详情")[0];
+  assert.ok(viewDetailBtn, "should expose builder session detail button");
+  (viewDetailBtn.props.onPress as () => void)();
+  tree = harness.renderer.rerender();
+
+  assert.ok(
+    harness.useAgentCalls.length >= 2 &&
+      harness.useAgentCalls.every((call) => JSON.stringify(call) === JSON.stringify(expectedRef)),
+    "FactorySessionDetailView and RunSessionSwitcherBar must pass AgentRef with hostId=host-b",
+  );
+  assert.ok(collectText(tree).includes("待审批"), "SessionDetailView should display overlaid live permission status");
+  assert.equal(collectText(tree).includes("Wrong Local Agent"), false, "SessionDetailView must not overlay local Host A agent");
+
+  // Backward compatibility: omitting hostId passes bare agentId string
+  harness.useAgentCalls.length = 0;
+  function BareProbe() {
+    harness.sessionDetailMod.useLiveSession({
+      agentId: "agent-local-1",
+      slot: "builder",
+      roleLabel: "实现",
+      title: "Local",
+      status: "idle",
+      statusLabel: "已结束",
+      tone: "muted",
+      isActive: false,
+      modelLabel: null,
+      summary: null,
+      updatedAt: null,
+      eventCount: 0,
+    });
+    return null;
+  }
+  harness.renderer.render({ type: BareProbe, key: null, props: {} });
+  assert.deepEqual(harness.useAgentCalls, ["agent-local-1"], "omitting hostId must remain compatible with bare agentId string");
 });

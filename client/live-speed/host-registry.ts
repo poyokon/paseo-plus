@@ -155,6 +155,7 @@ export function connectLiveSpeedHost(
 
   function scheduleSummaryRetry(status: "error" | "closed", error: unknown) {
     if (disposed) return;
+    summaryGen++;
     releaseSummaryHandle();
     summary = null;
     summaryStatus = status;
@@ -271,21 +272,47 @@ const EMPTY_LIVE_FEED_STATE: LiveSpeedFeedState = {
   errors: new Map(),
 };
 
+export type MultiHostLiveSpeedFeedOptions = {
+  retryBaseMs?: number;
+  retryMaxMs?: number;
+};
+
 export function createMultiHostLiveSpeedFeed(
   targets: readonly LiveSpeedFeedTarget[],
   windowMinutes: LiveSpeedWindow,
+  options: MultiHostLiveSpeedFeedOptions = {},
 ) {
+  const retryBaseMs = options.retryBaseMs ?? 500;
+  const retryMaxMs = options.retryMaxMs ?? 15_000;
   const listeners = new Set<() => void>();
   let state: LiveSpeedFeedState = EMPTY_LIVE_FEED_STATE;
-  let handles: Array<{ release(): Promise<void> }> = [];
-  let generation = 0;
+  let feedGen = 0;
+
+  type HostSlot = {
+    readonly target: LiveSpeedFeedTarget;
+    generation: number;
+    failures: number;
+    timer: ReturnType<typeof setTimeout> | undefined;
+    handle: { release(): Promise<void> } | undefined;
+  };
+
+  let slots: HostSlot[] = [];
+
+  function releaseSlotHandle(slot: HostSlot) {
+    const previous = slot.handle;
+    slot.handle = undefined;
+    void previous?.release().catch(() => {});
+  }
 
   function stop() {
-    generation++;
-    const current = handles;
-    handles = [];
-    for (const handle of current) {
-      void handle.release().catch(() => {});
+    feedGen++;
+    const current = slots;
+    slots = [];
+    for (const slot of current) {
+      slot.generation++;
+      clearTimeout(slot.timer);
+      slot.timer = undefined;
+      releaseSlotHandle(slot);
     }
   }
 
@@ -295,46 +322,82 @@ export function createMultiHostLiveSpeedFeed(
       state = EMPTY_LIVE_FEED_STATE;
       return;
     }
-    const token = generation;
+    const runToken = feedGen;
     const snapshots = new Map<string, LiveSpeedSnapshot>();
     const errors = new Map<string, string>();
     const publish = () => {
-      if (token !== generation) return;
+      if (runToken !== feedGen) return;
       state = { snapshots: new Map(snapshots), errors: new Map(errors) };
       for (const listener of listeners) listener();
     };
-    for (const target of targets) {
+
+    const scheduleRetry = (slot: HostSlot, error: unknown, fallback: string) => {
+      if (runToken !== feedGen) return;
+      slot.generation++;
+      clearTimeout(slot.timer);
+      slot.timer = undefined;
+      releaseSlotHandle(slot);
+      snapshots.delete(slot.target.hostId);
+      errors.set(slot.target.hostId, toErrorMessage(error, fallback));
+      publish();
+      const delay = Math.min(retryMaxMs, retryBaseMs * 2 ** slot.failures);
+      slot.failures = Math.min(slot.failures + 1, 6);
+      const retryToken = slot.generation;
+      slot.timer = setTimeout(() => {
+        if (runToken !== feedGen || retryToken !== slot.generation) return;
+        connectSlot(slot);
+      }, delay);
+    };
+
+    const connectSlot = (slot: HostSlot) => {
+      if (runToken !== feedGen) return;
+      clearTimeout(slot.timer);
+      slot.timer = undefined;
+      releaseSlotHandle(slot);
+      const slotToken = ++slot.generation;
       try {
-        const handle = target.subscribe(
+        const handle = slot.target.subscribe(
           watchLiveSpeedSubscription,
           { windowMinutes },
           (snapshot) => {
-            if (token !== generation) return;
-            snapshots.set(target.hostId, snapshot);
-            errors.delete(target.hostId);
+            if (runToken !== feedGen || slotToken !== slot.generation) return;
+            slot.failures = 0;
+            snapshots.set(slot.target.hostId, snapshot);
+            errors.delete(slot.target.hostId);
             publish();
           },
           {
             onClosed({ error }) {
-              if (token !== generation) return;
-              snapshots.delete(target.hostId);
-              errors.set(target.hostId, toErrorMessage(error, "实时订阅已关闭"));
-              publish();
+              if (runToken !== feedGen || slotToken !== slot.generation) return;
+              scheduleRetry(slot, error, "实时订阅已关闭");
             },
           },
         );
-        handles.push(handle);
+        if (runToken !== feedGen || slotToken !== slot.generation) {
+          void handle.release().catch(() => {});
+          return;
+        }
+        slot.handle = handle;
         void handle.ready.catch((error) => {
-          if (token !== generation) return;
-          snapshots.delete(target.hostId);
-          errors.set(target.hostId, toErrorMessage(error, "实时订阅连接失败"));
-          publish();
+          if (runToken !== feedGen || slotToken !== slot.generation) return;
+          scheduleRetry(slot, error, "实时订阅连接失败");
         });
       } catch (error) {
-        errors.set(target.hostId, toErrorMessage(error, "实时订阅初始化失败"));
+        if (runToken !== feedGen || slotToken !== slot.generation) return;
+        scheduleRetry(slot, error, "实时订阅初始化失败");
       }
+    };
+
+    slots = targets.map((target) => ({
+      target,
+      generation: 0,
+      failures: 0,
+      timer: undefined,
+      handle: undefined,
+    }));
+    for (const slot of slots) {
+      connectSlot(slot);
     }
-    if (errors.size > 0) publish();
   }
 
   return {

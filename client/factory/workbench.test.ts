@@ -19,6 +19,7 @@ const factoryEvidence = await import("../../shared/factory-evidence");
 const sharedFactory = await import("../../shared/factory");
 const factoryModel = await import("./model");
 const factoryHostRegistry = await import("./host-registry");
+const factoryStore = await import("./store");
 const botModel = await import("../bots/model");
 const uiTokens = await import("../ui/tokens");
 const componentRenderer = await import("../../test-support/component-renderer");
@@ -581,6 +582,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       calls.openPanel.push({ runId });
     },
     factoryPanelRunId: () => null,
+    disconnectedFactoryStore: factoryStore.disconnectedFactoryStore,
     FactoryStoreProvider: ({ children }: { children: unknown }) => children,
     useFactoryFeed: () => feed,
     useFactoryStore: () => null,

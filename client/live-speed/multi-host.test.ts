@@ -386,6 +386,168 @@ test("createMultiHostLiveSpeedFeed streams snapshots across hosts, isolates erro
   assert.equal(feed.read().errors.size, 0);
 });
 
+test("connectLiveSpeedHost scheduleSummaryRetry guards against double-trigger from ready.catch and onClosed", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const registry = createLiveSpeedHostRegistry();
+  const streams: Array<{
+    push: (event: unknown) => void;
+    close: (error?: Error) => void;
+    rejectReady: (error: Error) => void;
+    releases: number;
+  }> = [];
+
+  const client: Parameters<typeof connectLiveSpeedHost>[0] = {
+    rpc: (async () => {
+      throw new Error("unexpected rpc");
+    }) as PluginClientContext["rpc"],
+    subscribe: ((_contract: unknown, _input: unknown, onEvent: (event: unknown) => void, opts?: { onClosed?: (info: { error?: Error }) => void }) => {
+      let rejectReady!: (error: Error) => void;
+      const ready = new Promise<void>((_resolve, reject) => {
+        rejectReady = reject;
+      });
+      const stream = {
+        push: onEvent,
+        close: (error?: Error) => opts?.onClosed?.({ error }),
+        rejectReady,
+        releases: 0,
+      };
+      streams.push(stream);
+      return Object.assign(() => {}, {
+        ready,
+        release: async () => {
+          stream.releases++;
+          opts?.onClosed?.({});
+        },
+      });
+    }) as PluginClientContext["subscribe"],
+  };
+
+  const dispose = connectLiveSpeedHost(client, {
+    registry,
+    hostId: "host-dup",
+    label: "DupHost",
+    retryBaseMs: 100,
+    retryMaxMs: 1_000,
+  });
+
+  assert.equal(streams.length, 1);
+  streams[0]!.rejectReady(new Error("handshake failed"));
+  await Promise.resolve();
+  await Promise.resolve();
+  streams[0]!.close();
+
+  // Status and error must reflect the initial error and NOT be overwritten by onClosed({}).
+  assert.equal(registry.read().get("host-dup")?.summaryStatus, "error");
+  assert.equal(registry.read().get("host-dup")?.summaryError, "handshake failed");
+  assert.equal(streams[0]!.releases, 1);
+
+  // Backoff must only have incremented once (100ms, not 200ms).
+  t.mock.timers.tick(99);
+  assert.equal(streams.length, 1);
+  t.mock.timers.tick(1);
+  assert.equal(streams.length, 2);
+
+  streams[1]!.push({ liveRate: 19.5, runningCount: 1, waiting: false });
+  assert.equal(registry.read().get("host-dup")?.summaryStatus, "live");
+  assert.equal(registry.read().get("host-dup")?.summaryError, null);
+  assert.equal(registry.read().get("host-dup")?.summary?.liveRate, 19.5);
+
+  dispose();
+});
+
+test("createMultiHostLiveSpeedFeed reconnects failed remote host with exponential backoff without affecting healthy hosts and cleans timers on unsubscribe", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const hostA = makeFakeHostClient({ serverId: "host-a", label: "Alpha" });
+  const hostB = makeFakeHostClient({ serverId: "host-b", label: "Beta" });
+
+  let hostCAttempts = 0;
+  const hostC = makeFakeHostClient({ serverId: "host-c", label: "Gamma" });
+  const hostCSubscribe = ((...args: Parameters<PluginClientContext["subscribe"]>) => {
+    hostCAttempts++;
+    if (hostCAttempts === 1) throw new Error("sync init failure");
+    return hostC.client.subscribe(...args);
+  }) as PluginClientContext["subscribe"];
+
+  const feed = createMultiHostLiveSpeedFeed(
+    [
+      { hostId: "host-a", subscribe: hostA.client.subscribe },
+      { hostId: "host-b", subscribe: hostB.client.subscribe },
+      { hostId: "host-c", subscribe: hostCSubscribe },
+    ],
+    30,
+    { retryBaseMs: 500, retryMaxMs: 15_000 },
+  );
+
+  const unsub = feed.subscribe(() => {});
+  assert.equal(hostA.streams.length, 1);
+  assert.equal(hostB.streams.length, 1);
+  assert.equal(hostCAttempts, 1);
+  assert.equal(feed.read().errors.get("host-c"), "sync init failure");
+
+  const snapA = makeLiveSpeedSnapshot({ now: { throughput60s: 10, liveTokPerSec: 20, inputPerMin: 100, activeAgents: 1, waitingAgents: 0, callsPerMin: 1 } });
+  const snapB1 = makeLiveSpeedSnapshot({ now: { throughput60s: 15, liveTokPerSec: 30, inputPerMin: 200, activeAgents: 1, waitingAgents: 0, callsPerMin: 2 } });
+  const snapB2 = makeLiveSpeedSnapshot({ now: { throughput60s: 25, liveTokPerSec: 45, inputPerMin: 300, activeAgents: 1, waitingAgents: 0, callsPerMin: 3 } });
+  const snapC = makeLiveSpeedSnapshot({ now: { throughput60s: 5, liveTokPerSec: 12, inputPerMin: 50, activeAgents: 1, waitingAgents: 0, callsPerMin: 1 } });
+
+  hostA.streams[0]!.push(snapA);
+  hostB.streams[0]!.push(snapB1);
+  assert.equal(feed.read().snapshots.get("host-a"), snapA);
+  assert.equal(feed.read().snapshots.get("host-b"), snapB1);
+
+  // Host B disconnects -> old handle released, snapshot cleared, Host A stays intact.
+  hostB.streams[0]!.close(new Error("reset"));
+  assert.equal(hostB.streams[0]!.releases, 1);
+  assert.equal(feed.read().snapshots.get("host-a"), snapA);
+  assert.equal(feed.read().snapshots.has("host-b"), false);
+  assert.equal(feed.read().errors.get("host-b"), "reset");
+
+  // At 499ms neither host-b nor host-c has reconnected yet.
+  t.mock.timers.tick(499);
+  assert.equal(hostB.streams.length, 1);
+  assert.equal(hostCAttempts, 1);
+
+  // At 500ms both host-b and host-c reconnect independently; host-a is never disturbed.
+  t.mock.timers.tick(1);
+  assert.equal(hostA.streams.length, 1);
+  assert.equal(hostB.streams.length, 2);
+  assert.equal(hostCAttempts, 2);
+
+  hostC.streams[0]!.push(snapC);
+  assert.equal(feed.read().snapshots.get("host-c"), snapC);
+  assert.equal(feed.read().errors.has("host-c"), false);
+
+  // Second failure on host-b triggers ready.catch + onClosed({}) simultaneously -> single backoff step (1000ms) and error preserved.
+  hostB.streams[1]!.rejectReady(new Error("handshake rejected"));
+  await Promise.resolve();
+  await Promise.resolve();
+  hostB.streams[1]!.close();
+  assert.equal(hostB.streams[1]!.releases, 1);
+  assert.equal(feed.read().errors.get("host-b"), "handshake rejected");
+
+  t.mock.timers.tick(999);
+  assert.equal(hostB.streams.length, 2);
+  t.mock.timers.tick(1);
+  assert.equal(hostB.streams.length, 3);
+
+  // Host B recovers on 3rd attempt -> snapshot restored, error cleared, backoff reset.
+  hostB.streams[2]!.push(snapB2);
+  assert.equal(feed.read().snapshots.get("host-b"), snapB2);
+  assert.equal(feed.read().errors.has("host-b"), false);
+
+  // Disconnect host-b again (backoff reset to 500ms) and unsubscribe before timer fires -> timer must be cleared.
+  hostB.streams[2]!.close(new Error("closing before unsub"));
+  assert.equal(hostB.streams[2]!.releases, 1);
+  unsub();
+  assert.equal(hostA.streams[0]!.releases, 1);
+  assert.equal(hostC.streams[0]!.releases, 1);
+  assert.equal(feed.read().snapshots.size, 0);
+  assert.equal(feed.read().errors.size, 0);
+
+  t.mock.timers.tick(30_000);
+  assert.equal(hostB.streams.length, 3);
+  assert.equal(hostA.streams.length, 1);
+});
+
 // ============================================================================
 // 2. Sidebar Summary Aggregation Tests
 // ============================================================================
@@ -763,6 +925,141 @@ test("mergeLiveSpeedSnapshots aligns buckets, sums simultaneous peak, tags agent
   // Providers merged (weighted decode avg = (30*400 + 50*400)/800 = 40)
   assert.equal(merged.providers[0]?.avgDecodeTokPerSec, 40);
   assert.equal(merged.providers[0]?.source, "live-stream");
+});
+
+test("mergeLiveSpeedSnapshots normalizes agent timestamps across 8s clock skew and staggered ticks without dropping active rates", () => {
+  const baseT = 1_750_000_100_000;
+
+  // 1. 8s cross-host clock skew: Host A is 8s behind Host B.
+  const skewMerged = mergeLiveSpeedSnapshots([
+    {
+      hostId: "host-a",
+      hostLabel: "Alpha",
+      snapshot: makeLiveSpeedSnapshot({
+        generatedAt: baseT,
+        now: { throughput60s: 35, liveTokPerSec: 40, inputPerMin: 2000, activeAgents: 1, waitingAgents: 0, callsPerMin: 2 },
+        agents: [
+          makeLiveAgent({
+            key: "ag-active",
+            agentId: "ag-active",
+            title: "Active Slow Clock",
+            status: "running",
+            waiting: null,
+            liveTokPerSec: 40,
+            lastOutputAt: baseT - 1_000,
+            lastActiveAt: baseT - 1_000,
+          }),
+          makeLiveAgent({
+            key: "ag-no-output-ts",
+            agentId: "ag-no-output-ts",
+            title: "Fallback ActiveAt",
+            status: "running",
+            waiting: null,
+            liveTokPerSec: 18,
+            lastOutputAt: undefined,
+            lastActiveAt: baseT - 2_000,
+          }),
+          makeLiveAgent({
+            key: "ag-stale",
+            agentId: "ag-stale",
+            title: "Genuinely Timed Out",
+            status: "running",
+            waiting: null,
+            liveTokPerSec: 25,
+            lastOutputAt: baseT - 7_000,
+            lastActiveAt: baseT - 7_000,
+          }),
+          makeLiveAgent({
+            key: "ag-null-output",
+            agentId: "ag-null-output",
+            title: "Null OutputAt",
+            status: "running",
+            waiting: null,
+            liveTokPerSec: 15,
+            lastOutputAt: null,
+            lastActiveAt: baseT - 1_000,
+          }),
+        ],
+      }),
+    },
+    {
+      hostId: "host-b",
+      hostLabel: "Beta",
+      snapshot: makeLiveSpeedSnapshot({
+        generatedAt: baseT + 8_000,
+        now: { throughput60s: 0, liveTokPerSec: 0, inputPerMin: 0, activeAgents: 0, waitingAgents: 0, callsPerMin: 0 },
+        agents: [],
+      }),
+    },
+  ])!;
+
+  assert.equal(skewMerged.generatedAt, baseT + 8_000);
+  const activeAgent = skewMerged.agents.find((a) => a.agentId === "ag-active")!;
+  const fallbackAgent = skewMerged.agents.find((a) => a.agentId === "ag-no-output-ts")!;
+  const staleAgent = skewMerged.agents.find((a) => a.agentId === "ag-stale")!;
+  const nullOutputAgent = skewMerged.agents.find((a) => a.agentId === "ag-null-output")!;
+
+  assert.deepEqual(liveSpeedShared.resolveAgentDisplayRate(activeAgent, skewMerged.generatedAt), { rate: 40, mode: "live" });
+  assert.equal(liveSpeedShared.isAgentActivelyOutputting(activeAgent, skewMerged.generatedAt), true);
+  assert.deepEqual(liveSpeedShared.resolveAgentDisplayRate(fallbackAgent, skewMerged.generatedAt), { rate: 18, mode: "live" });
+  assert.equal(liveSpeedShared.isAgentActivelyOutputting(fallbackAgent, skewMerged.generatedAt), true);
+  assert.deepEqual(liveSpeedShared.resolveAgentDisplayRate(staleAgent, skewMerged.generatedAt), { rate: 0, mode: "idle" });
+  assert.equal(nullOutputAgent.lastOutputAt, null);
+  assert.deepEqual(liveSpeedShared.resolveAgentDisplayRate(nullOutputAgent, skewMerged.generatedAt), { rate: 0, mode: "idle" });
+  assert.deepEqual(liveSpeedShared.resolveHeadlineRate(skewMerged), { rate: 58, mode: "live" });
+  assert.equal(skewMerged.agents[0]?.agentId, "ag-active");
+
+  // Verify downstream HeroSummaryCard classifies active slow-clock agents as outputting (not merely running).
+  const { renderer, load } = createUiTestHarness({});
+  const { HeroSummaryCard } = load("live-speed/token-sections");
+  const heroTree = renderer.render(
+    renderer.reactRuntime.jsx(HeroSummaryCard, {
+      theme: lightTheme,
+      tokenStats: makeTokenSnapshot(),
+      live: skewMerged,
+      compact: false,
+    }),
+  );
+  assert.match(collectText(heroTree), /2 个会话输出中/);
+
+  // 2. Staggered tick without clock skew: Host A agent at 3.5s age, Host B ticks 2.6s later (raw delta 6.1s > 6s).
+  const staggerMerged = mergeLiveSpeedSnapshots([
+    {
+      hostId: "host-a",
+      hostLabel: "Alpha",
+      snapshot: makeLiveSpeedSnapshot({
+        generatedAt: baseT,
+        now: { throughput60s: 28, liveTokPerSec: 32, inputPerMin: 1000, activeAgents: 1, waitingAgents: 0, callsPerMin: 1 },
+        agents: [
+          makeLiveAgent({
+            key: "ag-stagger",
+            agentId: "ag-stagger",
+            status: "running",
+            waiting: null,
+            liveTokPerSec: 32,
+            lastOutputAt: baseT - 3_500,
+            lastActiveAt: baseT - 3_500,
+          }),
+        ],
+      }),
+    },
+    {
+      hostId: "host-b",
+      hostLabel: "Beta",
+      snapshot: makeLiveSpeedSnapshot({
+        generatedAt: baseT + 2_600,
+        now: { throughput60s: 0, liveTokPerSec: 0, inputPerMin: 0, activeAgents: 0, waitingAgents: 0, callsPerMin: 0 },
+        agents: [],
+      }),
+    },
+  ])!;
+
+  assert.equal(staggerMerged.generatedAt, baseT + 2_600);
+  assert.deepEqual(
+    liveSpeedShared.resolveAgentDisplayRate(staggerMerged.agents[0]!, staggerMerged.generatedAt),
+    { rate: 32, mode: "live" },
+  );
+  assert.equal(liveSpeedShared.isAgentActivelyOutputting(staggerMerged.agents[0]!, staggerMerged.generatedAt), true);
 });
 
 test("mergeQuotaSnapshots labels accounts per host and isolates single-host errors without poisoning healthy hosts", () => {
@@ -1529,4 +1826,150 @@ test("LiveSpeedScreen renders offlineNotice consistently on insights and fingerp
   tree = harness.renderer.rerender();
   assert.doesNotMatch(collectText(tree), /当前离线或尚未连接/);
   assert.equal(findAll(tree, (n) => n.type === "FingerprintOverviewTab")[0]?.props.hostId, "all");
+});
+
+test("LiveSpeedScreen drops stale localSnapshot when local subscription transitions to error or closed (single-host and multi-host)", () => {
+  const t0 = 1_750_000_180_000;
+  const localSnap = makeLiveSpeedSnapshot({
+    generatedAt: t0,
+    now: { throughput60s: 40, liveTokPerSec: 45, inputPerMin: 1000, activeAgents: 1, waitingAgents: 0, callsPerMin: 2 },
+    agents: [makeLiveAgent({ agentId: "ag-local", title: "Local Runner", liveTokPerSec: 45, lastActiveAt: t0 - 500, lastOutputAt: t0 - 500 })],
+  });
+  const remoteSnap = makeLiveSpeedSnapshot({
+    generatedAt: t0,
+    now: { throughput60s: 18, liveTokPerSec: 20, inputPerMin: 500, activeAgents: 1, waitingAgents: 0, callsPerMin: 1 },
+    agents: [makeLiveAgent({ agentId: "ag-remote", title: "Remote Runner", liveTokPerSec: 20, lastActiveAt: t0 - 500, lastOutputAt: t0 - 500 })],
+  });
+
+  // 1. Single-host mode: live (45 tok/s) -> error ("ws closed") -> closed ("实时订阅已关闭")
+  let singleSubState: { status: "live" } | { status: "closed" } | { status: "error"; error: Error } = { status: "live" };
+  let pushSingleLocal: ((snap: import("../../shared/live-speed").LiveSpeedSnapshot) => void) | undefined;
+  const singleHarness = createUiTestHarness({
+    hosts: [{ serverId: "host-a", label: "Alpha", status: "online" }],
+  });
+  Object.assign(singleHarness.modules["@getpaseo/plugin/client"] as Record<string, unknown>, {
+    useSubscription: (_contract: unknown, _input: unknown, onEvent: (ev: import("../../shared/live-speed").LiveSpeedSnapshot) => void) => {
+      pushSingleLocal = onEvent;
+      return singleSubState;
+    },
+  });
+  const SingleScreen = singleHarness.load("live-speed/screen").LiveSpeedScreen;
+  singleHarness.renderer.render(
+    singleHarness.renderer.reactRuntime.jsx(SingleScreen, {
+      theme: lightTheme,
+      host: { id: "host-a", label: "Alpha" },
+      layout: { compact: false, platform: "web" },
+      params: { tab: "tokens" },
+      navigation: { openAgent: () => {}, openWorkspace: () => {} },
+    }),
+  );
+
+  assert.ok(pushSingleLocal);
+  pushSingleLocal(localSnap);
+  let singleTree = singleHarness.renderer.rerender();
+  assert.match(collectText(singleTree), /45.*tok\/s/);
+  assert.doesNotMatch(collectText(singleTree), /实时订阅异常/);
+
+  // Transition to error: stale 45 tok/s must disappear, danger notice shown, NO multi-host partial warning!
+  singleSubState = { status: "error", error: new Error("ws closed") };
+  singleTree = singleHarness.renderer.rerender();
+  let singleText = collectText(singleTree);
+  assert.match(singleText, /实时订阅异常：ws closed/);
+  assert.match(singleText, /实时流速暂时读不到：ws closed/);
+  assert.doesNotMatch(singleText, /部分主机实时订阅异常/);
+  assert.doesNotMatch(singleText, /Local Runner/);
+
+  // Transition to closed: stale 45 tok/s must disappear, danger notice shows "实时订阅已关闭", NO partial warning!
+  singleSubState = { status: "closed" };
+  singleTree = singleHarness.renderer.rerender();
+  singleText = collectText(singleTree);
+  assert.match(singleText, /实时订阅异常：实时订阅已关闭/);
+  assert.match(singleText, /实时流速暂时读不到：实时订阅已关闭/);
+  assert.doesNotMatch(singleText, /部分主机实时订阅异常/);
+  assert.doesNotMatch(singleText, /Local Runner/);
+
+  // 2. Multi-host mode: Alpha (local, 45) + Beta (remote, 20) -> Alpha errors/closes -> only Beta (20) remains, no 65 tok/s pollution!
+  const registry = createLiveSpeedHostRegistry();
+  const hostA = makeFakeHostClient({ serverId: "host-a", label: "Alpha" });
+  const hostB = makeFakeHostClient({ serverId: "host-b", label: "Beta" });
+  const stopA = connectLiveSpeedHost(hostA.client, { registry, hostId: "host-a", label: "Alpha" });
+  const stopB = connectLiveSpeedHost(hostB.client, { registry, hostId: "host-b", label: "Beta" });
+
+  let multiSubState: { status: "live" } | { status: "closed" } | { status: "error"; error: Error } = { status: "live" };
+  let pushMultiLocal: ((snap: import("../../shared/live-speed").LiveSpeedSnapshot) => void) | undefined;
+  const activeFeedUnsubs: Array<() => void> = [];
+  const subscribedFeeds = new WeakSet<object>();
+
+  const multiHarness = createUiTestHarness({
+    hosts: [
+      { serverId: "host-a", label: "Alpha", status: "online" },
+      { serverId: "host-b", label: "Beta", status: "online" },
+    ],
+    registryMap: registry.read(),
+  });
+  Object.assign(multiHarness.modules.react as Record<string, unknown>, {
+    useSyncExternalStore: (sub: (listener: () => void) => () => void, get: () => unknown) => {
+      if (!subscribedFeeds.has(sub)) {
+        subscribedFeeds.add(sub);
+        activeFeedUnsubs.push(sub(() => {}));
+      }
+      return get();
+    },
+  });
+  Object.assign(multiHarness.modules["@getpaseo/plugin/client"] as Record<string, unknown>, {
+    useSubscription: (_contract: unknown, _input: unknown, onEvent: (ev: import("../../shared/live-speed").LiveSpeedSnapshot) => void) => {
+      pushMultiLocal = onEvent;
+      return multiSubState;
+    },
+  });
+
+  const MultiScreen = multiHarness.load("live-speed/screen").LiveSpeedScreen;
+  multiHarness.renderer.render(
+    multiHarness.renderer.reactRuntime.jsx(MultiScreen, {
+      theme: lightTheme,
+      host: { id: "host-a", label: "Alpha" },
+      layout: { compact: false, platform: "web" },
+      params: { tab: "tokens" },
+      navigation: { openAgent: () => {}, openWorkspace: () => {} },
+    }),
+  );
+
+  // Remote feed subscribed to hostB (index 1 since index 0 is connectLiveSpeedHost summary stream)
+  assert.ok(pushMultiLocal);
+  const remoteLiveStream = hostB.streams.find((s) => s.contract === liveSpeedShared.watchLiveSpeedSubscription);
+  assert.ok(remoteLiveStream);
+  pushMultiLocal(localSnap);
+  remoteLiveStream.push(remoteSnap);
+
+  let multiTree = multiHarness.renderer.rerender();
+  let multiText = collectText(multiTree);
+  assert.match(multiText, /65\s*tok\/s/);
+  assert.match(multiText, /Local Runner/);
+  assert.match(multiText, /Remote Runner/);
+
+  // Local transitions to error -> stale 45 discarded, only Beta's 20 remains + partial warning shown.
+  multiSubState = { status: "error", error: new Error("ws closed") };
+  multiTree = multiHarness.renderer.rerender();
+  multiText = collectText(multiTree);
+  assert.match(multiText, /部分主机实时订阅异常，其余在线主机仍正常汇总：Alpha（ws closed）/);
+  assert.doesNotMatch(multiText, /实时订阅异常：/);
+  assert.doesNotMatch(multiText, /65\s*tok\/s/);
+  assert.doesNotMatch(multiText, /Local Runner/);
+  assert.match(multiText, /Remote Runner/);
+  assert.match(multiText, /20\s*tok\/s/);
+
+  // Local transitions to closed -> stale 45 still discarded, only Beta's 20 remains + closed partial warning shown.
+  multiSubState = { status: "closed" };
+  multiTree = multiHarness.renderer.rerender();
+  multiText = collectText(multiTree);
+  assert.match(multiText, /部分主机实时订阅异常，其余在线主机仍正常汇总：Alpha（实时订阅已关闭）/);
+  assert.doesNotMatch(multiText, /实时订阅异常：/);
+  assert.doesNotMatch(multiText, /65\s*tok\/s/);
+  assert.doesNotMatch(multiText, /Local Runner/);
+  assert.match(multiText, /Remote Runner/);
+  assert.match(multiText, /20\s*tok\/s/);
+
+  for (const unsub of activeFeedUnsubs) unsub();
+  stopA();
+  stopB();
 });

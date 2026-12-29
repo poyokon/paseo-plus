@@ -11,7 +11,7 @@ const { buildBotHostIndexes, resolveWorkspaceBot, resolveBotProjectDisplayName, 
 const { botRecordSchema, BOT_ID_METADATA_KEY } = await import("../../shared/bots");
 const { botWorkspaceThreadGroup, shouldHideBotWorkspace } = await import("../sidebar-view/model");
 const { taskOwnerLookup } = await import("../../shared/bot-workspaces");
-const { compileTsx, createRenderer } = await import("../../test-support/tsx-renderer");
+const { compileTsx, createRenderer, collectText, findAll } = await import("../../test-support/tsx-renderer");
 
 function fixture() {
   const streams: { push: (value: unknown) => void; close: () => void; releases: number }[] = [];
@@ -306,18 +306,217 @@ test("bot avatar key status and CompanionPicker isolate React Query keys per hos
   const modalExports: Record<string, unknown> = {};
   compileTsx(new URL("./bot-editor-modal.tsx", import.meta.url))(modalExports, key => baseModules[key]);
   const CompanionPicker = modalExports.CompanionPicker;
-  renderer.render({
-    type: CompanionPicker,
-    props: { theme, hostId: "host-a", role: "dev", accent: "#09f", busy: false, onApply: () => {} },
-    key: "host-a",
-  });
-  renderer.render({
-    type: CompanionPicker,
-    props: { theme, hostId: "host-b", role: "dev", accent: "#09f", busy: false, onApply: () => {} },
-    key: "host-b",
-  });
-  assert.deepEqual(seenQueryKeys.slice(-2), [
-    ["bot-avatar-preview", "host-a", ""],
-    ["bot-avatar-preview", "host-b", ""],
+  const applied: Array<{ hostId: string; id: string }> = [];
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+
+  for (const hostId of ["host-a", "host-b"]) {
+    const props = {
+      theme,
+      hostId,
+      role: "dev",
+      accent: "#09f",
+      busy: false,
+      onApply: (id: string) => { applied.push({ hostId, id }); },
+    };
+    const initialTree = renderer.render({ type: CompanionPicker, props, key: hostId });
+    assert.deepEqual(seenQueryKeys.at(-1), ["bot-avatar-preview", hostId, ""]);
+
+    const generateButton = findAll(initialTree, node => node.type === "Button" && node.props.label === "AI 生成头像")[0];
+    assert.ok(generateButton, `expected generate button for ${hostId}`);
+    (generateButton.props.onPress as () => void)();
+    await flush();
+
+    const previewTree = renderer.render({ type: CompanionPicker, props, key: hostId });
+    assert.deepEqual(seenQueryKeys.at(-1), ["bot-avatar-preview", hostId, "job-1"]);
+
+    const previewImage = findAll(previewTree, node => node.type === "Image" && node.props.accessibilityLabel === "白色伙伴头像预览")[0];
+    assert.ok(previewImage, `expected preview image for ${hostId}`);
+    (previewImage.props.onLoad as () => void)();
+
+    const readyTree = renderer.render({ type: CompanionPicker, props, key: hostId });
+    const applyButton = findAll(readyTree, node => node.type === "Button" && node.props.label === "使用此头像")[0];
+    assert.ok(applyButton, `expected apply button for ${hostId}`);
+    assert.equal(applyButton.props.disabled, false);
+    (applyButton.props.onPress as () => void)();
+    await flush();
+  }
+
+  assert.deepEqual(applied, [
+    { hostId: "host-a", id: "job-1" },
+    { hostId: "host-b", id: "job-1" },
   ]);
+  assert.deepEqual(writtenCache, [
+    { key: ["bot-avatar", "host-a", "job-1"], data: { image: "webpdata" } },
+    { key: ["bot-avatar", "host-b", "job-1"], data: { image: "webpdata" } },
+  ]);
+});
+
+test("BotsSettingsScreen resets draft, uncontrolled workspace input, and child state when switching hosts with the same revision", async () => {
+  const renderer = createRenderer();
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  const theme = {
+    colors: {
+      surface0: "#000", surface1: "#111", surface2: "#222", border: "#333",
+      foreground: "#fff", foregroundMuted: "#aaa", accent: "#09f", accentForeground: "#fff",
+      statusWarning: "#fa0", statusSuccess: "#0a0", statusDanger: "#f00",
+    },
+  };
+
+  type HostSettingsData = {
+    revision: string;
+    values: {
+      workspaceRoot: string;
+      hideSidebarEntry: boolean;
+      projectMode: "shared" | "per_bot";
+      projectId: string;
+    };
+  };
+  const hostSettings: Record<string, HostSettingsData> = {
+    "host-a": {
+      revision: "1",
+      values: { workspaceRoot: "/srv/a", hideSidebarEntry: false, projectMode: "shared", projectId: "proj-a" },
+    },
+    "host-b": {
+      revision: "1",
+      values: { workspaceRoot: "/srv/b", hideSidebarEntry: true, projectMode: "per_bot", projectId: "proj-b" },
+    },
+  };
+  let activeHostId = "host-a";
+  const savedCalls: Array<{ hostId: string; values: unknown; revision: string }> = [];
+  const upstreamSnapshots: Array<{ hostId: string; mountedFor: string }> = [];
+
+  function MockSettingsInput(props: {
+    ref?: (handle: { getText(): string; replaceText(text: string): void } | null) => void;
+    label?: string;
+    initialValue?: string;
+    onChangeText?: (text: string) => void;
+  }) {
+    const textRef = renderer.react.useRef(props.initialValue ?? "");
+    const handleRef = renderer.react.useRef({
+      getText: () => textRef.current,
+      replaceText: (next: string) => { textRef.current = next; },
+    });
+    if (typeof props.ref === "function") props.ref(handleRef.current);
+    return renderer.reactRuntime.jsx("MockSettingsInput", {
+      label: props.label,
+      initialValue: props.initialValue,
+      currentText: textRef.current,
+      onChangeText: (next: string) => {
+        textRef.current = next;
+        props.onChangeText?.(next);
+      },
+    });
+  }
+
+  function MockUpstreamSettings(props: { hostId: string }) {
+    const [mountedFor] = renderer.react.useState(props.hostId);
+    upstreamSnapshots.push({ hostId: props.hostId, mountedFor });
+    return renderer.reactRuntime.jsx("MockUpstreamSettings", { hostId: props.hostId, mountedFor });
+  }
+
+  const modules: Record<string, unknown> = {
+    react: renderer.react,
+    "react/jsx-runtime": renderer.reactRuntime,
+    "react-native": { Text: "Text", View: "View" },
+    "@getpaseo/plugin/client": {
+      useRpc: () => async () => ({ source: "none" }),
+      useSettings: () => {
+        const hostId = activeHostId;
+        const current = hostSettings[hostId];
+        return {
+          status: "ready" as const,
+          revision: current.revision,
+          values: current.values,
+          saving: false,
+          saveError: null,
+          reload: async () => {},
+          save: async (values: unknown, revision: string) => {
+            savedCalls.push({ hostId, values, revision });
+            return true;
+          },
+        };
+      },
+    },
+    "@getpaseo/plugin/client/ui": {
+      SettingsCard: "SettingsCard",
+      SettingsSwitch: "SettingsSwitch",
+      SettingsInput: MockSettingsInput,
+      SettingsSection: "SettingsSection",
+      useToast: () => ({ show() {}, error() {} }),
+    },
+    "@tanstack/react-query": {
+      useQueryClient: () => ({ cancelQueries: async () => {}, setQueryData: () => {} }),
+      useQuery: () => ({ data: { source: "none" }, isError: false }),
+    },
+    "../../shared/bots": await import("../../shared/bots"),
+    "../ui/primitives": { Button: "Button", Notice: "Notice", SegmentedControl: "SegmentedControl", row: {} },
+    "../ui/settings-page": { SettingsFeedback: "SettingsFeedback" },
+    "../ui/tokens": { font: { body: 14, small: 12 }, space: { xs: 4, sm: 8, md: 12, lg: 16 } },
+    "./upstream-settings": { UpstreamSettings: MockUpstreamSettings },
+    "./model": { formatBotRpcError: () => "err" },
+  };
+
+  const settingsExports: Record<string, unknown> = {};
+  compileTsx(new URL("./settings-screen.tsx", import.meta.url))(settingsExports, key => modules[key]);
+  const BotsSettingsScreen = settingsExports.BotsSettingsScreen;
+
+  const renderForHost = (hostId: string) => {
+    activeHostId = hostId;
+    return renderer.render({
+      type: BotsSettingsScreen,
+      props: { theme, host: { id: hostId, label: hostId } },
+      key: null,
+    });
+  };
+  const getWorkspaceInput = (tree: unknown) =>
+    findAll(tree, node => node.type === "MockSettingsInput" && node.props.label === "默认工作区目录")[0];
+  const getSaveButton = (tree: unknown) =>
+    findAll(tree, node => node.type === "Button" && node.props.label === "保存 Bot 设置")[0];
+  const getHideSwitch = (tree: unknown) =>
+    findAll(tree, node => node.type === "SettingsSwitch")[0];
+  const getProjectModeControl = (tree: unknown) =>
+    findAll(tree, node => node.type === "SegmentedControl")[0];
+
+  const hostAInitial = renderForHost("host-a");
+  assert.equal(getWorkspaceInput(hostAInitial).props.currentText, "/srv/a");
+  assert.equal(getHideSwitch(hostAInitial).props.value, false);
+  assert.equal(getProjectModeControl(hostAInitial).props.value, "shared");
+  assert.equal(getSaveButton(hostAInitial).props.disabled, true);
+
+  (getWorkspaceInput(hostAInitial).props.onChangeText as (next: string) => void)("/srv/a-custom");
+  (getHideSwitch(hostAInitial).props.onValueChange as (next: boolean) => void)(true);
+  (getProjectModeControl(hostAInitial).props.onChange as (next: "shared" | "per_bot") => void)("per_bot");
+
+  const hostADirty = renderForHost("host-a");
+  assert.equal(getWorkspaceInput(hostADirty).props.currentText, "/srv/a-custom");
+  assert.equal(getSaveButton(hostADirty).props.disabled, false);
+  assert.match(collectText(hostADirty), /有未保存的更改/);
+
+  const hostBTree = renderForHost("host-b");
+  assert.equal(getWorkspaceInput(hostBTree).props.initialValue, "/srv/b");
+  assert.equal(getWorkspaceInput(hostBTree).props.currentText, "/srv/b");
+  assert.equal(getHideSwitch(hostBTree).props.value, true);
+  assert.equal(getProjectModeControl(hostBTree).props.value, "per_bot");
+  assert.equal(getSaveButton(hostBTree).props.disabled, true);
+  assert.doesNotMatch(collectText(hostBTree), /有未保存的更改/);
+  assert.deepEqual(upstreamSnapshots.at(-1), { hostId: "host-b", mountedFor: "host-b" });
+  assert.equal(savedCalls.length, 0);
+
+  (getWorkspaceInput(hostBTree).props.onChangeText as (next: string) => void)("/srv/b-custom");
+  const hostBDirty = renderForHost("host-b");
+  assert.equal(getSaveButton(hostBDirty).props.disabled, false);
+  (getSaveButton(hostBDirty).props.onPress as () => void)();
+  await flush();
+
+  assert.deepEqual(savedCalls, [{
+    hostId: "host-b",
+    revision: "1",
+    values: {
+      workspaceRoot: "/srv/b-custom",
+      hideSidebarEntry: true,
+      openMode: "native",
+      projectMode: "per_bot",
+      projectId: "proj-b",
+    },
+  }]);
 });

@@ -49,6 +49,7 @@ import { FactorySessionDetailView } from "./session-detail";
 import { FactorySettingsScreen } from "./settings";
 import { FactoryStartModal } from "./start-modal";
 import {
+  disconnectedFactoryStore,
   FactoryStoreProvider,
   openFactoryPanel,
   useFactoryFeed,
@@ -90,8 +91,7 @@ function MaybeFactoryStoreProvider({
   store: FactoryStore | null;
   children: ReactNode;
 }) {
-  if (!store) return <>{children}</>;
-  return <FactoryStoreProvider store={store}>{children}</FactoryStoreProvider>;
+  return <FactoryStoreProvider store={store ?? disconnectedFactoryStore}>{children}</FactoryStoreProvider>;
 }
 
 function HostTag({ theme, label }: { theme: PluginTheme; label: string }) {
@@ -626,6 +626,7 @@ function SelectedRunBenchPane({
             run={run}
             session={activeSession}
             allSessions={sessions}
+            hostId={runHostId}
             readOnly={readOnly}
             onBackToRun={onSelectOverview}
             onSelectSession={onSelectSession}
@@ -636,6 +637,7 @@ function SelectedRunBenchPane({
             key={`${runHostId}:${run.id}`}
             theme={theme}
             run={run}
+            hostId={runHostId}
             readOnly={readOnly}
             showTitle
             workbench
@@ -712,58 +714,71 @@ function BatchCleanupDialog({
     setReceipt([]);
     try {
       const selectedRows = rows.filter((row) => keys.includes(row.key));
-      const grouped = new Map<string, { feed: FactoryFeed; rows: typeof selectedRows }>();
+      const grouped = new Map<string, { feed: FactoryFeed; hostLabel: string; rows: typeof selectedRows }>();
       for (const row of selectedRows) {
-        const bucket = grouped.get(row.hostId) ?? { feed: row.feed, rows: [] };
+        const bucket = grouped.get(row.hostId) ?? { feed: row.feed, hostLabel: row.hostLabel, rows: [] };
         bucket.rows.push(row);
         grouped.set(row.hostId, bucket);
       }
 
       const succeededKeys: string[] = [];
+      const failedKeys: string[] = [];
+      const hostErrors: string[] = [];
       const skippedEntries: { key: string; title: string; hostLabel: string; reason?: FactoryRunSafety["skipReason"] }[] = [];
       const nextSkips = new Map(skips);
 
       for (const [, group] of grouped) {
         const runIds = group.rows.map((row) => row.runId);
-        const result = permanent
-          ? await group.feed.deleteRuns({ runIds, protectPendingWorktrees: true })
-          : await group.feed.discardRuns({ runIds });
-        const succeededIds = "deletedIds" in result ? result.deletedIds : result.discardedIds;
-        for (const id of succeededIds) {
-          const match = group.rows.find((row) => row.runId === id);
-          if (match) succeededKeys.push(match.key);
-        }
-        for (const id of result.skippedIds) {
-          const match = group.rows.find((row) => row.runId === id);
-          const reason = result.skipped?.find((item) => item.runId === id)?.reason;
-          if (match) {
-            nextSkips.set(match.key, {
-              runId: match.runId,
-              worktreeStatus: "unknown",
-              skipReason: reason,
-            });
-            skippedEntries.push({
-              key: match.key,
-              title: match.title,
-              hostLabel: match.hostLabel,
-              reason,
-            });
+        try {
+          const result = permanent
+            ? await group.feed.deleteRuns({ runIds, protectPendingWorktrees: true })
+            : await group.feed.discardRuns({ runIds });
+          const succeededIds = "deletedIds" in result ? result.deletedIds : result.discardedIds;
+          for (const id of succeededIds) {
+            const match = group.rows.find((row) => row.runId === id);
+            if (match) succeededKeys.push(match.key);
           }
+          for (const id of result.skippedIds) {
+            const match = group.rows.find((row) => row.runId === id);
+            const reason = result.skipped?.find((item) => item.runId === id)?.reason;
+            if (match) {
+              nextSkips.set(match.key, {
+                runId: match.runId,
+                worktreeStatus: "unknown",
+                skipReason: reason,
+              });
+              skippedEntries.push({
+                key: match.key,
+                title: match.title,
+                hostLabel: match.hostLabel,
+                reason,
+              });
+            }
+          }
+        } catch (cause) {
+          for (const row of group.rows) failedKeys.push(row.key);
+          hostErrors.push(showHostBadge ? `[${group.hostLabel}] ${String(cause)}` : String(cause));
         }
       }
 
-      setFinished((previous) => [...previous, ...succeededKeys]);
-      setSelected([]);
+      if (succeededKeys.length > 0) {
+        setFinished((previous) => [...previous, ...succeededKeys]);
+      }
+      setSelected(failedKeys);
       setSkips(nextSkips);
-      setReceipt([
-        `${permanent ? "已永久删除记录" : "已放弃并归档"} ${succeededKeys.length} 项，跳过 ${skippedEntries.length} 项`,
-        ...skippedEntries.map((item) => {
-          const prefix = showHostBadge ? `[${item.hostLabel}] ${item.title}` : item.title;
-          return `${prefix}：${batchSkipLabel(item.reason)}`;
-        }),
-      ]);
-    } catch (cause) {
-      setError(String(cause));
+      if (hostErrors.length > 0) {
+        setError(hostErrors.join("；"));
+      }
+      if (succeededKeys.length > 0 || skippedEntries.length > 0 || hostErrors.length === 0) {
+        const summarySuffix = failedKeys.length > 0 ? `，失败 ${failedKeys.length} 项` : "";
+        setReceipt([
+          `${permanent ? "已永久删除记录" : "已放弃并归档"} ${succeededKeys.length} 项，跳过 ${skippedEntries.length} 项${summarySuffix}`,
+          ...skippedEntries.map((item) => {
+            const prefix = showHostBadge ? `[${item.hostLabel}] ${item.title}` : item.title;
+            return `${prefix}：${batchSkipLabel(item.reason)}`;
+          }),
+        ]);
+      }
     } finally {
       setBusy(false);
     }
@@ -1018,6 +1033,8 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
     setLastParamHostId(params.hostId);
     if (params.hostId) {
       setHostFilter(params.hostId);
+    } else if (params.runId && hostFilter !== "all" && hostFilter !== host.id) {
+      setHostFilter("all");
     }
     if (params.runId) {
       setSelectedId(params.runId);
@@ -1034,7 +1051,7 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
       const isCurrent = hostId === host.id;
       const entryFeed = reg?.feed ?? (isCurrent ? currentFeed : null);
       const entryStore = reg?.store ?? (isCurrent ? currentStore : null);
-      const status = summary?.status ?? (reg && isFactoryHostConnected(reg) ? "online" : "offline");
+      const status = summary?.status ?? (entryFeed && isFactoryHostConnected(entryFeed) ? "online" : "offline");
       const connected = Boolean(
         entryFeed &&
         isFactoryHostConnected(entryFeed) &&
@@ -1482,14 +1499,23 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
     .filter(Boolean)
     .join(" · ");
 
-  const resolvedStartHostId = writableHosts.some((option) => option.id === startTargetHostId)
+  const resolvedStartHostId = startOpen
     ? startTargetHostId
-    : effectiveHostFilter !== "all"
-      ? effectiveHostFilter
-      : writableHosts[0]?.id ?? host.id;
+    : writableHosts.some((option) => option.id === startTargetHostId)
+      ? startTargetHostId
+      : effectiveHostFilter !== "all"
+        ? effectiveHostFilter
+        : writableHosts[0]?.id ?? host.id;
   const resolvedStartOption = hostOptions.find((option) => option.id === resolvedStartHostId) ?? null;
   const resolvedStartStore = resolvedStartOption?.store ?? (resolvedStartHostId === host.id ? currentStore : null);
-  const resolvedStartReadOnly = resolvedStartOption ? !resolvedStartOption.connected : singleHostReadOnly;
+  const resolvedStartReadOnly = resolvedStartOption
+    ? !resolvedStartOption.connected
+    : resolvedStartHostId === host.id
+      ? singleHostReadOnly
+      : true;
+  const resolvedStartHostLabel = isMultiHost
+    ? (resolvedStartOption?.label ?? hostLabels.get(resolvedStartHostId) ?? resolvedStartHostId)
+    : undefined;
 
   return (
     <View onLayout={handleLayout} style={{ flex: 1, backgroundColor: t.surface0 }}>
@@ -1762,6 +1788,7 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
         <FactoryStartModal
           theme={theme}
           hostId={resolvedStartHostId}
+          hostLabel={resolvedStartHostLabel}
           open={startOpen}
           readOnly={resolvedStartReadOnly}
           onOpenChange={setStartOpen}

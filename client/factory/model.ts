@@ -2811,8 +2811,7 @@ export function resolveScopedWorkbenchSelection<T extends ScopedFactoryRun>(
 ): { kind: "run"; entry: T } | { kind: "session"; entry: T; agentId: string } | null {
   function findByRunId(runId: string): T | undefined {
     if (selectedHostId) {
-      const exact = entries.find((item) => item.hostId === selectedHostId && item.run.id === runId);
-      if (exact) return exact;
+      return entries.find((item) => item.hostId === selectedHostId && item.run.id === runId);
     }
     return entries.find((item) => item.run.id === runId);
   }

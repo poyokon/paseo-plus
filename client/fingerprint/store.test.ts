@@ -749,4 +749,42 @@ test("FingerprintOverviewTab supports hostId=all aggregation, per-host RPC routi
   );
   assert.match(collectText(panelTree), /model-b/);
   assert.equal(toastErrors.length, 0);
+
+  // 5. Duplicate host labels with colliding 6-char hostId prefixes fall back to full hostId
+  const prod1 = createHostClient("server-prod-01", "研发主机");
+  const prod2 = createHostClient("server-prod-02", "研发主机");
+  const stopProd1 = connectFingerprintStore(prod1.client);
+  const stopProd2 = connectFingerprintStore(prod2.client);
+  t.after(() => { stopProd1(); stopProd2(); });
+  await setImmediate();
+
+  const sharedTarget = makeTargetItem("gpt-5", "normal");
+  prod1.emit({ items: [sharedTarget] });
+  prod2.emit({ items: [sharedTarget] });
+
+  const collidedTree = renderer.render(
+    renderer.reactRuntime.jsx(FingerprintOverviewTab, { theme, hostId: "all" }),
+  );
+  const collidedText = collectText(collidedTree);
+  assert.match(collidedText, /研发主机 \(server-prod-01\)/);
+  assert.match(collidedText, /研发主机 \(server-prod-02\)/);
+  assert.doesNotMatch(collidedText, /研发主机 \(server\)/);
+
+  // 6. Single-host cards key by specificHostId so switching hosts with the same target resets tooltip state
+  const prod1Tree = renderer.render(
+    renderer.reactRuntime.jsx(FingerprintOverviewTab, { theme, hostId: "server-prod-01" }),
+  );
+  const prod1Bars = findPressables(prod1Tree, /正常/);
+  assert.equal(prod1Bars.length, 1);
+  (prod1Bars[0].props.onPress as () => void)();
+
+  const prod1PinnedTree = renderer.render(
+    renderer.reactRuntime.jsx(FingerprintOverviewTab, { theme, hostId: "server-prod-01" }),
+  );
+  assert.equal(findPressables(prod1PinnedTree, "关闭探测详情").length, 1);
+
+  const prod2Tree = renderer.render(
+    renderer.reactRuntime.jsx(FingerprintOverviewTab, { theme, hostId: "server-prod-02" }),
+  );
+  assert.equal(findPressables(prod2Tree, "关闭探测详情").length, 0);
 });

@@ -1018,6 +1018,9 @@ export function mergeLiveSpeedSnapshots(
   const multiHost = options.multiHost ?? inputs.length > 1;
 
   let generatedAt = 0;
+  for (const { snapshot } of inputs) {
+    if (snapshot.generatedAt > generatedAt) generatedAt = snapshot.generatedAt;
+  }
   let maxBucketAt = -Infinity;
   let minStartAt = Infinity;
 
@@ -1041,7 +1044,6 @@ export function mergeLiveSpeedSnapshots(
   const calibrations: Record<string, number> = {};
 
   for (const { hostId, hostLabel, snapshot } of inputs) {
-    generatedAt = Math.max(generatedAt, snapshot.generatedAt);
     minStartAt = Math.min(minStartAt, snapshot.startAt);
 
     now.throughput60s += snapshot.now.throughput60s;
@@ -1119,12 +1121,20 @@ export function mergeLiveSpeedSnapshots(
       }
     }
 
+    const clockOffset = generatedAt - snapshot.generatedAt;
     for (const agent of snapshot.agents) {
+      const lastActiveAt = Math.max(0, agent.lastActiveAt + clockOffset);
+      const lastOutputAt =
+        typeof agent.lastOutputAt === "number"
+          ? Math.max(0, agent.lastOutputAt + clockOffset)
+          : agent.lastOutputAt;
       agents.push({
         ...agent,
         key: multiHost ? `${hostId}:${agent.key}` : agent.key,
         hostId,
         hostLabel: multiHost ? hostLabel ?? hostId : hostLabel,
+        lastActiveAt,
+        ...(lastOutputAt !== undefined ? { lastOutputAt } : {}),
       });
     }
 

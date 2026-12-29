@@ -380,7 +380,12 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
   const [localSnapshot, setLocalSnapshot] = useState<LiveSpeedSnapshot | null>(null);
   const localSubInput = useMemo(() => ({ windowMinutes }), [windowMinutes]);
   const localSubState = useSubscription(watchLiveSpeedSubscription, localSubInput, setLocalSnapshot);
-  const localSubError = localSubState.status === "error" ? localSubState.error.message : null;
+  const localSubError =
+    localSubState.status === "error"
+      ? localSubState.error.message.trim() || "实时订阅异常"
+      : localSubState.status === "closed"
+        ? "实时订阅已关闭"
+        : null;
 
   const remoteSubTargets = useMemo(
     () =>
@@ -405,15 +410,14 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
 
     for (const target of targets) {
       if (target.hostId === host.id) {
-        if (localSnapshot) {
+        if (localSubError) {
+          failures.push({ hostId: target.hostId, hostLabel: target.label, error: localSubError });
+        } else if (localSnapshot) {
           activeSnapshots.push({
             hostId: target.hostId,
             hostLabel: isAllHosts ? target.label : undefined,
             snapshot: localSnapshot,
           });
-        }
-        if (localSubError) {
-          failures.push({ hostId: target.hostId, hostLabel: target.label, error: localSubError });
         }
         continue;
       }
