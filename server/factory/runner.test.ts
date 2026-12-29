@@ -38,6 +38,7 @@ const {
   FACTORY_SLOT_LABELS,
   FactoryRepoTargetSchema,
   FactoryRunSchema,
+  FactorySettingsSchema,
   FactorySnapshotSchema,
 } = await import("../../shared/factory");
 const { recoveryInventory } = await import("./runner-recovery");
@@ -505,6 +506,93 @@ async function makeTempDir(t: TestContext, close?: () => Promise<void> | undefin
   return dir;
 }
 
+test("restart restores pending and retained Preview leases before cleanup, including late settings", async t => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const settings = FactorySettingsSchema.parse({
+    dockerEnvironments: [{ id: "test", name: "Test", sshHost: "preview.test", previewDomain: "preview.test" }],
+  });
+  await writeFile(join(dir, "compose.yaml"), "services: {}\n");
+  await writeFile(join(dir, ".paseo-factory.json"), JSON.stringify({
+    version: 1, target: "remote-docker", preview: { composeFile: "compose.yaml" },
+  }));
+  const now = makeClock()();
+  const original = new RealHostChecksManager({ execFile: async () => ({ stdout: "", stderr: "" }) });
+  const pending = async (id: string) => {
+    const preview = await original.syncHybridPreview({ runId: id, cwd: dir, settings });
+    assert.ok(preview.remoteLease);
+    return FactoryRunSchema.parse({
+      ...createRun({ id, projectId: id, projectName: id, workspaceId: id, workspaceName: id,
+        cwd: dir, requirement: "Preview", previewEnvId: "test" }, now),
+      phase: "review", status: "ready", preview,
+    });
+  };
+  const accept = await pending("accept");
+  const discard = await pending("discard");
+  const retained = await pending("retained");
+  const released = await pending("released");
+  const repos = await Promise.all(["api", "web"].map(async alias => {
+    const preview = await original.syncHybridPreview({
+      runId: "multi", leaseKey: buildRepoLeaseKey("preview", "multi", alias), cwd: dir, settings,
+    });
+    assert.ok(preview.remoteLease);
+    return FactoryRepoTargetSchema.parse({ projectId: alias, projectName: alias, alias,
+      workspaceId: alias, workspaceName: alias, cwd: dir, preview });
+  }));
+  await original.close();
+  const multi = { ...accept, id: "multi", workspaceId: "multi", repos, preview: repos[0]!.preview };
+  const delivery: FactoryDelivery = { mode: "keep-branch", targetBranch: null, prUrl: null,
+    commitSha: null, worktreeCleaned: false, summary: "kept", at: now };
+  await store.save([accept, discard, multi, ...[retained, released].map(run => FactoryRunSchema.parse({
+    ...run, phase: "done", status: "done", delivery: { ...delivery, previewReleased: run === released },
+  }))]);
+  for (const late of [false, true]) {
+    const commands: string[] = [];
+    const hostChecks = new RealHostChecksManager({ reportsRoot: join(dir, "reports"), execFile: async (file, args) => {
+      assert.equal(file, "ssh");
+      commands.push(args.at(-1)!);
+      return { stdout: "", stderr: "" };
+    } });
+    const restore = t.mock.method(hostChecks, "restorePreviewLease");
+    const runner = new FactoryRunner({
+      store, hostChecks, settings: async () => {
+        if (late) throw new Error("settings pending");
+        return settings;
+      },
+      deliver: async input => { await input.onReleasePreview?.(); return delivery; },
+    });
+    t.after(() => runner.close());
+    const current = await runner.getRun(accept.id);
+    assert.equal(current?.preview?.url, accept.preview?.url);
+    assert.match(current?.preview?.note ?? "", /尚未重新验证/);
+    if (late) {
+      assert.equal(restore.mock.callCount(), 0);
+      runner.updateSettings(settings);
+    }
+    assert.deepEqual(restore.mock.calls.map(call => call.arguments[1]).sort(), [
+      accept.id, discard.id, retained.id, ...repos.map(repo => buildRepoLeaseKey("preview", multi.id, repo.alias)),
+    ].sort());
+    assert.equal(commands.length, 0);
+    if (!late) {
+      await runner.close();
+      assert.equal(commands.length, 0);
+      continue;
+    }
+    const { paseo } = createFakePaseo(() => runner.getToolHandlers(), async () => {});
+    await runner.releaseWorkspacePreviews(retained.workspaceId);
+    await runner.releaseWorkspacePreviews(retained.workspaceId);
+    assert.equal((await runner.getRun(retained.id))?.preview?.url, null);
+    await runner.releaseWorkspacePreviews("api");
+    await runner.discardRun({ runId: discard.id, expectedRevision: discard.revision }, paseo);
+    const done = await runner.acceptRun({ runId: accept.id, expectedRevision: accept.revision, mode: "keep-branch" }, paseo);
+    assert.equal(done.delivery?.previewReleased, true);
+    assert.equal(commands.length, 5);
+    for (const { preview } of [accept, discard, retained, ...repos]) {
+      assert.equal(commands.filter(cmd => cmd.includes("# factory-lease " + preview!.remoteLease!.marker)).length, 1);
+    }
+  }
+});
+
 test("workspace archive hook releases matching previews and contains corrupt-store rejection", { timeout: 5000 }, async (t) => {
   const dir = await makeTempDir(t);
   const dataDir = process.env.PASEO_PLUS_DATA_DIR;
@@ -548,7 +636,7 @@ test("workspace archive hook releases matching previews and contains corrupt-sto
   });
   await archiveHook(event);
   await released;
-  assert.deepEqual(release.mock.calls.map(({ arguments: args }) => args), [[run.id]]);
+  assert.deepEqual(release.mock.calls.map(({ arguments: args }) => args), [[run.id, []]]);
 
   const corruptBytes = '[{"id":';
   await writeFile(store.filePath, corruptBytes);

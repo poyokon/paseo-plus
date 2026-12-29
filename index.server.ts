@@ -22,6 +22,7 @@ import { registerSupervisorWorkspaces } from "./server/worktrees/supervisor";
 import { registerQuickChoices } from "./server/quick-choices/feature";
 import { registerRichReply } from "./server/rich-reply/feature";
 import { registerQuota } from "./server/quota/service";
+import { registerSchedules } from "./server/schedules/service";
 import { registerSecretInput } from "./server/secret-input/service";
 import { registerTokenStats } from "./server/token-stats/service";
 import { readLocation, writeLocation } from "./shared/location";
@@ -53,6 +54,7 @@ export default function contribute(server: PluginServerContext) {
   const cleanupStats = registerObservatoryStats(server);
   const cleanupInsights = registerInsights(server);
   const cleanupQuota = registerQuota(server);
+  const cleanupSchedules = registerSchedules(server);
   const botSettings = server.registerSettings(botsSettings);
   const upstream = new UpstreamBots();
   const cleanupBots = registerBots(server, undefined, {
@@ -114,6 +116,7 @@ export default function contribute(server: PluginServerContext) {
     await cleanupSecretInput();
     await cleanupStats();
     await cleanupQuota();
+    await cleanupSchedules();
     await tokenStats.close();
     cleanupDispatchMode();
     await cleanupAutoTitle();

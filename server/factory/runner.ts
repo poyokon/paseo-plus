@@ -468,11 +468,11 @@ export class FactoryRunner {
           await this.ensureLoaded();
           if (runId) {
             const found = this.runs.get(runId);
-            return found ? [structuredClone(found)] : [];
+            return found ? [this.withPreviewStatus(structuredClone(found))] : [];
           }
           return [...this.runs.values()]
             .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
-            .map((run) => structuredClone(run));
+            .map((run) => this.withPreviewStatus(structuredClone(run)));
         },
         onDeployStaging: (runId, stagingEnvId, repoId) =>
           this.deployStaging({ runId, stagingEnvId, ...(repoId ? { repoId } : {}) }),
@@ -497,15 +497,42 @@ export class FactoryRunner {
     if (this.closed) return;
     const previous = this.cachedSettings;
     this.cachedSettings = next;
+    if (this.loaded && !this.store.storageWarning && previous?.dockerEnvironments !== next.dockerEnvironments) {
+      this.restorePreviewLeases(next);
+    }
     if (previous?.prPollIntervalSeconds !== next.prPollIntervalSeconds) this.prPollDue.clear();
     this.schedulePrPolling();
     void this.broadcast();
   }
 
+  private repoPreviewReleased(run: FactoryRun, repo: FactoryRun["repos"][number]): boolean {
+    return repo.previewReleased || Boolean(run.delivery?.repos?.some(entry =>
+      entry.projectId === repo.projectId && entry.previewReleased));
+  }
+
+  private withPreviewStatus(run: FactoryRun): FactoryRun {
+    const released = run.delivery?.previewReleased || this.deliveryPreviewReleased(run.id);
+    const update = (preview: FactoryPreview | null, repoReleased: boolean) => {
+      if (preview?.source !== "remote-docker" || !preview.remoteLease || preview.status !== "ready") return;
+      if (released || repoReleased) {
+        preview.status = "unavailable";
+        preview.url = null;
+        preview.note = "远端 Preview 已释放";
+      } else if (!this.previewSyncGenerations.has(run.id)) {
+        preview.note = "重启前记录为就绪，尚未重新验证远端 Preview 是否可用";
+      }
+    };
+    const primary = run.preview?.remoteLease;
+    update(run.preview, Boolean(primary && run.repos.some(repo =>
+      repo.preview?.remoteLease?.binding === primary.binding && this.repoPreviewReleased(run, repo))));
+    for (const repo of run.repos) update(repo.preview, this.repoPreviewReleased(run, repo));
+    return run;
+  }
+
   async getRun(runId: string): Promise<FactoryRun | null> {
     await this.ensureLoaded();
     const run = this.runs.get(runId);
-    return run ? structuredClone(run) : null;
+    return run ? this.withPreviewStatus(structuredClone(run)) : null;
   }
 
   private pendingCheckQueuesForRun(runId: string): Promise<unknown>[] {
@@ -733,8 +760,10 @@ export class FactoryRunner {
         }
       }
     }
+    const settings = await this.readSettings();
+    this.assertOpen();
+    this.restorePreviewLeases(settings);
     this.loaded = true;
-    await this.readSettings();
     this.schedulePrPolling();
     if (!this.closed && this.lastPaseo) {
       this.scheduleNotificationFlush();
@@ -2116,25 +2145,46 @@ export class FactoryRunner {
     }
   }
 
+  private restorePreviewLeases(settings: FactorySettings): void {
+    for (const run of this.runs.values()) {
+      if (this.deliveryPreviewReleased(run.id) || this.activePreviewSyncs.has(run.id)) continue;
+      if (run.preview?.remoteLease || run.repos.some(repo => repo.preview?.remoteLease)) {
+        this.restoreRunPreviewLeases(run, settings);
+      }
+    }
+  }
+
+  private restoreRunPreviewLeases(run: FactoryRun, settings: FactorySettings): string[] {
+    if (run.delivery?.previewReleased) return [];
+    const env = resolveDockerEnvByRole(settings, "preview", run.previewEnvId);
+    const keys: string[] = [];
+    const restore = (key: string, preview: FactoryPreview | null) => {
+      if (preview?.status !== "ready" && preview?.status !== "failed") return;
+      keys.push(key);
+      if (preview.remoteLease && env) this.hostChecks.restorePreviewLease?.(run.id, key, preview, env);
+    };
+    const released = (repo: FactoryRun["repos"][number]) => this.repoPreviewReleased(run, repo);
+    if (isMultiRepoRun(run)) {
+      for (const repo of run.repos) {
+        if (!released(repo)) restore(buildRepoLeaseKey("preview", run.id, repo.alias), repo.preview);
+      }
+      if (!run.repos.some(repo => repo.preview || released(repo))) restore(run.id, run.preview);
+    } else {
+      const repo = run.repos[0];
+      if (!repo || !released(repo)) restore(run.id, run.preview ?? repo?.preview ?? null);
+    }
+    return keys;
+  }
+
   private async releaseDeliveryPreview(runId: string): Promise<void> {
     this.assertOpen();
     if (this.activePreviewSyncs.has(runId)) throw new Error("Preview 仍在同步");
     if (this.deliveryPreviewReleased(runId)) return;
     const generation = this.previewSyncGenerations.get(runId) ?? 0;
     const run = this.runs.get(runId);
-    const mayHoldLease = (preview: FactoryPreview | null) => preview?.status === "ready" || preview?.status === "failed";
-    const keys = run?.repos.filter((repo) => mayHoldLease(repo.preview))
-      .map((repo) => isMultiRepoRun(run) ? buildRepoLeaseKey("preview", runId, repo.alias) : runId) ?? [];
-    if (!keys.length && mayHoldLease(run?.preview ?? null)) keys.push(runId);
-    if (run && keys.length && this.hostChecks.restorePreviewLease) {
-      const settings = await this.readSettings();
-      const env = resolveDockerEnvByRole(settings, "preview", run.previewEnvId);
-      for (const key of keys) {
-        const preview = key === runId ? run.preview :
-          run.repos.find(repo => buildRepoLeaseKey("preview", runId, repo.alias) === key)?.preview;
-        if (preview?.remoteLease) this.hostChecks.restorePreviewLease(runId, key, preview, env);
-      }
-    }
+    const settings = this.cachedSettings ?? await this.readSettings();
+    this.assertOpen();
+    const keys = run ? this.restoreRunPreviewLeases(run, settings) : [];
     const released = await this.raceWithAbort(this.hostChecks.releaseRunPreview(runId, keys), this.shutdownAbort.signal);
     if (released.aborted) this.assertOpen();
     if ((this.previewSyncGenerations.get(runId) ?? 0) !== generation) throw new Error("Preview 同步状态已变化");
@@ -2424,7 +2474,7 @@ export class FactoryRunner {
         .then((res) => res?.self?.serverId?.trim() || null, () => null) : null,
       activePaseo ? readProfiles(activePaseo).then((items) => items.map(toProfileInfo)).catch(() => []) : [],
     ]);
-    return FactorySnapshotSchema.parse({
+    const snapshot = FactorySnapshotSchema.parse({
       ...(this.previewSample === "library-with-card" ? { conversationSample: true } : {}),
       hostId,
       runs: [...this.runs.values(), ...this.previewSamples.filter(sample => !this.runs.has(sample.id))],
@@ -2433,6 +2483,8 @@ export class FactoryRunner {
       settings,
       updatedAt: this.now(),
     });
+    for (const run of snapshot.runs) this.withPreviewStatus(run);
+    return snapshot;
   }
 
   private filterSnapshot(snapshot: FactorySnapshot, filter: FactorySnapshotInput): FactorySnapshot {
@@ -4460,7 +4512,8 @@ export class FactoryRunner {
     for (const run of this.runs.values()) {
       if (this.closed) return;
       if (run.workspaceId === workspaceId || run.repos.some((repo) => repo.workspaceId === workspaceId)) {
-        await this.hostChecks.releaseRunPreview(run.id).catch(() => {});
+        await this.releaseDeliveryPreview(run.id).catch(error =>
+          console.warn("[factory] preview release unconfirmed", run.id, formatError(error)));
       }
     }
   }

@@ -15,7 +15,6 @@ import { MAX_VALID_TURN_MS, MIN_VALID_CALL_MS, validStart } from "./buckets";
 import type { LiveTimingEntry } from "../token-stats/store";
 import { TOKEN_SOURCES, type TokenSource } from "../../shared/token-stats";
 import {
-  MAX_POINT_SPAN_TOKENS,
   NATIVE_LOG_PROVIDERS,
   UnifiedSpeedLedger,
   type LedgerOutputSpan,
@@ -25,7 +24,8 @@ import {
 import { NativeLogTailer } from "./native-logs";
 import {
   AgentTurnTracker,
-  DEFAULT_MAX_TOK_PER_SEC,
+  HIDDEN_OUTPUT_RATIO,
+  MAX_POINT_SPAN_TOKENS,
   PER_TURN_USAGE_PROVIDERS,
   type LiveCharSpanSet,
   type StepRecord,
@@ -44,7 +44,6 @@ const NATIVE_RESCAN_EVERY = 3;
 const PERSIST_DEBOUNCE_MS = 2_000;
 const MAX_CLOCK_SKEW_MS = 5_000;
 const MAX_LIVE_SPAN_TOK_PER_SEC = 300;
-const HIDDEN_OUTPUT_RATIO = 1.5;
 const SUB_AGENT_TOOL_NAME = /^sub[-_. ]?agent$/i;
 
 type PollMode = "active" | "idle";
@@ -131,6 +130,14 @@ function usageSig(u: UsageSnapshot): string {
 
 function isSubAgentCall(item: { name?: string; detail?: { type?: string } }): boolean {
   return item.detail?.type === "sub_agent" || (typeof item.name === "string" && SUB_AGENT_TOOL_NAME.test(item.name));
+}
+
+function reasoningBlockId(item: object): string | null {
+  for (const field of ["reasoningId", "messageId", "itemId", "id"]) {
+    const value = (item as Record<string, unknown>)[field];
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return null;
 }
 
 function sessionIdOf(agent: AgentSnapshot): string | null {
@@ -843,7 +850,7 @@ export function registerLiveSpeed(
     const sig = usageSig(mapped);
     if (sig === obs.lastUsageSig) return;
     obs.lastUsageSig = sig;
-    if (obs.tracker.dispatch({ t: "usage", at, usage: mapped, maxTokPerSec: DEFAULT_MAX_TOK_PER_SEC })) {
+    if (obs.tracker.dispatch({ t: "usage", at, usage: mapped })) {
       if (obs.tracker.state.phase === "running" || obs.tracker.state.provisional) {
         noteActivity(at);
       } else {
@@ -1049,6 +1056,7 @@ export function registerLiveSpeed(
     const pendingWaits = new Set<string>();
     const openTools = new Set<string>();
     const openSubCalls = new Set<string>();
+    let reasoningSegment = 0;
 
     let released = false;
     let obs!: LiveObserver;
@@ -1086,7 +1094,6 @@ export function registerLiveSpeed(
               kind,
               turnId,
               usage,
-              maxTokPerSec: DEFAULT_MAX_TOK_PER_SEC,
             })
           ) {
             if (usage) obs.lastUsageSig = usageSig(usage);
@@ -1120,12 +1127,14 @@ export function registerLiveSpeed(
         }
         case "timeline": {
           const item = ev.item;
+          if (ev.turnId && tracker.state.turnId && ev.turnId !== tracker.state.turnId) break;
+          if (item.type === "assistant_message" || item.type === "tool_call") reasoningSegment++;
           if (item.type === "assistant_message") {
             if (
               tracker.dispatch({
                 t: "text",
                 at: now,
-                key: item.messageId ?? "assistant",
+                key: `assistant:${item.messageId ?? ""}`,
                 text: item.text,
                 kind: "visible",
               })
@@ -1133,12 +1142,16 @@ export function registerLiveSpeed(
               noteActivity(now);
             }
           } else if (item.type === "reasoning") {
-            const turnId = "turnId" in ev && typeof ev.turnId === "string" ? ev.turnId : "current";
+            const blockId = reasoningBlockId(item);
+            const { steps, unattributedTokens } = tracker.state;
+            const key = blockId === null
+              ? `reasoning:segment:${steps.length}:${unattributedTokens}:${reasoningSegment}`
+              : `reasoning:id:${blockId}`;
             if (
               tracker.dispatch({
                 t: "text",
                 at: now,
-                key: `reasoning:${turnId}`,
+                key,
                 text: item.text,
                 kind: "reasoning",
               })
@@ -1391,7 +1404,6 @@ export function registerLiveSpeed(
           kind: outcome.kind,
           turnId,
           usage,
-          maxTokPerSec: DEFAULT_MAX_TOK_PER_SEC,
         })
       ) {
         if (usage) obs.lastUsageSig = usageSig(usage);

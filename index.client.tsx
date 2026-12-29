@@ -58,6 +58,8 @@ import { connectTodoHost } from "./client/todos/host-registry";
 import { TodosScreen, TodosSidebarItem } from "./client/todos/screen";
 import { CaptureAnchor, type CaptureOpeners, type CaptureTarget } from "./client/todos/dialogs";
 import { TODOS_SCREEN_ID } from "./shared/todos";
+import { SchedulesScreen, SchedulesSidebarItem } from "./client/schedules/screen";
+import { SCHEDULES_SCREEN_ID } from "./shared/schedules";
 import { autoReviewSettings } from "./shared/auto-review";
 import { AUTO_TITLE_SETTINGS_ID, renameAgentTitleRpc } from "./shared/auto-title";
 import {
@@ -415,6 +417,25 @@ export default function contribute(client: PluginClientContext) {
       },
     }),
   ];
+  const removeSchedules = [
+    client.addSidebarHeaderItem({
+      id: SCHEDULES_SCREEN_ID,
+      title: "定时任务",
+      Component: SchedulesSidebarItem,
+    }),
+    client.addScreen({
+      id: SCHEDULES_SCREEN_ID,
+      title: "定时任务",
+      Component: SchedulesScreen,
+    }),
+    client.addCommandCenterItem({
+      id: "schedules-open",
+      title: "打开定时任务中心",
+      context: "global",
+      icon: "CalendarClock",
+      onSelect: ({ openScreen }) => openScreen({ screenId: SCHEDULES_SCREEN_ID }),
+    }),
+  ];
   const openBotsScreen = launcher.openScreen;
   const removeBotShortcuts = client.addNewWorkspaceItem({
     id: "bot-shortcuts", Component: props => <BotList><BotShortcuts {...props} launcher={launcher} /></BotList>,
@@ -599,6 +620,7 @@ export default function contribute(client: PluginClientContext) {
   return () => {
     removeDeepSeekIcon?.();
     removeChoicesSlashCommand();
+    for (const remove of removeSchedules) remove();
     for (const remove of removeTodos) remove();
     stopTodoHost();
     removeReplySlashCommand();
