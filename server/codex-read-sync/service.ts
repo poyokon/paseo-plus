@@ -1,3 +1,4 @@
+import { backgroundPaseo } from "../background-paseo";
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { access, lstat } from "node:fs/promises";
@@ -421,7 +422,7 @@ export function registerCodexReadSync(
 
   const resolveThreadId = async (
     agentId: string,
-    context: PluginHookContext,
+    paseo: PluginHookContext["paseo"],
     preferCache: boolean,
   ): Promise<string | null> => {
     if (preferCache) {
@@ -430,7 +431,7 @@ export function registerCodexReadSync(
     }
 
     try {
-      const handle = context.paseo.agents.ref(agentId);
+      const handle = paseo.agents.ref(agentId);
       const currentSnapshot = typeof handle.current === "function" ? handle.current() : null;
       const currentId = sessionIdFromSnapshot(currentSnapshot);
       if (currentId) {
@@ -467,7 +468,7 @@ export function registerCodexReadSync(
   ) => {
     if (disposed || !isCodexProvider(provider)) return;
     const task = (async () => {
-      const threadId = await resolveThreadId(agentId, context, mode === "enqueue-and-forget");
+      const threadId = await resolveThreadId(agentId, backgroundPaseo(server, context), mode === "enqueue-and-forget");
       if (threadId && mode !== "cache-only") {
         enqueueThread(threadId);
       }

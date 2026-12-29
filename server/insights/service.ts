@@ -1,3 +1,4 @@
+import { backgroundPaseo } from "../background-paseo";
 import { basename } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -183,10 +184,13 @@ export function registerInsights(server: PluginServerContext) {
   const service = new InsightService();
   server.handle(readInsights, () => service.store.read());
   server.handle(getDirectory, (_, {paseo}) => directory(paseo));
-  server.handle(changeInsights, (input, {paseo}) => service.change(paseo, input).catch(error => ({ error: explain(error) })));
-  const after = server.addHook("agent.turn.after", async ({agent, outcome, turnId}, {paseo}) => {
+  server.handle(changeInsights, (input, context) => {
+    const paseo = input.op === "start" || input.op === "suggest" ? backgroundPaseo(server, context) : context.paseo;
+    return service.change(paseo, input).catch(error => ({ error: explain(error) }));
+  });
+  const after = server.addHook("agent.turn.after", async ({agent, outcome, turnId}, context) => {
     if (turnId && outcome.kind === "completed" && !agent.background && !agent.metadata?.[marker])
-      void service.observe(paseo, agent.id).catch(() => {});
+      void service.observe(backgroundPaseo(server, context), agent.id).catch(() => {});
   });
   const deny = server.addHook("agent.permission.before", async ({agent, request}, {paseo}) => {
     if (!blockPermission(agent.id) && agent.metadata?.[marker] !== "1") return;
