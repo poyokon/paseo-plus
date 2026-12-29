@@ -71,6 +71,13 @@ function stableId(...parts: string[]): string {
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
 }
 
+function assertUnusedDraft(bot: StoredBot, draftId: string, agentId: string) {
+  if (bot.draftReceipts?.[draftId] || bot.activeAgentId === agentId ||
+      bot.threads.some(thread => thread.agentId === agentId || thread.closedDraftId === draftId)) {
+    throw new Error("此草稿已提交，话题已结束或无法确认其 Bot 归属");
+  }
+}
+
 function stableWorkspaceId(...parts: string[]): string {
   const hash = createHash("sha256").update(JSON.stringify(parts)).digest("hex");
   return `wks_${hash.slice(0, 16)}`;
@@ -869,10 +876,12 @@ export class BotService {
       await this.reconcileDraftThreads(id, paseo, checkOnly ? undefined : draftId);
       const bot = findBot(await this.store.read(), id);
       const previous = bot.draftReceipts?.[draftId];
+      const draftAgentId = stableId("bot-draft", hostId, id, draftId);
+      if (!previous) assertUnusedDraft(bot, draftId, draftAgentId);
       if (checkOnly && (!previous || previous.state === "creating")) {
-        return { agentId: previous?.agentId ?? stableId("bot-draft", hostId, id, draftId), status: "pending" as const };
+        return { agentId: previous?.agentId ?? draftAgentId, status: "pending" as const };
       }
-      const receipt = previous ?? await this.reserveDraft(bot, { hostId, draftId, forkedFromAgentId, provider, model, thinkingOptionId, modeId, options }, requested, identity, paseo);
+      const receipt = previous ?? await this.reserveDraft(bot, draftAgentId, { hostId, draftId, forkedFromAgentId, provider, model, thinkingOptionId, modeId, options }, requested, identity, paseo);
       const { agentId } = receipt;
       if (receipt.state === "creating") {
         if (previous && !receipt.workspaceId) await ensureProviderConfigured(paseo, receipt.runtime.provider, normalizeProviderId(receipt.runtime.provider) !== normalizeProviderId(bot.runtime.provider));
@@ -936,10 +945,9 @@ export class BotService {
     });
   }
 
-  private async reserveDraft(bot: StoredBot,
+  private async reserveDraft(bot: StoredBot, agentId: string,
     { hostId, draftId, forkedFromAgentId, provider, model, thinkingOptionId, modeId, options }: Omit<RpcInput<typeof commitBotDraftRpc>, "id" | "submission">,
     requested: DraftReceipt["requested"], submission: string, paseo: Paseo) {
-    const agentId = stableId("bot-draft", hostId, bot.id, draftId);
     const cross = normalizeProviderId(bot.runtime.provider) !== normalizeProviderId(provider);
     let runtime: BotDraft["runtime"];
     try {
@@ -977,6 +985,7 @@ export class BotService {
       if (forkedFromAgentId && !current.threads.some(t => t.agentId === forkedFromAgentId && !t.endedAt)) {
         throw new DraftPreflightError("原话题已结束，移除引用后可另开话题");
       }
+      assertUnusedDraft(current, draftId, agentId);
       const receipt: DraftReceipt = { hostId, agentId, runtime, requested, submission, state: "creating",
         ...(forkedFromAgentId ? { forkedFromAgentId } : {}),
         baseProvider: current.runtime.provider, baseModeId: current.runtime.modeId };

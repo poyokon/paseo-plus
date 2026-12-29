@@ -2,7 +2,7 @@ import { lstat, mkdir, open, stat } from "node:fs/promises";
 import { constants, type BigIntStats } from "node:fs";
 import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { z } from "zod";
-import { botIdSchema, botRecordSchema, botRuntimeSchema, botMemoryListSchema, type BotMemoryItem, type BotRecord } from "../../shared/bots";
+import { botIdSchema, botRecordSchema, botThreadRefSchema, botRuntimeSchema, botMemoryListSchema, type BotMemoryItem, type BotRecord } from "../../shared/bots";
 import { pluginDataDir, pluginDataFile, writeJsonAtomic, writeTextAtomic } from "../data-dir";
 
 const draftReceiptSchema = z.object({
@@ -19,6 +19,7 @@ const draftReceiptSchema = z.object({
 });
 export type DraftReceipt = z.infer<typeof draftReceiptSchema>;
 const storedBotSchema = botRecordSchema.extend({
+  threads: z.array(botThreadRefSchema.extend({ closedDraftId: botIdSchema.optional() })).default([]),
   backgroundHomes: z.record(z.string(), z.object({
     hostId: z.string(), key: z.string(), scopeKey: z.string(), token: z.string(), directory: z.string(), root: z.string(),
     projectId: z.string().optional(), sourceId: z.string().optional(), confirmed: z.boolean(),
@@ -26,6 +27,24 @@ const storedBotSchema = botRecordSchema.extend({
   draftReceipts: z.record(botIdSchema, draftReceiptSchema).optional(),
 });
 export type StoredBot = z.infer<typeof storedBotSchema>;
+
+function compactClosedDrafts(bot: StoredBot) {
+  const receipts = bot.draftReceipts;
+  if (!receipts) return;
+  const completed = new Map<string, string>();
+  for (const [draftId, receipt] of Object.entries(receipts)) {
+    if (receipt.state === "sent" || receipt.state === "ready") completed.set(receipt.agentId, draftId);
+  }
+  if (!completed.size) return;
+  for (const thread of bot.threads) {
+    if (!thread.endedAt) continue;
+    const draftId = completed.get(thread.agentId);
+    if (!draftId || (thread.closedDraftId && thread.closedDraftId !== draftId)) continue;
+    thread.closedDraftId = draftId;
+    delete receipts[draftId];
+  }
+  if (!Object.keys(receipts).length) delete bot.draftReceipts;
+}
 
 const fileSchema = z.object({ version: z.literal(1), bots: z.array(storedBotSchema) }).refine(({ bots }) => {
   const ids = new Set<string>();
@@ -72,7 +91,7 @@ function missing(error: unknown): boolean {
 export class BotStore {
   private tail: Promise<void> = Promise.resolve();
   private listeners = new Set<(bots: BotRecord[]) => void>();
-  private cached?: { stamp: FileStamp; bots: BotRecord[] };
+  private cached?: { stamp: FileStamp; bots: StoredBot[] };
 
   private readonly file: string;
   private readonly root: string;
@@ -134,6 +153,7 @@ export class BotStore {
       let next: ReturnType<typeof fileSchema.parse> | undefined;
       try {
         result = await edit(bots);
+        for (const bot of bots) compactClosedDrafts(bot);
         if (JSON.stringify(bots) !== previous) {
           next = fileSchema.parse({ version: 1, bots });
           this.cached = undefined;

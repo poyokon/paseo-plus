@@ -75,6 +75,70 @@ test("a Bot draft registers its selected model and ownership before exactly one 
   assert.equal("draftReceipts" in (await service.list()).bots[0], false);
 });
 
+test("closed first sends and archived attachments cannot be recreated or resent after compaction and restart", async t => {
+  const { service, store, paseo, file, root, calls, sent, agents } = await fixture(t);
+  const { archiveHook } = registerArchiveHook(t, store);
+  const { id, runtime } = await service.create(draft);
+  const base = { id, hostId: "test-host", provider: runtime.provider, model: runtime.model };
+  const first = { ...base, draftId: "draft-retired-first", submission: { kind: "text", text: "once" } as const };
+  const native = { ...base, draftId: "draft-retired-native", submission: { kind: "attachment" } as const };
+  const live = { ...base, draftId: "draft-retained-live", submission: { kind: "text", text: "active" } as const };
+  const a = await service.commitDraft(first, paseo);
+  const b = await service.commitDraft(native, paseo);
+  const c = await service.commitDraft(live, paseo);
+  assert.equal((await service.closeThread({ id, agentId: a.agentId }, paseo)).closed, true);
+  await archiveHook({ agent: agents.get(b.agentId)! }, { paseo });
+  agents.delete(a.agentId);
+  agents.delete(b.agentId);
+  const fresh = new BotStore(file, root);
+  const [saved] = await fresh.read();
+  assert.deepEqual(Object.keys(saved.draftReceipts!), [live.draftId]);
+  const restarted = new BotService(fresh);
+  assert.doesNotMatch(JSON.stringify(await restarted.list()), /closedDraftId|draftReceipts/);
+  for (const input of [first, native]) {
+    await Promise.all([input, { ...input, checkOnly: true }, { ...input, hostId: "different" },
+      { ...input, submission: { kind: "text" as const, text: "changed" } }].map(replay =>
+        assert.rejects(restarted.commitDraft(replay, paseo), /已提交/)));
+  }
+  assert.deepEqual(await restarted.commitDraft({ ...live, checkOnly: true }, paseo), c);
+  assert.deepEqual(await restarted.commitDraft(live, paseo), c);
+  assert.equal((await fresh.read())[0].activeAgentId, c.agentId);
+  assert.equal(calls.create, 3);
+  assert.deepEqual(sent.map(entry => entry.text), ["once", "active"]);
+});
+
+test("an archive racing send preserves the sending receipt until confirmation and then blocks replay", async t => {
+  const { service, store, paseo, file, root, calls, sent, agents, onSend } = await fixture(t);
+  const { archiveHook } = registerArchiveHook(t, store);
+  const { id, runtime } = await service.create(draft);
+  const input = { id, hostId: "test-host", provider: runtime.provider, model: runtime.model,
+    draftId: "draft-archive-racing", submission: { kind: "text", text: "once" } as const };
+  onSend(async agentId => {
+    await archiveHook({ agent: agents.get(agentId)! }, { paseo });
+    assert.equal((await new BotStore(file, root).read())[0].draftReceipts?.[input.draftId]?.state, "sending");
+  });
+  assert.equal((await service.commitDraft(input, paseo)).status, "sent");
+  const fresh = new BotStore(file, root);
+  assert.equal((await fresh.read())[0].draftReceipts, undefined);
+  await assert.rejects(new BotService(fresh).commitDraft(input, paseo), /已提交/);
+  assert.equal(calls.create, 1);
+  assert.equal(sent.length, 1);
+});
+
+test("a missing legacy receipt cannot reissue a first message to an existing deterministic agent", async t => {
+  const { service, store, paseo, file, root, calls, sent } = await fixture(t);
+  const { id, runtime } = await service.create(draft);
+  const input = { id, hostId: "test-host", provider: runtime.provider, model: runtime.model,
+    draftId: "draft-existing-agent", submission: { kind: "text", text: "once" } as const };
+  await service.commitDraft(input, paseo);
+  await store.transaction(([bot]) => { delete bot.draftReceipts; });
+  const restarted = new BotService(new BotStore(file, root));
+  await assert.rejects(restarted.commitDraft(input, paseo), /已提交/);
+  await assert.rejects(restarted.commitDraft({ ...input, checkOnly: true }, paseo), /已提交/);
+  assert.equal(calls.create, 1);
+  assert.equal(sent.length, 1);
+});
+
 test("Bot draft recovers a lost creation reply and confirms a late send after service restart", async (t) => {
   const { service, store, root, file, paseo, calls, onAgentCreate, onSend, sent } = await fixture(t);
   const bot = await service.create(draft);
