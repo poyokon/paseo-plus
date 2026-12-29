@@ -3104,6 +3104,44 @@ for (const mode of ["after", "explicit", "native", "reload"] as const) {
   });
 }
 
+for (const [delay, withText] of [[3_100, false], [3_100, true], [23_100, true]] as const) {
+  test(`Antigravity ignores a replayed ACP snapshot after native recovery at ${delay} ms (text=${withText})`, async (t) => {
+    const { c } = await nativeTimingFixture(t);
+    c.end("one");
+    t.mock.timers.tick(delay);
+    await c.begin("two");
+    if (withText) c.visible("two");
+    c.snapshot("running", c.actual);
+    c.end("two");
+    const saved = await c.finish();
+    assert.deepEqual(saved.liveCalls.map(call => [call.key.split(":")[2], call.input, call.cacheRead, call.output]),
+      [["one", 5_271, 463_134, 1_896], ...(withText ? [["two", 0, 0, 100]] : [])]);
+    assert.deepEqual(saved.pendingTurns?.map(turn => turn.turnId), ["two"]);
+  });
+}
+
+for (const restart of [false, true]) {
+  test(`Antigravity corrects stale first idle 297s after observer release (restart=${restart})`, async (t) => {
+    const c = await coldObserver(t);
+    await c.begin("a");
+    c.visible("a");
+    const endedAt = Date.now();
+    c.snapshot("idle", c.previousUsage);
+    c.end("a");
+    t.mock.timers.tick(297_000);
+    if (restart) await c.restart();
+    c.refresh(c.previousUsage);
+    await c.after("a");
+    c.refresh(c.actual);
+    await c.after("a");
+    await c.after("a");
+    const saved = await c.finish();
+    assert.equal(saved.pendingTurns, undefined);
+    assert.deepEqual(saved.liveCalls.map(x => [x.at, x.input, x.cacheRead, x.output]),
+      [[endedAt, 5_271, 463_134, 1_896]]);
+  });
+}
+
 test("Antigravity M2 keeps the 189 observed tokens if the native totals disagree", async (t) => {
   const { c } = await nativeTimingFixture(t, true);
   c.end("one", c.actual);
@@ -4415,6 +4453,37 @@ test("M3 native parent and external workers share a running row with independent
   assert.equal(snap.providers[0]!.activeAgents, 1);
   assert.equal(snap.agents[0]!.output10s, 1_800);
   assert.deepEqual(ledger.buildSummary(now, []), { liveRate: 180, runningCount: 1, waiting: false });
+});
+
+test("M3 unconfirmed frames stay out of measured output and peak during streaming", () => {
+  const now = Date.parse("2026-12-22T12:00:05Z");
+  const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+  const tracker = new turnSpeedMod.AgentTurnTracker({ agentId: "a", provider: "antigravity" }, {
+    charsPerToken: () => 3.6, learnedCharsPerToken: () => undefined, onCalibration: () => {},
+  });
+  tracker.dispatch({ t: "turn_started", at: now });
+  tracker.dispatch({ t: "text", at: now, key: "m", text: "x".repeat(1_080) });
+  const snap = ledger.buildSnapshot(now, 30, [tracker]);
+  assert.equal(snap.providers[0]!.outputWindow, 300);
+  assert.equal(snap.now.output10s, 0);
+  assert.equal(snap.now.output60s, 0);
+  assert.equal(snap.buckets.at(-1)!.measuredTokens, 0);
+  assert.equal(snap.peak, null);
+
+  const native = { key: "pulse", provider: "codex", sessionId: "c", agentId: null, parentSessionId: null,
+    source: "native-log" as const, model: null, start: null, at: now, output: 500, input: 0, cacheRead: 0, cacheWrite: 0 };
+  ledger.upsertCall(native, now);
+  ledger.upsertCall({ ...native, key: "timed", start: now - 1_000, output: 100 }, now);
+  const mixed = ledger.buildSnapshot(now, 30, [tracker]);
+  assert.equal(mixed.buckets.at(-1)!.outputTokens, 900);
+  assert.equal(mixed.buckets.at(-1)!.measuredTokens, 100);
+  assert.equal(mixed.peak?.outputPerSec, 10);
+
+  tracker.dispatch({ t: "text", at: now + 1_000, key: "m", text: "x".repeat(1_440) });
+  const resumed = ledger.buildSnapshot(now + 1_000, 30, [tracker]);
+  assert.equal(resumed.buckets.at(-1)!.measuredTokens, 500);
+  assert.equal(resumed.peak?.outputPerSec, 50);
+  assert.equal(resumed.now.liveTokPerSec, 50);
 });
 
 test("M3 a lone unconfirmed block stays out of both rate windows after turn end", async (t) => {

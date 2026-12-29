@@ -27,6 +27,7 @@ import {
   DEFAULT_CHARS_PER_TOKEN,
   DEFAULT_MAX_TOK_PER_SEC,
   MAX_POINT_SPAN_TOKENS,
+  MIN_STREAM_SPAN_MS,
   type AgentTurnTracker,
   type UsageSnapshot,
 } from "./turn-speed-meter";
@@ -1133,10 +1134,10 @@ export class UnifiedSpeedLedger {
           };
           continue;
         }
+        if (settled.nativePulse) pendingPulses.set(bucketAt, settled.nativePulse);
         buckets[i] = {
           at: bucketAt,
           outputTokens: settled.outputTokens,
-          ...(settled.nativePulse ? { measuredTokens: Math.max(0, settled.outputTokens - settled.nativePulse) } : {}),
           ...(settled.arrivalTokens ? { arrivalTokens: settled.arrivalTokens } : {}),
           byProvider: { ...settled.byProvider },
           calls: settled.calls,
@@ -1413,9 +1414,13 @@ export class UnifiedSpeedLedger {
           }
           if (tailSpan) {
             acc.output120s += portion(tailSpan, min120, now);
+            const duration = spanEnd - spanStart;
+            const measured = duration >= MIN_STREAM_SPAN_MS &&
+              spanTokens * 1_000 <= DEFAULT_MAX_TOK_PER_SEC * duration;
             spreadIntoBuckets(tailSpan, startAt, bucketCount, (idx, share) => {
               const bucket = buckets[idx]!;
               bucket.outputTokens += share;
+              if (!measured) pendingPulses.set(bucket.at, (pendingPulses.get(bucket.at) ?? 0) + share);
               bucket.byProvider[tracker.provider] = (bucket.byProvider[tracker.provider] ?? 0) + share;
             });
             spreadIntoBuckets(tailSpan, miniStart, MINI_BUCKETS, (idx, share) => {

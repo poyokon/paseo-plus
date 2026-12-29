@@ -133,7 +133,7 @@ function mapUsage(raw: unknown): UsageSnapshot | null {
 }
 
 function usageSig(u: UsageSnapshot): string {
-  return [u.output, u.input, u.cached, u.cacheWrite]
+  return [u.output, u.input, u.cached]
     .map((v) => (v === undefined || v === null ? "" : String(v)))
     .join("|");
 }
@@ -956,7 +956,7 @@ export function registerLiveSpeed(
         previous.superseded = true;
         schedulePersist();
       }
-      obs.deferRunningUsage = (opening && obs.lastUsageSig === null) || ledger.hasSupersededTurn(agentId);
+      obs.deferRunningUsage = opening || ledger.hasSupersededTurn(agentId);
       obs.unboundUsageSig = null;
     }
     return true;
@@ -1000,7 +1000,8 @@ export function registerLiveSpeed(
     const sid = sessionIdOf(snapshot);
     if (sid && turn.sessionId !== snapshot.id && sid !== turn.sessionId) return;
     const mapped = mapUsage(snapshot.lastUsage);
-    if (mapped && usageSig(mapped) !== turn.baseline) settleLateTurn(turn, mapped);
+    const baseline = turn.baseline?.split("|", 3).join("|");
+    if (mapped && usageSig(mapped) !== baseline) settleLateTurn(turn, mapped);
   }
 
   function finishObservedTurn(
@@ -1023,8 +1024,10 @@ export function registerLiveSpeed(
     if (turn) {
       if (usage?.output != null) {
         reconcileUsage(turn, usage);
-        if (tracker.state.provisional && turn.sessionId !== turn.agentId && obs.unboundUsageSig === usageSig(usage)) {
-          turn.baseline = obs.unboundUsageSig;
+        const firstIdle = obs.deferRunningUsage && turn.baseline === null && obs.unboundUsageSig === null;
+        const repeated = turn.sessionId !== turn.agentId && obs.unboundUsageSig === usageSig(usage);
+        if (tracker.state.provisional && (firstIdle || repeated)) {
+          turn.baseline = usageSig(usage);
           ledger.deferTurn(turn);
           scheduleRecovery(turn);
         }
