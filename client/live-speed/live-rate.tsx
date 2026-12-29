@@ -33,6 +33,7 @@ import {
   providerDisplayName,
   withAlpha,
 } from "./format";
+import type { MergedLiveSpeedAgent, MergedLiveSpeedSnapshot } from "./multi-host";
 import { createLiveSpeedPalette, hueColor } from "./palette";
 
 const WEB = Platform.OS === "web";
@@ -340,14 +341,16 @@ const LiveAgentRow = memo(function LiveAgentRow({
   now,
   dark,
   track,
+  showHostBadge = false,
   onOpenAgent,
 }: {
   theme: PluginTheme;
-  agent: LiveSpeedAgent;
+  agent: MergedLiveSpeedAgent;
   now: number;
   dark: boolean;
   track: string;
-  onOpenAgent?: (agentId: string) => void;
+  showHostBadge?: boolean;
+  onOpenAgent?: (agentId: string, hostId?: string) => void;
 }) {
   const color = providerColor(agent.provider, dark);
   const orangeText = hueColor(theme, "orange", "text");
@@ -380,6 +383,13 @@ const LiveAgentRow = memo(function LiveAgentRow({
           >
             {title}
           </Text>
+          {showHostBadge && agent.hostLabel ? (
+            <View style={[styles.hostTag, { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border }]}>
+              <Text numberOfLines={1} style={[styles.hostTagText, { color: theme.colors.foregroundMuted }]}>
+                {agent.hostLabel}
+              </Text>
+            </View>
+          ) : null}
         </View>
         <Text numberOfLines={1} style={[styles.agentMeta, styles.tabular, { color: theme.colors.foregroundMuted }]}>
           {meta}
@@ -411,7 +421,7 @@ const LiveAgentRow = memo(function LiveAgentRow({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
-      onPress={() => onOpenAgent(agent.agentId!)}
+      onPress={() => onOpenAgent(agent.agentId!, agent.hostId)}
       style={({ pressed }) => [styles.agentRow, { opacity: pressed ? 0.7 : 1 }]}
     >
       {body}
@@ -429,14 +439,16 @@ export function LiveRateCard({
   error,
   windowMinutes,
   onWindow,
+  showHostBadge = false,
   onOpenAgent,
 }: {
   theme: PluginTheme;
-  snapshot: LiveSpeedSnapshot | null;
+  snapshot: MergedLiveSpeedSnapshot | LiveSpeedSnapshot | null;
   error?: string | null;
   windowMinutes: LiveSpeedWindow;
   onWindow: (minutes: LiveSpeedWindow) => void;
-  onOpenAgent?: (agentId: string) => void;
+  showHostBadge?: boolean;
+  onOpenAgent?: (agentId: string, hostId?: string) => void;
 }) {
   const { colors } = theme;
   const palette = createLiveSpeedPalette(theme);
@@ -547,6 +559,7 @@ export function LiveRateCard({
                     now={snapshot.generatedAt}
                     dark={dark}
                     track={palette.track}
+                    showHostBadge={showHostBadge}
                     onOpenAgent={onOpenAgent}
                   />
                 ))}
@@ -711,6 +724,17 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: "700",
     flexShrink: 1,
+  },
+  hostTag: {
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 6,
+    borderWidth: HAIRLINE,
+    maxWidth: 110,
+  },
+  hostTagText: {
+    fontSize: 10,
+    fontWeight: "600",
   },
   agentMeta: {
     fontSize: 12,

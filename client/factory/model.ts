@@ -695,7 +695,11 @@ function tokenizeQuery(query: string): string[] {
   return trimmed.length > 0 ? trimmed.split(/\s+/) : [];
 }
 
-function runMatchesWords(run: FactoryRun, words: readonly string[]): boolean {
+function runMatchesWords(
+  run: FactoryRun,
+  words: readonly string[],
+  extraFields: readonly string[] = [],
+): boolean {
   if (words.length === 0) return true;
   const humanPhase =
     run.phase === "prepare" || run.phase === "build" || run.phase === "review"
@@ -720,6 +724,7 @@ function runMatchesWords(run: FactoryRun, words: readonly string[]): boolean {
     FACTORY_PHASE_LABELS[run.phase],
     FACTORY_STATUS_LABELS[run.status],
     ...repoFields,
+    ...extraFields,
   ].map((value) => value.toLowerCase());
   return words.every((word) => fields.some((field) => field.includes(word)));
 }
@@ -2715,4 +2720,116 @@ export function resolveWorkbenchSelection(
   const resolved = resolveSelectedRunId(selectedId, runs, queue);
   if (!resolved) return null;
   return { kind: "run", runId: resolved };
+}
+
+export type ScopedFactoryRun<Extra = {}> = {
+  key: string;
+  hostId: string;
+  hostLabel: string;
+  run: FactoryRun;
+} & Extra;
+
+export function scopedFactoryRunKey(hostId: string, runId: string): string {
+  return `${hostId}:${runId}`;
+}
+
+export type ScopedKanbanColumn<T extends ScopedFactoryRun> = {
+  key: KanbanColumnKey;
+  title: string;
+  tone: FactoryTone;
+  entries: T[];
+};
+
+export type ScopedKanbanBoard<T extends ScopedFactoryRun> = {
+  columns: [ScopedKanbanColumn<T>, ScopedKanbanColumn<T>, ScopedKanbanColumn<T>];
+  archived: T[];
+  totalCount: number;
+};
+
+export function buildScopedKanbanColumns<T extends ScopedFactoryRun>(
+  entries: readonly T[],
+  query = "",
+): ScopedKanbanBoard<T> {
+  const words = tokenizeQuery(query);
+  const exceptions: T[] = [];
+  const inProgress: T[] = [];
+  const completed: T[] = [];
+  const archived: T[] = [];
+
+  for (const entry of entries) {
+    const extraFields = entry.hostLabel ? [entry.hostLabel, entry.hostId] : [entry.hostId];
+    if (!runMatchesWords(entry.run, words, extraFields)) continue;
+    if (isArchivedRun(entry.run)) {
+      archived.push(entry);
+      continue;
+    }
+    if (isTerminalRun(entry.run)) {
+      completed.push(entry);
+      continue;
+    }
+    if (needsUserAttention(entry.run)) {
+      exceptions.push(entry);
+    } else {
+      inProgress.push(entry);
+    }
+  }
+
+  exceptions.sort(
+    (left, right) =>
+      inboxExceptionPriority(left.run) - inboxExceptionPriority(right.run) ||
+      newestRunsFirst(left.run, right.run),
+  );
+  inProgress.sort((left, right) => newestRunsFirst(left.run, right.run));
+  completed.sort((left, right) => newestRunsFirst(left.run, right.run));
+  archived.sort(
+    (left, right) =>
+      parseTimestamp(right.run.archivedAt ?? right.run.updatedAt) -
+        parseTimestamp(left.run.archivedAt ?? left.run.updatedAt) ||
+      newestRunsFirst(left.run, right.run),
+  );
+
+  return {
+    columns: [
+      { key: "active", title: "进行中", tone: "info", entries: inProgress },
+      { key: "attention", title: "待处理", tone: "warning", entries: exceptions },
+      { key: "done", title: "已结束", tone: "success", entries: completed },
+    ],
+    archived,
+    totalCount: inProgress.length + exceptions.length + completed.length,
+  };
+}
+
+export function resolveScopedWorkbenchSelection<T extends ScopedFactoryRun>(
+  selectedId: string | null,
+  selectedHostId: string | null,
+  entries: readonly T[],
+  queue: {
+    needsYou: readonly T[];
+    active: readonly T[];
+    completed: readonly T[];
+  },
+): { kind: "run"; entry: T } | { kind: "session"; entry: T; agentId: string } | null {
+  function findByRunId(runId: string): T | undefined {
+    if (selectedHostId) {
+      const exact = entries.find((item) => item.hostId === selectedHostId && item.run.id === runId);
+      if (exact) return exact;
+    }
+    return entries.find((item) => item.run.id === runId);
+  }
+
+  const parsedSession = parseSessionSelectionId(selectedId);
+  if (parsedSession) {
+    const matching = findByRunId(parsedSession.runId);
+    if (matching) {
+      return { kind: "session", entry: matching, agentId: parsedSession.agentId };
+    }
+  }
+  if (selectedId && !parsedSession) {
+    const matching = findByRunId(selectedId);
+    if (matching) {
+      return { kind: "run", entry: matching };
+    }
+  }
+  const fallback = queue.needsYou[0] ?? queue.active[0] ?? queue.completed[0] ?? null;
+  return fallback ? { kind: "run", entry: fallback } : null;
 }

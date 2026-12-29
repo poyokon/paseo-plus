@@ -201,7 +201,8 @@ function SecretInputPopover(props: PluginButtonContentProps) {
   }
   return (
     <SecretInputBody
-      key={agentId}
+      key={`${props.host.id}:${agentId}`}
+      hostId={props.host.id}
       agentId={agentId}
       theme={props.theme}
       layout={props.layout}
@@ -211,11 +212,12 @@ function SecretInputPopover(props: PluginButtonContentProps) {
   );
 }
 
-export function SecretInputAgentPanel({ params, theme, layout }: PluginAgentPanelProps) {
+export function SecretInputAgentPanel({ host, params, theme, layout }: PluginAgentPanelProps) {
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       <SecretInputBody
-        key={params.agentId}
+        key={`${host.id}:${params.agentId}`}
+        hostId={host.id}
         agentId={params.agentId}
         theme={theme}
         layout={layout}
@@ -226,12 +228,14 @@ export function SecretInputAgentPanel({ params, theme, layout }: PluginAgentPane
 }
 
 function SecretInputBody({
+  hostId,
   agentId,
   theme,
   layout,
   mode,
   onClose,
 }: {
+  hostId: string;
   agentId: string;
   theme: Theme;
   layout: Layout;
@@ -242,7 +246,7 @@ function SecretInputBody({
   const [composer] = useComposers(selector);
   const paseo = usePaseo();
   const settings = useSettings(secretInputSettings);
-  const store = useAgentSecrets(agentId);
+  const store = useAgentSecrets(agentId, hostId);
   const toast = useToast();
 
   const [activeView, setActiveView] = useState<ActiveView>("create");

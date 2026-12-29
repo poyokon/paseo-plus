@@ -271,3 +271,49 @@ test("registerSecretInputPills uses one global active summary watch, avoids per-
   }
   assert.equal(watches[0]!.released, true);
 });
+
+test("useAgentSecrets scopes React Query keys by hostId to prevent cross-host cache collision", () => {
+  const { outputText } = ts.transpileModule(readFileSync(new URL("./store.ts", import.meta.url), "utf8"), {
+    fileName: "./store.ts",
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  });
+  const runner = compileFunction(outputText, ["exports", "require"]) as (
+    exports: Record<string, unknown>,
+    require: (id: string) => unknown,
+  ) => unknown;
+  const queryKeys: unknown[][] = [];
+  const modExports: Record<string, unknown> = {};
+  runner(modExports, (id: string) => {
+    if (id === "../../shared/secret-input") return sharedSecretInput;
+    if (id === "react") {
+      return { useMemo: (fn: () => unknown) => fn(), useState: (v: unknown) => [v, () => {}] };
+    }
+    if (id === "@getpaseo/plugin/client") {
+      return { useRpc: () => async () => ({}), useSubscription: () => {} };
+    }
+    if (id === "@tanstack/react-query") {
+      return {
+        useQueryClient: () => ({ cancelQueries: async () => {}, setQueryData: () => {}, invalidateQueries: async () => {} }),
+        useQuery: (opts: { queryKey: unknown[] }) => {
+          queryKeys.push(opts.queryKey);
+          return { isPending: false, isError: false, data: { agentId: "a1", secrets: [], toolsReady: true } };
+        },
+        useMutation: () => ({ isPending: false, mutateAsync: async () => ({}) }),
+      };
+    }
+    throw new Error(`Unexpected import: ${id}`);
+  });
+
+  const secretInputQueryKey = modExports.secretInputQueryKey as (hostId: string, agentId: string) => readonly unknown[];
+  const useAgentSecrets = modExports.useAgentSecrets as (agentId: string, hostId?: string) => unknown;
+
+  assert.deepEqual(secretInputQueryKey("host-a", "agent-1"), ["paseo-plus", "secret-input", "host-a", "agent-1"]);
+  assert.notDeepEqual(secretInputQueryKey("host-a", "agent-1"), secretInputQueryKey("host-b", "agent-1"));
+
+  useAgentSecrets("agent-1", "host-a");
+  useAgentSecrets("agent-1", "host-b");
+  assert.deepEqual(queryKeys, [
+    ["paseo-plus", "secret-input", "host-a", "agent-1"],
+    ["paseo-plus", "secret-input", "host-b", "agent-1"],
+  ]);
+});

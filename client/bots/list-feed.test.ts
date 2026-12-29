@@ -247,3 +247,77 @@ test("upstream feed reconciles pages, live updates and reconnects independently 
   assert.deepEqual([releases, stops, unlistens], [2, 2, 2]);
   assert.ok(calls.every(call => call.signal.aborted));
 });
+
+test("bot avatar key status and CompanionPicker isolate React Query keys per hostId", async () => {
+  const renderer = createRenderer();
+  const seenQueryKeys: unknown[][] = [];
+  const writtenCache: Array<{ key: unknown[]; data: unknown }> = [];
+  const theme = {
+    colors: {
+      surface0: "#000", surface1: "#111", surface2: "#222", border: "#333",
+      foreground: "#fff", foregroundMuted: "#aaa", accent: "#09f", accentForeground: "#fff",
+      statusWarning: "#fa0", statusSuccess: "#0a0", statusDanger: "#f00",
+    },
+  };
+  const baseModules: Record<string, unknown> = {
+    react: renderer.react,
+    "react/jsx-runtime": renderer.reactRuntime,
+    "react-native": { Image: "Image", Pressable: "Pressable", Text: "Text", View: "View" },
+    "@getpaseo/plugin/client": {
+      useRpc: () => async () => ({ source: "none", id: "job-1", state: "ready", image: "webpdata" }),
+      useSettings: () => ({ status: "loading" }),
+      usePaseo: () => ({}),
+      useProject: () => null,
+      useProjects: () => [],
+      useWorkspace: () => null,
+      useWorkspaces: () => [],
+    },
+    "@getpaseo/plugin/client/ui": {
+      SettingsCard: "SettingsCard", SettingsSwitch: "SettingsSwitch", SettingsInput: "SettingsInput",
+      SettingsSection: "SettingsSection", useToast: () => ({ show() {}, error() {} }),
+      Modal: Object.assign(() => null, { Content: "Content" }), ScrollView: "ScrollView", TextInput: "TextInput",
+    },
+    "@tanstack/react-query": {
+      useQueryClient: () => ({
+        cancelQueries: async () => {},
+        setQueryData: (key: unknown[], data: unknown) => { writtenCache.push({ key, data }); },
+      }),
+      useQuery: (opts: { queryKey: unknown[] }) => {
+        seenQueryKeys.push(opts.queryKey);
+        return { data: { source: "none", state: "ready", image: "webpdata" }, isError: false };
+      },
+    },
+    "../../shared/bots": await import("../../shared/bots"),
+    "../ui/primitives": { Button: "Button", Notice: "Notice", SegmentedControl: "SegmentedControl", row: {} },
+    "../ui/settings-page": { SettingsFeedback: "SettingsFeedback" },
+    "../ui/tokens": { fieldStyle: () => ({}), font: { body: 14, small: 12 }, radius: { medium: 8 }, space: { xs: 4, sm: 8, md: 12, lg: 16 } },
+    "./upstream-settings": { UpstreamSettings: () => null },
+    "./model": { formatBotRpcError: () => "err" },
+    "./identity": { BotAvatar: "BotAvatar" },
+    "./store": { useBotList: () => ({ snapshot: null }), useBotHosts: botHosts.read },
+  };
+
+  const settingsExports: Record<string, unknown> = {};
+  compileTsx(new URL("./settings-screen.tsx", import.meta.url))(settingsExports, key => baseModules[key]);
+  const avatarKeyStatusQueryKey = settingsExports.avatarKeyStatusQueryKey as (hostId: string) => readonly unknown[];
+  assert.deepEqual(avatarKeyStatusQueryKey("host-a"), ["bots", "avatar-key-status", "host-a"]);
+  assert.notDeepEqual(avatarKeyStatusQueryKey("host-a"), avatarKeyStatusQueryKey("host-b"));
+
+  const modalExports: Record<string, unknown> = {};
+  compileTsx(new URL("./bot-editor-modal.tsx", import.meta.url))(modalExports, key => baseModules[key]);
+  const CompanionPicker = modalExports.CompanionPicker;
+  renderer.render({
+    type: CompanionPicker,
+    props: { theme, hostId: "host-a", role: "dev", accent: "#09f", busy: false, onApply: () => {} },
+    key: "host-a",
+  });
+  renderer.render({
+    type: CompanionPicker,
+    props: { theme, hostId: "host-b", role: "dev", accent: "#09f", busy: false, onApply: () => {} },
+    key: "host-b",
+  });
+  assert.deepEqual(seenQueryKeys.slice(-2), [
+    ["bot-avatar-preview", "host-a", ""],
+    ["bot-avatar-preview", "host-b", ""],
+  ]);
+});

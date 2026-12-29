@@ -170,14 +170,24 @@ function CalendarCard({ theme, stats }: { theme: PluginTheme; stats: StatsSnapsh
   </Card>;
 }
 
-function HighlightsCard({ theme, stats, onOpenAgent }: { theme: PluginTheme; stats: StatsSnapshot; onOpenAgent?: (agentId: string) => void }) {
+function HighlightsCard({ theme, stats, showHostBadge = false, onOpenAgent }: { theme: PluginTheme; stats: StatsSnapshot; showHostBadge?: boolean; onOpenAgent?: (agentId: string, hostId?: string) => void }) {
   const { records } = stats;
   const peakCell = peakOf(stats.punchcard.turns.some(value => value > 0) ? stats.punchcard.turns : stats.punchcard.sessions);
-  const rows: Array<{ key: string; icon: string; colors: readonly [Hue, Hue]; label: string; value: string; detail?: string; agentId?: string }> = [];
-  if (records.longestTurn) rows.push({ key: "turn", icon: "Timer", colors: ["red", "orange"], label: "最长的一轮", value: shortHours(records.longestTurn.ms), detail: records.longestTurn.title, agentId: records.longestTurn.agentId });
+  const rows: Array<{ key: string; icon: string; colors: readonly [Hue, Hue]; label: string; value: string; detail?: string; agentId?: string; hostId?: string }> = [];
+  const withHost = (detail: string, record: { hostLabel?: string }) => showHostBadge && record.hostLabel ? `${record.hostLabel} · ${detail}` : detail;
+  if (records.longestTurn) {
+    const rec = records.longestTurn as NonNullable<StatsSnapshot["records"]["longestTurn"]> & { hostId?: string; hostLabel?: string };
+    rows.push({ key: "turn", icon: "Timer", colors: ["red", "orange"], label: "最长的一轮", value: shortHours(rec.ms), detail: withHost(rec.title, rec), agentId: rec.agentId, hostId: rec.hostId });
+  }
   if (records.busiestDay) rows.push({ key: "day", icon: "CalendarCheck", colors: ["blue", "violet"], label: "最忙的一天", value: t("{value1}月{value2}日", { value1: Number(records.busiestDay.day.slice(5, 7)), value2: Number(records.busiestDay.day.slice(8, 10)) }), detail: t("{value1} 个会话 · {value2} 轮", { value1: records.busiestDay.sessions, value2: bigNumber(records.busiestDay.turns) }) });
-  if (records.peakParallel) rows.push({ key: "parallel", icon: "Network", colors: ["fuchsia", "violet"], label: "峰值并发", value: t("{count} 个 Agent", { count: records.peakParallel.count }), detail: relativeTime(records.peakParallel.at) });
-  if (records.busiestSession) rows.push({ key: "session", icon: "MessagesSquare", colors: ["cyan", "blue"], label: "最能聊的会话", value: t("{count} 轮", { count: records.busiestSession.turns }), detail: records.busiestSession.title, agentId: records.busiestSession.agentId });
+  if (records.peakParallel) {
+    const rec = records.peakParallel as NonNullable<StatsSnapshot["records"]["peakParallel"]> & { hostLabel?: string };
+    rows.push({ key: "parallel", icon: "Network", colors: ["fuchsia", "violet"], label: "峰值并发", value: t("{count} 个 Agent", { count: rec.count }), detail: withHost(relativeTime(rec.at), rec) });
+  }
+  if (records.busiestSession) {
+    const rec = records.busiestSession as NonNullable<StatsSnapshot["records"]["busiestSession"]> & { hostId?: string; hostLabel?: string };
+    rows.push({ key: "session", icon: "MessagesSquare", colors: ["cyan", "blue"], label: "最能聊的会话", value: t("{count} 轮", { count: rec.turns }), detail: withHost(rec.title, rec), agentId: rec.agentId, hostId: rec.hostId });
+  }
   if (peakCell) rows.push({ key: "hour", icon: peakCell.index % 24 < 6 ? "Moon" : "Sun", colors: peakCell.index % 24 < 6 ? ["indigo", "violet"] : ["amber", "orange"], label: "高峰时段", value: `${weekdayNames[Math.floor(peakCell.index / 24)]} ${String(peakCell.index % 24).padStart(2, "0")}:00`, detail: dayPart(peakCell.index % 24) });
   return <Card theme={theme} title="高光时刻" icon="Sparkles" color="fuchsia">
     {rows.length ? rows.map(row => {
@@ -189,7 +199,7 @@ function HighlightsCard({ theme, stats, onOpenAgent }: { theme: PluginTheme; sta
         </View>
         <Text style={{ color: hue(theme, row.colors[0], "text"), fontSize: fontSize.body, fontWeight: "800", fontVariant: ["tabular-nums"] }}>{row.value}</Text>
       </>;
-      return row.agentId && onOpenAgent ? <Pressable key={row.key} accessibilityRole="button" accessibilityLabel={`${row.label} ${row.value} ${row.detail ?? ""}`} onPress={() => onOpenAgent(row.agentId!)} style={state => ({ flexDirection: "row", alignItems: "center", gap: space.md, opacity: state.pressed ? 0.7 : 1 })}>{body}</Pressable>
+      return row.agentId && onOpenAgent ? <Pressable key={row.key} accessibilityRole="button" accessibilityLabel={`${row.label} ${row.value} ${row.detail ?? ""}`} onPress={() => onOpenAgent(row.agentId!, row.hostId)} style={state => ({ flexDirection: "row", alignItems: "center", gap: space.md, opacity: state.pressed ? 0.7 : 1 })}>{body}</Pressable>
         : <View key={row.key} style={{ flexDirection: "row", alignItems: "center", gap: space.md }}>{body}</View>;
     }) : <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSize.small }}>{"多跑几轮，这里会出现你的纪录"}</Text>}
   </Card>;
@@ -231,21 +241,22 @@ function ModelMixCard({ theme, stats, onOpenBreakdown }: { theme: PluginTheme; s
   </Card>;
 }
 
-export function StatsBoard({ theme, compact, stats, loading, error, range, onRange, onRefresh, onOpenScope, onOpenAgent, onOpenBreakdown, tokens, live, quota }: StatsViewProps & {
-  onOpenScope?: (scope: SessionScopeTarget) => void; onOpenAgent?: (agentId: string) => void; onOpenBreakdown?: () => void; tokens?: TokenShortcut;
+export function StatsBoard({ theme, compact, stats, loading, error, range, onRange, onRefresh, onOpenScope, onOpenAgent, onOpenBreakdown, tokens, live, quota, showHostBadge }: StatsViewProps & {
+  onOpenScope?: (scope: SessionScopeTarget) => void; onOpenAgent?: (agentId: string, hostId?: string) => void; onOpenBreakdown?: () => void; tokens?: TokenShortcut;
    live?: LiveCounts;
    quota?: ReactNode;
+   showHostBadge?: boolean;
 }) {
   const [width, setWidth] = useState(0);
   const wide = width >= 900;
   return <>
     <View onLayout={event => setWidth(event.nativeEvent.layout.width)} style={{ gap: space.lg, width: "100%", maxWidth: 1180, alignSelf: "center" }}>
       <StatsHeader onRefresh={onRefresh} loading={loading} theme={theme} compact={compact} stats={stats} range={range} onRange={onRange} />
-      <StatsGate theme={theme} stats={stats} loading={loading} error={error} onRefresh={onRefresh}>{snapshot => <BoardBody theme={theme} stats={snapshot} wide={wide} width={width} onOpenScope={onOpenScope} onOpenAgent={onOpenAgent} onOpenBreakdown={onOpenBreakdown} tokens={tokens} live={live} quota={quota} />}</StatsGate>
+      <StatsGate theme={theme} stats={stats} loading={loading} error={error} onRefresh={onRefresh}>{snapshot => <BoardBody theme={theme} stats={snapshot} wide={wide} width={width} onOpenScope={onOpenScope} onOpenAgent={onOpenAgent} onOpenBreakdown={onOpenBreakdown} tokens={tokens} live={live} quota={quota} showHostBadge={showHostBadge} />}</StatsGate>
     </View>
   </>;
 }
-function BoardBody({ theme, stats, wide, width, onOpenScope, onOpenAgent, onOpenBreakdown, tokens, live, quota }: { theme: PluginTheme; stats: StatsSnapshot; wide: boolean; width: number; onOpenScope?: (scope: SessionScopeTarget) => void; onOpenAgent?: (agentId: string) => void; onOpenBreakdown?: () => void; live?: LiveCounts; quota?: ReactNode; tokens?: TokenShortcut }) {
+function BoardBody({ theme, stats, wide, width, onOpenScope, onOpenAgent, onOpenBreakdown, tokens, live, quota, showHostBadge }: { theme: PluginTheme; stats: StatsSnapshot; wide: boolean; width: number; onOpenScope?: (scope: SessionScopeTarget) => void; onOpenAgent?: (agentId: string, hostId?: string) => void; onOpenBreakdown?: () => void; live?: LiveCounts; quota?: ReactNode; tokens?: TokenShortcut; showHostBadge?: boolean }) {
   const badges = useMemo(() => achievements(stats), [stats]);
   const columns = width >= 900 ? 4 : width && width < 300 ? 1 : 2;
   const pair = (left: ReactNode, right: ReactNode, ratio = 1.6) => wide ? <View style={{ flexDirection: "row", gap: space.lg, alignItems: "stretch" }}><View style={{ flex: ratio, minWidth: 0 }}>{left}</View><View style={{ flex: 1, minWidth: 0 }}>{right}</View></View> : <>{left}{right}</>;
@@ -253,7 +264,7 @@ function BoardBody({ theme, stats, wide, width, onOpenScope, onOpenAgent, onOpen
     <Hero theme={theme} stats={stats} badges={badges} narrow={width > 0 && width < 420} onOpenScope={onOpenScope} tokens={tokens} live={live} quota={quota} />
     <View style={{ flexDirection: "row", flexWrap: "wrap", margin: -space.xs }}>{tiles(stats).map(tile => <KpiTile key={tile.key} theme={theme} tile={tile} width={`${100 / columns}%`} />)}</View>
     {pair(<CalendarCard theme={theme} stats={stats} />, <GrowthCard theme={theme} badges={badges} />)}
-    {pair(<TrendCard theme={theme} stats={stats} />, <HighlightsCard theme={theme} stats={stats} onOpenAgent={onOpenAgent} />)}
+    {pair(<TrendCard theme={theme} stats={stats} />, <HighlightsCard theme={theme} stats={stats} showHostBadge={showHostBadge} onOpenAgent={onOpenAgent} />)}
     {pair(<RhythmCard theme={theme} stats={stats} />, <ModelMixCard theme={theme} stats={stats} onOpenBreakdown={onOpenBreakdown} />, 1.3)}
   </>;
 }

@@ -14,7 +14,8 @@ import { Badge, gradient, hue, isDarkTheme, relativeTime, toneHues, type Hue } f
 import { GlassPill, IconDisk } from "../observatory/stats-common";
 import { localTime, localTimeZone } from "../observatory/local-time";
 import { createUiTokens, font, radius, space } from "../ui/tokens";
-import { useFingerprintOverview } from "./store";
+import * as fingerprintStore from "./store";
+import type { FingerprintHostEntry, FingerprintRunInput, FingerprintRunOutput } from "./store";
 import {
   buildUptimeSlots,
   computeUptimeRate,
@@ -27,27 +28,66 @@ import {
 } from "./uptime";
 
 type Theme = PluginSurfaceProps["theme"];
+type FingerprintExecutor = (input: FingerprintRunInput) => Promise<FingerprintRunOutput>;
 
 const ACTION_HEIGHT = 24;
 const COMPACT_SLOT_COUNT = 24;
+const EMPTY_HOSTS: ReadonlyMap<string, FingerprintHostEntry> = new Map();
 
 export const fingerprintStatusLabels = {
   normal: "正常", warn: "单次偏离", drift: "确认偏离",
   uncalibrated: "未录基准", error: "探测失败", running: "探测中",
 };
 
-export function useRunFingerprint(preview = false) {
+export interface FingerprintOverviewTabProps {
+  theme: Theme;
+  twoColumns?: boolean;
+  preview?: FingerprintOverview;
+  hostId?: string | "all";
+  hostLabels?: Readonly<Record<string, string>>;
+}
+
+function useFingerprintHostsSafe(): ReadonlyMap<string, FingerprintHostEntry> {
+  if (typeof fingerprintStore.useFingerprintHosts === "function") {
+    return fingerprintStore.useFingerprintHosts();
+  }
+  return EMPTY_HOSTS;
+}
+
+export function useRunFingerprint(preview = false, executor?: FingerprintExecutor) {
   const call = useRpc(runFingerprintRpc);
   const toast = useToast();
-  return async (input: Parameters<typeof call>[0]) => {
+  return async (input: FingerprintRunInput) => {
     if (preview) return;
     try {
-      const { started } = await call(input);
+      const { started } = await (executor ?? call)(input);
       if (!started) toast.error("没有可执行的目标，请检查目标状态");
     } catch {
       toast.error("无法启动指纹探测");
     }
   };
+}
+
+function resolveHostDisplayLabels(
+  entries: readonly FingerprintHostEntry[],
+  hostLabels?: Readonly<Record<string, string>>,
+): Map<string, string> {
+  const baseLabels = new Map<string, string>();
+  const counts = new Map<string, number>();
+  for (const entry of entries) {
+    const base = hostLabels?.[entry.hostId]?.trim() || entry.label.trim() || entry.hostId;
+    baseLabels.set(entry.hostId, base);
+    counts.set(base, (counts.get(base) ?? 0) + 1);
+  }
+  const resolved = new Map<string, string>();
+  for (const entry of entries) {
+    const base = baseLabels.get(entry.hostId) ?? entry.hostId;
+    resolved.set(
+      entry.hostId,
+      (counts.get(base) ?? 0) > 1 ? `${base} (${entry.hostId.slice(0, 6)})` : base,
+    );
+  }
+  return resolved;
 }
 
 function errorDescription(error: NonNullable<ProbeResult["error"]>) {
@@ -135,10 +175,26 @@ function Dot({ theme, color }: { theme: Theme; color: Hue }) {
   return <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: hue(theme, color) }} />;
 }
 
-export function FingerprintTargetCard({ theme, item, allowRecord = false, slots = COMPACT_SLOT_COUNT, style, preview = false }: {
-  theme: Theme; item: FingerprintTargetSummary; allowRecord?: boolean; slots?: number; style?: ViewStyle; preview?: boolean;
+export function FingerprintTargetCard({
+  theme,
+  item,
+  allowRecord = false,
+  slots = COMPACT_SLOT_COUNT,
+  style,
+  preview = false,
+  hostLabel,
+  executor,
+}: {
+  theme: Theme;
+  item: FingerprintTargetSummary;
+  allowRecord?: boolean;
+  slots?: number;
+  style?: ViewStyle;
+  preview?: boolean;
+  hostLabel?: string;
+  executor?: FingerprintExecutor;
 }) {
-  const run = useRunFingerprint(preview);
+  const run = useRunFingerprint(preview, executor);
   const [hovered, setHovered] = useState<string | null>(null);
   const [pinned, setPinned] = useState<string | null>(null);
   const [width, setWidth] = useState(0);
@@ -180,6 +236,7 @@ export function FingerprintTargetCard({ theme, item, allowRecord = false, slots 
           </View>
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 4, maxWidth: "100%" }}>
+          {hostLabel ? <Badge theme={theme} label={hostLabel} tone="indigo" /> : null}
           {rate !== null && <Badge theme={theme} label={formatUptimeRate(rate)} tone={rate < 80 ? "red" : rate < 99 ? "amber" : "green"} />}
           <Badge theme={theme} label={item.target.enabled ? fingerprintStatusLabels[item.status] : "已停用"} tone={color} />
           {allowRecord && <InlineAction theme={theme} label="录制" accessibilityLabel="录制基准" variant="ghost"
@@ -249,17 +306,95 @@ function SummaryTiles({ theme, data, wide }: { theme: Theme; data: OverviewSumma
   </View>;
 }
 
-export function FingerprintOverviewTab({ theme, twoColumns = false, preview }: {
-  theme: Theme; twoColumns?: boolean; preview?: FingerprintOverview;
-}) {
-  const live = useFingerprintOverview();
-  const run = useRunFingerprint(!!preview);
-  const overview = preview ?? live;
+type RenderCardEntry = {
+  key: string;
+  item: FingerprintTargetSummary;
+  hostLabel?: string;
+  executor?: FingerprintExecutor;
+};
+
+export function FingerprintOverviewTab({
+  theme,
+  twoColumns = false,
+  preview,
+  hostId,
+  hostLabels,
+}: FingerprintOverviewTabProps) {
+  const isAllHosts = !preview && hostId === "all";
+  const hostsMap = useFingerprintHostsSafe();
+  const specificHostId = !preview && hostId && hostId !== "all" ? hostId : undefined;
+  const specificHostEntry = specificHostId ? hostsMap.get(specificHostId) : undefined;
+  const live = fingerprintStore.useFingerprintOverview(specificHostId);
+  const runSingle = useRunFingerprint(!!preview, specificHostEntry?.run);
+  const toast = useToast();
   const muted = { color: theme.colors.foregroundMuted, fontSize: 12 };
-  if (!overview) return <Text style={muted}>正在连接指纹监控…</Text>;
-  const { items } = overview;
+
+  let cards: RenderCardEntry[] = [];
+  let connectingCount = 0;
+  let readyHosts: FingerprintHostEntry[] = [];
+
+  if (preview) {
+    cards = preview.items.map((item) => ({
+      key: targetKey(item.target),
+      item,
+    }));
+  } else if (isAllHosts) {
+    const allEntries = Array.from(hostsMap.values());
+    readyHosts = allEntries.filter((entry) => entry.overview !== null);
+    connectingCount = allEntries.length - readyHosts.length;
+    if (readyHosts.length === 0) {
+      return <Text style={muted}>正在连接指纹监控…</Text>;
+    }
+    const labels = resolveHostDisplayLabels(allEntries, hostLabels);
+    cards = readyHosts.flatMap((entry) => {
+      const hostLabel = labels.get(entry.hostId) ?? entry.label;
+      return (entry.overview?.items ?? []).map((item) => ({
+        key: `${entry.hostId}:${targetKey(item.target)}`,
+        item,
+        hostLabel,
+        executor: entry.run,
+      }));
+    });
+  } else {
+    if (!live) {
+      if (specificHostId && hostsMap.size > 0 && !specificHostEntry) {
+        return <Text style={muted}>该主机当前未连接指纹监控…</Text>;
+      }
+      return <Text style={muted}>正在连接指纹监控…</Text>;
+    }
+    cards = live.items.map((item) => ({
+      key: targetKey(item.target),
+      item,
+      executor: specificHostEntry?.run,
+    }));
+  }
+
+  const items = cards.map((entry) => entry.item);
   const summary = summarizeOverview(items);
   const canRunAll = !preview && items.some(item => item.target.enabled && item.baselineCount && item.status !== "running");
+
+  const runAll = async () => {
+    if (preview) return;
+    if (!isAllHosts) {
+      await runSingle({ action: "all" });
+      return;
+    }
+    const runnableHosts = readyHosts.filter((entry) =>
+      entry.overview?.items.some((item) => item.target.enabled && item.baselineCount && item.status !== "running"),
+    );
+    if (runnableHosts.length === 0) return;
+    const results = await Promise.allSettled(runnableHosts.map((entry) => entry.run({ action: "all" })));
+    let started = 0;
+    let failed = 0;
+    for (const result of results) {
+      if (result.status === "fulfilled") started += result.value.started;
+      else failed += 1;
+    }
+    if (failed === runnableHosts.length) toast.error("无法启动指纹探测");
+    else if (failed > 0) toast.error("部分主机无法启动指纹探测");
+    else if (!started) toast.error("没有可执行的目标，请检查目标状态");
+  };
+
   const layout: ViewStyle = { flexBasis: twoColumns ? "48%" : "100%", flexGrow: 1, minWidth: 0 };
   const row: ViewStyle = { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 };
   const zone = localTimeZone();
@@ -279,7 +414,7 @@ export function FingerprintOverviewTab({ theme, twoColumns = false, preview }: {
       <View style={[row, { justifyContent: "space-between" }]}>
         <Text style={{ color: "#FFFFFF", fontSize: twoColumns ? 30 : 24, fontWeight: "800" }}>{summary.title}</Text>
         <Pressable accessibilityRole="button" accessibilityLabel="全部探测" disabled={!canRunAll}
-          accessibilityState={{ disabled: !canRunAll }} onPress={() => void run({ action: "all" })}
+          accessibilityState={{ disabled: !canRunAll }} onPress={() => void runAll()}
           style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", height: 38, borderRadius: 999,
             paddingHorizontal: 16, gap: 6, backgroundColor: "#FFFFFF", opacity: canRunAll || preview ? 1 : 0.65 }}>
           <Icon name="Radar" color="#4338CA" size={16} />
@@ -306,11 +441,12 @@ export function FingerprintOverviewTab({ theme, twoColumns = false, preview }: {
         <Text style={muted}>未记录</Text>
       </View>
     </View>
-    {!items.length && <Text style={muted}>在插件设置的「会话指纹」中添加监控目标，然后录制基准。</Text>}
+    {connectingCount > 0 && <Text style={muted}>另有 {connectingCount} 台主机正在连接指纹监控…</Text>}
+    {!cards.length && <Text style={muted}>在插件设置的「会话指纹」中添加监控目标，然后录制基准。</Text>}
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.md }}>
-      {items.map(item => <FingerprintTargetCard key={targetKey(item.target)} item={item} theme={theme}
-        preview={!!preview} allowRecord slots={OVERVIEW_SLOT_COUNT} style={layout} />)}
-      {twoColumns && items.length % 2 === 1 && <View pointerEvents="none" style={layout} />}
+      {cards.map(({ key, item, hostLabel, executor }) => <FingerprintTargetCard key={key} item={item} theme={theme}
+        preview={!!preview} allowRecord slots={OVERVIEW_SLOT_COUNT} style={layout} hostLabel={hostLabel} executor={executor} />)}
+      {twoColumns && cards.length % 2 === 1 && <View pointerEvents="none" style={layout} />}
     </View>
   </View>;
 }

@@ -64,3 +64,75 @@ export function groupTodos(todos: Todo[], by: TodoView["group"]) {
   }
   return [...result.values()].sort((a, b) => a.order - b.order || a.title.localeCompare(b.title));
 }
+
+export type ScopedTodo = {
+  key: string;
+  hostId: string;
+  hostLabel: string;
+  todo: Todo;
+};
+
+export function scopedTodoKey(hostId: string, todoId: string): string {
+  return `${hostId}:${todoId}`;
+}
+
+export function queryScopedTodos(
+  entries: readonly ScopedTodo[],
+  filters: Partial<TodoView>,
+  query = "",
+): ScopedTodo[] {
+  const { status: state = "all", source: kind = "all", sort, label, pinned } = filters;
+  const search = query.trim().toLowerCase();
+  return entries
+    .filter(({ todo: t, hostId, hostLabel }) =>
+      (state === "all" || t.status === state) &&
+      (kind === "all" || t.source.kind === kind) &&
+      (label === undefined || t.labels?.includes(label)) &&
+      (pinned === undefined || pinned === t.pinned) &&
+      (["priority", "projectId", "assigneeBotId", "dueDate"] as const)
+        .every((key) => filters[key] === undefined || (t[key] ?? null) === filters[key]) &&
+      (!search || [
+        t.title,
+        t.note,
+        ...(t.labels ?? []),
+        t.projectName,
+        t.assigneeBotName,
+        t.priority,
+        t.dueDate,
+        t.summary !== t.excerpt && t.summary ? todoExcerpt(t.summary) : "",
+        todoExcerpt(t.excerpt),
+        origin(t.source),
+        ...Object.values(t.source),
+        hostLabel,
+        hostId,
+      ].some((value) => value?.toLowerCase().includes(search))),
+    )
+    .sort(({ todo: a }, { todo: b }) =>
+      Number(b.pinned) - Number(a.pinned) ||
+      (sort === "priority" ? (a.priority ?? "Z").localeCompare(b.priority ?? "Z") :
+        sort === "createdAt" ? b.createdAt.localeCompare(a.createdAt) :
+        sort === "title" ? a.title.localeCompare(b.title) :
+        sort === "dueDate" ? (a.dueDate ?? "Z").localeCompare(b.dueDate ?? "Z") : 0) ||
+      b.updatedAt.localeCompare(a.updatedAt),
+    );
+}
+
+export function groupScopedTodos(entries: readonly ScopedTodo[], by: TodoView["group"]) {
+  const result = new Map<string | null, { key: string | null; title: string; items: ScopedTodo[]; order: number }>();
+  for (const entry of entries) {
+    const todo = entry.todo;
+    const key = by === "none" ? null : todo[by] ?? null;
+    let group = result.get(key);
+    if (!group) {
+      const options = by === "priority" ? priorities : states;
+      const order = options.findIndex(([value]) => value === (key ?? "none"));
+      const title = by === "none" ? "所有待办" :
+        by === "projectId" ? todo.projectName || key || "无项目" :
+        by === "assigneeBotId" ? todo.assigneeBotName || key || "未分配" : options[order][1];
+      group = { key, title, items: [], order: by === "priority" || by === "status" ? order : key ? 0 : 1 };
+      result.set(key, group);
+    }
+    group.items.push(entry);
+  }
+  return [...result.values()].sort((a, b) => a.order - b.order || a.title.localeCompare(b.title));
+}

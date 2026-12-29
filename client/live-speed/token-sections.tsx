@@ -27,6 +27,7 @@ import {
 } from "../../shared/token-stats";
 import { CompositionBar, DeltaChip, Donut, InlineBar, Ring, Sparkline, StackedColumns, TrendChart } from "./charts";
 import { formatRate, formatTokens, providerColor, providerDisplayName, withAlpha } from "./format";
+import type { MergedTokenSession, MergedTokenStatsSnapshot } from "./multi-host";
 import { createLiveSpeedPalette, hueColor, type HueName } from "./palette";
 
 type StatsProps = { theme: PluginTheme; tokenStats: TokenStatsSnapshot };
@@ -456,8 +457,11 @@ export function BreakdownCard({ theme, title, icon, color: accentHue, rows, kind
   );
 }
 
-export function TopSessionsCard({ theme, tokenStats, onOpenAgent }: StatsProps & {
-  onOpenAgent?: (agentId: string) => void;
+export function TopSessionsCard({ theme, tokenStats, showHostBadge = false, onOpenAgent }: {
+  theme: PluginTheme;
+  tokenStats: MergedTokenStatsSnapshot | TokenStatsSnapshot;
+  showHostBadge?: boolean;
+  onOpenAgent?: (agentId: string, hostId?: string) => void;
 }) {
   const ordered = useMemo(
     () => [...tokenStats.sessions].sort((a, b) => tokenTotal(b) - tokenTotal(a)).slice(0, 20),
@@ -469,15 +473,17 @@ export function TopSessionsCard({ theme, tokenStats, onOpenAgent }: StatsProps &
   return (
     <Card theme={theme} title="用量最高的 20 个会话" icon="Flame" color="red">
       {!ordered.length && <Text style={minor(theme)}>该范围暂无会话。</Text>}
-      {ordered.map((session, index) => {
-        const { agentId } = session;
-        const open = agentId && onOpenAgent ? () => onOpenAgent(agentId) : undefined;
+      {ordered.map((rawSession, index) => {
+        const session = rawSession as MergedTokenSession;
+        const { agentId, hostId, hostLabel } = session;
+        const open = agentId && onOpenAgent ? () => onOpenAgent(agentId, hostId) : undefined;
         const value = tokenTotal(session);
         const title = session.title || `${providerDisplayName(session.source)} 会话`;
         const subtitle = [
+          showHostBadge && hostLabel ? hostLabel : null,
           session.project || "未知项目", session.model || "未知模型",
           `子代理调用 ${session.subagentCalls.toLocaleString()} 次`, localTime(session.lastAt),
-        ].join(" · ");
+        ].filter(Boolean).join(" · ");
         const content = (
           <>
             <View style={styles.rankHeader}>
@@ -495,7 +501,7 @@ export function TopSessionsCard({ theme, tokenStats, onOpenAgent }: StatsProps &
             <InlineBar color={accent} track={p.track} value={value} max={total} />
           </>
         );
-        const key = `${session.source}:${session.sessionId}`;
+        const key = `${hostId ?? ""}:${session.source}:${session.sessionId}`;
         const style = [styles.rankRow, { borderColor: p.divider }];
         return open ? (
           <Pressable key={key} accessibilityRole="button" accessibilityHint="打开 Paseo 会话"
