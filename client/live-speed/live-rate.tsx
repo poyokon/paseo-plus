@@ -525,7 +525,9 @@ export function LiveRateCard({
           <>
             <View style={styles.metricsRow}>
               <View>
-                <Text style={[styles.metricLabel, { color: colors.foregroundMuted }]}>当前输出</Text>
+                <Text style={[styles.metricLabel, { color: colors.foregroundMuted }]}>
+                  {snapshot.now.output10s === undefined ? "当前输出" : "当前输出 · 近 10 秒"}
+                </Text>
                 <Text
                   accessibilityLabel={`当前输出每秒 ${formatRate(headline.rate)} 个 token`}
                   style={[
@@ -537,6 +539,11 @@ export function LiveRateCard({
                   {formatRate(headline.rate)}
                   <Text style={styles.heroUnit}> tok/s</Text>
                 </Text>
+                {snapshot.now.output60s !== undefined && (
+                  <Text style={[styles.metricSub, styles.tabular, { color: colors.foregroundMuted }]}>
+                    近 60 秒 {formatRate(snapshot.now.throughput60s)} tok/s
+                  </Text>
+                )}
               </View>
               {stats.map(({ label, value, sub }) => (
                 <View key={label}>

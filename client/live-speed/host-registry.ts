@@ -1,6 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { useSyncExternalStore } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 import {
+  LIVE_HOST_STALE_MS,
   watchLiveSpeedSubscription,
   watchLiveSpeedSummary,
   type LiveSpeedSnapshot,
@@ -16,6 +17,7 @@ export type LiveSpeedHostEntry = {
   readonly rpc: PluginClientContext["rpc"];
   readonly subscribe: PluginClientContext["subscribe"];
   readonly summary: LiveSpeedSummary | null;
+  readonly summaryReceivedAt?: number;
   readonly summaryStatus: LiveSpeedSummaryStatus;
   readonly summaryError: string | null;
 };
@@ -116,6 +118,7 @@ export function connectLiveSpeedHost(
   let hostId: string | null = options.hostId?.trim() || null;
   let label: string | undefined = options.label?.trim() || undefined;
   let summary: LiveSpeedSummary | null = null;
+  let summaryReceivedAt: number | undefined;
   let summaryStatus: LiveSpeedSummaryStatus = "connecting";
   let summaryError: string | null = null;
 
@@ -141,6 +144,7 @@ export function connectLiveSpeedHost(
         rpc: client.rpc,
         subscribe: client.subscribe,
         summary,
+        summaryReceivedAt,
         summaryStatus,
         summaryError,
       },
@@ -158,6 +162,7 @@ export function connectLiveSpeedHost(
     summaryGen++;
     releaseSummaryHandle();
     summary = null;
+    summaryReceivedAt = undefined;
     summaryStatus = status;
     summaryError = toErrorMessage(error, status === "error" ? "实时速率订阅异常" : "实时速率连接已关闭");
     publish();
@@ -181,6 +186,7 @@ export function connectLiveSpeedHost(
           if (disposed || token !== summaryGen) return;
           summaryFailures = 0;
           summary = event;
+          summaryReceivedAt = Date.now();
           summaryStatus = "live";
           summaryError = null;
           publish();
@@ -248,6 +254,29 @@ export function connectLiveSpeedHost(
   };
 }
 
+export function liveExpiry(deadline: number) {
+  const read = () => Date.now() >= deadline;
+  function subscribe(refresh: () => void) {
+    if (!Number.isFinite(deadline)) return () => {};
+    const timer = setTimeout(refresh, Math.max(0, deadline - Date.now()));
+    return () => clearTimeout(timer);
+  }
+  return { subscribe, read };
+}
+
+export function useLiveClock(receipts: Iterable<number | undefined>): number {
+  const now = Date.now();
+  let next = Infinity;
+  for (const received of receipts) {
+    if (received === undefined) continue;
+    const expiry = received + LIVE_HOST_STALE_MS + 1;
+    if (expiry > now) next = Math.min(next, expiry);
+  }
+  const signal = useMemo(() => liveExpiry(next), [next]);
+  const expired = useSyncExternalStore(signal.subscribe, signal.read, signal.read);
+  return expired ? Math.max(now, next) : now;
+}
+
 export function useLiveSpeedHosts(): ReadonlyMap<string, LiveSpeedHostEntry> {
   return useSyncExternalStore(liveSpeedHosts.subscribe, liveSpeedHosts.read, liveSpeedHosts.read);
 }
@@ -264,11 +293,13 @@ export type LiveSpeedFeedTarget = {
 
 export type LiveSpeedFeedState = {
   readonly snapshots: ReadonlyMap<string, LiveSpeedSnapshot>;
+  readonly receivedAt: ReadonlyMap<string, number>;
   readonly errors: ReadonlyMap<string, string>;
 };
 
 const EMPTY_LIVE_FEED_STATE: LiveSpeedFeedState = {
   snapshots: new Map(),
+  receivedAt: new Map(),
   errors: new Map(),
 };
 
@@ -324,10 +355,11 @@ export function createMultiHostLiveSpeedFeed(
     }
     const runToken = feedGen;
     const snapshots = new Map<string, LiveSpeedSnapshot>();
+    const receivedAt = new Map<string, number>();
     const errors = new Map<string, string>();
     const publish = () => {
       if (runToken !== feedGen) return;
-      state = { snapshots: new Map(snapshots), errors: new Map(errors) };
+      state = { snapshots: new Map(snapshots), receivedAt: new Map(receivedAt), errors: new Map(errors) };
       for (const listener of listeners) listener();
     };
 
@@ -338,6 +370,7 @@ export function createMultiHostLiveSpeedFeed(
       slot.timer = undefined;
       releaseSlotHandle(slot);
       snapshots.delete(slot.target.hostId);
+      receivedAt.delete(slot.target.hostId);
       errors.set(slot.target.hostId, toErrorMessage(error, fallback));
       publish();
       const delay = Math.min(retryMaxMs, retryBaseMs * 2 ** slot.failures);
@@ -363,6 +396,7 @@ export function createMultiHostLiveSpeedFeed(
             if (runToken !== feedGen || slotToken !== slot.generation) return;
             slot.failures = 0;
             snapshots.set(slot.target.hostId, snapshot);
+            receivedAt.set(slot.target.hostId, Date.now());
             errors.delete(slot.target.hostId);
             publish();
           },

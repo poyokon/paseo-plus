@@ -369,11 +369,13 @@ test("createMultiHostLiveSpeedFeed streams snapshots across hosts, isolates erro
   const snapB = makeLiveSpeedSnapshot({ now: { throughput60s: 15, liveTokPerSec: 30, inputPerMin: 200, activeAgents: 1, waitingAgents: 0, callsPerMin: 2 } });
   hostA.streams[0]!.push(snapA);
   hostB.streams[0]!.push(snapB);
+  assert.equal(feed.read().receivedAt.size, 2);
   assert.equal(feed.read().snapshots.get("host-a"), snapA);
   assert.equal(feed.read().snapshots.get("host-b"), snapB);
   assert.equal(feed.read().errors.size, 0);
 
   hostB.streams[0]!.close(new Error("host-b disconnected"));
+  assert.equal(feed.read().receivedAt.has("host-b"), false);
   assert.equal(feed.read().snapshots.get("host-a"), snapA);
   assert.equal(feed.read().snapshots.has("host-b"), false);
   assert.equal(feed.read().errors.get("host-b"), "host-b disconnected");
@@ -938,6 +940,94 @@ test("mergeLiveSpeedSnapshots aligns buckets, sums simultaneous peak, tags agent
   assert.equal(merged.providers[0]?.source, "live-stream");
 });
 
+test("M3 stale-host deadline wakes a silent subscription once and cleans up on replacement", (t) => {
+  const now = 1_750_000_100_000;
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  const clock = hostRegistry.liveExpiry(now + liveSpeedShared.LIVE_HOST_STALE_MS + 1);
+  let wakes = 0;
+  const release = clock.subscribe(() => { wakes++; });
+  const cancelled = clock.subscribe(() => assert.fail("replaced timer fired"));
+  cancelled();
+  t.mock.timers.tick(15_000);
+  assert.equal(wakes, 0);
+  assert.equal(clock.read(), false);
+  t.mock.timers.tick(1);
+  assert.equal(wakes, 1);
+  assert.equal(clock.read(), true);
+  t.mock.timers.tick(20_000);
+  assert.equal(wakes, 1);
+  release();
+});
+
+test("M3 sidebar expires by local receipt time, deduplicates IDs and cannot revive closed fallback", (t) => {
+  const base = 1_750_000_100_000;
+  t.mock.timers.enable({ apis: ["Date"], now: base });
+  const registry = createLiveSpeedHostRegistry();
+  const a = makeFakeHostClient({ serverId: "a" });
+  const b = makeFakeHostClient({ serverId: "b" });
+  t.after(connectLiveSpeedHost(a.client, { registry, hostId: "a" }));
+  t.after(connectLiveSpeedHost(b.client, { registry, hostId: "b" }));
+  const hosts: PluginHostSummary[] = ["a", "b", "a"].map(serverId => ({ serverId, label: serverId, status: "online" }));
+  const summary = { liveRate: 10.1, runningCount: 2, waiting: true };
+  const read = () => aggregateSidebarSummary({ hosts, registry: registry.read(), currentHostId: "a" });
+  a.streams[0]!.push(summary);
+  t.mock.timers.tick(15_000);
+  b.streams[0]!.push({ liveRate: 21.2, runningCount: 1, waiting: false });
+  assert.equal(registry.read().get("a")?.summaryReceivedAt, base);
+  assert.equal(read().liveRate, 31.3);
+  assert.equal(read().runningCount, 3);
+  t.mock.timers.tick(1);
+  assert.equal(read().liveRate, 21.2);
+  assert.equal(read().runningCount, 1);
+  assert.equal(read().waiting, false);
+  assert.deepEqual(read().hostItems.map(h => h.hostId), ["b"]);
+  const fallback = { hosts: hosts.slice(0, 1), registry: new Map(), currentHostId: "a", fallbackSummary: summary };
+  assert.equal(aggregateSidebarSummary({ ...fallback, fallbackStatus: "live", fallbackReceivedAt: base }).liveRate, 0);
+  assert.equal(aggregateSidebarSummary({ ...fallback, fallbackStatus: "closed", fallbackReceivedAt: Date.now() }).liveRate, 0);
+  a.streams[0]!.push(summary);
+  assert.equal(read().liveRate, 31.3);
+});
+
+test("M3 multi-host windows sum integer tokens once, clock skew cannot keep stale output alive", () => {
+  const base = 1_750_000_100_000;
+  const counters = { output10s: 2, output60s: 2, throughput60s: 0, liveTokPerSec: 0.2, activeAgents: 1,
+    callsPerMin: 1, inputPerMin: 0 };
+  const snapshot = makeLiveSpeedSnapshot({
+    generatedAt: base + 60_000,
+    now: { ...counters, waitingAgents: 0 },
+    providers: [{ ...counters, provider: "codex", source: "native-log", callsWindow: 1, outputWindow: 2,
+      avgDecodeTokPerSec: 300 }],
+    agents: [makeLiveAgent({ output10s: 2, output60s: 2, status: "running", lastOutputAt: base + 60_000,
+      liveTokPerSec: 0.2, decodeTokPerSec: 300 })],
+  });
+  const events = [
+    { hostId: "a", snapshot, receivedAt: base },
+    { hostId: "a", snapshot: makeLiveSpeedSnapshot(), receivedAt: base - 1 },
+    { hostId: "b", snapshot: { ...snapshot, generatedAt: base - 60_000 }, receivedAt: base + 15_000 },
+  ];
+  const both = mergeLiveSpeedSnapshots(events, { now: base + 15_000 })!;
+  assert.equal(both.agents.length, 2);
+  assert.equal(both.now.output60s, 4);
+  assert.equal(both.now.throughput60s, 0.1);
+  assert.equal(both.providers[0]!.throughput60s, 0.1);
+  assert.equal(both.providers[0]!.output10s, 4);
+  assert.equal(liveSpeedShared.resolveHeadlineRate(both).rate, 0.4);
+  const one = mergeLiveSpeedSnapshots(events, { now: base + 15_001 })!;
+  assert.equal(one.now.activeAgents, 1);
+  assert.equal(one.now.output10s, 2);
+  assert.equal(one.providers[0]!.liveTokPerSec, 0.2);
+  assert.equal(one.providers[0]!.outputWindow, 4);
+  const stale = one.agents.find(a => a.hostId === "a")!;
+  assert.equal(stale.status, "idle");
+  assert.equal(liveSpeedShared.resolveAgentDisplayRate(stale, one.generatedAt).rate, 0);
+  assert.equal(liveSpeedShared.resolveHeadlineRate(one).rate, 0.2);
+  const silent = mergeLiveSpeedSnapshots(events, { now: base + 30_001 })!;
+  assert.equal(silent.now.activeAgents, 0);
+  assert.equal(silent.now.throughput60s, 0);
+  assert.equal(liveSpeedShared.resolveHeadlineRate(silent).rate, 0);
+  assert.equal(liveSpeedShared.resolveHeadlineRate({ ...snapshot, now: { ...snapshot.now, output10s: 0 } }).rate, 0);
+});
+
 test("mergeLiveSpeedSnapshots normalizes agent timestamps across 8s clock skew and staggered ticks without dropping active rates", () => {
   const baseT = 1_750_000_100_000;
 
@@ -1418,6 +1508,7 @@ function createUiTestHarness(options: {
     "./multi-host": multiHost,
     "./host-registry": {
       ...hostRegistry,
+      useLiveClock: Date.now,
       useLiveSpeedHosts: () => regMap,
       useLiveSpeedHost: (id?: string | null) => (id ? regMap.get(id) : undefined),
     },
@@ -1543,6 +1634,7 @@ test("StatsBoard, LiveRateCard, TopSessionsCard, and QuotaCard display host labe
         hostId: "host-a",
         hostLabel: "Alpha",
         snapshot: makeLiveSpeedSnapshot({
+          now: { ...makeLiveSpeedSnapshot().now, output10s: 1500, output60s: 1500, liveTokPerSec: 150, throughput60s: 25 },
           agents: [makeLiveAgent({ agentId: "ag-live", title: "Streaming Alpha" })],
         }),
       },
@@ -1560,6 +1652,7 @@ test("StatsBoard, LiveRateCard, TopSessionsCard, and QuotaCard display host labe
     }),
   );
   assert.match(collectText(liveTree), /Streaming Alpha.*Alpha/s);
+  assert.match(collectText(liveTree), /近 10 秒.*150.*近 60 秒.*25/s);
   (findPressables(liveTree, /Streaming Alpha/)[0]!.props.onPress as () => void)();
 
   // 3. TopSessionsCard shows host label and passes hostId
@@ -2261,6 +2354,7 @@ test("LiveSpeedSidebarItem renders per-host compact pills in split mode with ove
   });
   harness.modules["./host-registry"] = {
     ...hostRegistry,
+    useLiveClock: Date.now,
     useLiveSpeedHosts: () => registry.read(),
     useLiveSpeedHost: (id?: string | null) => (id ? registry.read().get(id) : undefined),
   };

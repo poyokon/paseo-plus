@@ -3,6 +3,13 @@ import { z } from "zod";
 
 export const LIVE_SPEED_SCREEN_ID = "live-speed";
 export const LIVE_SPEED_BUCKET_MS = 10_000;
+export const LIVE_RATE_WINDOW_MS = 10_000;
+export const LIVE_RATE_SECONDARY_MS = 60_000;
+export const LIVE_HOST_STALE_MS = 15_000;
+
+export function liveRateFor(output10s: number): number {
+  return output10s / (LIVE_RATE_WINDOW_MS / 1_000);
+}
 export const MAX_AGENT_TOK_PER_SEC = 500;
 export const LIVE_SPEED_WINDOWS = [30, 60] as const;
 
@@ -30,6 +37,8 @@ export const LiveSpeedBucketSchema = z.object({
 export type LiveSpeedBucket = z.infer<typeof LiveSpeedBucketSchema>;
 
 export const LiveSpeedAgentSchema = z.object({
+  output10s: nonNegInt.optional(),
+  output60s: nonNegInt.optional(),
   key: z.string().min(1),
   agentId: z.string().nullable(),
   sessionId: z.string().nullable(),
@@ -60,6 +69,8 @@ export const LiveSpeedAgentSchema = z.object({
 export type LiveSpeedAgent = z.infer<typeof LiveSpeedAgentSchema>;
 
 export const LiveSpeedProviderSummarySchema = z.object({
+  output10s: nonNegInt.optional(),
+  output60s: nonNegInt.optional(),
   provider: z.string().min(1),
   source: LiveSpeedSourceSchema,
   throughput60s: nonNegNumber,
@@ -80,6 +91,8 @@ export const LiveSpeedSnapshotSchema = z.object({
   startAt: nonNegInt,
   buckets: z.array(LiveSpeedBucketSchema),
   now: z.object({
+    output10s: nonNegInt.optional(),
+    output60s: nonNegInt.optional(),
     throughput60s: nonNegNumber,
     liveTokPerSec: nonNegNumber,
     inputPerMin: nonNegInt,
@@ -163,6 +176,10 @@ export function resolveAgentDisplayRate(
   agent: LiveSpeedAgent,
   now?: number,
 ): LiveSpeedAgentRate {
+  if (agent.output10s !== undefined) {
+    const rate = liveRateFor(agent.output10s);
+    return { rate, mode: rate > 0 ? "live" : "idle" };
+  }
   if (agent.status !== "running") {
     return { rate: 0, mode: "idle" };
   }
@@ -193,13 +210,17 @@ export function isAgentActivelyOutputting(
   agent: LiveSpeedAgent,
   now: number,
 ): boolean {
-  return resolveAgentDisplayRate(agent, now).rate > 0;
+  return agent.status === "running" && agent.waiting === null && resolveAgentDisplayRate(agent, now).rate > 0;
 }
 
 export function resolveHeadlineRate(
-  snapshot: Pick<LiveSpeedSnapshot, "agents" | "generatedAt"> & { now: Pick<LiveSpeedSnapshot["now"], "liveTokPerSec"> } | null | undefined,
+  snapshot: Pick<LiveSpeedSnapshot, "agents" | "generatedAt"> & { now: Pick<LiveSpeedSnapshot["now"], "liveTokPerSec" | "output10s"> } | null | undefined,
 ): LiveSpeedHeadlineRate {
   if (!snapshot) return { rate: 0, mode: "idle" };
+  if (snapshot.now.output10s !== undefined) {
+    const rate = liveRateFor(snapshot.now.output10s);
+    return { rate, mode: rate > 0 ? "live" : "idle" };
+  }
   let activeSum = 0;
   for (const agent of snapshot.agents) {
     const { rate } = resolveAgentDisplayRate(agent, snapshot.generatedAt);
