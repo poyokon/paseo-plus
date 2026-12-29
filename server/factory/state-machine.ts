@@ -172,6 +172,7 @@ export function invalidateStaleEvidence(run: FactoryRun): void {
   delete run.reviewBaselineFingerprints;
   delete run.permissionWaitingAgentIds;
   delete run.advisorReport;
+  delete run.previewPending;
   if (run.repos.length > 0) {
     run.repos = run.repos.map((repo) => ({
       ...repo,
@@ -802,6 +803,7 @@ export function recordCheckRun(
       next.preview = selectPrimaryPreview(next.repos, "preview", parsedPreview);
     }
   }
+  if (next.preview) delete next.previewPending;
   const issue = getCheckIssue(parsedCheck);
   const verdictText = issue === EMPTY_TEST_EVIDENCE ? issue : issue ? `失败 (${issue})` : "通过";
   const repoPrefix = parsedCheck.repoName ? `[${parsedCheck.repoName}] ` : "";
@@ -824,6 +826,7 @@ export function recordPreview(
   assertNotTerminal(run);
   const parsedPreview = FactoryPreviewSchema.parse(preview);
   const next = cloneNext(run, nowIso);
+  delete next.previewPending;
   if (repoPreviews && next.repos.length > 0) {
     next.repos = next.repos.map((repo) => {
       const rp = repoPreviews[repo.projectId];
@@ -1006,6 +1009,7 @@ export function recordReview(
   next.status = "ready";
   next.activeSlot = null;
   next.activeAgentId = null;
+  if (!next.preview && !next.remoteDelivery?.length) next.previewPending = true;
   if (
     run.executionKind === "git-code" &&
     run.checkRuns.length === 0 &&
@@ -1551,6 +1555,7 @@ export function finalizeParallelReview(
   next.status = "ready";
   next.activeSlot = null;
   next.activeAgentId = null;
+  if (!next.preview && !next.remoteDelivery?.length) next.previewPending = true;
   if (
     run.executionKind === "git-code" &&
     run.checkRuns.length === 0 &&

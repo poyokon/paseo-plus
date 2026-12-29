@@ -939,7 +939,14 @@ export const FactoryRunSchema = z.object({
     requirementRevision: z.number().int().positive(),
     reworkRound: nonNegativeInt,
     received: z.boolean(),
+    rescueAttempts: nonNegativeInt.optional(),
   }).nullable().optional(),
+  autoResume: z.object({
+    requirementRevision: z.number().int().positive(),
+    reworkRound: nonNegativeInt,
+    attempts: nonNegativeInt,
+  }).optional(),
+  previewPending: z.boolean().optional(),
   recoveryPending: z.boolean().optional(),
   slotAgentIds: z.partialRecord(FactorySlotSchema, z.string()).optional(),
 });

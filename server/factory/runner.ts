@@ -202,6 +202,8 @@ import {
 } from "./runner-prompts";
 import {
   MAX_BUSY_WINDOWS,
+  isHostCheckpoint,
+  isPendingPreview,
   holdForRecovery as holdForRecoveryHelper,
   inspectRecoveryAgents as inspectRecoveryAgentsHelper,
   isReconcileCandidate as isReconcileCandidateHelper,
@@ -327,6 +329,7 @@ export class FactoryRunner {
   private readonly exec?: DeliveryCommandRunner;
   private readonly turnTimeoutMs: number;
   private readonly notificationTimeoutMs: number;
+  private readonly shutdownDrainTimeoutMs: number;
 
   private runs = new Map<string, FactoryRun>();
   private saveQueue: Promise<void> = Promise.resolve();
@@ -371,6 +374,7 @@ export class FactoryRunner {
   private lastPaseo: PaseoApi | null = null;
   private cachedSettings: FactorySettings | null = null;
   private closed = false;
+  private remoteStepsDrained?: () => void;
   private closePromise: Promise<void> | null = null;
   private readonly notificationWaiters = new Map<string, () => void>();
   private readonly notificationHostCalls = new Set<string>();
@@ -403,6 +407,7 @@ export class FactoryRunner {
     this.now = options.now ?? (() => new Date().toISOString());
     this.exec = options.exec;
     this.turnTimeoutMs = options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
+    this.shutdownDrainTimeoutMs = options.shutdownDrainTimeoutMs ?? 8_000;
     this.notificationTimeoutMs = options.notificationTimeoutMs ?? DEFAULT_NOTIFICATION_TIMEOUT_MS;
     const notificationStorage =
       options.conversationNotificationStorage ??
@@ -650,10 +655,24 @@ export class FactoryRunner {
         this.startupCandidates.add(next.id);
         return next;
       }
+      if (previous.status === "ready" && isPendingPreview(previous)) {
+        const next = markInterrupted({ ...previous, status: "running" }, "服务重启，正在核对未完成的预览同步", timestamp);
+        next.recoveryPending = true;
+        recoveredTransitions.push({ previous, next });
+        this.startupCandidates.add(next.id);
+        return next;
+      }
       if (previous.status !== "running") {
         const hasActiveShards = Boolean(
           previous.reviewShards?.some((shard) => shard.status === "running" || shard.status === "queued"),
         );
+        if (!previous.recoveryPending && isServiceInterruptedRun(previous) && isHostCheckpoint(previous) &&
+            (previous.slotExecution === null || previous.build || previous.previewPending)) {
+          const next = { ...previous, recoveryPending: true };
+          recoveredTransitions.push({ previous, next });
+          this.startupCandidates.add(next.id);
+          return next;
+        }
         if (previous.recoveryPending && isServiceInterruptedRun(previous)) {
           this.startupCandidates.add(previous.id);
         }
@@ -672,6 +691,7 @@ export class FactoryRunner {
       const next = markInterrupted(previous, "服务重启，正在核对原岗位和工作区", timestamp);
       const hasReviewShards = Boolean(previous.reviewShards?.length);
       if (previous.slotExecution !== undefined || previous.activeAgentId || hasReviewShards ||
+          (previous.build && isHostCheckpoint(previous)) ||
           Object.values(previous.slotAgentIds ?? {}).some(Boolean)) {
         next.recoveryPending = true;
         this.startupCandidates.add(next.id);
@@ -829,6 +849,7 @@ export class FactoryRunner {
       exec: this.exec,
       now: this.now,
       verifyWorkspace: this.verifyWorkspace,
+      withExecutionId: (prompt, executionId) => this.withExecutionId(prompt, executionId),
       reconcileInterruptedRunImpl: this.reconcileInterruptedRunImpl,
       assertOpen: () => this.assertOpen(),
       requireRun: (runId) => this.requireRun(runId),
@@ -955,7 +976,8 @@ export class FactoryRunner {
       get closed() { return runner.closed; },
       get runs() { return runner.runs; },
       worktreeMeta: this.worktreeMeta,
-      criticalRemoteSteps: this.criticalRemoteSteps,
+      beginRemoteStep: (id, step) => this.beginRemoteStep(id, step),
+      endRemoteStep: (id, step) => this.endRemoteStep(id, step),
       ciPollIntervalMs: this.ciPollIntervalMs,
       ciPollMaxAttempts: this.ciPollMaxAttempts,
       exec: this.exec,
@@ -1250,6 +1272,17 @@ export class FactoryRunner {
     }
     this.abortRunChecks(runId);
     return next;
+  }
+
+  private beginRemoteStep(runId: string, step: CriticalRemoteStep): void {
+    this.assertOpen();
+    this.criticalRemoteSteps.set(runId, step);
+  }
+
+  private endRemoteStep(runId: string, step: CriticalRemoteStep): void {
+    if (this.criticalRemoteSteps.get(runId) !== step) return;
+    this.criticalRemoteSteps.delete(runId);
+    if (!this.criticalRemoteSteps.size) this.remoteStepsDrained?.();
   }
 
   private assertNoCriticalRemoteStep(runId: string, operation: string): void {
@@ -1873,6 +1906,7 @@ export class FactoryRunner {
     persistNotifications?: () => Promise<void>,
   ): Promise<void> {
     const saved = this.saveQueue.then(async () => {
+      if (this.shutdownAbort.signal.aborted) this.assertOpen();
       const snapshot = new Map(this.runs);
       if (!update(snapshot)) return;
       const retained = await this.store.save(snapshot.values());
@@ -2183,8 +2217,13 @@ export class FactoryRunner {
   }
 
   private async persistRun(next: FactoryRun, insert = false): Promise<void> {
+    this.assertOpen();
+    return this.appendRun(next, insert);
+  }
+
+  private async appendRun(next: FactoryRun, insert = false): Promise<void> {
     let previous: FactoryRun | undefined;
-    await this.saveRuns((snapshot) => {
+    await this.appendSave((snapshot) => {
       previous = snapshot.get(next.id);
       if (!insert && !previous) throw new Error(`未找到工厂任务：${next.id}`);
       if (previous?.originBotId) next.originBotId = previous.originBotId;
@@ -3150,7 +3189,7 @@ export class FactoryRunner {
 
       const isRemotePush = input.mode === "push-pr";
       if (isRemotePush) {
-        this.criticalRemoteSteps.set(deliveryStarted.id, "push_pr");
+        this.beginRemoteStep(deliveryStarted.id, "push_pr");
       }
       try {
         this.assertOpen();
@@ -3214,7 +3253,10 @@ export class FactoryRunner {
         const next = completeDelivery(latestForComplete, latestForComplete.revision, delivery, this.now(), {
           allowBlockedAccept: input.allowBlockedAccept,
         });
-        return this.persistRun(next).then(async () => {
+        const saved = isRemotePush && !cleanupDuringDelivery && !isMultiRepoRun(deliveryStarted)
+          ? this.appendRun(next)
+          : this.persistRun(next);
+        return saved.then(async () => {
           if (!this.closed && !latestForComplete.legacyRemoteRecovery && !(delivery.merged && isRemotePush)) {
             await this.releaseDeliveryPreview(deliveryStarted.id).catch(() => {});
           }
@@ -3242,9 +3284,7 @@ export class FactoryRunner {
         }
         throw error;
       } finally {
-        if (isRemotePush && this.criticalRemoteSteps.get(deliveryStarted.id) === "push_pr") {
-          this.criticalRemoteSteps.delete(deliveryStarted.id);
-        }
+        if (isRemotePush) this.endRemoteStep(deliveryStarted.id, "push_pr");
       }
     });
   }
@@ -3596,10 +3636,9 @@ export class FactoryRunner {
       this.recoveredAgents.has(updated.id) ||
       this.recoveredShardAgents.has(updated.id) ||
       (updated.status === "running" && updated.activeSlot) ||
-      (resumeAutomatic && updated.phase === "review" &&
-        updated.status === "ready" &&
-        canOpenPr(updated) &&
-        updated.review?.verdict === "approved")
+      (updated.phase === "review" && updated.status === "ready" && !updated.recoveryPending &&
+        (isPendingPreview(updated) ||
+          (resumeAutomatic && canOpenPr(updated) && updated.review?.verdict === "approved")))
     ) {
       this.scheduleDrive(updated.id, paseo);
     }
@@ -4430,24 +4469,39 @@ export class FactoryRunner {
     if (this.closePromise) return this.closePromise;
     this.closed = true;
     this.schedulePrPolling();
-    this.shutdownAbort.abort();
-    const receipts = Promise.allSettled(this.pendingRemoteReceipts);
-    this.closePromise = Promise.resolve()
-      .then(() => this.drainOnClose())
+    this.closePromise = this.waitForShutdownDrain()
+      .finally(() => this.drainOnClose())
       .finally(async () => {
-        const settled = await receipts;
-        await this.saveQueue;
         await this.conversationNotifications.close();
         if (Object.values(this.notificationCounts).some(Boolean)) {
           console.info("[factory] notification totals", JSON.stringify(this.notificationCounts));
         }
-        const failed = settled.find((result) => result.status === "rejected");
-        if (failed) throw failed.reason;
       });
     return this.closePromise;
   }
 
+  private async waitForShutdownDrain(): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, this.shutdownDrainTimeoutMs);
+    });
+    const steps = this.criticalRemoteSteps.size
+      ? new Promise<void>(resolve => { this.remoteStepsDrained = resolve; })
+      : Promise.resolve();
+    const pending = Promise.allSettled([...this.pendingRemoteReceipts, ...this.runQueues.values(), this.saveQueue, steps]);
+    try {
+      const settled = await Promise.race([pending, deadline]);
+      if (!settled) return;
+      const failed = settled.find((result) => result.status === "rejected");
+      if (failed) throw failed.reason;
+    } finally {
+      this.remoteStepsDrained = undefined;
+      clearTimeout(timer);
+    }
+  }
+
   private async drainOnClose(): Promise<void> {
+    this.pendingRemoteReceipts.clear();
     this.shutdownAbort.abort();
     for (const controller of this.turnAborts.values()) {
       controller.abort();
@@ -4618,6 +4672,7 @@ export class FactoryRunner {
     }
     const execution = run.slotExecution;
     if (!execution || execution.received || execution.agentId !== agentId ||
+        (binding.executionId && binding.executionId !== execution.id) ||
         execution.workspaceId !== run.workspaceId || execution.slot !== expectedSlot ||
         execution.requirementRevision !== run.requirementRevision || execution.reworkRound !== run.reworkRound ||
         (caller && (caller.workspaceId !== execution.workspaceId || caller.cwd !== run.cwd ||

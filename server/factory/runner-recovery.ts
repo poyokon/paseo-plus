@@ -72,6 +72,7 @@ export interface RecoveryHost {
   readonly verifyWorkspace: typeof verifyFactoryWorkspace;
   readonly reconcileInterruptedRunImpl: typeof reconcileInterruptedGitRun;
   assertOpen(): void;
+  withExecutionId(prompt: string, executionId: string): string;
   requireRun(runId: string): FactoryRun;
   enqueue<T>(runId: string, fn: () => Promise<T>): Promise<T>;
   commitRun(next: FactoryRun): Promise<FactoryRun>;
@@ -309,6 +310,39 @@ export async function inspectRecoveryAgents(
   };
 }
 
+export function isPendingPreview(run: FactoryRun): boolean {
+  return run.phase === "review" && Boolean(run.previewPending && run.review) && !run.preview &&
+    !run.slotExecution && !run.activeSlot && !run.remoteActivity && !run.remoteDelivery?.length &&
+    !run.delivery && !run.prNumber && !run.legacyRemoteRecovery;
+}
+
+export function isHostCheckpoint(run: FactoryRun): boolean {
+  if (run.slotExecution || run.remoteActivity || run.legacyRemoteRecovery) return false;
+  if (run.phase === "build") {
+    return (run.activeSlot === "builder" && run.slotExecution === null) ||
+      (run.activeSlot === "reviewer" && Boolean(run.build));
+  }
+  return (run.phase === "prepare" && run.activeSlot === "planner" && run.slotExecution === null) ||
+    isPendingPreview(run);
+}
+
+function isPlannerHandoff(run: FactoryRun): boolean {
+  if (run.executionKind !== "git-code" || run.worktreeIsolated || run.phase !== "build" ||
+      run.activeSlot !== "builder" || !run.plan || run.build || run.review || run.reworkRound !== 0 ||
+      run.slotAgentIds?.builder || run.slotAgentIds?.reviewer) return false;
+  const execution = run.slotExecution;
+  if (execution) return execution.slot === "planner" && execution.received;
+  return execution === null && run.events.some(event => event.kind === "plan_submitted" || event.kind === "plan_approved");
+}
+
+function reserveAutoResume(run: FactoryRun): NonNullable<FactoryRun["autoResume"]> {
+  const { requirementRevision, reworkRound, autoResume } = run;
+  const attempts = autoResume?.requirementRevision === requirementRevision && autoResume.reworkRound === reworkRound
+    ? autoResume.attempts : 0;
+  if (attempts >= 2) throw new Error("本轮已达到自动续跑上限，请核对后手动继续");
+  return { requirementRevision, reworkRound, attempts: attempts + 1 };
+}
+
 export async function inspectExecutionRecovery(
   host: Pick<RecoveryHost, "runs" | "verifyWorkspace" | "exec">,
   run: FactoryRun,
@@ -322,7 +356,9 @@ export async function inspectExecutionRecovery(
   completedShards: Map<string, AgentSnapshot>;
   ownedShards: FactoryReviewShard[];
   dirty: boolean;
-  advanced: boolean;
+  checkpoint: boolean;
+  unverifiedAdvance: boolean;
+  evidenceDrift: boolean;
   receipt: boolean;
 }> {
   const execution = run.slotExecution;
@@ -361,7 +397,8 @@ export async function inspectExecutionRecovery(
     throw new Error("主工作区和仓库记录不一致，请核对任务工作区");
   }
   let dirty = false;
-  let advanced = false;
+  let unverifiedAdvance = false;
+  let evidenceDrift = false;
   for (const repo of repos) {
     if (
       repo.workspaceId === run.originWorkspaceId ||
@@ -371,8 +408,10 @@ export async function inspectExecutionRecovery(
       throw new Error("无法确认原工作区归属，请核对任务、工作树和分支");
     }
   }
-  if (run.executionKind === "git-code" && repos.some((repo) => repo.isGitRepo && !repo.worktreeIsolated)) {
-    if (run.phase !== "prepare") throw new Error("原任务工作树尚未核实，请检查工作区后继续");
+  const plannerHandoff = isPlannerHandoff(run);
+  if (run.executionKind === "git-code" && run.phase !== "prepare" && !plannerHandoff &&
+      repos.some(repo => repo.isGitRepo && !repo.worktreeIsolated)) {
+    throw new Error("原任务工作树尚未核实，请检查工作区后继续");
   }
 
   const {
@@ -390,10 +429,27 @@ export async function inspectExecutionRecovery(
     ownsExecution ? execution : undefined,
     ownedShards,
   );
-  for (const repo of repos.filter((item) => item.worktreeIsolated)) {
+  const checkpoint = isHostCheckpoint(run) && isServiceInterruptedRun(run);
+  const builder = checkpoint && run.phase === "build" && run.activeSlot === "builder";
+  const rework = builder && run.reworkRound > 0 && run.review?.verdict === "rework";
+  const revised = builder && run.requirementRevision > 1 && !run.build &&
+    run.events.some(event => event.kind === "requirement_changed" || event.kind === "changes_requested");
+  for (const repo of repos.filter(item => item.worktreeIsolated || (plannerHandoff && !execution && item.isGitRepo))) {
     const gitState = await inspectRecoveryWorktree(repo.cwd, repo.baseSha, host.exec);
+    if (checkpoint && run.phase !== "prepare") {
+      const buildEvidence = run.build?.commitEvidence?.[repo.projectId];
+      const evidence = run.phase === "review" || rework
+        ? run.review?.commitEvidence?.[repo.projectId] ?? buildEvidence
+        : buildEvidence;
+      if (evidence && (evidence.requirementRevision !== run.requirementRevision ||
+          evidence.headSha.toLowerCase() !== gitState.head.toLowerCase())) {
+        evidenceDrift = true;
+      }
+      unverifiedAdvance ||= gitState.advanced && !evidence && !revised && !rework;
+    } else {
+      unverifiedAdvance ||= gitState.advanced;
+    }
     dirty ||= gitState.dirty;
-    advanced ||= gitState.advanced;
   }
   return {
     active,
@@ -404,7 +460,9 @@ export async function inspectExecutionRecovery(
     completedShards,
     ownedShards,
     dirty,
-    advanced,
+    checkpoint,
+    unverifiedAdvance,
+    evidenceDrift,
     receipt: Boolean(ownsExecution && execution.received),
   };
 }
@@ -442,7 +500,8 @@ export async function recoverExecution(
       completedShards,
       ownedShards,
       dirty,
-      advanced,
+      checkpoint,
+      unverifiedAdvance,
       receipt,
     } = inspected.value;
 
@@ -659,7 +718,11 @@ export async function recoverExecution(
     }
 
     const execution = run.slotExecution;
-    const original = active ?? (incomingReceipt ? originalIdle : null);
+    const rescueReceipt = Boolean(
+      !control && !incomingReceipt && isServiceInterruptedRun(run) && execution && !receipt &&
+      !active && originalIdle && !inspected.value.completed?.lastError && !execution.rescueAttempts,
+    );
+    const original = active ?? (incomingReceipt || rescueReceipt ? originalIdle : null);
     if (
       original &&
       execution &&
@@ -669,9 +732,10 @@ export async function recoverExecution(
         run,
         "host",
         "execution_reattached",
-        "已接续原岗位会话，等待本轮回执",
+        rescueReceipt ? "原岗位已空闲，准备请求补交一次本轮回执" : "已接续原岗位会话，等待本轮回执",
         host.now(),
       );
+      if (rescueReceipt) next.slotExecution = { ...execution, rescueAttempts: 1 };
       next.status = recoveredStatus(run, receipt);
       next.activeAgentId = receipt ? null : original.id;
       next.lastError = null;
@@ -682,22 +746,29 @@ export async function recoverExecution(
         agentId: original.id,
         turnToken,
         expectedTool: expectedToolForSlot(execution.slot),
+        executionId: execution.id,
+        rescueReceipt,
         received: receipt,
       });
       host.invalidatedAgentIds.delete(original.id);
-      host.agentBindings.set(original.id, { runId: run.id, slot: execution.slot, turnToken });
+      host.agentBindings.set(original.id, { runId: run.id, slot: execution.slot, turnToken, executionId: execution.id });
       host.recoveredAgents.set(run.id, original);
       return next;
     }
-    if (active) throw new Error("原岗位仍在运行或等待权限，请确认停写后继续");
+    if (active || activeShardHandles.size) throw new Error("原岗位仍在运行或等待权限，请确认停写后继续");
+    if (inspected.value.evidenceDrift && (!control?.preserveChanges || run.phase === "review")) {
+      throw new Error("当前工作树与已记录的提交证据不符，请核对后继续");
+    }
+    const unconfirmedChanges = dirty || unverifiedAdvance;
+    if (!execution && !control && !checkpoint) throw new Error("无法确认可续跑的宿主阶段，请核对后继续");
     if (
       !receipt &&
-      (dirty || advanced || (run.phase === "build" && !run.worktreeIsolated)) &&
+      (unconfirmedChanges || (run.phase === "build" && !run.worktreeIsolated && !isPlannerHandoff(run))) &&
       !control?.preserveChanges
     ) {
       throw new Error("原工作树已有改动，请选择「保留改动继续」沿用原需求");
     }
-    if (!receipt && run.phase === "review") throw new Error("请先核对复核和交付回执");
+    if (!receipt && run.phase === "review" && (!isPendingPreview(run) || dirty || control?.preserveChanges)) throw new Error("请先核对复核和交付回执");
     if (!receipt && execution && !control) {
       throw new Error("原岗位已结束但未收到本轮回执，请确认现场后继续");
     }
@@ -709,6 +780,7 @@ export async function recoverExecution(
       control?.preserveChanges ? "保留原工作区改动并继续执行" : "已核实原岗位停写，继续当前阶段",
       host.now(),
     );
+    if (checkpoint && !control) next.autoResume = reserveAutoResume(run);
     if (control?.note?.trim()) (next.recoveryLimits ??= []).push(control.note.trim());
     if (control?.preserveChanges) (next.recoveryLimits ??= []).push("核对并保留原工作区改动，仅完成剩余项，重跑受影响检查");
     next.lastError = null;
@@ -719,7 +791,7 @@ export async function recoverExecution(
       finishDispatch(next, execution.id, inspected.value.completed, next.updatedAt, true);
     }
     next.slotExecution = null;
-    if (!receipt && (dirty || advanced || control?.preserveChanges)) {
+    if (!receipt && (unconfirmedChanges || control?.preserveChanges)) {
       next.checkRuns = [];
       next.diffStats = null;
       next.preview = null;
@@ -764,6 +836,7 @@ export async function recoverExecution(
         ),
       );
       if (
+        isHostCheckpoint(run) ||
         (run.slotExecution && error.agentId !== run.slotExecution.agentId) ||
         (hasCurrentRoundShards && !isRunningOwnedShard)
       ) {
@@ -790,6 +863,31 @@ export async function waitForRecoveredExecution(
   try {
     let result: TurnOutcome | null;
     try {
+      if (tracker.rescueReceipt && !tracker.received && tracker.executionId) {
+        const checked = await host.raceWithAbort(
+          inspectExecutionRecovery(host, run, host.lastPaseo!),
+          deadline,
+          { ms: host.reconcileTimeoutMs, message: "补交回执前核对原会话超时" },
+        );
+        if (!isCurrent() || controller.signal.aborted) return false;
+        if (!tracker.received) {
+          if (checked.aborted || checked.value.originalIdle?.id !== agent.id ||
+              checked.value.completed?.lastError || checked.value.active ||
+              host.requireRun(run.id).slotExecution?.id !== tracker.executionId) {
+            throw new Error("补交回执前原岗位状态已变化，请核对原会话");
+          }
+          const prompt = host.withExecutionId(
+            `服务重启后未收到本轮回执。请保留已写代码，不重复执行工作，仅调用 ${tracker.expectedTool} 补交本轮结果。`,
+            tracker.executionId,
+          );
+          const sent = await host.raceWithAbort(
+            agent.send(prompt, { activeTurnBehavior: "queue", messageId: randomUUID() }),
+            deadline,
+            { ms: host.reconcileTimeoutMs, message: "请求补交回执超时，请核对原会话" },
+          );
+          if (sent.aborted) throw new Error("请求补交回执已中止");
+        }
+      }
       const wait = await host.raceWithAbort(
         host.awaitAgentTurn(run, tracker.slot, agent, deadline, isCurrent),
         deadline,
