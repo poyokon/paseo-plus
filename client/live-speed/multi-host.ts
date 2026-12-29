@@ -1349,12 +1349,66 @@ export type HostQuotaSnapshot = {
 export type MergedQuotaAccount = QuotaAccount & {
   hostId?: string;
   hostLabel?: string;
+  hostLabels?: string[];
 };
 
 export type MergedQuotaSnapshot = Omit<QuotaSnapshot, "accounts"> & {
   accounts: MergedQuotaAccount[];
   hostErrors?: HostFailure[];
 };
+
+type QuotaHostAccount = MergedQuotaAccount & { hostId: string };
+
+const RESET_TOLERANCE_MS = 120_000;
+
+function sameAnonymousQuotaAccount(a: QuotaHostAccount, b: QuotaHostAccount): boolean {
+  if (a.hostId === b.hostId || (a.plan || null) !== (b.plan || null)) return false;
+  const resets = new Map(a.windows.map(quotaWindow => [quotaWindow.id, quotaWindow.resetsAt]));
+  let comparable = false;
+  for (const quotaWindow of b.windows) {
+    const reset = resets.get(quotaWindow.id);
+    if (reset == null || quotaWindow.resetsAt === null) continue;
+    if (Math.abs(reset - quotaWindow.resetsAt) > RESET_TOLERANCE_MS) return false;
+    comparable = true;
+  }
+  return comparable;
+}
+
+function quotaReadingAt(account: QuotaAccount): number {
+  return Math.max(account.fetchedAt ?? -1, ...account.windows.map(quotaWindow => quotaWindow.readingAt));
+}
+
+function quotaAccountPriority(account: QuotaAccount): number {
+  if (account.status === "available") return 2;
+  return Number(account.windows.length > 0);
+}
+
+function mergeQuotaAccountGroup(group: QuotaHostAccount[]): MergedQuotaAccount {
+  if (group.length === 1) return group[0]!;
+
+  const ordered = [...group].sort((a, b) =>
+    quotaAccountPriority(b) - quotaAccountPriority(a)
+    || quotaReadingAt(b) - quotaReadingAt(a)
+    || a.hostId.localeCompare(b.hostId),
+  );
+  const primary = ordered[0]!;
+  const windows = new Map(primary.windows.map(quotaWindow => [quotaWindow.id, quotaWindow]));
+  for (const account of ordered.slice(1)) {
+    if (account.status !== "available") continue;
+    for (const quotaWindow of account.windows) {
+      if (!windows.has(quotaWindow.id)) windows.set(quotaWindow.id, quotaWindow);
+    }
+  }
+  const labels = new Map(group.flatMap(account =>
+    account.hostLabel === undefined ? [] : [[account.hostId, account.hostLabel] as const],
+  ));
+  return {
+    ...primary,
+    key: group[0]!.key,
+    windows: [...windows.values()],
+    ...(labels.size > 0 ? { hostLabels: [...labels.values()] } : {}),
+  };
+}
 
 export function mergeQuotaSnapshots(
   inputs: readonly HostQuotaSnapshot[],
@@ -1365,10 +1419,13 @@ export function mergeQuotaSnapshots(
   const showHostLabel = options.showHostLabel ?? inputs.length > 1;
   let generatedAt = 0;
   let refreshing = false;
-  const accounts: MergedQuotaAccount[] = [];
+  const groups: QuotaHostAccount[][] = [];
+  const identifiedGroups = new Map<string, QuotaHostAccount[]>();
+  const anonymousGroups = new Map<string, QuotaHostAccount[][]>();
   const hostErrors: HostFailure[] = [];
 
-  for (const { hostId, hostLabel, snapshot } of inputs) {
+  const orderedInputs = [...inputs].sort((a, b) => a.hostId.localeCompare(b.hostId));
+  for (const { hostId, hostLabel, snapshot } of orderedInputs) {
     generatedAt = Math.max(generatedAt, snapshot.generatedAt);
     refreshing = refreshing || snapshot.refreshing;
     const label = hostLabel ?? hostId;
@@ -1377,13 +1434,37 @@ export function mergeQuotaSnapshots(
       hostErrors.push({ hostId, hostLabel: label, error: snapshot.error });
     }
     for (const account of snapshot.accounts) {
-      accounts.push({
+      const anonymous = account.maskedAccount === null;
+      const entry: QuotaHostAccount = {
         ...account,
-        key: showHostLabel ? `${hostId}:${account.key}` : account.key,
+        key: anonymous && (showHostLabel || inputs.length > 1)
+          ? JSON.stringify([hostId, account.key])
+          : account.key,
         status: hostFailed ? "error" : account.status,
         hostId,
         hostLabel: showHostLabel ? label : undefined,
-      });
+        ...(showHostLabel ? { hostLabels: [label] } : {}),
+      };
+      if (anonymous) {
+        const candidates = anonymousGroups.get(account.key) ?? [];
+        const match = candidates.find(group => group.every(other => sameAnonymousQuotaAccount(entry, other)));
+        if (match) {
+          match.push(entry);
+        } else {
+          const group = [entry];
+          candidates.push(group);
+          anonymousGroups.set(account.key, candidates);
+          groups.push(group);
+        }
+        continue;
+      }
+      let group = identifiedGroups.get(account.key);
+      if (!group) {
+        group = [];
+        identifiedGroups.set(account.key, group);
+        groups.push(group);
+      }
+      group.push(entry);
     }
   }
 
@@ -1398,7 +1479,7 @@ export function mergeQuotaSnapshots(
     generatedAt,
     refreshing,
     error: topLevelError,
-    accounts,
+    accounts: groups.map(mergeQuotaAccountGroup),
     ...(hostErrors.length > 0 && inputs.length > 1 ? { hostErrors } : {}),
   };
 }
