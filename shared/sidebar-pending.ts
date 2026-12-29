@@ -10,11 +10,15 @@ type SidebarSession = Parameters<typeof isExcludedBotSession>[0] & {
   parentAgent?: unknown;
 };
 
-export function isSidebarSession(agent: SidebarSession) {
-  return Boolean(agent.workspaceId) && !agent.archivedAt && agent.status !== "closed" &&
+export function isVisibleSidebarSession(agent: SidebarSession) {
+  return Boolean(agent.workspaceId) && !agent.archivedAt &&
     !agent.internal && !agent.parentAgent && !isExcludedBotSession(agent) &&
     !["paseo-plus.factory-v2-run", "paseo-plus.factory-v2-slot"].some(key =>
       Object.hasOwn(agent.labels ?? {}, key) || Object.hasOwn(agent.metadata ?? {}, key));
+}
+
+export function isSidebarSession(agent: SidebarSession) {
+  return agent.status !== "closed" && isVisibleSidebarSession(agent);
 }
 
 const decisionTurn = z.object({ agentId: z.string().min(1), turnId: z.string().min(1) });

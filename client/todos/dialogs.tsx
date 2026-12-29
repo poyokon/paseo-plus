@@ -4,6 +4,7 @@ import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Switch, Text, View } from "react-native";
 import type { BotRecord } from "../../shared/bots";
+import type { BotHost } from "../bots/host-registry";
 import { useUpstreamBots } from "../bots/use-upstream";
 import { assigneeChoices, priorities, states } from "./model";
 import { todoAttributes, captureTodo, createTodo, updateTodo, type Todo } from "../../shared/todos";
@@ -11,7 +12,8 @@ import { Button, Notice, SegmentedControl, row } from "../ui/primitives";
 import { fieldStyle, font, space } from "../ui/tokens";
 
 type DialogProps = { theme: PluginTheme; hostId: string; close(): void };
-export type CaptureTarget = { workspaceId: string; hostId: string; title: string; agentId?: string; note?: string };
+export type CaptureTarget = { workspaceId: string; hostId: string; title: string; agentId?: string; note?: string;
+  capture?: BotHost["capture"] };
 export type CaptureOpeners = Map<PluginComposer, (target: CaptureTarget) => void>;
 
 export function CaptureAnchor({ theme, openers }: { theme: PluginTheme; openers: CaptureOpeners }) {
@@ -108,7 +110,7 @@ export function CaptureDialog({ theme, target, close }: Omit<DialogProps, "hostI
         <Button theme={theme} label="取消" onPress={cancel} disabled={busy} />
         <Button theme={theme} label={busy ? "正在提炼断点…" : "存入待办"} busy={busy} variant="primary"
           disabled={busy || !agentId || !title.trim() || note.length > 4000} onPress={() => agentId && save(async () => {
-            const result = await capture({ agentId, workspaceId: target.workspaceId, hostId: target.hostId, title, note, archiveSource });
+            const result = await (target.capture ?? capture)({ agentId, workspaceId: target.workspaceId, hostId: target.hostId, title, note, archiveSource });
             toast.show(result.warning ? "已存入待办。" + result.warning : result.archived ? "已存入待办并归档" : "已存入待办",
               { variant: result.warning ? "warning" : "success" });
           })} />

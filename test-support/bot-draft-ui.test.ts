@@ -628,6 +628,21 @@ function style(node: VNode) {
   return node.props.style as Record<string, unknown>;
 }
 
+test("an uncached upstream sidebar click uses host navigation exactly once, including across hosts", async t => {
+  const h = await setup(t);
+  const ref = { kind: "agent" as const, hostId: "remote", id: "phone", key: '["remote","phone"]' };
+  h.launcher.openUpstream(ref);
+  const route = h.getParams();
+  assert.deepEqual(Object.keys(route), ["upstreamRequest"]);
+  h.render();
+  assert.deepEqual(h.opened, [{ serverId: ref.hostId, agentId: ref.id }]);
+  h.render();
+  h.navigate(route);
+  h.render();
+  assert.equal(h.opened.length, 1);
+  assert.deepEqual(h.errors, []);
+});
+
 test("panel avatar preview only updates the avatar after explicit confirmation", async t => {
   const h = await setup(t, light, 1000);
   const before = h.bot.avatar;

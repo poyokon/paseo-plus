@@ -1,6 +1,7 @@
 import { useLayoutEffect, useSyncExternalStore } from "react";
 import type { BotLauncher } from "./launch";
 import type { PluginClientContext, PluginScreenProps } from "@getpaseo/plugin/client";
+import { useToast } from "@getpaseo/plugin/client/ui";
 import { View, useWindowDimensions } from "react-native";
 import { useBotsTitle } from "./panel-header";
 import { BotsPanel } from "./panel";
@@ -32,6 +33,19 @@ function BotsSkeleton({ theme, layout }: Pick<BotsScreenProps, "theme" | "layout
 }
 
 export function BotsScreen(props: BotsScreenProps) {
+  const { launcher, navigation, params: { upstreamRequest } } = props;
+  const toast = useToast();
+  useLayoutEffect(() => {
+    if (!upstreamRequest) return;
+    const ref = launcher.takeUpstream(upstreamRequest);
+    if (!ref) return;
+    const { hostId: serverId, id: agentId } = ref;
+    async function open() {
+      if (!navigation) throw new Error("Navigation unavailable");
+      await navigation.openAgent({ serverId, agentId });
+    }
+    void open().catch(() => toast.error("无法打开会话，请检查主机连接后重试"));
+  }, [launcher, navigation, upstreamRequest, toast]);
   return <HostScreen key={props.host.id} {...props} />;
 }
 

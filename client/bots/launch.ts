@@ -1,7 +1,7 @@
 import type { ForkContext } from "./chat-stream";
 import { resolveEnterKey } from "./logic";
 import { type BotRecord, type BotImage, BOT_ID_METADATA_KEY, normalizeProviderId } from "../../shared/bots";
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { AgentRef, PluginClientContext } from "@getpaseo/plugin/client";
 
 export const BOTS_SCREEN_ID = "bots";
 
@@ -141,6 +141,7 @@ function createReply(release: () => void) {
 }
 
 export function createBotLauncher(openScreen: PluginClientContext["openScreen"]) {
+  let upstream: { request: string; ref: AgentRef } | undefined;
   let workspace: { hostId: string } | undefined;
   const bookmarks = new Set<string>();
   const receipts = new Map<string, QuickReceipt>();
@@ -197,6 +198,17 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
 
   return {
     sidebarViews, bookmarks, openDraft, getActive, showDraft, discard, snapshot, subscribe, publish,
+    openUpstream(ref: AgentRef) {
+      const request = newChatRequestId();
+      upstream = { request, ref };
+      openScreen({ screenId: BOTS_SCREEN_ID, params: { upstreamRequest: request } });
+    },
+    takeUpstream(request: string) {
+      if (upstream?.request !== request) return;
+      const { ref } = upstream;
+      upstream = undefined;
+      return ref;
+    },
     mountWorkspace(hostId: string) {
       const current = workspace = { hostId };
       publish();

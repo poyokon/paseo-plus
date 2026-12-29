@@ -1,4 +1,4 @@
-import { usePaseo } from "@getpaseo/plugin/client";
+import { useAgent, usePaseo } from "@getpaseo/plugin/client";
 import { Button, row } from "../ui/primitives";
 import { Icon, Modal, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
@@ -43,7 +43,21 @@ export function UpstreamItemRow({ agent, active, shared }: {
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
   const paseo = usePaseo();
+  const cached = useAgent(agent.ref, () => true);
   const toast = useToast();
+  async function open() {
+    if (cached) {
+      try {
+        await shared.navigation.openAgent(agent.ref);
+        return;
+      } catch {}
+    }
+    try {
+      await shared.openUpstream(agent.ref);
+    } catch {
+      toast.error("无法打开会话，请检查主机连接后重试");
+    }
+  }
   async function archive() {
     if (lock.current || !confirming) return;
     lock.current = true;
@@ -64,7 +78,7 @@ export function UpstreamItemRow({ agent, active, shared }: {
     colors: shared.theme.colors, compact: shared.compact, active, title: agent.title, target: "会话",
     rowHovered, setRowHovered, effectiveIndicator: agent.indicator, botName: agent.name,
     avatar: <UpstreamAvatar agent={agent} />, metaText: agent.statusLabel, pendingStatus: agent.decision,
-    onOpen: () => shared.navigation.openAgent(agent.ref),
+    onOpen: open,
     isArchiving: busy, onArchive: () => setConfirming(true),
     onCapture: () => shared.onCaptureAgent({ agentId: agent.ref.id, hostId: agent.ref.hostId,
       workspaceId: agent.workspaceId, title: agent.title }),
