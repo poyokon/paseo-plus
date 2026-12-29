@@ -1,4 +1,4 @@
-import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const LIVE_SPEED_SCREEN_ID = "live-speed";
@@ -123,6 +123,26 @@ export const watchLiveSpeedSummary = defineSubscription({
   name: "livespeed.summary",
   input: z.object({}),
   event: LiveSpeedSummarySchema,
+});
+
+export const LIVE_SPEED_VIEW_SETTINGS_ID = "live-speed-view";
+export const SidebarRateModeSchema = z.enum(["combined", "split"]);
+export type SidebarRateMode = z.infer<typeof SidebarRateModeSchema>;
+
+export const liveSpeedViewSettingsSchema = z.object({
+  sidebarRateMode: SidebarRateModeSchema.default("combined"),
+});
+export type LiveSpeedViewSettings = z.infer<typeof liveSpeedViewSettingsSchema>;
+
+export const DEFAULT_LIVE_SPEED_VIEW_SETTINGS: LiveSpeedViewSettings = {
+  sidebarRateMode: "combined",
+};
+
+export const liveSpeedViewSettings = defineSettings({
+  id: LIVE_SPEED_VIEW_SETTINGS_ID,
+  scope: "device",
+  version: 1,
+  schema: liveSpeedViewSettingsSchema,
 });
 
 export interface LiveSpeedHeadlineRate {

@@ -25,7 +25,7 @@ import { Component, useCallback, useEffect, useMemo, useRef, useState, useSyncEx
 import { Platform, Pressable, StyleSheet, Text, View, type ScrollView as NativeScrollView, type ViewStyle } from "react-native";
 import {
   resetLiveSpeedRpc, watchLiveSpeedSubscription,
-  type LiveSpeedSnapshot, type LiveSpeedWindow,
+  type LiveSpeedSnapshot, type LiveSpeedWindow, type SidebarRateMode,
 } from "../../shared/live-speed";
 import { readQuotaRpc, type QuotaSnapshot } from "../../shared/quota";
 import { readTokenStatsRpc, tokenTotal, type TokenStatsRange } from "../../shared/token-stats";
@@ -55,6 +55,7 @@ import {
   type MergedTokenStatsSnapshot,
 } from "./multi-host";
 import { QuotaCard } from "./quota-card";
+import { useSidebarRateMode } from "./sidebar-mode";
 import {
   BackfillProgress, BreakdownCard, CoverageFooter, DailyTrendCard, HeroSummaryCard, HoursAndRecordsCard,
   KpiTileGrid, TokenCompositionCard, TopSessionsCard,
@@ -118,6 +119,8 @@ function HostScopeBar({
   connectedHostIds,
   selectedHostId,
   onSelect,
+  sidebarRateMode,
+  onToggleSidebarRateMode,
 }: {
   theme: PluginTheme;
   hosts: readonly PluginHostSummary[];
@@ -125,6 +128,8 @@ function HostScopeBar({
   connectedHostIds: ReadonlySet<string>;
   selectedHostId: HostScopeId;
   onSelect: (next: HostScopeId) => void;
+  sidebarRateMode: SidebarRateMode;
+  onToggleSidebarRateMode: () => void;
 }) {
   const { colors } = theme;
   const onlineCount = hosts.filter((item) => item.status === "online").length;
@@ -205,6 +210,41 @@ function HostScopeBar({
           </Pressable>
         );
       })}
+      <View style={[styles.scopeDivider, { backgroundColor: colors.border }]} />
+      <Pressable
+        accessibilityRole="switch"
+        accessibilityState={{ checked: sidebarRateMode === "split" }}
+        accessibilityLabel={
+          sidebarRateMode === "split"
+            ? "侧栏速率：分主机胶囊，点击切换为合并总计"
+            : "侧栏速率：合并总计，点击切换为分主机胶囊"
+        }
+        onPress={onToggleSidebarRateMode}
+        style={({ pressed }) => [
+          styles.hostPill,
+          {
+            backgroundColor: sidebarRateMode === "split" ? colors.surface2 : colors.surface1,
+            borderColor: sidebarRateMode === "split" ? colors.accent : colors.border,
+            opacity: pressed ? 0.78 : 1,
+          },
+        ]}
+      >
+        <Icon
+          name={sidebarRateMode === "split" ? "LayoutGrid" : "Layers"}
+          size={13}
+          color={sidebarRateMode === "split" ? colors.accent : colors.foregroundMuted}
+        />
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.text12,
+            sidebarRateMode === "split" ? styles.semibold : styles.medium,
+            { color: sidebarRateMode === "split" ? colors.accent : colors.foregroundMuted },
+          ]}
+        >
+          {sidebarRateMode === "split" ? "侧栏：分机" : "侧栏：总计"}
+        </Text>
+      </Pressable>
     </ScrollView>
   );
 }
@@ -249,6 +289,7 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
 
   const hosts = useHosts();
   const registry = useLiveSpeedHosts();
+  const { mode: sidebarRateMode, setMode: setSidebarRateMode } = useSidebarRateMode();
   const isMultiHost = !canPreview && hosts.length > 1;
   const hostLabels = useMemo(() => buildHostLabels(hosts, registry, host), [hosts, registry, host]);
   const [pickedHost, setPickedHost] = useState<HostScopeId | null>(() => {
@@ -837,6 +878,10 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
             connectedHostIds={connectedHostIds}
             selectedHostId={selectedHostId}
             onSelect={selectHostScope}
+            sidebarRateMode={sidebarRateMode}
+            onToggleSidebarRateMode={() =>
+              setSidebarRateMode(sidebarRateMode === "split" ? "combined" : "split")
+            }
           />
         )}
         {canPreview && <View style={[styles.rowCenter, styles.gap8, { flexWrap: "wrap" }]}>
@@ -1146,5 +1191,10 @@ const styles = StyleSheet.create({
     width: 7,
     height: 7,
     borderRadius: 4,
+  },
+  scopeDivider: {
+    width: HAIRLINE,
+    height: 18,
+    marginHorizontal: 2,
   },
 });
