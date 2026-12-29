@@ -2127,9 +2127,10 @@ export class HostChecksManager {
     return collectWorktreeDiff(options);
   }
 
-  async close(): Promise<void> {
+  async close(retained: ReadonlyMap<string, string> = new Map()): Promise<void> {
     for (const [runId, lease] of [...this.remoteLeases.entries()]) {
       this.remoteLeases.delete(runId);
+      if (lease.marker && retained.get(runId) === lease.marker) continue;
       try {
         await this.remoteDocker.release(lease.settings, {
           id: runId,

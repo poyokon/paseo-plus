@@ -366,7 +366,17 @@ export class FactoryRunner {
 
   private readonly bots?: FactoryBotsBridge;
 
+  private readonly onDesignFeedback?: FactoryRunnerOptions["onDesignFeedback"];
+
+  private captureDesign(run: FactoryRun, feedback: string[], paths: string[] = []) {
+    const notify = this.onDesignFeedback;
+    if (notify && feedback.some(line => line.trim())) {
+      void Promise.resolve().then(() => notify(run, feedback, paths)).catch(() => {});
+    }
+  }
+
   constructor(options: FactoryRunnerOptions) {
+    this.onDesignFeedback = options.onDesignFeedback;
     this.bots = options.bots;
     this.readSettingsImpl = options.settings;
     this.store = options.store ?? new FactoryStore();
@@ -674,8 +684,14 @@ export class FactoryRunner {
         }
       }
     }
+    const settings = await this.readSettings();
+    if (!this.closed) {
+      for (const { run, key, preview } of this.retainedPreviews()) {
+        const env = resolveDockerEnvByRole(settings, "preview", run.previewEnvId);
+        this.hostChecks.restorePreviewLease(run.id, key, preview, env);
+      }
+    }
     this.loaded = true;
-    await this.readSettings();
     this.schedulePrPolling();
     if (!this.closed && this.lastPaseo) {
       this.scheduleNotificationFlush();
@@ -3160,6 +3176,7 @@ export class FactoryRunner {
             })();
       next.slotExecution = null;
       await this.persistRun(next);
+      this.captureDesign(current, [input.feedback, ...selectedAdvisories]);
       this.invalidateRunAgents(current);
       this.bumpTurnToken(current.id);
       this.pendingSubmissions.delete(current.id);
@@ -4210,6 +4227,21 @@ export class FactoryRunner {
     return this.closePromise;
   }
 
+  private *retainedPreviews() {
+    for (const run of this.runs.values()) {
+      if (run.stopAt !== "preview" || run.archivedAt || run.delivery?.previewReleased ||
+          (run.phase !== "build" && run.phase !== "review")) continue;
+      const entries = isMultiRepoRun(run)
+        ? run.repos.map(repo => ({ key: buildRepoLeaseKey("preview", run.id, repo.alias), preview: repo.preview }))
+        : [{ key: run.id, preview: run.preview }];
+      for (const { key, preview } of entries) {
+        if (preview?.status === "ready" && preview.source === "remote-docker" && preview.remoteLease) {
+          yield { run, key, preview, marker: preview.remoteLease.marker };
+        }
+      }
+    }
+  }
+
   private async drainOnClose(): Promise<void> {
     this.shutdownAbort.abort();
     for (const controller of this.turnAborts.values()) {
@@ -4230,7 +4262,9 @@ export class FactoryRunner {
     for (const stop of this.notificationWaiters.values()) stop();
     this.notificationWaiters.clear();
     this.notificationHostCalls.clear();
-    await this.hostChecks.close();
+    const retained = new Map<string, string>();
+    for (const { key, marker } of this.retainedPreviews()) retained.set(key, marker);
+    await this.hostChecks.close(retained);
   }
 
   private async resolveSlotCallback(
@@ -4604,6 +4638,9 @@ export class FactoryRunner {
       }
       if (next.slotExecution) next.slotExecution.received = true;
       await this.persistRun(next);
+      const issues = [...input.blockers, ...input.advisories];
+      if (input.verdict === "rework" && !issues.length) issues.push(input.summary);
+      this.captureDesign(current, issues, observedFiles);
       this.markSubmissionReceived(binding.runId, "reviewer", binding.turnToken);
       return this.publishRunChange(current, next);
     });

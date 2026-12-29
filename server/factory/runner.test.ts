@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { WorkspaceCreateRequestSchema } from "@getpaseo/protocol/messages";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
@@ -37,6 +38,7 @@ const {
   FACTORY_SLOT_LABEL,
   FACTORY_SLOT_LABELS,
   FactoryRepoTargetSchema,
+  FactorySettingsSchema,
   FactoryRunSchema,
   FactorySnapshotSchema,
 } = await import("../../shared/factory");
@@ -1222,7 +1224,13 @@ test("auto-rework reuses builder session, enforces hard cap at 2, and requestCha
     },
   );
 
+  const feedback: string[][] = [];
   runner = new FactoryRunner({
+    onDesignFeedback: (_, lines) => {
+      feedback.push(lines);
+      if (feedback.length === 1) throw new Error("storage unavailable");
+      return Promise.reject(new Error("analysis unavailable"));
+    },
     settings: async () => DEFAULT_FACTORY_SETTINGS,
     store,
     hostChecks: hostChecks.manager,
@@ -1270,6 +1278,9 @@ test("auto-rework reuses builder session, enforces hard cap at 2, and requestCha
   assert.equal(afterUserChanges.status, "ready");
   assert.equal(afterUserChanges.reworkRound, 0);
   assert.equal(afterUserChanges.review?.verdict, "approved");
+  assert.equal(feedback.length, 4);
+  assert.deepEqual(feedback[0], ["P1: defect #1", "P2: polish log line"]);
+  assert.deepEqual(feedback[3], ["Fix defect #3", "P2: polish log line"]);
 });
 
 test("daemon restart recovery marks persisted running runs as interrupted and cleanly resumes them", async (t) => {
@@ -4658,6 +4669,55 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
   assert.equal(reloaded.delivery?.repos?.length, 3);
   assert.equal(reloaded.delivery?.worktreeCleaned, false);
   assert.deepEqual(reloaded.delivery?.repos?.find((r) => r.projectId === "proj-fe")?.cleanup, frontendDelivery?.cleanup);
+});
+
+test("preview survives shutdown during review and is released once on workspace archive after restart", async t => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const now = makeClock();
+  const settings = FactorySettingsSchema.parse({
+    dockerEnvironments: [{ id: "vm", name: "VM", role: "preview", mode: "ssh", sshHost: "preview.test" }],
+  });
+  const env = settings.dockerEnvironments[0]!;
+  const run = createRun({
+    id: "preview-restart", projectId: "web", projectName: "Web", workspaceId: "ws", workspaceName: "ws",
+    cwd: dir, requirement: "Preview", stopAt: "preview", previewEnvId: env.id,
+  }, now());
+  run.phase = "build";
+  run.activeSlot = "reviewer";
+  run.status = "running";
+  const marker = randomUUID();
+  const composeFile = "compose.yaml";
+  const binding = createHash("sha256").update(JSON.stringify([
+    run.id, run.id, env.id, env.sshHost, env.baseDir, composeFile, marker,
+  ])).digest("hex");
+  run.preview = {
+    status: "ready", source: "remote-docker", url: "http://preview.test", note: null, updatedAt: now(),
+    remoteLease: { marker, composeFile, binding },
+  };
+  await store.save([run]);
+  const commands: string[] = [];
+  const manager = () => new RealHostChecksManager({
+    reportsRoot: dir,
+    execFile: async (_, args) => {
+      commands.push(args.join(" "));
+      return { stdout: "", stderr: "" };
+    },
+  });
+  const hostChecks = manager();
+  hostChecks.restorePreviewLease(run.id, run.id, run.preview, env);
+  const first = new FactoryRunner({ store, hostChecks, settings: async () => settings, now });
+  await first.getRun(run.id);
+  await first.close();
+  assert.equal(commands.length, 0);
+  const second = new FactoryRunner({ store, hostChecks: manager(), settings: async () => settings, now });
+  t.after(() => second.close());
+  assert.equal((await second.getRun(run.id))?.preview?.status, "ready");
+  await second.releaseWorkspacePreviews(run.workspaceId);
+  await second.close();
+  assert.equal(commands.length, 1);
+  assert.ok(commands[0]!.includes("# factory-lease " + marker));
+  assert.match(commands[0]!, / down -v /);
 });
 
 test("buildRepoLeaseKey produces collision-free <=32-char slugs for 36-char UUID runIds and releaseRunPreview preserves staging leases", async () => {
