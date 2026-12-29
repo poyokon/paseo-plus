@@ -61,7 +61,7 @@ async function until<T>(read: () => T | undefined): Promise<T> {
   throw new Error("UI fixture did not reach the expected state");
 }
 
-async function setup(t: TestContext, theme = light, width = 375, nativeChat = true) {
+async function setup(t: TestContext, theme = light, width = 375, nativeChat = true, web = true) {
   const root = await mkdtemp(join(tmpdir(), "bot-draft-ui-"));
   let disposeUi: (() => Promise<void>) | undefined;
   t.after(async () => {
@@ -260,7 +260,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   const scope = { globalThis: { localStorage: {
     getItem: (key: string) => storage.get(key) ?? null,
     setItem: (key: string, value: string) => storage.set(key, value),
-  }, document: webDocument, location, navigation: route,
+  }, document: web ? webDocument : undefined, location, navigation: route,
     addEventListener(name: string, callback: (event: { clientX: number }) => void) { pointers.set(name, callback); },
     removeEventListener(name: string, callback: (event: { clientX: number }) => void) {
       if (pointers.get(name) === callback) pointers.delete(name);
@@ -1618,6 +1618,7 @@ async function selectDuringFirstSend(t: TestContext, reopen: boolean) {
   assert.equal(h.launcher.getDraft(h.host.id, h.bot.id, draft.id), undefined);
   assert.equal(h.getParams().chatId, undefined);
   assert.match(collectText(h.render()), /正在切换话题/);
+  assert.doesNotMatch(collectText(h.render()), /暂无可用话题/);
   select.release();
   await until(() => h.getParams().chatId);
   assert.equal(h.getParams().chatId, b.agentId);
@@ -1627,6 +1628,63 @@ async function selectDuringFirstSend(t: TestContext, reopen: boolean) {
   assert.equal(sends, 1);
   assert.equal(h.provider.sent.length, 1);
 }
+
+test("clicking the open in-flight draft row on non-web preserves topic entry directly and when canceling a switch", async t => {
+  for (const cancelSwitch of [false, true]) {
+    const h = await setup(t, light, 1120, true, false);
+    const old = await h.service.createThread({ id: h.bot.id }, h.provider.paseo);
+    Object.assign(h.bot, (await h.service.list()).bots[0]);
+    h.liveAgents.push({ id: old.agentId, hostId: h.host.id, title: "Old topic", workspaceId: old.workspaceId, status: "idle" });
+    const select = h.gate();
+    h.store.selectThread = async ({ agentId }) => {
+      await select.promise;
+      return { agentId };
+    };
+    const late = h.gate();
+    h.afterRequest(() => late.promise);
+    h.openDraft();
+    const draft = h.draft();
+    h.change("non-web send");
+    h.press("发送");
+    const revisionBefore = h.launcher.revision();
+    if (cancelSwitch) {
+      h.press("进入会话 Old topic");
+      assert.ok(h.launcher.revision() > revisionBefore);
+    }
+    const revisionAfterClick = h.launcher.revision();
+    h.press(h.bot.name + " · 发送中 · non-web send");
+    if (cancelSwitch) assert.ok(h.launcher.revision() > revisionAfterClick);
+    else assert.equal(h.launcher.revision(), revisionBefore);
+    late.release();
+    await until(() => !draft.busy || undefined);
+    select.release();
+    assert.equal(h.getParams().chatId, h.provider.sent[0].agentId);
+    assert.equal(h.launcher.getDraft(h.host.id, h.bot.id, draft.id), undefined);
+    assert.doesNotMatch(collectText(h.render()), /链接已失效/);
+  }
+});
+
+test("clicking the open attachment draft row during preparation does not abort native takeover", async t => {
+  const h = await setup(t, light, 1120);
+  h.openDraft();
+  const draft = h.draft();
+  h.change("交给附件输入框");
+  const create = h.gate();
+  h.afterRequest(() => create.promise);
+  h.press("添加附件");
+  const revision = h.launcher.revision();
+  h.press(h.bot.name + " · 准备接管中 · 交给附件输入框");
+  assert.equal(h.launcher.revision(), revision);
+  create.release();
+  const agentId = await until(() => draft.result?.agentId);
+  const nativeComposer = makeNative(agentId, h.bot.id);
+  h.attach(nativeComposer);
+  await until(() => !draft.busy || undefined);
+  assert.deepEqual(nativeComposer.writes, ["交给附件输入框"]);
+  assert.equal(h.launcher.getDraft(h.host.id, h.bot.id, draft.id), undefined);
+  assert.equal(h.provider.calls.create, 1);
+  assert.equal(h.provider.sent.length, 0);
+});
 
 test("chat unmounts on loss of access, ignores foreign routes and disables sending during approvals", async t => {
   const h = await setup(t, light, 1100);

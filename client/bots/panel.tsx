@@ -49,16 +49,19 @@ function draftLabel(draft: TopicDraft) {
 
 const noSubscription = () => () => {};
 
-function DraftRows({ theme, bot, entries, draft, launcher, disabled, empty }: {
+function DraftRows({ theme, bot, entries, draft, launcher, disabled, opening, profile, empty }: {
   theme: PluginTheme; bot: BotRecord; entries: TopicDraft[]; draft?: TopicDraft;
-  launcher: BotLauncher; disabled: boolean; empty: ReactNode;
+  launcher: BotLauncher; disabled: boolean; opening: boolean; profile: boolean; empty: ReactNode;
 }) {
   useSyncExternalStore(draft?.subscribeText ?? noSubscription, () => draft?.text);
   const visible = entries.filter(isRecoverable);
   if (!visible.length) return empty;
   return <>{visible.map(entry => <DraftRow key={entry.id} theme={theme} botName={bot.name}
     title={draftLabel(entry)} selected={entry === draft} disabled={disabled}
-    onPress={() => launcher.showDraft(entry)} />)}</>;
+    onPress={() => {
+      if (!opening && !profile && entry === draft) return;
+      launcher.showDraft(entry);
+    }} />)}</>;
 }
 
 function useTopicSignals(hostId: string | null, bots: BotRecord[]) {
@@ -277,7 +280,7 @@ export function BotsPanel({ title, theme, store, launcher, initialId, chatId, aw
               onEdit={() => edit({ kind: "edit", id: item.id })}
               onPin={() => void change(() => store.update({ id: item.id, patch: { pinned: !item.pinned } }))}>
               <DraftRows theme={theme} bot={item} entries={draftsByBot.get(item.id) ?? []} draft={active ? draft : undefined}
-                launcher={launcher} disabled={busy} empty={!chats.length && <Text style={muted}>暂无话题</Text>} />
+                launcher={launcher} disabled={busy} opening={opening} profile={profile} empty={!chats.length && <Text style={muted}>暂无话题</Text>} />
               {chats.map(chat => <ChatRow key={chat.agentId} theme={theme} title={chat.title} live={chat.live}
                 selected={active && chat.agentId === currentId} disabled={selectionDisabled} onPress={() => openChat(item, chat.agentId)} />)}
             </BotGroup>;
@@ -291,7 +294,7 @@ export function BotsPanel({ title, theme, store, launcher, initialId, chatId, aw
             <Text accessibilityRole="header" numberOfLines={1} style={{ color: t.foreground, fontSize: t.font.body, fontWeight: "700" }}>
               {title !== "Bots" ? title + " / " : ""}{bot?.name ?? "Bot"}
             </Text>
-            <Text numberOfLines={1} style={muted}>{draft ? "新话题" : current?.title ?? (awaitingTopic ? "正在同步话题…" : "暂无可用话题")}</Text>
+            <Text numberOfLines={1} style={muted}>{draft ? "新话题" : draftId ? (opening ? "正在切换话题…" : "草稿或话题链接已失效") : current?.title ?? (awaitingTopic ? "正在同步话题…" : "暂无可用话题")}</Text>
           </View>
           {display.control}
           {bot && <Button theme={theme} size="sm" label="" icon="PanelRight" variant="ghost" accessibilityLabel="Bot 档案与配置" selected={panelOpen}

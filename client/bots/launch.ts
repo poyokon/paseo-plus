@@ -325,7 +325,8 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
           route = trackDraftRoute(readDraftRoute, subscribeDraftRoute, reopening ? draft.id : undefined);
           revision = navigation;
         }
-        owner = mountedView;
+        const top = [...views.entries()].at(-1);
+        owner = mountedView ?? (top?.[1].draftId === draft.id ? top[0] : undefined);
       };
       if (draft.operation === "text") pendingSends.set(draft, resume);
       return {
