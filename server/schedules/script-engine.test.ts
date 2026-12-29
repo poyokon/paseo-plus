@@ -1790,9 +1790,11 @@ test("N2: unified chronological queue executes 06:14 overdue review before 06:15
   await waitForCondition(() => lockHeld);
 
   clock = Date.parse("2026-12-29T06:14:20Z");
+  await waitForCondition(() => fake.getCount() > 0);
   await fake.fireNext();
 
   clock = Date.parse("2026-12-29T06:15:02Z");
+  await waitForCondition(() => fake.getCount() > 0);
   await fake.fireNext();
 
   assert.equal(mockCtx.sentMessages.length, 0);
@@ -1803,6 +1805,9 @@ test("N2: unified chronological queue executes 06:14 overdue review before 06:15
 
   await waitForCondition(() => mockCtx.sentMessages.length === 2);
   await waitForCondition(() => executedSlots.length === 1);
+  await waitForCondition(
+    () => engine.getCommittedSnapshotSlice().scriptTasks[cfg.id]?.escalationState.activeIncidentCode === null,
+  );
 
   assert.deepEqual(executedSlots, ["2026-12-29T06:15:00Z"]);
   assert.match(mockCtx.sentMessages[0]!.prompt, /新发现异常/);
