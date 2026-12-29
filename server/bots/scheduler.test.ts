@@ -138,6 +138,26 @@ test("schedules use one unref timer; dispatch, results and disabled state persis
   assert.equal(f.sent.length, 1);
 });
 
+test("manual dispatch uses its caller but the next scheduled dispatch survives disposal", async t => {
+  const f = await fixture(t);
+  let now = start;
+  const scheduler = new BotScheduler(f.store, f.autonomy, undefined, () => now);
+  t.after(() => scheduler.close());
+  const rule = await scheduler.upsert(f.bot.id, draft);
+  const caller = Proxy.revocable(f.paseo, {});
+  const ref = t.mock.fn(f.paseo.agents.ref);
+  const background = { ...f.paseo, agents: { ...f.paseo.agents, ref } };
+  await scheduler.runNow(f.bot.id, rule.id, caller.proxy, background);
+  caller.revoke();
+  assert.equal(ref.mock.callCount(), 0);
+  assert.equal(f.sent.length, 1);
+  await scheduler.finish("agent", f.sent[0].messageId, { kind: "completed" });
+  now += 60_000;
+  await scheduler.tick();
+  assert.ok(ref.mock.callCount() > 0);
+  assert.equal(f.sent.length, 2);
+});
+
 test("observe retries a failed first read and restores pending inspection and one timer", async (t) => {
   const f = await fixture(t);
   const first = f.scheduler(f.store);

@@ -1,3 +1,4 @@
+import { backgroundPaseo } from "../background-paseo";
 import { TASK_BOT, taskCandidate } from "../../shared/bot-workspaces";
 import type { BotRecord } from "../../shared/bots";
 import { randomUUID } from "node:crypto";
@@ -264,14 +265,15 @@ export function registerSupervisorWorkspaces(
     };
   });
 
-  const removeAfter = server.addHook("workspace.create.after", async ({ workspace }, { paseo }) => {
+  const removeAfter = server.addHook("workspace.create.after", async ({ workspace }, context) => {
+    const paseo = backgroundPaseo(server, context);
     if (workspace.untrusted || workspace.archivedAt) return;
     if (workspace.metadata?.[TASK_BOT]) observe(paseo);
     if (!isSupervisorSource(workspace.metadata)) return;
     await restore;
     const config = await read();
     if (!config) return;
-    const handle = paseo.workspaces.ref(workspace.id);
+    const handle = context.paseo.workspaces.ref(workspace.id);
     const ws = await handle.refresh();
     if (!ws || ws.id !== workspace.id || ws.projectId !== workspace.projectId || closed ||
         (!eligible(ws) && !(ws.metadata?.[TASK_BOT] && ["local_checkout", "directory"].includes(ws.workspaceKind)))) return;
@@ -303,7 +305,7 @@ export function registerSupervisorWorkspaces(
     notices.delete(workspace.id);
     await grants.forget(workspace.id);
   });
-  const removeTurn = server.addHook("agent.turn.after", async (_event, { paseo }) => observe(paseo));
+  const removeTurn = server.addHook("agent.turn.after", async (_event, context) => observe(backgroundPaseo(server, context)));
 
   async function onSessionEnd(paseo: Paseo, id: string | null) {
     observe(paseo);
@@ -317,11 +319,11 @@ export function registerSupervisorWorkspaces(
       consider(paseo, ws);
     }
   }
-  const removeClose = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
-    void onSessionEnd(paseo, agent.workspaceId);
+  const removeClose = server.addHook("agent.close.after", async ({ agent }, context) => {
+    void onSessionEnd(backgroundPaseo(server, context), agent.workspaceId);
   });
-  const removeAgentArchive = server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
-    void onSessionEnd(paseo, agent.workspaceId);
+  const removeAgentArchive = server.addHook("agent.archive.after", async ({ agent }, context) => {
+    void onSessionEnd(backgroundPaseo(server, context), agent.workspaceId);
   });
 
   async function close() {

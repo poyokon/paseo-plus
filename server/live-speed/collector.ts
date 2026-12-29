@@ -1,3 +1,4 @@
+import { backgroundPaseo } from "../background-paseo";
 import { readFile } from "node:fs/promises";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
@@ -1318,7 +1319,8 @@ export function registerLiveSpeed(
           rememberIdleUsage(current.agent);
         }
       }
-      void ensureAgentFeed(context.paseo);
+      const paseo = backgroundPaseo(server, context);
+      void ensureAgentFeed(paseo);
       if (NATIVE_LOG_PROVIDERS.has(agent.provider)) {
         ledger.updateDirectory({
           agentId: agent.id,
@@ -1337,7 +1339,7 @@ export function registerLiveSpeed(
           title: agent.title,
           workspaceId: agent.workspaceId,
         },
-        context.paseo,
+        paseo,
       );
       if (obs) {
         if (obs.tracker.dispatch({ t: "turn_started", at: now, turnId })) {
@@ -1360,11 +1362,12 @@ export function registerLiveSpeed(
       const obs = observers.get(agent.id);
       if (!obs) {
         if (isNativeLog) {
-          void context.paseo.agents
+          const paseo = backgroundPaseo(server, context);
+          void paseo.agents
             .ref(agent.id)
             .refresh()
             .then((r) => {
-              if (!disposed && r?.agent) ingestAgentSnapshot(r.agent, context.paseo);
+              if (!disposed && r?.agent) ingestAgentSnapshot(r.agent, paseo);
             })
             .catch(() => {});
           scheduleBroadcast(endedAt);
@@ -1454,7 +1457,9 @@ export function registerLiveSpeed(
     return { ok: true };
   });
 
-  server.handle(watchLiveSpeedSubscription, ({ windowMinutes }, { paseo, push, signal }) => {
+  server.handle(watchLiveSpeedSubscription, ({ windowMinutes }, context) => {
+    const { push, signal } = context;
+    const paseo = backgroundPaseo(server, context);
     if (disposed || signal.aborted) return;
     let stopped = false;
     let queue = Promise.resolve();
@@ -1499,7 +1504,9 @@ export function registerLiveSpeed(
       .catch(() => {});
   });
 
-  server.handle(watchLiveSpeedSummary, (_, { paseo, push, signal }) => {
+  server.handle(watchLiveSpeedSummary, (_, context) => {
+    const { push, signal } = context;
+    const paseo = backgroundPaseo(server, context);
     if (disposed || signal.aborted) return;
     let stopped = false;
     let queue = Promise.resolve();

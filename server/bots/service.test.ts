@@ -622,6 +622,7 @@ test("subscription retries a failed host lookup and caches the recovered ID", as
   let watch!: Watch;
   const server = {
     addHook: () => () => {},
+    paseo,
     handle: (contract: { name: string }, callback: Watch) => { if (contract.name === "bots.watch") watch = callback; },
   } as unknown as Server;
   t.after(registerBots(server, store));
@@ -633,10 +634,12 @@ test("subscription retries a failed host lookup and caches the recovered ID", as
   };
   const events: { hostId: string | null; error: string | null }[] = [];
   const ready = new Promise<void>((resolve) => {
-    watch({}, { paseo, signal: new AbortController().signal, push: (event) => {
+    const caller = Proxy.revocable(paseo, {});
+    watch({}, { paseo: caller.proxy, signal: new AbortController().signal, push: (event) => {
       events.push({ hostId: event.hostId, error: event.error });
       resolve();
     } });
+    caller.revoke();
   });
   await ready;
   await service.create(draft);

@@ -872,6 +872,7 @@ test("end-to-end structured tool flow with double confirmation, preserved plan_m
     hostChecks: hostChecks.manager,
     prepareInvestigation: makeFakePrepareInvestigation(dir),
     prepareWorktree: makeFakePrepareWorktree(dir),
+    serverPaseo: paseo,
     deliver: async (input): Promise<FactoryDelivery> => {
       deliverCalls.push(input.mode);
       return {
@@ -904,10 +905,13 @@ test("end-to-end structured tool flow with double confirmation, preserved plan_m
   assert.equal(snapshots[0]?.hostId, "factory-host");
   assert.equal((await runner.snapshot({}, paseo)).hostId, "factory-host");
 
+  const startCaller = Proxy.revocable(paseo, {});
   const started = await runner.startRun(
     { projectId: "proj-1", title: "Feature X", requirement: "Implement Feature X" },
-    paseo,
+    startCaller.proxy,
   );
+  startCaller.revoke();
+  assert.equal((await runner.snapshot()).hostId, "factory-host");
   await runner.waitForIdle(started.id);
 
   const afterPlan = await runner.getRun(started.id);
@@ -917,10 +921,12 @@ test("end-to-end structured tool flow with double confirmation, preserved plan_m
   assert.equal(afterPlan.plan?.summary, "Build feature with unit tests");
   failingArchiveId = createdAgents[0]!.agentId;
 
+  const approveCaller = Proxy.revocable(paseo, {});
   const approved = await runner.approvePlan(
     { runId: started.id, expectedRevision: afterPlan.revision, answers: { q1: "Yes" } },
-    paseo,
+    approveCaller.proxy,
   );
+  approveCaller.revoke();
   assert.equal(approved.phase, "build");
   await runner.waitForIdle(started.id);
 

@@ -395,10 +395,11 @@ test("keeps 50 most recently updated agents and pushes eviction, removal and dis
   assert.deepEqual(store.snapshot(), []);
 });
 
-function startPlugin(paseo: Paseo, settings = DEFAULT_NEXT_PROMPT_SETTINGS, agentId = "agent") {
+function startPlugin(paseo: Paseo, settings = DEFAULT_NEXT_PROMPT_SETTINGS, agentId = "agent", serverPaseo?: Paseo) {
   const hooks = new Map<string, (event: unknown, context: PluginHandlerContext) => Promise<void>>();
   const handlers = new Map<string, (input: unknown, context: unknown) => unknown>();
   const cleanup = contribute({
+    paseo: serverPaseo,
     registerSettings: () => ({ read: async () => ({ status: "ready", values: settings }) }),
     handle: ({ name }: { name: string }, handler: (input: unknown, context: unknown) => unknown) => handlers.set(name, handler),
     addHook: (name: string, hook: (event: unknown, context: PluginHandlerContext) => Promise<void>) => {
@@ -410,8 +411,8 @@ function startPlugin(paseo: Paseo, settings = DEFAULT_NEXT_PROMPT_SETTINGS, agen
   const agent = { id: agentId, workspaceId: "workspace", background: false, parentAgentId: null };
   return {
     cleanup,
-    refresh: (options: { workspaceId?: string | null; auto?: boolean; enqueue?: boolean; turnId?: string | null } = {}) => handlers.get(refreshNextPromptRpc.name)!(
-      refreshNextPromptRpc.input.parse({ agentId: agent.id, ...options }), context,
+    refresh: (options: { workspaceId?: string | null; auto?: boolean; enqueue?: boolean; turnId?: string | null } = {}, caller = context) => handlers.get(refreshNextPromptRpc.name)!(
+      refreshNextPromptRpc.input.parse({ agentId: agent.id, ...options }), caller,
     ),
     dismiss: () => handlers.get(dismissNextPromptRpc.name)!({ agentId: agent.id }, context),
     hook: (name: string, extra: object = {}) => hooks.get(name)!({ agent, turnId: "current", ...extra }, context),
@@ -1097,6 +1098,64 @@ test("adoption logs only aggregate counts for exact next sends", async t => {
     { event: "adoption", accepted: 1, resolved: 1, percent: 100 },
     { event: "adoption", accepted: 1, resolved: 2, percent: 50 },
   ]);
+});
+
+for (const focused of [false, true]) {
+  test("automatic prediction survives caller disposal for " + (focused ? "focused enqueue" : "delayed hook"), async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const fetch = t.mock.method(globalThis, "fetch", async () => chatResponse());
+    const warn = t.mock.method(console, "warn", () => {});
+    const reads = t.mock.fn(async () => page(conversation));
+    const hook = Proxy.revocable(fakePaseo(reads), {});
+    const plugin = startPlugin(hook.proxy, { ...directAutomaticSettings, onlyPredictFocusedAgent: focused },
+      "agent", fakePaseo(reads));
+    t.after(plugin.cleanup);
+    const events: NextPromptEvent[] = [];
+    plugin.listen(events, new AbortController().signal);
+    await plugin.hook("agent.turn.after", completed);
+    hook.revoke();
+    t.mock.timers.tick(1500);
+    await setImmediate();
+    if (focused) {
+      assert.equal(events.at(-1)?.kind, "eligible");
+      const rpc = Proxy.revocable(fakePaseo(reads), {});
+      const ack = plugin.refresh({ auto: true, enqueue: true, turnId: "current" }, { paseo: rpc.proxy });
+      rpc.revoke();
+      assert.deepEqual(ack, { ok: true, error: null });
+      await setImmediate();
+    }
+    assert.equal(reads.mock.callCount(), 1);
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(warn.mock.callCount(), 0);
+    assert.deepEqual(events.flatMap(e => e.kind === "upsert" ? [e.item.status] : []), ["loading", "ready"]);
+  });
+}
+
+test("awaited requests stay caller-scoped and log only a sanitized preflight cause", async t => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const apiKey = "custom-credential";
+  const caller = fakePaseo(async () => {
+    throw new Error("Caller-scoped context.paseo expired " + apiKey +
+      " token=hidden Bearer private https://example.test/private Authorization: Basic confidential\nsecond line");
+  });
+  const plugin = startPlugin(caller, { ...directAutomaticSettings, apiKey }, "agent", fakePaseo(async () => page([])));
+  t.after(plugin.cleanup);
+  const events: NextPromptEvent[] = [];
+  plugin.listen(events, new AbortController().signal);
+  assert.deepEqual(await plugin.refresh({ auto: true, turnId: "current" }), { ok: false, error: null });
+  await setImmediate();
+  assert.deepEqual(events.map(e => e.kind), ["snapshot"]);
+  const error = "Could not generate next prompt suggestions.";
+  assert.deepEqual(await plugin.refresh(), { ok: false, error });
+  await setImmediate();
+  const last = events.at(-1);
+  assert.ok(last?.kind === "upsert" && last.item.status === "error" && last.item.error === error);
+  assert.equal(warn.mock.callCount(), 2);
+  for (const call of warn.mock.calls) {
+    const line = call.arguments[1];
+    assert.match(line, /Caller-scoped context\.paseo expired/);
+    assert.doesNotMatch(line, /custom-credential|hidden|private|confidential|second line/);
+  }
 });
 
 test("late focus cannot start expired work and fresh enqueue delivers ready via subscription", async t => {
