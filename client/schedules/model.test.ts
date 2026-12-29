@@ -13,6 +13,7 @@ const {
 
 const {
   addDraftStep,
+  addScriptFormArg,
   advanceFeedCursor,
   buildActiveScheduleViewModel,
   buildHistoryEntries,
@@ -20,19 +21,27 @@ const {
   createDraftUiState,
   createFeedSeqCursor,
   createInitialScheduleUiState,
+  createScriptFormState,
+  extractRecoveryThresholds,
+  extractSuppressedRunKeys,
   filterScheduleIncidents,
   filterScheduleTasks,
   formatNextTriggersSummary,
+  formatScriptNextTriggersSummary,
   formatTaskNextLabel,
   groupSlotsByTimestamp,
   hasActiveScheduleFilter,
   locateFromIncident,
   moveDraftStep,
   removeDraftStep,
+  removeScriptFormArg,
   resetScheduleFilters,
+  resolveEscalatedAgentId,
   resolveScheduleSelection,
+  resolveScriptRunMeta,
   restoreDraftWriteGuardrails,
   returnToIncidents,
+  scriptFormStateFromConfig,
   selectIncidentRow,
   selectTaskRow,
   selectTaskSlot,
@@ -40,6 +49,8 @@ const {
   switchSourceMode,
   updateDraftAccess,
   updateDraftTriggerType,
+  updateScriptFormArg,
+  validateScriptForm,
 } = await import("./model");
 
 const sampleLiveFeed: ScheduleFeedPayload = {
@@ -506,4 +517,356 @@ test("I2 shouldAcceptFeedPayload + advanceFeedCursor retire old instanceId and r
     "Retired instance a must be rejected even with a higher seq",
   );
   assert.equal(shouldAcceptFeedPayload(cursor, { instanceId: "b", seq: 2 }), true);
+});
+
+test("script schedule form presets, config round-trip, validation, and recoveryThreshold propagation", () => {
+  const jsonForm = createScriptFormState("json_check");
+  const validRes = validateScriptForm(jsonForm, "2026-12-29T09:00:00Z");
+  assert.equal(validRes.ok, true);
+  assert.equal(validRes.value?.command, "python3");
+  assert.deepEqual(validRes.value?.args, ["scripts/health_check.py", "--json"]);
+  assert.equal(validRes.value?.recoveryThreshold, 2);
+  assert.equal(formatScriptNextTriggersSummary(validRes, "interval").isError, false);
+
+  const emptyCmd = validateScriptForm({ ...createScriptFormState("custom"), command: "" });
+  assert.equal(emptyCmd.ok, false);
+  assert.ok(emptyCmd.fieldErrors.command);
+
+  const missingBot = validateScriptForm({
+    ...jsonForm,
+    escalationKind: "bot",
+    botId: "   ",
+  });
+  assert.equal(missingBot.ok, false);
+  assert.ok(missingBot.fieldErrors["escalation.botId"]);
+
+  const withBot = validateScriptForm({
+    ...jsonForm,
+    escalationKind: "bot",
+    botId: "bot-ops",
+    triagePrompt: "检查上游限流",
+  });
+  assert.equal(withBot.ok, true);
+  assert.equal(withBot.value?.escalation.kind, "bot");
+  assert.equal(withBot.value?.escalation.botId, "bot-ops");
+
+  let argForm = createScriptFormState("custom");
+  argForm = { ...argForm, command: "node" };
+  argForm = addScriptFormArg(argForm);
+  argForm = addScriptFormArg(argForm);
+  argForm = updateScriptFormArg(argForm, 0, "");
+  argForm = updateScriptFormArg(argForm, 1, "a\nb");
+  const argValid = validateScriptForm(argForm, "2026-12-29T09:00:00Z");
+  assert.equal(argValid.ok, true);
+  assert.deepEqual(argValid.value?.args, ["", "a\nb"]);
+
+  const nulArgInvalid = validateScriptForm(updateScriptFormArg(argForm, 1, "bad\u0000arg"));
+  assert.equal(nulArgInvalid.ok, false);
+  assert.ok(nulArgInvalid.fieldErrors["args.1"], "Must surface per-row args.1 error");
+
+  const ctrlCmdInvalid = validateScriptForm({ ...jsonForm, command: "\npython3\t" });
+  assert.equal(ctrlCmdInvalid.ok, false);
+  assert.ok(ctrlCmdInvalid.fieldErrors.command, "Must not silently trim control chars on command");
+
+  const ctrlCwdInvalid = validateScriptForm({ ...jsonForm, cwd: ".\n" });
+  assert.equal(ctrlCwdInvalid.ok, false);
+  assert.ok(ctrlCwdInvalid.fieldErrors.cwd, "Must not silently trim control chars on cwd");
+
+  const overTimeoutInvalid = validateScriptForm({ ...jsonForm, timeoutS: "86401" });
+  assert.equal(overTimeoutInvalid.ok, false);
+  assert.ok(overTimeoutInvalid.fieldErrors.timeoutS);
+
+  argForm = removeScriptFormArg(argForm, 0);
+  assert.deepEqual(argForm.args, ["a\nb"]);
+
+  const roundTrip = scriptFormStateFromConfig({
+    id: "script.health",
+    title: "脚本巡检",
+    owner: "值班组",
+    revision: 2,
+    plan: "active",
+    trigger: { type: "cron", value: "*/5 * * * *", tz: "Asia/Singapore" },
+    command: "node",
+    args: ["", "a\nb"],
+    cwd: ".",
+    outputMode: "auto",
+    policy: validRes.value!.policy,
+    recoveryThreshold: 3,
+    escalation: { kind: "bot", botId: "bot-ops", triagePrompt: "排查", notifyDesktop: true },
+    createdAt: "2026-12-29T08:00:00Z",
+    updatedAt: "2026-12-29T08:30:00Z",
+  });
+  assert.equal(roundTrip.editingId, "script.health");
+  assert.deepEqual(roundTrip.args, ["", "a\nb"]);
+  assert.equal(roundTrip.recoveryThreshold, "3");
+
+  const scriptFeed: ScheduleFeedPayload = {
+    seq: 1,
+    datasetKind: "live",
+    asOf: "2026-12-29T09:20:00Z",
+    lastTrustedAsOf: "2026-12-29T09:20:00Z",
+    sourceDirLabel: "~/.paseo/schedules",
+    tasks: [
+      {
+        id: "script.health",
+        title: "脚本巡检",
+        mode: "declared",
+        owner: "值班组",
+        source: "script.timer",
+        native_id: "script.health",
+        revision: 1,
+        plan: "active",
+        trigger: { type: "interval", value: "PT5M", tz: "Asia/Singapore" },
+        next_at: "2026-12-29T09:25:00Z",
+        policy: validRes.value!.policy,
+        steps: [],
+        runs: [
+          {
+            id: "r1",
+            attempt: 1,
+            origin: "scheduled",
+            scheduled_at: "2026-12-29T09:05:00Z",
+            started_at: "2026-12-29T09:05:00Z",
+            ended_at: "2026-12-29T09:05:01Z",
+            state: "succeeded",
+            health: "warning",
+            code: "RATE_LIMIT",
+          },
+          {
+            id: "r2",
+            attempt: 1,
+            origin: "scheduled",
+            scheduled_at: "2026-12-29T09:10:00Z",
+            started_at: "2026-12-29T09:10:00Z",
+            ended_at: "2026-12-29T09:10:01Z",
+            state: "succeeded",
+            health: "ok",
+          },
+          {
+            id: "r3",
+            attempt: 1,
+            origin: "scheduled",
+            scheduled_at: "2026-12-29T09:15:00Z",
+            started_at: "2026-12-29T09:15:00Z",
+            ended_at: "2026-12-29T09:15:01Z",
+            state: "succeeded",
+            health: "ok",
+          },
+        ],
+      },
+    ],
+    scriptTasks: {
+      "script.health": {
+        config: {
+          id: "script.health",
+          title: "脚本巡检",
+          owner: "值班组",
+          revision: 1,
+          plan: "active",
+          trigger: { type: "interval", value: "PT5M", tz: "Asia/Singapore" },
+          command: "node",
+          args: [],
+          cwd: ".",
+          outputMode: "json",
+          policy: validRes.value!.policy,
+          recoveryThreshold: 2,
+          escalation: { kind: "bot", botId: "bot-ops", notifyDesktop: true },
+          createdAt: "2026-12-29T08:00:00Z",
+          updatedAt: "2026-12-29T08:00:00Z",
+        },
+        runMetaByKey: {
+          "r1#1": {
+            exitCode: 0,
+            durationMs: 120,
+            summary: "上游 429 限流",
+            escalationKind: "opened",
+            escalatedAgentId: "agent-triage-1",
+            escalatedBotId: "bot-ops",
+            escalatedAt: "2026-12-29T09:05:02Z",
+            escalationStatus: "queued",
+          },
+        },
+        escalationState: {
+          activeIncidentCode: null,
+          activeSeverity: null,
+          consecutiveOkCount: 0,
+          lastAlertAt: "2026-12-29T09:05:02Z",
+          lastEscalatedAgentId: "agent-triage-1",
+          lastEscalatedBotId: "bot-ops",
+        },
+      },
+    },
+  };
+
+  assert.deepEqual(extractRecoveryThresholds(scriptFeed.scriptTasks), { "script.health": 2 });
+  const vm = buildActiveScheduleViewModel(scriptFeed, "live");
+  assert.equal(vm.incidents[0]?.status, "已恢复", "Custom recoveryThreshold=2 should confirm recovery after 2 ok runs");
+  const meta = scriptFeed.scriptTasks!["script.health"]!;
+  const runMeta = resolveScriptRunMeta(meta, scriptFeed.tasks[0]!.runs[0]!);
+  assert.equal(runMeta?.summary, "上游 429 限流");
+  assert.equal(resolveEscalatedAgentId(meta, runMeta), "agent-triage-1");
+});
+
+test("I3 + R2-P2-2 suppressed dry-run ok does not recover failed incident and protocol anomalies surface in dashboard", () => {
+  const policy = {
+    access: "read" as const,
+    timeout_s: 60,
+    grace_s: 60,
+    max_attempts: 1 as const,
+    overlap: "skip" as const,
+    misfire: "skip" as const,
+    notify: "changes" as const,
+    cooldown_s: 1800,
+    dedupe_by: "slot" as const,
+  };
+  const feed: ScheduleFeedPayload = {
+    seq: 1,
+    datasetKind: "live",
+    asOf: "2026-12-29T09:20:00Z",
+    lastTrustedAsOf: "2026-12-29T09:20:00Z",
+    sourceDirLabel: "~/.paseo/schedules",
+    tasks: [
+      {
+        id: "script.dryrun-guard",
+        title: "试跑不误恢复任务",
+        mode: "declared",
+        owner: "值班组",
+        source: "script.timer",
+        native_id: "script.dryrun-guard",
+        revision: 1,
+        plan: "active",
+        trigger: { type: "interval", value: "PT5M", tz: "Asia/Singapore" },
+        next_at: "2026-12-29T09:25:00Z",
+        policy,
+        steps: [],
+        runs: [
+          {
+            id: "r-fail",
+            attempt: 1,
+            origin: "scheduled",
+            scheduled_at: "2026-12-29T09:05:00Z",
+            started_at: "2026-12-29T09:05:00Z",
+            ended_at: "2026-12-29T09:05:01Z",
+            state: "failed",
+            health: "unknown",
+            code: "SCRIPT_EXIT_NONZERO",
+          },
+          {
+            id: "r-dry-ok",
+            attempt: 1,
+            origin: "manual",
+            scheduled_at: "2026-12-29T09:10:00Z",
+            started_at: "2026-12-29T09:10:00Z",
+            ended_at: "2026-12-29T09:10:01Z",
+            state: "succeeded",
+            health: "ok",
+          },
+        ],
+      },
+      {
+        id: "script.protocol-bad",
+        title: "协议异常任务",
+        mode: "declared",
+        owner: "值班组",
+        source: "script.timer",
+        native_id: "script.protocol-bad",
+        revision: 1,
+        plan: "active",
+        trigger: { type: "interval", value: "PT5M", tz: "Asia/Singapore" },
+        next_at: "2026-12-29T09:25:00Z",
+        policy,
+        steps: [],
+        runs: [
+          {
+            id: "r-proto",
+            attempt: 1,
+            origin: "scheduled",
+            scheduled_at: "2026-12-29T09:15:00Z",
+            started_at: "2026-12-29T09:15:00Z",
+            ended_at: "2026-12-29T09:15:01Z",
+            state: "succeeded",
+            health: "unknown",
+            code: "INVALID_JSON_OUTPUT",
+          },
+        ],
+      },
+    ],
+    scriptTasks: {
+      "script.dryrun-guard": {
+        config: {
+          id: "script.dryrun-guard",
+          title: "试跑不误恢复任务",
+          owner: "值班组",
+          revision: 1,
+          plan: "active",
+          trigger: { type: "interval", value: "PT5M", tz: "Asia/Singapore" },
+          command: "node",
+          args: [],
+          cwd: ".",
+          outputMode: "json",
+          policy,
+          recoveryThreshold: 1,
+          escalation: { kind: "none", notifyDesktop: false },
+          createdAt: "2026-12-29T08:00:00Z",
+          updatedAt: "2026-12-29T08:00:00Z",
+        },
+        runMetaByKey: {
+          "r-fail#1": { exitCode: 1, durationMs: 50 },
+          "r-dry-ok#1": { exitCode: 0, durationMs: 40, suppressEscalation: true },
+        },
+        escalationState: {
+          activeIncidentCode: "SCRIPT_EXIT_NONZERO",
+          activeSeverity: "failed",
+          consecutiveOkCount: 0,
+          lastAlertAt: "2026-12-29T09:05:01Z",
+          lastEscalatedAgentId: null,
+          lastEscalatedBotId: null,
+        },
+      },
+      "script.protocol-bad": {
+        config: {
+          id: "script.protocol-bad",
+          title: "协议异常任务",
+          owner: "值班组",
+          revision: 1,
+          plan: "active",
+          trigger: { type: "interval", value: "PT5M", tz: "Asia/Singapore" },
+          command: "node",
+          args: [],
+          cwd: ".",
+          outputMode: "json",
+          policy,
+          recoveryThreshold: 2,
+          escalation: { kind: "none", notifyDesktop: false },
+          createdAt: "2026-12-29T08:00:00Z",
+          updatedAt: "2026-12-29T08:00:00Z",
+        },
+        runMetaByKey: {
+          "r-proto#1": { exitCode: 0, durationMs: 30 },
+        },
+        escalationState: {
+          activeIncidentCode: "INVALID_JSON_OUTPUT",
+          activeSeverity: "warning",
+          consecutiveOkCount: 0,
+          lastAlertAt: "2026-12-29T09:15:01Z",
+          lastEscalatedAgentId: null,
+          lastEscalatedBotId: null,
+        },
+      },
+    },
+  };
+
+  const suppressed = extractSuppressedRunKeys(feed.scriptTasks);
+  assert.ok(suppressed?.["script.dryrun-guard"]?.has("r-dry-ok#1"));
+
+  const vm = buildActiveScheduleViewModel(feed, "live");
+  const dryTask = vm.taskMap.get("script.dryrun-guard")!;
+  assert.equal(dryTask.needsAttention, true);
+  assert.equal(dryTask.taskIncidents[0]?.status, "待核对", "Suppressed dry-run ok must NOT recover failed incident");
+
+  const protoTask = vm.taskMap.get("script.protocol-bad")!;
+  assert.equal(protoTask.needsAttention, true);
+  assert.equal(protoTask.taskIncidents.length, 1);
+  assert.equal(protoTask.taskIncidents[0]?.code, "INVALID_JSON_OUTPUT");
+  assert.equal(protoTask.taskIncidents[0]?.status, "待核对");
 });

@@ -753,6 +753,8 @@ test("Bot title uses workspace SDK during a CLI outage and retries once without 
     workspace: { id: "ws-1", metadata: { ...agent.metadata, [BOT_TOPIC_WORKSPACE_METADATA_KEY]: agent.id } },
     onWorkspaceTitle: title => workspace.push(title), onSetMetadata: patch => patches.push(patch),
   });
+  Object.assign(harness.server, context);
+  const caller = Proxy.revocable(context.paseo, {});
   let generated = 0;
   let applied = 0;
   const cleanup = registerAutoTitle(harness.server, {
@@ -761,7 +763,8 @@ test("Bot title uses workspace SDK during a CLI outage and retries once without 
     async applyTitle() { if (++applied === 1) throw new Error("DAEMON_UNREACHABLE ECONNREFUSED"); },
   });
   t.after(cleanup);
-  await harness.hooks.get("agent.turn.after")!({ agent, turnId: "turn-1", outcome: { kind: "completed" } }, context);
+  await harness.hooks.get("agent.turn.after")!({ agent, turnId: "turn-1", outcome: { kind: "completed" } }, { paseo: caller.proxy });
+  caller.revoke();
   for (let i = 0; i < 40 && applied < 2; i++) await waitTick(10);
   assert.equal(applied, 2);
   assert.equal(generated, 1);

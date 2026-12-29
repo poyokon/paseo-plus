@@ -4,13 +4,22 @@ import { Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import {
+  SCRIPT_SCHEDULE_SOURCE,
+  deleteScriptSchedule,
   readSchedules,
+  runScriptScheduleNow,
+  toggleScriptSchedule,
+  upsertScriptSchedule,
   watchSchedules,
   type ScheduleFeedPayload,
+  type ScriptScheduleConfig,
+  type ScriptSchedulePlan,
+  type ScriptScheduleUpsertInput,
 } from "../../shared/schedules";
 import {
   PLAN_LABELS,
   SOURCE_LABELS,
+  STATE_LABELS,
   fmtSGT,
   fmtSmartTime,
   fmtSpanMin,
@@ -20,6 +29,7 @@ import {
   type ScheduleTaskViewModel,
   type ScheduleViewModel,
 } from "../../shared/schedules-model";
+import { useBotHosts } from "../bots/store";
 import { Button, Notice, SearchField, row } from "../ui/primitives";
 import {
   createUiTokens,
@@ -118,8 +128,8 @@ function RulesQuickModal({
       "内置演示集需连续 2 轮明确正常才确认恢复；本机实时快照未声明恢复阈值时不自动关闭，保留待核对。",
     ],
     [
-      "只读与护栏",
-      "本插件严格只读本机调度目录，绝不触发重跑或修改配置；新建草稿仅导出 paused 离线规范。",
+      "边界与护栏",
+      "Paseo 定时计划与会话心跳为严格只读观测（绝不改写）；本地脚本定时支持启停、试跑（仅抑制自动唤 Bot）与异常按策略唤起 Bot 排查会话。",
     ],
   ];
 
@@ -160,10 +170,12 @@ function LegendBar({
   t,
   summaryText,
   hostLabel,
+  modeNote,
 }: {
   t: ScheduleUiTokens;
   summaryText: string;
   hostLabel?: string;
+  modeNote: string;
 }) {
   const items: readonly (readonly [string, string])[] = [
     [t.success, "正常"],
@@ -191,7 +203,7 @@ function LegendBar({
     >
       <Text style={{ fontSize: 11, color: t.muted, fontVariant: ["tabular-nums"] }}>
         {summaryText}
-        {hostLabel ? ` · ${hostLabel}` : ""} · 只读视图
+        {hostLabel ? ` · ${hostLabel}` : ""} · {modeNote}
       </Text>
       <View style={{ ...row, gap: space.md }}>
         {items.map(([color, label]) => (
@@ -237,9 +249,11 @@ function TaskListRow({
   const quietTag =
     task.raw.plan !== "active"
       ? lookupLabel(PLAN_LABELS, task.raw.plan)
-      : task.raw.policy?.access === "write"
-        ? "外部写入"
-        : null;
+      : task.raw.source === SCRIPT_SCHEDULE_SOURCE
+        ? "脚本"
+        : task.raw.policy?.access === "write"
+          ? "外部写入"
+          : null;
 
   return (
     <View
@@ -958,7 +972,7 @@ function IncidentsCenter({
   );
 }
 
-function SchedulesScreenInner({ theme: hostTheme, host, layout }: PluginScreenProps) {
+function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: PluginScreenProps) {
   const theme = readableSurfaceTheme(hostTheme);
   const t = createUiTokens(theme);
   const toast = useToast();
@@ -968,6 +982,8 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout }: PluginScreenPr
   const seqCursorRef = useRef<FeedSeqCursor>(createFeedSeqCursor());
   const instanceEpochRef = useRef(0);
   const refreshTokenRef = useRef(0);
+  const actionTokenRef = useRef(0);
+  const submitTokenRef = useRef(0);
   const instanceTokenRef = useRef<symbol | null>(null);
   if (instanceTokenRef.current === null) {
     instanceTokenRef.current = Symbol("schedules-screen");
@@ -991,6 +1007,20 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout }: PluginScreenPr
   const watchInput = useMemo(() => ({ generation: watchGen }), [watchGen]);
   const subscription = useSubscription(watchSchedules, watchInput, acceptFeed);
   const readNow = useRpc(readSchedules);
+  const upsertScript = useRpc(upsertScriptSchedule);
+  const toggleScript = useRpc(toggleScriptSchedule);
+  const deleteScript = useRpc(deleteScriptSchedule);
+  const runScriptNow = useRpc(runScriptScheduleNow);
+
+  const botHostsMap = useBotHosts();
+  const hostBots = useMemo(
+    () => (botHostsMap.get(host.id)?.bots ?? []).map((b) => ({ id: b.id, name: b.name })),
+    [botHostsMap, host.id],
+  );
+  const botNameMap = useMemo(
+    () => new Map(hostBots.map((b) => [b.id, b.name])),
+    [hostBots],
+  );
 
   const [ui, setUi] = useState<ScheduleUiState>(() => createInitialScheduleUiState("live"));
   const [width, setWidth] = useState(layout.compact ? 390 : 1280);
@@ -999,6 +1029,11 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout }: PluginScreenPr
   const [sidebarSheetOpen, setSidebarSheetOpen] = useState(false);
   const [inspectorSheetOpen, setInspectorSheetOpen] = useState(false);
   const [draftOpen, setDraftOpen] = useState(false);
+  const [sheetSessionKey, setSheetSessionKey] = useState(0);
+  const [editingScriptConfig, setEditingScriptConfig] = useState<ScriptScheduleConfig | null>(null);
+  const [scriptSubmitting, setScriptSubmitting] = useState(false);
+  const [scriptSubmitError, setScriptSubmitError] = useState<string | null>(null);
+  const [scriptBusyAction, setScriptBusyAction] = useState<"toggle" | "run" | "delete" | null>(null);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [outExpanded, setOutExpanded] = useState(false);
@@ -1143,6 +1178,180 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout }: PluginScreenPr
     }
   };
 
+  const handleOpenNewSheet = () => {
+    submitTokenRef.current += 1;
+    setScriptSubmitting(false);
+    setEditingScriptConfig(null);
+    setScriptSubmitError(null);
+    setSheetSessionKey((prev) => prev + 1);
+    setDraftOpen(true);
+  };
+
+  const handleOpenEditScript = (config: ScriptScheduleConfig) => {
+    submitTokenRef.current += 1;
+    setScriptSubmitting(false);
+    setEditingScriptConfig(config);
+    setScriptSubmitError(null);
+    setSheetSessionKey((prev) => prev + 1);
+    setDraftOpen(true);
+  };
+
+  const handleSubmitScript = (input: ScriptScheduleUpsertInput) => {
+    if (scriptSubmitting) return;
+    setScriptSubmitting(true);
+    setScriptSubmitError(null);
+    const reqHostId = host.id;
+    const capturedEpoch = instanceEpochRef.current;
+    const reqToken = ++submitTokenRef.current;
+    const isStillActive = () =>
+      latestActiveScreenInstance === instanceToken &&
+      latestActiveScreenHostId === reqHostId &&
+      instanceEpochRef.current === capturedEpoch &&
+      submitTokenRef.current === reqToken;
+
+    void upsertScript(input)
+      .then((res) => {
+        if (!isStillActive()) return;
+        acceptFeed(res.feed);
+        setDraftOpen(false);
+        setEditingScriptConfig(null);
+        setUi((prev) => ({
+          ...prev,
+          sourceMode: "live",
+          navGroup: "all",
+          selection: { taskId: res.config.id, slotKey: null, attempt: null },
+        }));
+        toast.show(`已保存脚本定时「${res.config.title}」`, { variant: "success" });
+      })
+      .catch((err) => {
+        if (!isStillActive()) return;
+        const msg = err instanceof Error ? err.message : "保存脚本定时失败，请检查配置。";
+        setScriptSubmitError(msg);
+      })
+      .finally(() => {
+        if (
+          latestActiveScreenInstance === instanceToken &&
+          latestActiveScreenHostId === reqHostId &&
+          submitTokenRef.current === reqToken
+        ) {
+          setScriptSubmitting(false);
+        }
+      });
+  };
+
+  const handleToggleScriptPlan = (id: string, nextPlan: ScriptSchedulePlan) => {
+    if (scriptBusyAction) return;
+    setScriptBusyAction("toggle");
+    const reqHostId = host.id;
+    const capturedEpoch = instanceEpochRef.current;
+    const reqToken = ++actionTokenRef.current;
+    const isStillActive = () =>
+      latestActiveScreenInstance === instanceToken &&
+      latestActiveScreenHostId === reqHostId &&
+      instanceEpochRef.current === capturedEpoch &&
+      actionTokenRef.current === reqToken;
+
+    void toggleScript({ id, plan: nextPlan })
+      .then((res) => {
+        if (!isStillActive()) return;
+        acceptFeed(res.feed);
+        toast.show(nextPlan === "active" ? "已启用脚本定时" : "已暂停脚本定时", {
+          variant: "success",
+        });
+      })
+      .catch((err) => {
+        if (!isStillActive()) return;
+        toast.error(err instanceof Error ? err.message : "切换状态失败，请重试。");
+      })
+      .finally(() => {
+        if (
+          latestActiveScreenInstance === instanceToken &&
+          latestActiveScreenHostId === reqHostId &&
+          actionTokenRef.current === reqToken
+        ) {
+          setScriptBusyAction(null);
+        }
+      });
+  };
+
+  const handleRunScriptNow = (id: string) => {
+    if (scriptBusyAction) return;
+    setScriptBusyAction("run");
+    const reqHostId = host.id;
+    const capturedEpoch = instanceEpochRef.current;
+    const reqToken = ++actionTokenRef.current;
+    const isStillActive = () =>
+      latestActiveScreenInstance === instanceToken &&
+      latestActiveScreenHostId === reqHostId &&
+      instanceEpochRef.current === capturedEpoch &&
+      actionTokenRef.current === reqToken;
+
+    void runScriptNow({ id, suppressEscalation: true })
+      .then((res) => {
+        if (!isStillActive()) return;
+        acceptFeed(res.feed);
+        setUi((prev) => selectTaskSlot(prev, id, `run:${res.run.id}`, res.run.attempt));
+        toast.show(`试跑完成：${lookupLabel(STATE_LABELS, res.run.state)}`, {
+          variant: res.run.state === "succeeded" ? "success" : "warning",
+        });
+      })
+      .catch((err) => {
+        if (!isStillActive()) return;
+        toast.error(err instanceof Error ? err.message : "试跑失败，请稍后重试。");
+      })
+      .finally(() => {
+        if (
+          latestActiveScreenInstance === instanceToken &&
+          latestActiveScreenHostId === reqHostId &&
+          actionTokenRef.current === reqToken
+        ) {
+          setScriptBusyAction(null);
+        }
+      });
+  };
+
+  const handleDeleteScript = (id: string) => {
+    if (scriptBusyAction) return;
+    setScriptBusyAction("delete");
+    const reqHostId = host.id;
+    const capturedEpoch = instanceEpochRef.current;
+    const reqToken = ++actionTokenRef.current;
+    const isStillActive = () =>
+      latestActiveScreenInstance === instanceToken &&
+      latestActiveScreenHostId === reqHostId &&
+      instanceEpochRef.current === capturedEpoch &&
+      actionTokenRef.current === reqToken;
+
+    void deleteScript({ id })
+      .then((res) => {
+        if (!isStillActive()) return;
+        acceptFeed(res.feed);
+        if (!isWide) setInspectorSheetOpen(false);
+        toast.show("已删除脚本定时", { variant: "success" });
+      })
+      .catch((err) => {
+        if (!isStillActive()) return;
+        toast.error(err instanceof Error ? err.message : "删除失败，请重试。");
+      })
+      .finally(() => {
+        if (
+          latestActiveScreenInstance === instanceToken &&
+          latestActiveScreenHostId === reqHostId &&
+          actionTokenRef.current === reqToken
+        ) {
+          setScriptBusyAction(null);
+        }
+      });
+  };
+
+  const handleOpenEscalatedAgent = (agentId: string) => {
+    if (navigation?.openAgent) {
+      navigation.openAgent({ agentId, serverId: host.id });
+    } else {
+      toast.show("当前宿主暂不支持直接打开会话", { variant: "info" });
+    }
+  };
+
   const filterActive = hasActiveScheduleFilter(ui, resolved.effectiveNavGroup);
   const loadingLive = ui.sourceMode === "live" && !feed && !subBroken;
   const skippedCount = vm.skippedFiles ?? 0;
@@ -1244,6 +1453,11 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout }: PluginScreenPr
     );
   };
 
+  const activeScriptMeta =
+    ui.sourceMode === "live" && resolved.selectedTask
+      ? feed?.scriptTasks?.[resolved.selectedTask.id]
+      : undefined;
+
   const inspectorNode = (
     <ScheduleInspector
       theme={theme}
@@ -1254,6 +1468,9 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout }: PluginScreenPr
       selectedSlot={resolved.selectedSlot}
       selectedRun={resolved.selectedRun}
       selectedIncident={resolved.selectedIncident}
+      scriptMeta={activeScriptMeta}
+      botNameMap={botNameMap}
+      scriptBusyAction={scriptBusyAction}
       compact={!isWide}
       onStepSlot={(slotKey, attempt) => {
         if (!resolved.selectedTask) return;
@@ -1280,6 +1497,11 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout }: PluginScreenPr
       }
       onLocateIncident={handleLocateIncident}
       onReturnToIncidents={() => setUi((prev) => returnToIncidents(prev))}
+      onToggleScriptPlan={handleToggleScriptPlan}
+      onRunScriptNow={handleRunScriptNow}
+      onEditScript={handleOpenEditScript}
+      onDeleteScript={handleDeleteScript}
+      onOpenEscalatedAgent={handleOpenEscalatedAgent}
     />
   );
 
@@ -1400,11 +1622,11 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout }: PluginScreenPr
             theme={theme}
             size="sm"
             variant="primary"
-            label={isCompact ? "" : "新建草稿"}
+            label={isCompact ? "" : "新建"}
             icon="Plus"
             minTargetSize={compactTarget}
-            accessibilityLabel="新建定时任务草稿"
-            onPress={() => setDraftOpen(true)}
+            accessibilityLabel="新建脚本定时或规范草稿"
+            onPress={handleOpenNewSheet}
           />
           <Button
             theme={theme}
@@ -1443,6 +1665,7 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout }: PluginScreenPr
           <SearchField
             theme={theme}
             value={ui.search}
+            minTargetSize={compactTarget}
             onChangeText={(search) => setUi((prev) => ({ ...prev, search }))}
             placeholder="搜索任务、原因码"
           />
@@ -1479,6 +1702,22 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout }: PluginScreenPr
             theme={theme}
             tone="warning"
             message={`扫描本机目录时已跳过 ${vm.skippedFiles} 份损坏或超限文件，其余合法记录已正常展示。`}
+          />
+        </View>
+      ) : null}
+
+      {vm.scriptError ? (
+        <View style={{ paddingHorizontal: space.md, paddingTop: space.sm }}>
+          <Notice theme={theme} tone="danger" message={`本地脚本配置异常：${vm.scriptError}`} />
+        </View>
+      ) : null}
+
+      {vm.mergedTruncatedCount && vm.mergedTruncatedCount > 0 ? (
+        <View style={{ paddingHorizontal: space.md, paddingTop: space.sm }}>
+          <Notice
+            theme={theme}
+            tone="warning"
+            message={`合并后的任务总数超出 500 条上限，已截断 ${vm.mergedTruncatedCount} 条记录。`}
           />
         </View>
       ) : null}
@@ -1579,6 +1818,11 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout }: PluginScreenPr
             t={t}
             summaryText={isIncidentView ? `${visibleCount} 条异常` : `${visibleCount} 项任务`}
             hostLabel={ui.sourceMode === "live" ? host.label : undefined}
+            modeNote={
+              ui.sourceMode === "demo"
+                ? "演示视图"
+                : "Paseo 只读观测 · 脚本定时可管理"
+            }
           />
         </View>
 
@@ -1623,10 +1867,22 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout }: PluginScreenPr
       </Modal>
 
       <DraftSheetModal
+        key={sheetSessionKey}
         theme={theme}
         open={draftOpen}
         compact={isCompact}
-        onClose={() => setDraftOpen(false)}
+        editingConfig={editingScriptConfig}
+        availableBots={hostBots}
+        submitting={scriptSubmitting}
+        submitError={scriptSubmitError}
+        onSubmitScript={handleSubmitScript}
+        onClose={() => {
+          submitTokenRef.current += 1;
+          setScriptSubmitting(false);
+          setDraftOpen(false);
+          setEditingScriptConfig(null);
+          setScriptSubmitError(null);
+        }}
       />
 
       <RulesQuickModal theme={theme} open={rulesOpen} onClose={() => setRulesOpen(false)} />

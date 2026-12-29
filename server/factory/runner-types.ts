@@ -100,6 +100,7 @@ export type VerifiedExternalPr = {
 };
 
 export type FactoryRunnerOptions = {
+  serverPaseo?: PaseoApi;
   bots?: FactoryBotsBridge;
   settings: () => Promise<FactorySettings>;
   store?: FactoryStore;
