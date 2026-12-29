@@ -174,7 +174,7 @@ export interface SidebarWorkspaceSectionsProps {
   readonly unreadWorkspaces: readonly ActivityRow[];
   readonly pendingWorkspaces: readonly ActivityRow[];
   readonly standardRunningWorkspaces: readonly ActivityRow[];
-  readonly factoryTaskWorkspaces: readonly WorkspaceRef[];
+  readonly factoryTaskWorkspaces: readonly ActivityRow[];
   readonly factoryRunningWorkspaces: readonly WorkspaceRef[];
   readonly recentWorkspaces: readonly ActivityRow[];
   readonly unreadSectionCollapsed: boolean;

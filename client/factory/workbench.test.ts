@@ -18,6 +18,7 @@ const loader = registerLocalTs();
 const factoryEvidence = await import("../../shared/factory-evidence");
 const sharedFactory = await import("../../shared/factory");
 const factoryModel = await import("./model");
+const hostRegistry = await import("../host-registry");
 const botModel = await import("../bots/model");
 const uiTokens = await import("../ui/tokens");
 const componentRenderer = await import("../../test-support/component-renderer");
@@ -1773,6 +1774,7 @@ test("Workbench surfaces the conversation action and /factory slash command star
     "./client/prompt-bookmark-popover": { registerPromptBookmarkPills: () => () => {} },
     "./client/prompt-bookmark-settings": { PromptBookmarkSettings: () => null },
     "./client/secret-input/popover": { registerSecretInputPills: () => () => {}, SecretInputAgentPanel: () => null },
+    "./client/sidebar-view/use-pending": { connectSidebarPending: () => () => lifecycle.push("stop pending") },
     "./client/sidebar-view/view": { GroupedSidebarView: () => null },
     "./client/supervisor-settings": { SupervisorSettingsScreen: () => null },
     "./shared/supervisor-workspaces": { supervisorSettings: { id: "supervisor-workspaces" } },
@@ -1910,7 +1912,7 @@ test("Workbench surfaces the conversation action and /factory slash command star
   assert.deepEqual([...botEntries].sort(), ["bot-composer", "bot-project-filter", "bot-shortcuts"]);
   dispose();
   assert.equal(botEntries.size, 0);
-  assert.deepEqual(lifecycle, ["timeline", "pill", "remove pill", "remove timeline", "stop store"]);
+  assert.deepEqual(lifecycle, ["timeline", "pill", "remove pill", "remove timeline", "stop store", "stop pending"]);
 });
 
 test("Workspace panel and badge reflect workspace-bound factory run cleanly", () => {
@@ -2975,6 +2977,7 @@ test("session detail channels reuse recent idle data and release evicted, expire
       case "@getpaseo/plugin": return { settingsRpc: () => ({}) };
       case "../../shared/factory": return sharedFactory;
       case "./model": return factoryModel;
+      case "../host-registry": return hostRegistry;
       case "react": return {
         createContext: () => ({}),
         useContext: () => store,
