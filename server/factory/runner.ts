@@ -384,7 +384,17 @@ export class FactoryRunner {
 
   private readonly bots?: FactoryBotsBridge;
 
+  private readonly onDesignFeedback?: FactoryRunnerOptions["onDesignFeedback"];
+
+  private captureDesign(run: FactoryRun, feedback: string[], paths: string[] = []) {
+    const notify = this.onDesignFeedback;
+    if (notify && feedback.some(line => line.trim())) {
+      void Promise.resolve().then(() => notify(run, feedback, paths)).catch(() => {});
+    }
+  }
+
   constructor(options: FactoryRunnerOptions) {
+    this.onDesignFeedback = options.onDesignFeedback;
     this.bots = options.bots;
     this.serverPaseo = options.serverPaseo;
     this.readSettingsImpl = options.settings;
@@ -3414,6 +3424,7 @@ export class FactoryRunner {
             })();
       next.slotExecution = null;
       await this.persistRun(next);
+      this.captureDesign(current, [input.feedback, ...selectedAdvisories]);
       this.invalidateRunAgents(current);
       this.bumpTurnToken(current.id);
       this.pendingSubmissions.delete(current.id);
@@ -5217,6 +5228,9 @@ export class FactoryRunner {
       }
       if (next.slotExecution) next.slotExecution.received = true;
       await this.persistRun(next);
+      const issues = [...input.blockers, ...input.advisories];
+      if (input.verdict === "rework" && !issues.length) issues.push(input.summary);
+      this.captureDesign(current, issues, observedFiles);
       this.markSubmissionReceived(binding.runId, "reviewer", binding.turnToken);
       return this.publishRunChange(current, next);
     });

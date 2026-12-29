@@ -241,6 +241,10 @@ export default function contribute(client: PluginClientContext) {
     id: "open-software-factory-overview", title: "打开软件工厂总览", icon: "Factory", context: "global",
     onSelect: ({ openScreen }) => openScreen({ screenId: FACTORY_SCREEN_ID }),
   });
+  const removeDesignInbox = client.addCommandCenterItem({
+    id: "open-design-inbox", title: "打开设计学习收件箱", icon: "Inbox", context: "global",
+    onSelect: ({ openScreen }) => openScreen({ screenId: FACTORY_SCREEN_ID, params: { tab: "design", openId: String(Date.now()) } }),
+  });
   const removeFactorySlashCommand = client.addSlashCommand({
     name: "factory",
     description: "在当前工作区启动软件工厂负责人调查并打开成果单",
@@ -635,6 +639,7 @@ export default function contribute(client: PluginClientContext) {
     stopFactoryStore();
     removeFactoryHeaderButtons();
     removeFactorySlashCommand();
+    removeDesignInbox();
     removeFactoryOverviewCommand();
     removeFactoryWorkspaceCommand();
     removeFactorySettings();

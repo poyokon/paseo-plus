@@ -26,13 +26,14 @@ import {
   factoryWatchSubscription,
 } from "../../shared/factory";
 import { registerWorktrees } from "../worktrees/service";
-import { FactoryRunner } from "./runner";
+import { FactoryRunner, type FactoryRunnerOptions } from "./runner";
 import { createFactoryOpenHook } from "./tools";
 
-export function registerFactory(server: PluginServerContext, options?: { bots?: FactoryBotsBridge }) {
+export function registerFactory(server: PluginServerContext, options?: { bots?: FactoryBotsBridge; onDesignFeedback?: FactoryRunnerOptions["onDesignFeedback"] }) {
   const settings = server.registerSettings(factorySettings);
   const runner = new FactoryRunner({
     bots: options?.bots,
+    onDesignFeedback: options?.onDesignFeedback,
     serverPaseo: serverPaseo(server),
     async settings() {
       const state = await settings.read();

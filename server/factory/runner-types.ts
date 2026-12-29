@@ -1,5 +1,6 @@
 import type { FactoryBotsBridge } from "../bots/autonomy";
 import type {
+  FactoryRun,
   FactoryRemoteDeliveryIntent,
   FactorySettings,
   FactorySlot,
@@ -100,6 +101,7 @@ export type VerifiedExternalPr = {
 };
 
 export type FactoryRunnerOptions = {
+  onDesignFeedback?: (run: FactoryRun, feedback: string[], paths: string[]) => Promise<unknown> | void;
   serverPaseo?: PaseoApi;
   bots?: FactoryBotsBridge;
   settings: () => Promise<FactorySettings>;

@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { avatarKeyStatusRpc, saveAvatarKeyRpc, botsSettings, type BotsSettingsValues } from "../../shared/bots";
-import { Button, Notice, SegmentedControl, row } from "../ui/primitives";
+import { Button, ConfirmBar, Notice, SegmentedControl, row } from "../ui/primitives";
 import { SettingsFeedback } from "../ui/settings-page";
 import { font, space } from "../ui/tokens";
 import { UpstreamSettings } from "./upstream-settings";
@@ -68,13 +68,24 @@ function AvatarKeySettings({ theme, hostId }: Pick<PluginSurfaceProps, "theme"> 
           setFilled(!!key.current);
           setConfirm(false);
         }} />
-      <View style={{ ...row, paddingHorizontal: space.lg, paddingVertical: space.md }}>
-        <Button theme={theme} label="保存头像密钥" variant="primary" disabled={busy || !filled || !source}
-          onPress={() => void persist(false)} />
-        {source === "saved" && <Button theme={theme} label={confirm ? "确认清除" : "清除密钥"}
-          variant="danger" disabled={busy} onPress={() => confirm ? void persist(true) : setConfirm(true)} />}
-        {confirm && <Button theme={theme} label="取消" disabled={busy} onPress={() => setConfirm(false)} />}
-      </View>
+      {confirm && source === "saved" ? (
+        <View style={{ paddingHorizontal: space.lg, paddingVertical: space.md }}>
+          <ConfirmBar theme={theme}
+            message="清除本机保存的 AI 头像密钥？清除后将回退到环境变量或未配置状态。"
+            label="确认清除密钥" disabled={busy}
+            onConfirm={() => void persist(true)} onCancel={() => setConfirm(false)} />
+        </View>
+      ) : (
+        <View style={{ ...row, justifyContent: "space-between", paddingHorizontal: space.lg, paddingVertical: space.md }}>
+          <View style={row}>
+            <Button theme={theme} label="保存头像密钥" variant="primary" busy={busy} showBusyIndicator
+              disabled={busy || !filled || !source} onPress={() => void persist(false)} />
+          </View>
+          {source === "saved" && <View style={row}>
+            <Button theme={theme} label="清除密钥" variant="danger" disabled={busy} onPress={() => setConfirm(true)} />
+          </View>}
+        </View>
+      )}
       {!!error && <Notice theme={theme} tone="danger" message={error} />}
     </SettingsCard>
   </SettingsSection>;

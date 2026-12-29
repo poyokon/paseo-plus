@@ -6,6 +6,11 @@ import { registerObservatoryStats } from "./server/observatory-stats/service";
 import { botsSettings, DEFAULT_BOTS_SETTINGS } from "./shared/bots";
 import { registerBots } from "./server/bots/service";
 import { UpstreamBots } from "./server/bots/upstream";
+import { registerDesignInbox } from "./server/design-inbox/service";
+import { proposalActions } from "./server/design-inbox/actions";
+import { InboxStore } from "./server/design-inbox/store";
+import { learn } from "./server/design-inbox/learning";
+import { Radar } from "./server/design-inbox/radar";
 import { registerTodos } from "./server/todos/service";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { registerAutoReview } from "./server/auto-review/feature";
@@ -79,7 +84,19 @@ export default function contribute(server: PluginServerContext) {
     onManualPermission: (event, paseo) => cleanupBots.notifyApproval(event.agent, event.request.id, paseo),
     discoverUpstreamBots: () => upstream.discover(),
   });
-  const cleanupFactory = registerFactory(server, { bots: cleanupBots.bridge });
+  const inbox = new InboxStore();
+  const radar = new Radar(inbox);
+  registerDesignInbox(server, inbox, {
+    ...proposalActions(inbox), scan: () => radar.scan(), reschedule: () => radar.reschedule(),
+  });
+  radar.reschedule();
+  const cleanupFactory = registerFactory(server, {
+    bots: cleanupBots.bridge,
+    onDesignFeedback: (run, feedback, paths) => {
+      const candidates = learn(run, feedback, paths);
+      if (candidates.length) return inbox.collect(candidates);
+    },
+  });
   const botCleanup = registerBotCleanup(server, async id => cleanupBots.bridge.resolveBotById?.(id), cleanupFactory.cleanBotTask);
   const cleanupSupervisor = registerSupervisorWorkspaces(server, cleanupFactory.archiveSupervisor, undefined,
     cleanupBots.bridge.resolveBotForAgent, botCleanup);
@@ -106,6 +123,7 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     cleanupTodos();
+    await radar.close();
     stopTokenRefresh();
     await cleanupInsights();
     await fingerprint.close();

@@ -5,7 +5,7 @@ import { useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { BOT_DEFAULT_ACTIONS } from "../../shared/bots";
 import { deleteUpstreamBindingRpc, saveUpstreamBindingRpc, upstreamBindingSchema, type UpstreamBinding } from "../../shared/upstream-bots";
-import { Button, Notice, row } from "../ui/primitives";
+import { Button, ConfirmBar, Notice, row } from "../ui/primitives";
 import { font, space } from "../ui/tokens";
 import { ProjectChoice } from "./bot-editor-modal";
 import { BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS } from "./model";
@@ -99,12 +99,24 @@ function BindingEditor({ theme, hostId, botId, binding, missing, refresh }: Prop
         initialValue={draft.agentMemorySpace ?? ""} disabled={busy}
         onChangeText={value => set(current => ({ ...current, agentMemorySpace: value.trim() || null }))} />
     </>}
-    <View style={{ ...row, paddingHorizontal: space.lg, paddingVertical: space.md }}>
-      {!missing && <Button theme={theme} label="保存绑定" variant="primary" disabled={busy} onPress={() => void persist(false)} />}
-      {binding && <Button theme={theme} label={confirm ? "确认移除绑定" : "移除绑定"} variant="danger"
-        disabled={busy} onPress={() => confirm ? void persist(true) : setConfirm(true)} />}
-      {confirm && <Button theme={theme} label="取消" onPress={() => setConfirm(false)} disabled={busy} />}
-    </View>
+    {confirm && binding ? (
+      <View style={{ paddingHorizontal: space.lg, paddingVertical: space.md }}>
+        <ConfirmBar theme={theme}
+          message="移除当前原版 Bot 的 Plus 外挂绑定？原版 Bot 本身不会被删除。"
+          label="确认移除绑定" disabled={busy}
+          onConfirm={() => void persist(true)} onCancel={() => setConfirm(false)} />
+      </View>
+    ) : (
+      <View style={{ ...row, justifyContent: "space-between", paddingHorizontal: space.lg, paddingVertical: space.md }}>
+        {!missing && <View style={row}>
+          <Button theme={theme} label="保存绑定" variant="primary" busy={busy} showBusyIndicator disabled={busy}
+            onPress={() => void persist(false)} />
+        </View>}
+        {binding && <View style={row}>
+          <Button theme={theme} label="移除绑定" variant="danger" disabled={busy} onPress={() => setConfirm(true)} />
+        </View>}
+      </View>
+    )}
     {!!error && <Notice theme={theme} tone="danger" message={error} />}
   </SettingsCard>;
 }

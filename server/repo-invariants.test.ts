@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdir, readFile } from "node:fs/promises";
+import { access, readdir, readFile } from "node:fs/promises";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -72,6 +72,78 @@ const ALLOWED_SOURCE_COMMENTS: Record<string, number> = {
   "server/next-prompt/predictor.ts": 2,
   "server/token-stats/parsers.ts": 1,
 };
+
+const ALLOWED_CLIENT_COLOR_LITERALS: Record<string, { max: number; reason: string }> = {
+  "client/bots/Options.tsx": { max: 4, reason: "overlay sheet backdrop scrim and shadow color" },
+  "client/bots/bot-editor-modal.tsx": { max: 13, reason: "avatar color picker presets, format hint, and mobile sheet scrim" },
+  "client/bots/chat-transcript.tsx": { max: 2, reason: "scroll-to-bottom floating button shadow scrim" },
+  "client/bots/identity.tsx": { max: 3, reason: "custom avatar badge contrast fallback (#000000/#ffffff)" },
+  "client/bots/model.ts": { max: 1, reason: "default custom bot avatar accent seed" },
+  "client/bots/native.ts": { max: 13, reason: "host chrome surface mix endpoints and status dot palette" },
+  "client/factory/conversation-card.tsx": { max: 3, reason: "legacy PR merge status badge palette" },
+  "client/fingerprint/overview-tab.tsx": { max: 19, reason: "legacy fingerprint visual summary card palette" },
+  "client/insights/views.tsx": { max: 14, reason: "legacy insights hero card and metric accent palette" },
+  "client/live-speed/palette.ts": { max: 78, reason: "categorical chart series color palette" },
+  "client/live-speed/quota-card.tsx": { max: 1, reason: "legacy quota bar foreground contrast literal" },
+  "client/live-speed/screen.tsx": { max: 2, reason: "legacy live-speed hero foreground contrast literals" },
+  "client/live-speed/token-sections.tsx": { max: 9, reason: "legacy token breakdown chart accent literals" },
+  "client/observatory/charts.tsx": { max: 9, reason: "chart contrast labels and neutral axis fallback" },
+  "client/observatory/kit.tsx": { max: 60, reason: "observatory categorical chart series palette" },
+  "client/observatory/preview.ts": { max: 22, reason: "preview harness mock light/dark PluginTheme fixtures" },
+  "client/observatory/stats-board.tsx": { max: 18, reason: "legacy stats board hero banner palette" },
+  "client/observatory/stats-breakdown.tsx": { max: 6, reason: "legacy stats breakdown card contrast literals" },
+  "client/observatory/stats-common.tsx": { max: 8, reason: "legacy stats shared banner contrast literals" },
+  "client/observatory/stats-compare.tsx": { max: 9, reason: "legacy stats compare card contrast literals" },
+  "client/sidebar-view/upstream-row.tsx": { max: 5, reason: "upstream host badge categorical palette" },
+  "client/sidebar-view/use-sidebar-data.ts": { max: 1, reason: "default upstream badge color fallback" },
+};
+
+const ALLOWED_RAW_RN_MODAL_FILES = new Set([
+  "client/bots/Options.tsx",
+  "client/bots/bot-editor-modal.tsx",
+]);
+
+const MAX_UNROLED_PRESSABLES: Record<string, number> = {
+  "client/bots/bot-editor-modal.tsx": 1,
+};
+
+const MAX_ADJACENT_PRIMARY_DANGER_BUTTONS: Record<string, number> = {};
+
+const FORBIDDEN_RAW_RN_CONTROL_IMPORTS = new Set([
+  "Button",
+  "TouchableOpacity",
+  "TouchableHighlight",
+  "TouchableWithoutFeedback",
+  "Alert",
+]);
+
+const COLOR_LITERAL_PATTERN = /(?:#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b|\brgba?\s*\(|\bhsla?\s*\()/;
+
+const REQUIRED_HOST_COLOR_TOKENS = [
+  "surface0",
+  "surface1",
+  "surface2",
+  "border",
+  "foreground",
+  "foregroundMuted",
+  "accent",
+  "accentForeground",
+  "statusSuccess",
+  "statusWarning",
+  "statusDanger",
+] as const;
+
+const REQUIRED_CONTROLLED_PRIMITIVES = [
+  "Card",
+  "Button",
+  "Badge",
+  "StatusDot",
+  "SegmentedControl",
+  "SearchField",
+  "SectionHeader",
+  "Notice",
+  "ConfirmBar",
+] as const;
 
 async function walkFiles(dir: string): Promise<string[]> {
   const entries = await readdir(dir, { withFileTypes: true });
@@ -627,5 +699,446 @@ test("english docs and manifests contain no CJK characters outside language swit
       }
     }
   }
+  assert.deepEqual(violations, [], violations.join("\n"));
+});
+
+function extractExportedNumericObject(sf: ts.SourceFile, varName: string): Record<string, number> {
+  const result: Record<string, number> = {};
+  for (const stmt of sf.statements) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    const isExported = stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    if (!isExported) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      if (!ts.isIdentifier(decl.name) || decl.name.text !== varName || !decl.initializer) continue;
+      const expr = ts.isAsExpression(decl.initializer) ? decl.initializer.expression : decl.initializer;
+      if (!ts.isObjectLiteralExpression(expr)) continue;
+      for (const prop of expr.properties) {
+        if (!ts.isPropertyAssignment(prop)) continue;
+        const key = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : null;
+        if (key && ts.isNumericLiteral(prop.initializer)) {
+          result[key] = Number(prop.initializer.text);
+        }
+      }
+    }
+  }
+  return result;
+}
+
+function extractExportedNumericConst(sf: ts.SourceFile, varName: string): number | undefined {
+  for (const stmt of sf.statements) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    const isExported = stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    if (!isExported) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      if (ts.isIdentifier(decl.name) && decl.name.text === varName && decl.initializer && ts.isNumericLiteral(decl.initializer)) {
+        return Number(decl.initializer.text);
+      }
+    }
+  }
+  return undefined;
+}
+
+function extractExportedStringUnion(sf: ts.SourceFile, typeName: string): string[] {
+  for (const stmt of sf.statements) {
+    if (!ts.isTypeAliasDeclaration(stmt)) continue;
+    const isExported = stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    if (!isExported || stmt.name.text !== typeName || !ts.isUnionTypeNode(stmt.type)) continue;
+    return stmt.type.types
+      .map((member) => (ts.isLiteralTypeNode(member) && ts.isStringLiteral(member.literal) ? member.literal.text : null))
+      .filter((value): value is string => value !== null);
+  }
+  return [];
+}
+
+function extractExportedDeclarations(sf: ts.SourceFile): Set<string> {
+  const exported = new Set<string>();
+  for (const stmt of sf.statements) {
+    const isExported = ts.canHaveModifiers(stmt) &&
+      ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    if (!isExported) continue;
+    if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) {
+      exported.add(stmt.name.text);
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name)) {
+          exported.add(decl.name.text);
+        }
+      }
+    }
+  }
+  return exported;
+}
+
+function extractFunctionStringLiterals(sf: ts.SourceFile, fnName: string): string[] {
+  const found: string[] = [];
+  for (const stmt of sf.statements) {
+    if (!ts.isFunctionDeclaration(stmt) || stmt.name?.text !== fnName || !stmt.body) continue;
+    const visit = (node: ts.Node) => {
+      if (ts.isStringLiteral(node)) {
+        found.push(node.text);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(stmt.body);
+  }
+  return found;
+}
+
+function unwrapJsxChildElement(child: ts.JsxChild): ts.JsxOpeningLikeElement | null {
+  if (ts.isJsxElement(child)) return child.openingElement;
+  if (ts.isJsxSelfClosingElement(child)) return child;
+  if (ts.isJsxExpression(child) && child.expression) {
+    if (
+      ts.isBinaryExpression(child.expression) &&
+      child.expression.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+    ) {
+      const right = child.expression.right;
+      if (ts.isJsxSelfClosingElement(right)) return right;
+      if (ts.isJsxElement(right)) return right.openingElement;
+    }
+  }
+  return null;
+}
+
+function getJsxStringAttr(element: ts.JsxOpeningLikeElement, attrName: string, sf: ts.SourceFile): string | undefined {
+  for (const prop of element.attributes.properties) {
+    if (!ts.isJsxAttribute(prop) || prop.name.getText(sf) !== attrName || !prop.initializer) continue;
+    if (ts.isStringLiteral(prop.initializer)) return prop.initializer.text;
+    if (ts.isJsxExpression(prop.initializer) && prop.initializer.expression && ts.isStringLiteral(prop.initializer.expression)) {
+      return prop.initializer.expression.text;
+    }
+  }
+  return undefined;
+}
+
+test("design contract artifacts exist, stay compact, and align with client/ui/tokens.ts and primitives.tsx", async () => {
+  const lockPath = join(ROOT, ".design", "design.lock.json");
+  const tokensJsonPath = join(ROOT, ".design", "tokens.json");
+  const contractPath = join(ROOT, ".design", "DESIGN_CONTRACT.md");
+  const tokensSourcePath = join(ROOT, "client", "ui", "tokens.ts");
+  const primitivesSourcePath = join(ROOT, "client", "ui", "primitives.tsx");
+  const columnsSourcePath = join(ROOT, "client", "bots", "columns.ts");
+
+  const [lockRaw, tokensJsonRaw, contractRaw, tokensSource, primitivesSource, columnsSource] = await Promise.all([
+    readFile(lockPath, "utf8"),
+    readFile(tokensJsonPath, "utf8"),
+    readFile(contractPath, "utf8"),
+    readFile(tokensSourcePath, "utf8"),
+    readFile(primitivesSourcePath, "utf8"),
+    readFile(columnsSourcePath, "utf8"),
+  ]);
+
+  const lock = JSON.parse(lockRaw) as {
+    schema_version?: string;
+    project?: string;
+    platform_pack?: string;
+    stack_adapter?: string;
+    style_pack?: string;
+    version?: string;
+    last_verified?: string;
+    source_tokens_module?: string;
+    tokens_file?: string;
+    contract_file?: string;
+    primitives_modules?: string[];
+    shell_modules?: string[];
+    icon_system?: { library?: string; component?: string; source?: string; forbidden_imports?: string[] };
+    typography?: { max_font_sizes_per_view?: number; max_font_weights_per_view?: number; defined_scale_tokens?: string[] };
+    tiers?: Record<string, { scope?: string; gates?: string[] }>;
+    thresholds?: {
+      contract_max_lines?: number;
+      max_primary_cta_per_view?: number;
+      min_contrast_text_aa?: number;
+      adjacent_header_height_px?: number;
+      viewports?: string[];
+      themes?: string[];
+    };
+  };
+
+  assert.ok(lock.schema_version && lock.schema_version.length > 0, "design.lock.json requires schema_version");
+  assert.equal(lock.project, "paseo-plus", "design.lock.json project must be paseo-plus");
+  assert.equal(lock.platform_pack, "plugin-host", "design.lock.json platform_pack must be plugin-host");
+  assert.ok(lock.stack_adapter && lock.style_pack && lock.version, "design.lock.json requires stack_adapter, style_pack, and version");
+  assert.match(lock.last_verified ?? "", /^\d{4}-\d{2}-\d{2}$/, "design.lock.json last_verified must be ISO YYYY-MM-DD");
+  assert.equal(lock.source_tokens_module, "client/ui/tokens.ts");
+  assert.equal(lock.tokens_file, ".design/tokens.json");
+  assert.equal(lock.contract_file, ".design/DESIGN_CONTRACT.md");
+  assert.ok(Array.isArray(lock.primitives_modules) && lock.primitives_modules.includes("client/ui/primitives.tsx"));
+  assert.ok(Array.isArray(lock.shell_modules) && lock.shell_modules.length > 0);
+  assert.equal(lock.icon_system?.component, "Icon");
+  assert.equal(lock.icon_system?.source, "@getpaseo/plugin/client/ui");
+  assert.ok(lock.icon_system?.forbidden_imports?.includes("lucide-react-native"));
+  assert.ok(lock.icon_system?.forbidden_imports?.includes("react-native-svg"));
+  assert.ok((lock.typography?.max_font_sizes_per_view ?? 99) <= 4, "max_font_sizes_per_view must be <= 4");
+  for (const tier of ["S", "M", "L"]) {
+    assert.ok(lock.tiers?.[tier]?.scope && (lock.tiers?.[tier]?.gates?.length ?? 0) > 0, `design.lock.json missing tier ${tier}`);
+  }
+  const contractMaxLines = lock.thresholds?.contract_max_lines ?? 120;
+  assert.ok(contractMaxLines <= 120, "design.lock.json thresholds.contract_max_lines must be <= 120");
+  assert.ok((lock.thresholds?.min_contrast_text_aa ?? 0) >= 4.5, "design.lock.json min_contrast_text_aa must be >= 4.5");
+  assert.ok((lock.thresholds?.viewports?.length ?? 0) >= 2, "design.lock.json requires wide and narrow viewports");
+  assert.ok(lock.thresholds?.themes?.includes("light") && lock.thresholds?.themes?.includes("dark"));
+
+  const localRefs = [
+    lock.source_tokens_module,
+    ...(lock.primitives_modules ?? []),
+    ...(lock.shell_modules ?? []),
+  ].filter((ref): ref is string => typeof ref === "string" && (ref.startsWith("client/") || ref.startsWith("shared/") || ref.startsWith("server/")));
+  for (const ref of localRefs) {
+    await access(join(ROOT, ref));
+  }
+
+  const contractLines = contractRaw.trimEnd().split("\n");
+  assert.ok(contractLines.length > 0, "DESIGN_CONTRACT.md must not be empty");
+  assert.ok(
+    contractLines.length <= Math.min(120, contractMaxLines),
+    `DESIGN_CONTRACT.md has ${contractLines.length} lines (max ${Math.min(120, contractMaxLines)})`,
+  );
+  for (const needle of [".design/design.lock.json", ".design/tokens.json", "client/ui/tokens.ts", "client/ui/primitives.tsx"]) {
+    assert.ok(contractRaw.includes(needle), `DESIGN_CONTRACT.md must reference ${needle}`);
+  }
+
+  const tokensJson = JSON.parse(tokensJsonRaw) as {
+    $metadata?: { sourceTokensModule?: string; wcagContrastFallback?: { minContrastRatio?: number } };
+    color?: {
+      host?: Record<string, { $type?: string; $value?: string }>;
+      derived?: {
+        statusInfoLight?: { $value?: string };
+        statusInfoDark?: { $value?: string };
+        toneMap?: Record<string, { $value?: string }>;
+      };
+    };
+    font?: Record<string, { $type?: string; $value?: string }>;
+    space?: Record<string, { $type?: string; $value?: string }>;
+    radius?: Record<string, { $type?: string; $value?: string }>;
+    stroke?: Record<string, { $type?: string; $value?: string }>;
+    layout?: { panelHeaderHeight?: { $value?: string } };
+  };
+
+  assert.equal(tokensJson.$metadata?.sourceTokensModule, "client/ui/tokens.ts");
+  assert.ok((tokensJson.$metadata?.wcagContrastFallback?.minContrastRatio ?? 0) >= 4.5);
+
+  const tokensSf = parseSourceFile(tokensSourcePath, tokensSource);
+  const primitivesSf = parseSourceFile(primitivesSourcePath, primitivesSource);
+  const columnsSf = parseSourceFile(columnsSourcePath, columnsSource);
+
+  for (const key of REQUIRED_HOST_COLOR_TOKENS) {
+    assert.ok(tokensJson.color?.host?.[key]?.$value, `.design/tokens.json missing color.host.${key}`);
+  }
+
+  const sourceTones = extractExportedStringUnion(tokensSf, "Tone").sort();
+  const jsonTones = Object.keys(tokensJson.color?.derived?.toneMap ?? {}).sort();
+  assert.deepEqual(jsonTones, sourceTones, ".design/tokens.json color.derived.toneMap must match Tone union in client/ui/tokens.ts");
+
+  const statusInfoHexes = extractFunctionStringLiterals(tokensSf, "statusInfoColor");
+  assert.ok(
+    tokensJson.color?.derived?.statusInfoLight?.$value && statusInfoHexes.includes(tokensJson.color.derived.statusInfoLight.$value),
+    ".design/tokens.json statusInfoLight must match statusInfoColor() in client/ui/tokens.ts",
+  );
+  assert.ok(
+    tokensJson.color?.derived?.statusInfoDark?.$value && statusInfoHexes.includes(tokensJson.color.derived.statusInfoDark.$value),
+    ".design/tokens.json statusInfoDark must match statusInfoColor() in client/ui/tokens.ts",
+  );
+
+  for (const group of ["font", "space", "radius", "stroke"] as const) {
+    const sourceValues = extractExportedNumericObject(tokensSf, group);
+    const jsonGroup = tokensJson[group] ?? {};
+    const expected = Object.fromEntries(Object.entries(sourceValues).map(([k, v]) => [k, `${v}px`]));
+    const actual = Object.fromEntries(Object.entries(jsonGroup).map(([k, entry]) => [k, entry.$value]));
+    assert.deepEqual(actual, expected, `.design/tokens.json ${group} scale must align 1:1 with client/ui/tokens.ts`);
+  }
+
+  assert.deepEqual(
+    lock.typography?.defined_scale_tokens,
+    Object.keys(extractExportedNumericObject(tokensSf, "font")),
+    "design.lock.json typography.defined_scale_tokens must match font scale in client/ui/tokens.ts",
+  );
+
+  const panelHeaderHeight = extractExportedNumericConst(columnsSf, "PANEL_HEADER_HEIGHT");
+  assert.equal(lock.thresholds?.adjacent_header_height_px, panelHeaderHeight, "design.lock.json adjacent_header_height_px must match PANEL_HEADER_HEIGHT");
+  assert.equal(tokensJson.layout?.panelHeaderHeight?.$value, `${panelHeaderHeight}px`, ".design/tokens.json panelHeaderHeight must match PANEL_HEADER_HEIGHT");
+
+  const exportedPrimitives = extractExportedDeclarations(primitivesSf);
+  for (const primitive of REQUIRED_CONTROLLED_PRIMITIVES) {
+    assert.ok(exportedPrimitives.has(primitive), `client/ui/primitives.tsx must export controlled primitive ${primitive}`);
+  }
+});
+
+test("client UI modules forbid introducing new hardcoded hex/rgb/hsl color literals outside token modules", async () => {
+  const clientFiles = [
+    join(ROOT, "index.client.tsx"),
+    ...(await walkFiles(join(ROOT, "client"))).filter(
+      (file) => CODE_EXTENSIONS.has(extname(file)) && !isTestFile(file),
+    ),
+  ];
+
+  const violations: string[] = [];
+  const seen = new Set<string>();
+
+  for (const file of clientFiles) {
+    const rel = toPosixRel(file);
+    if (rel === "client/ui/tokens.ts") continue;
+    seen.add(rel);
+    const content = await readFile(file, "utf8");
+    const sf = parseSourceFile(file, content);
+
+    const hits: { line: number; text: string }[] = [];
+    const visit = (node: ts.Node) => {
+      if (
+        ts.isStringLiteralLike(node) ||
+        ts.isNoSubstitutionTemplateLiteral(node) ||
+        ts.isTemplateHead(node) ||
+        ts.isTemplateMiddle(node) ||
+        ts.isTemplateTail(node)
+      ) {
+        if (COLOR_LITERAL_PATTERN.test(node.text)) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          hits.push({ line, text: node.text });
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+
+    const baseline = ALLOWED_CLIENT_COLOR_LITERALS[rel]?.max ?? 0;
+    if (hits.length > baseline) {
+      const sample = hits.slice(0, 5).map((h) => `L${h.line}:${JSON.stringify(h.text)}`).join(", ");
+      violations.push(
+        `${rel} has ${hits.length} hardcoded color literal(s) (max allowed ${baseline}: ${sample}); consume createUiTokens(theme) from client/ui/tokens.ts`,
+      );
+    } else if (hits.length < baseline) {
+      violations.push(
+        `${rel} reduced hardcoded color literals to ${hits.length} (baseline ${baseline}); lower ALLOWED_CLIENT_COLOR_LITERALS to ratchet the ceiling down`,
+      );
+    }
+  }
+
+  for (const rel of Object.keys(ALLOWED_CLIENT_COLOR_LITERALS)) {
+    if (!seen.has(rel)) {
+      violations.push(`${rel} no longer exists; remove it from ALLOWED_CLIENT_COLOR_LITERALS`);
+    }
+  }
+
+  assert.deepEqual(violations, [], violations.join("\n"));
+});
+
+test("client UI enforces controlled primitives and anti-footgun interaction guardrails", async () => {
+  const clientFiles = [
+    join(ROOT, "index.client.tsx"),
+    ...(await walkFiles(join(ROOT, "client"))).filter(
+      (file) => CODE_EXTENSIONS.has(extname(file)) && !isTestFile(file),
+    ),
+  ];
+
+  const violations: string[] = [];
+  const seen = new Set<string>();
+
+  for (const file of clientFiles) {
+    const rel = toPosixRel(file);
+    seen.add(rel);
+    const content = await readFile(file, "utf8");
+    const sf = parseSourceFile(file, content);
+
+    let unroledPressables = 0;
+    const unroledLines: number[] = [];
+    let adjacentPrimaryDanger = 0;
+    const adjacentLines: number[] = [];
+
+    const visit = (node: ts.Node) => {
+      if (
+        ts.isImportDeclaration(node) &&
+        ts.isStringLiteral(node.moduleSpecifier) &&
+        node.moduleSpecifier.text === "react-native" &&
+        node.importClause?.namedBindings &&
+        ts.isNamedImports(node.importClause.namedBindings)
+      ) {
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        for (const el of node.importClause.namedBindings.elements) {
+          const importedName = el.propertyName ? el.propertyName.text : el.name.text;
+          if (FORBIDDEN_RAW_RN_CONTROL_IMPORTS.has(importedName)) {
+            violations.push(
+              `${rel}:${line} forbidden react-native control import "${importedName}"; use controlled primitives from client/ui/primitives.tsx`,
+            );
+          }
+          if (importedName === "Modal" && !ALLOWED_RAW_RN_MODAL_FILES.has(rel)) {
+            violations.push(
+              `${rel}:${line} forbidden raw react-native Modal import; use host Modal from @getpaseo/plugin/client/ui`,
+            );
+          }
+        }
+      }
+
+      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+        if (node.tagName.getText(sf) === "Pressable") {
+          const hasRole = node.attributes.properties.some(
+            (prop) => ts.isJsxAttribute(prop) && prop.name.getText(sf) === "accessibilityRole",
+          );
+          if (!hasRole) {
+            unroledPressables += 1;
+            unroledLines.push(sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1);
+          }
+        }
+      }
+
+      if (ts.isJsxElement(node) || ts.isJsxFragment(node)) {
+        const childElements = node.children
+          .map(unwrapJsxChildElement)
+          .filter((el): el is ts.JsxOpeningLikeElement => el !== null);
+        for (let i = 0; i < childElements.length - 1; i += 1) {
+          const first = childElements[i]!;
+          const second = childElements[i + 1]!;
+          if (first.tagName.getText(sf) === "Button" && second.tagName.getText(sf) === "Button") {
+            const v1 = getJsxStringAttr(first, "variant", sf) ?? "secondary";
+            const v2 = getJsxStringAttr(second, "variant", sf) ?? "secondary";
+            if ((v1 === "primary" && v2 === "danger") || (v1 === "danger" && v2 === "primary")) {
+              adjacentPrimaryDanger += 1;
+              adjacentLines.push(sf.getLineAndCharacterOfPosition(first.getStart(sf)).line + 1);
+            }
+          }
+        }
+      }
+
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+
+    const maxUnroled = MAX_UNROLED_PRESSABLES[rel] ?? 0;
+    if (unroledPressables > maxUnroled) {
+      violations.push(
+        `${rel} has ${unroledPressables} <Pressable> without accessibilityRole at line(s) ${unroledLines.join(", ")} (max ${maxUnroled}); use Button primitive or declare accessibilityRole`,
+      );
+    } else if (unroledPressables < maxUnroled) {
+      violations.push(
+        `${rel} reduced unroled <Pressable> count to ${unroledPressables} (baseline ${maxUnroled}); lower MAX_UNROLED_PRESSABLES`,
+      );
+    }
+
+    const maxAdjacent = MAX_ADJACENT_PRIMARY_DANGER_BUTTONS[rel] ?? 0;
+    if (adjacentPrimaryDanger > maxAdjacent) {
+      violations.push(
+        `${rel} places variant="danger" adjacent to variant="primary" at line(s) ${adjacentLines.join(", ")} (max ${maxAdjacent}); isolate destructive actions with ConfirmBar or opposite action-bar edges`,
+      );
+    } else if (adjacentPrimaryDanger < maxAdjacent) {
+      violations.push(
+        `${rel} reduced adjacent primary+danger buttons to ${adjacentPrimaryDanger} (baseline ${maxAdjacent}); lower MAX_ADJACENT_PRIMARY_DANGER_BUTTONS`,
+      );
+    }
+  }
+
+  for (const rel of ALLOWED_RAW_RN_MODAL_FILES) {
+    if (!seen.has(rel)) {
+      violations.push(`${rel} no longer exists; remove it from ALLOWED_RAW_RN_MODAL_FILES`);
+    }
+  }
+  for (const rel of Object.keys(MAX_UNROLED_PRESSABLES)) {
+    if (!seen.has(rel)) {
+      violations.push(`${rel} no longer exists; remove it from MAX_UNROLED_PRESSABLES`);
+    }
+  }
+  for (const rel of Object.keys(MAX_ADJACENT_PRIMARY_DANGER_BUTTONS)) {
+    if (!seen.has(rel)) {
+      violations.push(`${rel} no longer exists; remove it from MAX_ADJACENT_PRIMARY_DANGER_BUTTONS`);
+    }
+  }
+
   assert.deepEqual(violations, [], violations.join("\n"));
 });

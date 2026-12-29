@@ -16,6 +16,8 @@ import type {
 
 const loader = registerLocalTs();
 const factoryEvidence = await import("../../shared/factory-evidence");
+const inbox = await import("../../shared/design-inbox");
+const columns = await import("../bots/columns");
 const sharedFactory = await import("../../shared/factory");
 const factoryModel = await import("./model");
 const factoryHostRegistry = await import("./host-registry");
@@ -37,6 +39,8 @@ const loadPlanDisclosure = compileTsx("./plan-disclosure.tsx");
 const loadArtifactBench = compileTsx("./artifact-bench.tsx");
 const loadStartModal = compileTsx("./start-modal.tsx");
 const loadSettings = compileTsx("./settings.tsx");
+const loadInbox = compileTsx("../design-inbox/screen.tsx");
+const loadSurface = compileTsx("../bots/BotsSurface.tsx");
 const loadScreen = compileTsx("./screen.tsx");
 const loadConversationSample = compileTsx("./conversation-sample.tsx");
 const loadPanel = compileTsx("./panel.tsx");
@@ -670,6 +674,24 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       },
     },
   });
+  const inboxFeed = {
+    state: { status: "live" } as { status: string; error?: Error },
+    push: (_snapshot: unknown) => {},
+    calls: [] as { name: string; input: unknown }[],
+  };
+  baseModules["../design-inbox/screen"] = loadMod(loadInbox, {
+    "../../shared/design-inbox": inbox,
+    "../bots/columns": columns,
+    "../bots/BotsSurface": loadMod(loadSurface, { "./native": { nativeTokens: () => ({}) } }),
+    "@getpaseo/plugin/client": {
+      ...pluginClient,
+      useSubscription: (_contract: unknown, _params: unknown, push: typeof inboxFeed.push) => {
+        inboxFeed.push = push;
+        return inboxFeed.state;
+      },
+      useRpc: ({ name }: { name: string }) => async (input: unknown) => { inboxFeed.calls.push({ name, input }); },
+    },
+  });
   const screenMod = loadMod(loadScreen);
   const panelMod = loadMod(loadPanel);
   const badgeMod = loadMod(loadBadge);
@@ -697,6 +719,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       }
     },
     screenMod,
+    inboxFeed,
     sessionDetailMod,
     startModalMod,
     artifactBenchMod,
@@ -1817,6 +1840,7 @@ test("Workbench surfaces the conversation action and /factory slash command star
   const contribute = stubExports.default as (client: Record<string, unknown>) => () => void;
 
   const headerIds: string[] = [];
+  const designRoutes: unknown[] = [];
   const dispose = contribute({
     addWorkspacePanel: noop,
     addScreen: ({ id, Component }: { id: string; Component: (props: unknown) => VNode }) => {
@@ -1830,7 +1854,13 @@ test("Workbench surfaces the conversation action and /factory slash command star
       if (id === "supervisor-workspaces") workspaceSettings = Component;
       return noop();
     },
-    addCommandCenterItem: noop,
+    addCommandCenterItem: ({ id, context, onSelect }: { id: string; context: string; onSelect(ctx: unknown): void }) => {
+      if (id === "open-design-inbox") {
+        assert.equal(context, "global");
+        onSelect({ openScreen: (route: unknown) => designRoutes.push(route) });
+      }
+      return noop();
+    },
     addNewWorkspaceItem: registerEntry,
     addComposerItem: (entry: { id: string; Component: (props: unknown) => VNode }) => {
       if (entry.id === "todo-capture") {
@@ -1864,6 +1894,10 @@ test("Workbench surfaces the conversation action and /factory slash command star
     },
   });
 
+  assert.equal(designRoutes.length, 1);
+  const designRoute = designRoutes[0] as { screenId: string; params: { tab: string } };
+  assert.equal(designRoute.screenId, sharedFactory.FACTORY_SCREEN_ID);
+  assert.equal(designRoute.params.tab, "design");
   assert.ok(workspaceSettings);
   assert.equal(workspaceSettings({}).type, "BotList");
   assert.deepEqual(headerIds.slice(headerIds.indexOf("live-speed"), headerIds.indexOf("live-speed") + 2), ["live-speed", "bots"]);
@@ -2984,6 +3018,16 @@ test("workbench batch cleanup preselects safe rows, reports actual skips and con
   press(checkbox("delete"));
   press(button(render(), "永久删除记录（保留代码）"));
   assert.deepEqual(h.calls.deleteRuns, []);
+  tree = render();
+  assert.equal(button(tree, "放弃并归档（保留代码）"), undefined);
+  assert.ok(button(tree, "取消"));
+  assert.ok(button(tree, "确认永久删除"));
+  press(button(tree, "取消"));
+  assert.deepEqual(h.calls.deleteRuns, []);
+  tree = render();
+  assert.ok(button(tree, "放弃并归档（保留代码）"));
+  assert.ok(button(tree, "永久删除记录（保留代码）"));
+  press(button(tree, "永久删除记录（保留代码）"));
   press(button(render(), "确认永久删除"));
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(h.calls.deleteRuns, [{ runIds: ["delete"], protectPendingWorktrees: true }]);
@@ -3480,6 +3524,97 @@ test("workbench points to the current worker for authorization and keeps save lo
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(h.calls.acceptRun, [{ runId: ready.id, expectedRevision: ready.revision, mode: "keep-branch",
     cleanupWorktree: h.feedState.settings.cleanupWorktreeOnFinish }]);
+});
+
+test("design inbox handles subscription states, layout threshold, drafts and guarded writes", async () => {
+  const h = createWorkbenchHarness();
+  const theme = { colors: { ...baseTheme.colors, accent: baseTheme.colors.surface0 } };
+  const render = () => h.renderer.render({ type: h.screenMod.FactoryScreen, key: null,
+    props: h.screenProps({ theme, params: { tab: "design" } }) });
+  const button = (label: string) => findPressableByText(render(), label === "抛弃" ? /^\s*抛弃\s*$/ : label === "待审" ? /^\s*待审\s*$/ : label);
+  const press = (label: string) => (button(label).props.onPress as () => void)();
+  const type = (label: string, text: string) =>
+    (findInputByLabel(render(), label).props.onChangeText as (value: string) => void)(text);
+  const resize = (width: number) => {
+    const view = findAll(render(), node => typeof node.props.onLayout === "function")[0];
+    (view.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width } } });
+  };
+  const settings = { enabled: true, intervalHours: 24, target: "~/anti-patterns.jsonl" };
+  assert.ok(findAll(render(), node => node.props.accessibilityLabel === "正在加载设计提案").length);
+  h.inboxFeed.state = { status: "error", error: new Error("storage failed") };
+  assert.match(collectText(render()), /storage failed/);
+  press("重试");
+  h.inboxFeed.state = { status: "live" };
+  h.inboxFeed.push({ error: "无法读取设计收件箱" });
+  assert.match(collectText(render()), /无法读取设计收件箱/);
+  press("重试");
+  h.inboxFeed.push({ settings, items: [], radar: {} });
+  assert.doesNotMatch(collectText(render()), /无法读取设计收件箱/);
+  assert.equal(collectText(button("设计学习")).trim(), "设计学习");
+  for (const label of ["设计学习", "待审"]) {
+    const [text] = findAll(button(label), node => node.type === "Text");
+    assert.equal((text.props.style as { color: string }).color, theme.colors.statusSuccess);
+  }
+  assert.equal(findAll(render(), node => node.type === "Text" && collectText(node).trim() === "0").length, 0);
+  press("立即扫描");
+  assert.equal(button("立即扫描").props.disabled, true);
+  await yieldToEventLoop();
+  const item = inbox.proposal.parse({
+    id: "ap-review", revision: 0, createdAt: new Date().toISOString(), fingerprint: "fingerprint",
+    status: "pending", source: { kind: "factory-rework", runId: "r1" }, diffSummary: "列表被裁切",
+    draft: { id: "ap-review", title: "处理溢出", category: "layout", platforms: ["web"], components: ["list"],
+      severity: "P1", dont: "固定宽度", do: "自适应", enforcement: "gate3_visual", graduation_hint: "检查窄屏" },
+  });
+  h.inboxFeed.push({ settings, items: [item], radar: {} });
+  assert.equal(collectText(button("设计学习")).trim(), "设计学习 (1)");
+  resize(839);
+  assert.doesNotMatch(collectText(render()), /应用到规范库/);
+  press("处理溢出");
+  assert.match(collectText(render()), /应用到规范库/);
+  press("提案列表");
+  resize(840);
+  assert.equal(findAll(render(), node => (node.props.style as { height?: number })?.height === 58).length, 2);
+  press("改进");
+  type("改进反馈", "旧草稿");
+  type("搜索提案", "溢出");
+  press("改进");
+  assert.equal(findInputByLabel(render(), "改进反馈").props.value, "");
+  type("改进反馈", "请允许换行");
+  press("提交改进");
+  await yieldToEventLoop();
+  assert.deepEqual(h.inboxFeed.calls.at(-1)?.input, { id: item.id, revision: 0, feedback: "请允许换行" });
+  h.inboxFeed.push({ settings, items: [{ ...item, previousDraft: item.draft, revision: 1 }], radar: {} });
+  press("恢复上一版");
+  await yieldToEventLoop();
+  assert.deepEqual(h.inboxFeed.calls.at(-1)?.input, { id: item.id, revision: 1, restore: true });
+  press("抛弃");
+  assert.equal(h.inboxFeed.calls.length, 3);
+  press("取消");
+  press("抛弃");
+  press("确认抛弃");
+  await yieldToEventLoop();
+  assert.equal(h.inboxFeed.calls.at(-1)?.name, inbox.discardProposal.name);
+  press("已应用");
+  press("待审");
+  h.inboxFeed.state = { status: "connecting" };
+  assert.equal(button("应用到规范库").props.disabled, true);
+  h.inboxFeed.state = { status: "live" };
+  const apply = button("应用到规范库").props.onPress as () => void;
+  apply();
+  apply();
+  await yieldToEventLoop();
+  assert.equal(h.inboxFeed.calls.filter(call => call.name === inbox.applyProposal.name).length, 1);
+  assert.deepEqual(h.inboxFeed.calls.at(-1)?.input, { id: item.id, revision: 1, target: settings.target });
+  press("扫描设置");
+  type("扫描周期", "0");
+  assert.equal(button("保存设置").props.disabled, true);
+  type("扫描周期", "12");
+  press("保存设置");
+  await yieldToEventLoop();
+  assert.deepEqual(h.inboxFeed.calls.at(-1)?.input, { ...settings, intervalHours: 12 });
+  press("工作台");
+  press("设计学习");
+  assert.equal(findInputByLabel(render(), "搜索提案").props.value, "");
 });
 
 test("并行复核展示实时条目状态、多路执行中调度记录与分片会话切换", () => {
