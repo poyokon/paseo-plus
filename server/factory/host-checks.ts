@@ -2,7 +2,8 @@ import { EMPTY_TEST_EVIDENCE, UNKNOWN_TEST_EVIDENCE, getCheckIssue } from "../..
 import { redactSecrets } from "../next-prompt/predictor";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { lstat, mkdtemp, readdir, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -322,6 +323,14 @@ export type WorktreeDiffOptions = {
   cwd: string;
   baseSha?: string | null;
   maxPatchBytes?: number;
+  maxBufferBytes?: number;
+  timeoutMs?: number;
+};
+
+export type WorktreeFingerprintOptions = {
+  cwd: string;
+  maxBufferBytes?: number;
+  timeoutMs?: number;
 };
 
 export type HostChecksFetch = (
@@ -1432,28 +1441,254 @@ function parseUntrackedFromPorcelainZ(raw: string): string[] {
   return untracked;
 }
 
-async function runGitCapture(cwd: string, args: readonly string[]): Promise<{ ok: boolean; stdout: string }> {
+function parseStatusPathsFromPorcelainZ(raw: string): string[] {
+  const paths = new Set<string>();
+  const parts = raw.split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (!entry || entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const filePath = entry.slice(3);
+    if (filePath) paths.add(filePath);
+    if (xy.includes("R") || xy.includes("C")) {
+      const origPath = parts[i + 1];
+      if (origPath) paths.add(origPath);
+      i += 1;
+    }
+  }
+  return [...paths].sort();
+}
+
+function parseCachedDiffPathsZ(raw: string): string[] {
+  const paths = new Set<string>();
+  const parts = raw.split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const header = parts[i];
+    if (!header || !header.startsWith(":")) continue;
+    const statusToken = header.split(" ").at(-1) ?? "";
+    const code = statusToken[0] ?? "";
+    const firstPath = parts[i + 1] ?? "";
+    if (firstPath) paths.add(firstPath);
+    if (code === "R" || code === "C") {
+      const secondPath = parts[i + 2] ?? "";
+      if (secondPath) paths.add(secondPath);
+      i += 2;
+    } else {
+      i += 1;
+    }
+  }
+  return [...paths];
+}
+
+type GitCaptureOptions = {
+  maxBufferBytes?: number;
+  timeoutMs?: number;
+};
+
+type GitCaptureResult = {
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+  code: number | string | null;
+  error: string;
+};
+
+async function runGitCapture(
+  cwd: string,
+  args: readonly string[],
+  options?: GitCaptureOptions,
+): Promise<GitCaptureResult> {
   try {
     const res = await execFileAsync("git", [...args], {
       cwd,
-      timeout: 15_000,
-      maxBuffer: 8 * 1024 * 1024,
+      timeout: options?.timeoutMs ?? 15_000,
+      maxBuffer: options?.maxBufferBytes ?? 8 * 1024 * 1024,
     });
-    return { ok: true, stdout: res.stdout };
-  } catch {
-    return { ok: false, stdout: "" };
+    return { ok: true, stdout: res.stdout, stderr: res.stderr, code: 0, error: "" };
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException & {
+      stderr?: string | Buffer;
+    };
+    const stderr =
+      typeof err.stderr === "string"
+        ? err.stderr
+        : Buffer.isBuffer(err.stderr)
+          ? err.stderr.toString("utf8")
+          : "";
+    return {
+      ok: false,
+      stdout: "",
+      stderr,
+      code: err.code ?? null,
+      error: stderr.trim() || errorMessage(error),
+    };
   }
+}
+
+async function resolveGitHeadState(
+  cwd: string,
+  gitOpts?: GitCaptureOptions,
+): Promise<{ hasHead: true; headSha: string } | { hasHead: false; unbornRef: string }> {
+  const headRes = await runGitCapture(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], gitOpts);
+  if (headRes.ok) {
+    const headSha = headRes.stdout.trim();
+    if (!headSha) {
+      throw new Error("git rev-parse HEAD 返回为空");
+    }
+    return { hasHead: true, headSha };
+  }
+  const [insideRes, symRes] = await Promise.all([
+    runGitCapture(cwd, ["rev-parse", "--is-inside-work-tree"], gitOpts),
+    runGitCapture(cwd, ["symbolic-ref", "--quiet", "HEAD"], gitOpts),
+  ]);
+  const unbornRef = symRes.stdout.trim();
+  if (
+    insideRes.ok &&
+    insideRes.stdout.trim() === "true" &&
+    symRes.ok &&
+    unbornRef.length > 0 &&
+    headRes.code === 128
+  ) {
+    const refCheck = await runGitCapture(cwd, ["show-ref", "--verify", "--quiet", unbornRef], gitOpts);
+    if (!refCheck.ok && refCheck.code === 1) {
+      return { hasHead: false, unbornRef };
+    }
+  }
+  throw new Error(`git rev-parse HEAD 失败：${headRes.error}`);
+}
+
+function updateHashField(hash: ReturnType<typeof createHash>, tag: string, value: string): void {
+  hash.update(tag);
+  hash.update(":");
+  hash.update(String(Buffer.byteLength(value, "utf8")));
+  hash.update(":");
+  hash.update(value);
+  hash.update("\0");
+}
+
+async function hashFileContents(fullPath: string): Promise<string> {
+  return new Promise((resolveHash, rejectHash) => {
+    const fileHash = createHash("sha256");
+    const stream = createReadStream(fullPath);
+    stream.on("data", (chunk: Buffer | string) => fileHash.update(chunk));
+    stream.once("error", rejectHash);
+    stream.once("end", () => resolveHash(fileHash.digest("hex")));
+  });
+}
+
+async function hashWorktreeDirectory(
+  fullPath: string,
+  options: WorktreeFingerprintOptions,
+  depth: number,
+): Promise<string> {
+  if (depth < 2) {
+    let hasGitEntry = false;
+    try {
+      await lstat(join(fullPath, ".git"));
+      hasGitEntry = true;
+    } catch {}
+    if (hasGitEntry) {
+      const nested = await collectWorktreeFingerprintInternal({ ...options, cwd: fullPath }, depth + 1);
+      return `git:${nested}`;
+    }
+  }
+  const entries = await readdir(fullPath, { withFileTypes: true });
+  const dirHash = createHash("sha256");
+  const sorted = [...entries].sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of sorted) {
+    const kind = entry.isSymbolicLink() ? "l" : entry.isDirectory() ? "d" : entry.isFile() ? "f" : "o";
+    updateHashField(dirHash, kind, entry.name);
+  }
+  return `entries:${dirHash.digest("hex")}`;
+}
+
+async function collectWorktreeFingerprintInternal(
+  options: WorktreeFingerprintOptions,
+  depth: number,
+): Promise<string> {
+  const cwd = options.cwd;
+  const gitOpts: GitCaptureOptions = {
+    maxBufferBytes: options.maxBufferBytes,
+    timeoutMs: options.timeoutMs,
+  };
+  const [headState, statusRes, cachedDiffRes] = await Promise.all([
+    resolveGitHeadState(cwd, gitOpts),
+    runGitCapture(cwd, ["status", "--porcelain=v1", "--untracked-files=all", "-z"], gitOpts),
+    runGitCapture(cwd, ["diff", "--cached", "--raw", "-z", "--no-abbrev"], gitOpts),
+  ]);
+  if (!statusRes.ok) {
+    throw new Error(`git status 失败：${statusRes.error}`);
+  }
+  if (!cachedDiffRes.ok) {
+    throw new Error(`git diff --cached 失败：${cachedDiffRes.error}`);
+  }
+
+  const digest = createHash("sha256");
+  updateHashField(
+    digest,
+    "head",
+    headState.hasHead ? `commit:${headState.headSha}` : `unborn:${headState.unbornRef}`,
+  );
+  updateHashField(digest, "status", statusRes.stdout);
+  updateHashField(digest, "cached", cachedDiffRes.stdout);
+
+  const candidatePaths = [
+    ...new Set([
+      ...parseStatusPathsFromPorcelainZ(statusRes.stdout),
+      ...parseCachedDiffPathsZ(cachedDiffRes.stdout),
+    ]),
+  ].sort();
+
+  for (const relPath of candidatePaths) {
+    const normalizedRel = relPath.replace(/\/+$/, "") || relPath;
+    const fullPath = join(cwd, normalizedRel);
+    let info;
+    try {
+      info = await lstat(fullPath);
+    } catch (error) {
+      const err = error as NodeJS.ErrnoException;
+      if (err.code === "ENOENT" || err.code === "ENOTDIR") {
+        updateHashField(digest, "entry", `${relPath}\0missing`);
+        continue;
+      }
+      throw new Error(`读取工作树文件元信息失败（${relPath}）：${errorMessage(error)}`);
+    }
+    if (info.isSymbolicLink()) {
+      const target = await readlink(fullPath);
+      updateHashField(digest, "entry", `${relPath}\0symlink\0${target}`);
+    } else if (info.isFile()) {
+      const mode = (info.mode & 0o777).toString(8);
+      const contentSha = await hashFileContents(fullPath);
+      updateHashField(digest, "entry", `${relPath}\0file\0${mode}\0${contentSha}`);
+    } else if (info.isDirectory()) {
+      const nestedDigest = await hashWorktreeDirectory(fullPath, options, depth);
+      updateHashField(digest, "entry", `${relPath}\0dir\0${nestedDigest}`);
+    } else {
+      updateHashField(digest, "entry", `${relPath}\0other\0${info.mode}`);
+    }
+  }
+
+  return digest.digest("hex");
+}
+
+export async function collectWorktreeFingerprint(
+  options: WorktreeFingerprintOptions,
+): Promise<string> {
+  return collectWorktreeFingerprintInternal(options, 0);
 }
 
 async function streamBoundedGitDiff(
   cwd: string,
   args: readonly string[],
   maxBytes: number,
-): Promise<{ patch: string; truncated: boolean }> {
+  timeoutMs = 15_000,
+): Promise<{ ok: true; patch: string; truncated: boolean } | { ok: false; error: string }> {
   return new Promise((resolveDiff) => {
     const chunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
     let received = 0;
     let truncated = false;
+    let timedOut = false;
     let settled = false;
 
     const child = spawn("git", [...args], {
@@ -1463,22 +1698,44 @@ async function streamBoundedGitDiff(
     });
 
     const timer = setTimeout(() => {
-      truncated = true;
+      timedOut = true;
       try {
         child.kill("SIGTERM");
       } catch {}
-    }, 15_000);
+    }, timeoutMs);
     unrefTimer(timer);
 
-    const finish = () => {
+    const finishError = (message: string) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      resolveDiff({ ok: false, error: message });
+    };
+
+    const finishClose = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (timedOut) {
+        resolveDiff({ ok: false, error: `git ${args[0] ?? "diff"} 执行超时` });
+        return;
+      }
+      if (!truncated && (code !== 0 || signal !== null)) {
+        const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
+        resolveDiff({
+          ok: false,
+          error:
+            stderrText ||
+            `git ${args[0] ?? "diff"} 异常退出（code=${String(code)}, signal=${String(signal)}）`,
+        });
+        return;
+      }
       const merged = Buffer.concat(chunks);
       if (merged.length > maxBytes) {
         truncated = true;
       }
       resolveDiff({
+        ok: true,
         patch: truncateUtf8Buffer(merged, maxBytes),
         truncated,
       });
@@ -1500,8 +1757,14 @@ async function streamBoundedGitDiff(
       }
     });
 
-    child.once("error", finish);
-    child.once("close", finish);
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderrChunks.length < 16) {
+        stderrChunks.push(chunk.subarray(0, 4096));
+      }
+    });
+
+    child.once("error", (err) => finishError(errorMessage(err)));
+    child.once("close", finishClose);
   });
 }
 
@@ -1544,39 +1807,49 @@ async function inspectUntrackedFile(
 export async function collectWorktreeDiff(options: WorktreeDiffOptions): Promise<FactoryDiff> {
   const maxPatchBytes = Math.max(1024, options.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES);
   const cwd = options.cwd;
+  const gitOpts: GitCaptureOptions = {
+    maxBufferBytes: options.maxBufferBytes,
+    timeoutMs: options.timeoutMs,
+  };
 
-  const branchRes = await runGitCapture(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const headState = await resolveGitHeadState(cwd, gitOpts);
+
+  const branchRes = await runGitCapture(cwd, ["rev-parse", "--abbrev-ref", "HEAD"], gitOpts);
   let branch = branchRes.ok ? branchRes.stdout.trim() : "";
   if (!branch || branch === "HEAD") {
-    const symbolic = await runGitCapture(cwd, ["symbolic-ref", "--short", "HEAD"]);
+    const symbolic = await runGitCapture(cwd, ["symbolic-ref", "--short", "HEAD"], gitOpts);
     if (symbolic.ok && symbolic.stdout.trim()) {
       branch = symbolic.stdout.trim();
+    } else if (headState.hasHead) {
+      branch = headState.headSha.slice(0, 7);
     } else {
-      const shortSha = await runGitCapture(cwd, ["rev-parse", "--short", "HEAD"]);
-      branch = shortSha.ok && shortSha.stdout.trim() ? shortSha.stdout.trim() : "HEAD";
+      branch = "HEAD";
     }
   }
 
   let resolvedBaseSha: string | null = null;
   const candidateBase = options.baseSha?.trim() ?? "";
   if (candidateBase && !candidateBase.startsWith("-") && /^[a-zA-Z0-9._/@^~-]+$/.test(candidateBase)) {
-    const verified = await runGitCapture(cwd, ["rev-parse", "--verify", `${candidateBase}^{commit}`]);
+    const verified = await runGitCapture(cwd, ["rev-parse", "--verify", `${candidateBase}^{commit}`], gitOpts);
     if (verified.ok && verified.stdout.trim()) {
       resolvedBaseSha = verified.stdout.trim();
     }
   }
 
-  const headCheck = await runGitCapture(cwd, ["rev-parse", "--verify", "HEAD^{commit}"]);
-  const hasHead = headCheck.ok && headCheck.stdout.trim().length > 0;
-  const diffRefArgs = resolvedBaseSha ? [resolvedBaseSha] : hasHead ? ["HEAD"] : ["--cached"];
+  const diffRefArgs = resolvedBaseSha ? [resolvedBaseSha] : headState.hasHead ? ["HEAD"] : ["--cached"];
 
   const [statRes, numstatRes, nameStatusRes, statusRes, patchRes] = await Promise.all([
-    runGitCapture(cwd, ["diff", "--stat", ...diffRefArgs]),
-    runGitCapture(cwd, ["diff", "--numstat", "-z", ...diffRefArgs]),
-    runGitCapture(cwd, ["diff", "--name-status", "-z", ...diffRefArgs]),
-    runGitCapture(cwd, ["status", "--porcelain=v1", "--untracked-files=all", "-z"]),
-    streamBoundedGitDiff(cwd, ["diff", ...diffRefArgs], maxPatchBytes),
+    runGitCapture(cwd, ["diff", "--stat", ...diffRefArgs], gitOpts),
+    runGitCapture(cwd, ["diff", "--numstat", "-z", ...diffRefArgs], gitOpts),
+    runGitCapture(cwd, ["diff", "--name-status", "-z", ...diffRefArgs], gitOpts),
+    runGitCapture(cwd, ["status", "--porcelain=v1", "--untracked-files=all", "-z"], gitOpts),
+    streamBoundedGitDiff(cwd, ["diff", ...diffRefArgs], maxPatchBytes, options.timeoutMs),
   ]);
+  if (!statRes.ok) throw new Error(`git diff --stat 失败：${statRes.error}`);
+  if (!numstatRes.ok) throw new Error(`git diff --numstat 失败：${numstatRes.error}`);
+  if (!nameStatusRes.ok) throw new Error(`git diff --name-status 失败：${nameStatusRes.error}`);
+  if (!statusRes.ok) throw new Error(`git status 失败：${statusRes.error}`);
+  if (!patchRes.ok) throw new Error(`git diff 失败：${patchRes.error}`);
 
   const numstatMap = parseNumstatZ(numstatRes.stdout);
   const statusMap = parseNameStatusZ(nameStatusRes.stdout);
@@ -2125,6 +2398,10 @@ export class HostChecksManager {
 
   async collectWorktreeDiff(options: WorktreeDiffOptions): Promise<FactoryDiff> {
     return collectWorktreeDiff(options);
+  }
+
+  async collectWorktreeFingerprint(options: WorktreeFingerprintOptions): Promise<string> {
+    return collectWorktreeFingerprint(options);
   }
 
   async close(): Promise<void> {

@@ -103,6 +103,7 @@ const {
   getRunRepos,
   interpolateRepoEnvTemplates,
   isFactoryActiveStatus,
+  isFactoryPermissionWaiting,
   isFactoryTerminalPhase,
   isMultiRepoRun,
   mergeConfirmation,
@@ -1340,4 +1341,142 @@ test("parallel review schemas, reviewConcurrency setting migration, and legacy r
     updatedAt: "2026-12-20T00:00:00.000Z",
   });
   assert.equal(legacyRun.reviewShards, undefined);
+  assert.equal(legacyRun.reviewBaselineFingerprints, undefined);
+  assert.equal(legacyRun.permissionWaitingAgentIds, undefined);
+});
+
+test("reviewBaselineFingerprints, permissionWaitingAgentIds, and isFactoryPermissionWaiting support multi-shard and legacy runs", () => {
+  const baseRun = {
+    id: "run-perm-fp",
+    projectId: "proj-1",
+    projectName: "Demo",
+    workspaceId: "ws-1",
+    workspaceName: "Demo",
+    cwd: "/tmp/demo",
+    title: "Permission and fingerprint checks",
+    requirement: "Verify schemas",
+    phase: "build" as const,
+    status: "running" as const,
+    activeSlot: "reviewer" as const,
+    createdAt: "2026-12-20T00:00:00.000Z",
+    updatedAt: "2026-12-20T00:00:00.000Z",
+  };
+
+  const parsed = FactoryRunSchema.parse({
+    ...baseRun,
+    reviewBaselineFingerprints: {
+      "proj-1": "a".repeat(64),
+      "proj-2": "b".repeat(64),
+    },
+    permissionWaitingAgentIds: ["ag-shard-1", "ag-shard-2"],
+  });
+  assert.deepEqual(parsed.reviewBaselineFingerprints, {
+    "proj-1": "a".repeat(64),
+    "proj-2": "b".repeat(64),
+  });
+  assert.deepEqual(parsed.permissionWaitingAgentIds, ["ag-shard-1", "ag-shard-2"]);
+
+  assert.throws(() =>
+    FactoryRunSchema.parse({
+      ...baseRun,
+      permissionWaitingAgentIds: [""],
+    }),
+  );
+  assert.throws(() =>
+    FactoryRunSchema.parse({
+      ...baseRun,
+      reviewBaselineFingerprints: { "proj-1": 123 },
+    }),
+  );
+
+  // Explicit permissionWaitingAgentIds takes precedence over trailing non-permission events
+  assert.equal(
+    isFactoryPermissionWaiting({
+      phase: "build",
+      status: "running",
+      permissionWaitingAgentIds: ["ag-shard-1"],
+      events: [
+        {
+          id: "e1",
+          at: "2026-12-20T00:00:01.000Z",
+          phase: "build",
+          slot: "reviewer",
+          kind: "review_shard_completed",
+          detail: "sibling finished",
+        },
+      ],
+    }),
+    true,
+  );
+  // Explicit empty array returns false even if trailing event is permission_waiting
+  assert.equal(
+    isFactoryPermissionWaiting({
+      phase: "build",
+      status: "running",
+      permissionWaitingAgentIds: [],
+      events: [
+        {
+          id: "e1",
+          at: "2026-12-20T00:00:01.000Z",
+          phase: "build",
+          slot: "reviewer",
+          kind: "permission_waiting",
+          detail: "stale event",
+        },
+      ],
+    }),
+    false,
+  );
+  // Non-running or terminal runs never report permission waiting
+  assert.equal(
+    isFactoryPermissionWaiting({
+      phase: "build",
+      status: "interrupted",
+      permissionWaitingAgentIds: ["ag-shard-1"],
+    }),
+    false,
+  );
+  assert.equal(
+    isFactoryPermissionWaiting({
+      phase: "done",
+      status: "running",
+      permissionWaitingAgentIds: ["ag-shard-1"],
+    }),
+    false,
+  );
+  // Legacy fallback when permissionWaitingAgentIds is undefined
+  assert.equal(
+    isFactoryPermissionWaiting({
+      phase: "build",
+      status: "running",
+      events: [
+        {
+          id: "e1",
+          at: "2026-12-20T00:00:01.000Z",
+          phase: "build",
+          slot: "builder",
+          kind: "permission_waiting",
+          detail: "legacy wait",
+        },
+      ],
+    }),
+    true,
+  );
+  assert.equal(
+    isFactoryPermissionWaiting({
+      phase: "build",
+      status: "running",
+      events: [
+        {
+          id: "e1",
+          at: "2026-12-20T00:00:01.000Z",
+          phase: "prepare",
+          slot: "planner",
+          kind: "permission_waiting",
+          detail: "wrong phase",
+        },
+      ],
+    }),
+    false,
+  );
 });

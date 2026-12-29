@@ -17,7 +17,7 @@ import {
 } from "../../shared/factory";
 import { getCheckIssue, latestCheckRunsByCommand } from "../../shared/factory-evidence";
 import { hasRepoGitChanges, type DeliveryCommandRunner } from "./delivery";
-import type { HostChecksManager } from "./host-checks";
+import { normalizeWhitespace, type HostChecksManager } from "./host-checks";
 import { buildSlotAgentConfig, type PaseoAgentProfile, type PaseoApi } from "./profiles";
 import { bounded, type DispatchPlan } from "./routing";
 import {
@@ -75,7 +75,10 @@ export interface ParallelReviewHost {
     run: FactoryRun,
     observedFiles?: string[],
   ): Promise<{ aggregate: FactoryDiffStats | null; byRepo?: Record<string, FactoryDiffStats | null> }>;
+  collectWorktreeFingerprints(run: FactoryRun): Promise<Record<string, string> | null>;
   collectCommitEvidence(run: FactoryRun, submittedSha?: string | null): Promise<FactoryCommitEvidence>;
+  holdForRecovery(run: FactoryRun, reason: string): FactoryRun;
+  registerRecoveryPeer(runId: string, agentId: string, revision: number): void;
   ensureSlotWorkspaces(
     run: FactoryRun,
     paseo: PaseoApi,
@@ -189,6 +192,40 @@ function sameDiffSnapshot(
   return true;
 }
 
+export function areWorktreeFingerprintsMatching(
+  run: FactoryRun,
+  expected: Readonly<Record<string, string>> | undefined,
+  actual: Readonly<Record<string, string>> | null,
+): boolean {
+  const gitRepos = getRunRepos(run).filter((repo) => repo.isGitRepo && !repo.merged);
+  if (run.executionKind !== "git-code" || gitRepos.length === 0) return true;
+  if (!expected || !actual) return false;
+  if (Object.keys(expected).length !== gitRepos.length || Object.keys(actual).length !== gitRepos.length) {
+    return false;
+  }
+  for (const repo of gitRepos) {
+    const baseline = expected[repo.projectId];
+    const current = actual[repo.projectId];
+    if (!baseline || !current || baseline !== current) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function invalidateStaleParallelReviewShards(run: FactoryRun): FactoryRun {
+  const next = structuredClone(run);
+  delete next.reviewShards;
+  delete next.reviewBaselineFingerprints;
+  delete next.permissionWaitingAgentIds;
+  for (const item of next.plan?.items ?? []) {
+    if (item.state === "verified" || item.state === "reviewing" || item.state === "failed") {
+      item.state = "ready";
+    }
+  }
+  return next;
+}
+
 function sameCommitEvidence(a: FactoryCommitEvidence, b: FactoryCommitEvidence): boolean {
   const keysA = Object.keys(a);
   const keysB = Object.keys(b);
@@ -243,37 +280,54 @@ async function runPreReviewHostChecks(
   );
   const latestChecks = latestCheckRunsByCommand(run.checkRuns);
 
-  const reposToCheck: Array<{ repo: FactoryRepoTarget; command: string }> = [];
+  const repoPlans: Array<{ repo: FactoryRepoTarget; commands: string[] }> = [];
   for (const repo of requiredRepos) {
     const repoChecks = multiRepo
       ? latestChecks.filter((check) => check.repoId === repo.projectId)
       : latestChecks;
-    const hasFailingCheck = repoChecks.some((check) => getCheckIssue(check) !== null);
+    const failingChecks = repoChecks.filter((check) => getCheckIssue(check) !== null);
     const hasFreshPassingCheck = repoChecks.some(
       (check) =>
         getCheckIssue(check) === null &&
         isFreshCheckForBuildRound(check, lastBuilderDispatch?.executionId, buildAtMs, currentShardExecIds),
     );
-    if (!hasFailingCheck && hasFreshPassingCheck) continue;
-    const command = await host.resolveCheckCommand(run, undefined, repo);
-    if (command) {
-      reposToCheck.push({ repo, command });
+    if (failingChecks.length === 0 && hasFreshPassingCheck) continue;
+    const commands: string[] = [];
+    const seen = new Set<string>();
+    const addCommand = (cmd: string | null | undefined) => {
+      const trimmed = cmd?.trim();
+      if (!trimmed) return;
+      const normalized = normalizeWhitespace(trimmed);
+      if (seen.has(normalized)) return;
+      seen.add(normalized);
+      commands.push(trimmed);
+    };
+    for (const check of failingChecks) {
+      addCommand(check.command);
+    }
+    if (!hasFreshPassingCheck) {
+      addCommand(await host.resolveCheckCommand(run, undefined, repo));
+    }
+    if (commands.length > 0) {
+      repoPlans.push({ repo, commands });
     }
   }
 
-  if (reposToCheck.length > 0 && isCurrent() && !turnAbort.signal.aborted) {
+  if (repoPlans.length > 0 && isCurrent() && !turnAbort.signal.aborted) {
     await Promise.all(
-      reposToCheck.map(async ({ repo, command }) => {
-        if (!isCurrent() || turnAbort.signal.aborted) return;
-        try {
-          await host.runPreReviewCheck({
-            runId: run.id,
-            ...(multiRepo ? { repoId: repo.projectId } : {}),
-            command,
-          });
-        } catch (error) {
+      repoPlans.map(async ({ repo, commands }) => {
+        for (const command of commands) {
           if (!isCurrent() || turnAbort.signal.aborted) return;
-          throw error;
+          try {
+            await host.runPreReviewCheck({
+              runId: run.id,
+              ...(multiRepo ? { repoId: repo.projectId } : {}),
+              command,
+            });
+          } catch (error) {
+            if (!isCurrent() || turnAbort.signal.aborted) return;
+            throw error;
+          }
         }
       }),
     );
@@ -312,6 +366,7 @@ export async function runParallelReview(
       .filter((id): id is string => Boolean(id)),
   );
   const infraFailures: Array<{ shardId: string; itemIds: string[]; reason: string }> = [];
+  const recoveryHolds: Array<{ shardId: string; agentId: string; reason: string }> = [];
 
   let shardTrackers = host.reviewShardTrackers.get(runId);
   if (!shardTrackers) {
@@ -320,6 +375,48 @@ export async function runParallelReview(
   }
 
   try {
+    if (isRecoveredEntry && current.recoveryPending) {
+      current = await host.enqueue(runId, async () => {
+        if (!isCurrent()) return host.requireRun(runId);
+        const live = host.requireRun(runId);
+        if (live.status !== "running" || !live.recoveryPending) return live;
+        return host.commitRun({ ...live, recoveryPending: false });
+      });
+      if (!isCurrent() || turnAbort.signal.aborted) return;
+    }
+
+    const reuseCompleted = Boolean(
+      !isRecoveredEntry &&
+        current.reviewShards?.some(
+          (shard) =>
+            shard.requirementRevision === current.requirementRevision &&
+            shard.reworkRound === current.reworkRound &&
+            shard.received &&
+            (shard.status === "approved" || shard.status === "rework"),
+        ),
+    );
+
+    if (reuseCompleted) {
+      const resumeFingerprints = await host.collectWorktreeFingerprints(current);
+      if (!isCurrent() || turnAbort.signal.aborted) return;
+      if (!areWorktreeFingerprintsMatching(current, current.reviewBaselineFingerprints, resumeFingerprints)) {
+        const mutationError = "并行复核期间工作树文件或提交发生变更，已作废旧分片回执并阻断批准，请核对后重试";
+        await host.enqueue(runId, async () => {
+          if (!isCurrent()) return;
+          const latest = host.requireRun(runId);
+          if (latest.status !== "running") return;
+          const invalidated = invalidateStaleParallelReviewShards(latest);
+          const failed = failRun(invalidated, mutationError, host.now());
+          failed.recoveryPending = false;
+          failed.slotExecution = null;
+          await host.commitRun(failed);
+        });
+        const afterFail = host.getRunDirect(runId);
+        if (afterFail) await host.retireRunAgents(afterFail, shardAgentIds, paseo);
+        return;
+      }
+    }
+
     const initialObservedFiles: string[] = [];
     const initialDiff = await host.collectDiffStatsSafe(current, initialObservedFiles);
     const initialCommitEvidence = await host.collectCommitEvidence(current);
@@ -331,6 +428,24 @@ export async function runParallelReview(
     if (!isRecoveredEntry) {
       current = await runPreReviewHostChecks(host, current, initialDiff.byRepo, turnAbort, isCurrent);
       if (!isCurrent() || turnAbort.signal.aborted) return;
+    }
+
+    let baselineFingerprints: Record<string, string> | null = null;
+    if (!isRecoveredEntry && !reuseCompleted) {
+      baselineFingerprints = await host.collectWorktreeFingerprints(current);
+      if (!isCurrent() || turnAbort.signal.aborted) return;
+      if (current.executionKind === "git-code" && !baselineFingerprints) {
+        await host.enqueue(runId, async () => {
+          if (!isCurrent()) return;
+          const latest = host.requireRun(runId);
+          if (latest.status !== "running") return;
+          const failed = failRun(latest, "无法采集工作树内容指纹，已阻断并行复核", host.now());
+          failed.recoveryPending = false;
+          failed.slotExecution = null;
+          await host.commitRun(failed);
+        });
+        return;
+      }
     }
 
     const evidenceIndex =
@@ -346,15 +461,6 @@ export async function runParallelReview(
         executionId: randomUUID(),
         itemIds: [item.id],
       }));
-      const reuseCompleted = Boolean(
-        current.reviewShards?.some(
-          (shard) =>
-            shard.requirementRevision === current.requirementRevision &&
-            shard.reworkRound === current.reworkRound &&
-            shard.received &&
-            (shard.status === "approved" || shard.status === "rework"),
-        ),
-      );
 
       current = await host.enqueue(runId, async () => {
         if (!isCurrent()) return host.requireRun(runId);
@@ -377,9 +483,11 @@ export async function runParallelReview(
             ),
           );
         if (alreadyAllDone) return live;
-        return host.commitRun(
-          initParallelReviewShards(live, specs, host.now(), { reuseCompleted }),
-        );
+        const initialized = initParallelReviewShards(live, specs, host.now(), { reuseCompleted });
+        if (!reuseCompleted && baselineFingerprints && Object.keys(baselineFingerprints).length > 0) {
+          initialized.reviewBaselineFingerprints = baselineFingerprints;
+        }
+        return host.commitRun(initialized);
       });
       if (!isCurrent() || turnAbort.signal.aborted) return;
     }
@@ -509,6 +617,18 @@ export async function runParallelReview(
         : null;
 
       if (tracker.received) {
+        const settledIdle =
+          waitResult.status === "idle" &&
+          !waitResult.error &&
+          (!finalSnapshot || (!isAgentBusy(finalSnapshot) && finalSnapshot.status === "idle"));
+        if (!settledIdle) {
+          recoveryHolds.push({
+            shardId: shard.id,
+            agentId: agent.id,
+            reason: waitResult.error || `分片 ${shard.id} 已收到回执，仍需确认原会话结束`,
+          });
+          return;
+        }
         await host.enqueue(runId, async () => {
           if (!isCurrent()) return;
           const live = host.getRunDirect(runId);
@@ -528,7 +648,7 @@ export async function runParallelReview(
     };
 
     const runQueuedShard = async (shard: FactoryReviewShard): Promise<void> => {
-      if (!isCurrent() || turnAbort.signal.aborted || infraFailures.length > 0) return;
+      if (!isCurrent() || turnAbort.signal.aborted || infraFailures.length > 0 || recoveryHolds.length > 0) return;
       const config = buildSlotAgentConfig(profile, "reviewer");
       const mustVerifyEffort =
         decision.effort !== (rawProfiles.find((p) => p.id === profile.id)?.thinkingOptionId ?? null);
@@ -589,7 +709,7 @@ export async function runParallelReview(
         };
 
         const startedRun = await host.enqueue(runId, async () => {
-          if (!isCurrent() || turnAbort.signal.aborted || infraFailures.length > 0) {
+          if (!isCurrent() || turnAbort.signal.aborted || infraFailures.length > 0 || recoveryHolds.length > 0) {
             return null;
           }
           const live = host.requireRun(runId);
@@ -709,7 +829,8 @@ export async function runParallelReview(
         inFlight.size < maxConcurrency &&
         isCurrent() &&
         !turnAbort.signal.aborted &&
-        infraFailures.length === 0
+        infraFailures.length === 0 &&
+        recoveryHolds.length === 0
       ) {
         const nextShard = queue.shift()!;
         launchTask(runQueuedShard(nextShard));
@@ -720,13 +841,25 @@ export async function runParallelReview(
         await Promise.allSettled(inFlight);
         return;
       }
-      if (infraFailures.length > 0) {
+      if (infraFailures.length > 0 || recoveryHolds.length > 0) {
         await Promise.allSettled(inFlight);
         break;
       }
     }
 
     if (!isCurrent() || turnAbort.signal.aborted) return;
+
+    if (recoveryHolds.length > 0) {
+      const primaryHold = recoveryHolds[0]!;
+      await host.enqueue(runId, async () => {
+        if (!isCurrent()) return;
+        const latest = host.requireRun(runId);
+        if (latest.status !== "running") return;
+        const held = await host.commitRun(host.holdForRecovery(latest, primaryHold.reason));
+        host.registerRecoveryPeer(runId, primaryHold.agentId, held.revision);
+      });
+      return;
+    }
 
     if (infraFailures.length > 0) {
       const failedIds = [...new Set(infraFailures.flatMap((entry) => entry.itemIds))];
@@ -750,19 +883,21 @@ export async function runParallelReview(
     const finalObservedFiles: string[] = [];
     const finalDiff = await host.collectDiffStatsSafe(preFinalize, finalObservedFiles);
     const finalCommitEvidence = await host.collectCommitEvidence(preFinalize);
+    const finalFingerprints = await host.collectWorktreeFingerprints(preFinalize);
     if (!isCurrent() || turnAbort.signal.aborted) return;
 
-    const sortedFinalFiles = finalObservedFiles.map(normalizeCoveragePath).sort();
-    const filesMutated = !sameSortedFiles(baselineObservedFiles, sortedFinalFiles);
-    const statsMutated = !sameDiffSnapshot(initialDiff, finalDiff);
-    const commitsMutated = !sameCommitEvidence(baselineCommitEvidence, finalCommitEvidence);
-    if (filesMutated || statsMutated || commitsMutated) {
-      const mutationError = "并行复核期间工作树文件或提交发生变更，已阻断批准，请核对后重试";
+    const allApproved = (preFinalize.reviewShards ?? []).every((shard) => shard.verdict === "approved");
+    const missingCompleteDiff =
+      preFinalize.executionKind === "git-code" &&
+      (!finalDiff.aggregate ||
+        (finalDiff.byRepo &&
+          preFinalize.repos.some((repo) => repo.isGitRepo && !repo.merged && !finalDiff.byRepo?.[repo.projectId])));
+    if (allApproved && missingCompleteDiff) {
       await host.enqueue(runId, async () => {
         if (!isCurrent()) return;
         const latest = host.requireRun(runId);
         if (latest.status !== "running") return;
-        const failed = failRun(latest, mutationError, host.now());
+        const failed = failRun(latest, "未能核对完整差异，禁止批准", host.now());
         failed.recoveryPending = false;
         failed.slotExecution = null;
         await host.commitRun(failed);
@@ -772,18 +907,23 @@ export async function runParallelReview(
       return;
     }
 
-    const allApproved = (preFinalize.reviewShards ?? []).every((shard) => shard.verdict === "approved");
-    if (
-      allApproved &&
-      preFinalize.executionKind === "git-code" &&
-      (!finalDiff.aggregate ||
-        (finalDiff.byRepo && preFinalize.repos.some((repo) => repo.isGitRepo && !finalDiff.byRepo?.[repo.projectId])))
-    ) {
+    const fingerprintsMatched = areWorktreeFingerprintsMatching(
+      preFinalize,
+      preFinalize.reviewBaselineFingerprints,
+      finalFingerprints,
+    );
+    const sortedFinalFiles = finalObservedFiles.map(normalizeCoveragePath).sort();
+    const filesMutated = !missingCompleteDiff && !sameSortedFiles(baselineObservedFiles, sortedFinalFiles);
+    const statsMutated = !missingCompleteDiff && !sameDiffSnapshot(initialDiff, finalDiff);
+    const commitsMutated = !sameCommitEvidence(baselineCommitEvidence, finalCommitEvidence);
+    if (!fingerprintsMatched || filesMutated || statsMutated || commitsMutated) {
+      const mutationError = "并行复核期间工作树文件或提交发生变更，已作废旧分片回执并阻断批准，请核对后重试";
       await host.enqueue(runId, async () => {
         if (!isCurrent()) return;
         const latest = host.requireRun(runId);
         if (latest.status !== "running") return;
-        const failed = failRun(latest, "未能核对完整差异，禁止批准", host.now());
+        const invalidated = invalidateStaleParallelReviewShards(latest);
+        const failed = failRun(invalidated, mutationError, host.now());
         failed.recoveryPending = false;
         failed.slotExecution = null;
         await host.commitRun(failed);

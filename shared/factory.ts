@@ -907,6 +907,8 @@ export const FactoryRunSchema = z.object({
   stagingDeployment: FactoryPreviewSchema.nullable().default(null),
   review: FactoryReviewReportSchema.nullable().default(null),
   reviewShards: z.array(FactoryReviewShardSchema).optional(),
+  reviewBaselineFingerprints: z.record(z.string(), z.string()).optional(),
+  permissionWaitingAgentIds: z.array(z.string().min(1)).optional(),
   reworkRound: nonNegativeInt.default(0),
   maxRework: z.number().int().min(0).max(5).default(FACTORY_MAX_REWORK),
   activeSlot: FactorySlotSchema.nullable().default(null),
@@ -1393,11 +1395,14 @@ export type FactoryWorktreeSafety = z.infer<typeof FactoryWorktreeSafetySchema>;
 export type FactoryRunSafety = z.infer<typeof FactoryRunSafetySchema>;
 
 export function isFactoryPermissionWaiting(
-  run: Pick<FactoryRun, "status" | "phase"> & Partial<Pick<FactoryRun, "events">>,
+  run: Pick<FactoryRun, "status" | "phase"> & Partial<Pick<FactoryRun, "events" | "permissionWaitingAgentIds">>,
 ): boolean {
+  if (run.status !== "running" || isFactoryTerminalPhase(run.phase)) return false;
+  if (run.permissionWaitingAgentIds !== undefined) {
+    return run.permissionWaitingAgentIds.length > 0;
+  }
   const latest = run.events?.at(-1);
-  return run.status === "running" && !isFactoryTerminalPhase(run.phase) &&
-    latest?.phase === run.phase && latest.kind === "permission_waiting";
+  return latest?.phase === run.phase && latest.kind === "permission_waiting";
 }
 
 export function isFactoryWaitingRun(run: Pick<FactoryRun, "archivedAt" | "phase" | "status">): boolean {

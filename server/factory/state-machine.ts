@@ -169,6 +169,8 @@ export function invalidateStaleEvidence(run: FactoryRun): void {
   run.preview = null;
   run.review = null;
   delete run.reviewShards;
+  delete run.reviewBaselineFingerprints;
+  delete run.permissionWaitingAgentIds;
   delete run.advisorReport;
   if (run.repos.length > 0) {
     run.repos = run.repos.map((repo) => ({
@@ -431,6 +433,62 @@ export function recordProgress(
   return next;
 }
 
+function removePermissionWaitingAgent(run: FactoryRun, agentId: string | null | undefined): void {
+  if (!agentId || !run.permissionWaitingAgentIds?.length) return;
+  const remaining = run.permissionWaitingAgentIds.filter((id) => id !== agentId);
+  if (remaining.length > 0) {
+    run.permissionWaitingAgentIds = remaining;
+  } else {
+    delete run.permissionWaitingAgentIds;
+  }
+}
+
+export function recordPermissionWaiting(
+  run: FactoryRun,
+  slot: FactoryEventActor,
+  agentId: string,
+  detail: string,
+  nowIso: string,
+): FactoryRun {
+  assertNotTerminal(run);
+  const next = cloneNext(run, nowIso);
+  const trimmedAgentId = agentId.trim();
+  if (trimmedAgentId) {
+    const existing = next.permissionWaitingAgentIds ?? [];
+    if (!existing.includes(trimmedAgentId)) {
+      next.permissionWaitingAgentIds = [...existing, trimmedAgentId];
+    }
+    next.activeAgentId = next.permissionWaitingAgentIds![0]!;
+  }
+  appendEvent(next, slot, "permission_waiting", detail.trim() || "正在等待权限确认", nowIso);
+  return next;
+}
+
+export function clearPermissionWaiting(
+  run: FactoryRun,
+  slot: FactoryEventActor,
+  agentId: string,
+  detail: string,
+  nowIso: string,
+): FactoryRun {
+  assertNotTerminal(run);
+  const next = cloneNext(run, nowIso);
+  const trimmedAgentId = agentId.trim();
+  removePermissionWaitingAgent(next, trimmedAgentId);
+  if (next.permissionWaitingAgentIds && next.permissionWaitingAgentIds.length > 0) {
+    next.activeAgentId = next.permissionWaitingAgentIds[0]!;
+  } else if (trimmedAgentId && next.activeAgentId === trimmedAgentId && next.reviewShards?.length) {
+    const stillRunning = next.reviewShards.some(
+      (shard) => shard.status === "running" && shard.agentId === trimmedAgentId,
+    );
+    if (!stillRunning) {
+      next.activeAgentId = nextRunningShardAgentId(next.reviewShards);
+    }
+  }
+  appendEvent(next, slot, "permission_cleared", detail.trim() || "授权等待已结束", nowIso);
+  return next;
+}
+
 export function recordPlan(
   run: FactoryRun,
   plan: FactoryPlan,
@@ -599,6 +657,8 @@ export function requeueForCiFailure(
   next.activeSlot = "builder";
   next.activeAgentId = null;
   delete next.reviewShards;
+  delete next.reviewBaselineFingerprints;
+  delete next.permissionWaitingAgentIds;
   next.review = {
     verdict: "rework",
     summary: failureSummary,
@@ -815,6 +875,8 @@ export function recordBuild(
   next.build = parsed;
   for (const item of next.plan?.items ?? []) item.state = "ready";
   delete next.reviewShards;
+  delete next.reviewBaselineFingerprints;
+  delete next.permissionWaitingAgentIds;
   delete next.advisorReport;
   next.phase = "build";
   next.status = "running";
@@ -835,6 +897,8 @@ export function startEvidenceReview(run: FactoryRun, revision: number, nowIso: s
   next.activeAgentId = null;
   next.evidenceOnly = true;
   delete next.reviewShards;
+  delete next.reviewBaselineFingerprints;
+  delete next.permissionWaitingAgentIds;
   for (const item of next.plan?.items ?? []) {
     if (item.state === "reviewing") item.state = "ready";
   }
@@ -858,6 +922,7 @@ export function recordReview(
   const parsed = FactoryReviewReportSchema.parse(reviewReport);
   const next = cloneNext(run, nowIso);
   delete next.remoteActivity;
+  delete next.permissionWaitingAgentIds;
   const dispatch = run.dispatches?.findLast(item => item.executionId === run.slotExecution?.id);
   if (dispatch?.advisory) {
     next.advisorReport = parsed;
@@ -866,6 +931,7 @@ export function recordReview(
     return next;
   }
   delete next.evidenceOnly;
+  delete next.reviewBaselineFingerprints;
   next.review = parsed;
   if (run.advisorReport) {
     next.review.blockers = [...new Set([...run.advisorReport.blockers, ...parsed.blockers])];
@@ -1096,7 +1162,9 @@ export function startReviewShard(
     }
   }
   next.slotAgentIds = { ...next.slotAgentIds, reviewer: input.agentId };
-  if (!next.activeAgentId || !next.reviewShards?.some((entry) => entry.status === "running" && entry.agentId === next.activeAgentId)) {
+  if (next.permissionWaitingAgentIds && next.permissionWaitingAgentIds.length > 0) {
+    next.activeAgentId = next.permissionWaitingAgentIds[0]!;
+  } else if (!next.activeAgentId || !next.reviewShards?.some((entry) => entry.status === "running" && entry.agentId === next.activeAgentId)) {
     next.activeAgentId = input.agentId;
   }
   if (!next.leadAgentId) {
@@ -1155,7 +1223,10 @@ export function recordReviewShard(
       item.detail = clampScopeText(evidence?.evidence ?? firstBlocker ?? parsed.summary, "分片复核未通过");
     }
   }
-  if (next.activeAgentId === shard.agentId) {
+  removePermissionWaitingAgent(next, shard.agentId);
+  if (next.permissionWaitingAgentIds && next.permissionWaitingAgentIds.length > 0) {
+    next.activeAgentId = next.permissionWaitingAgentIds[0]!;
+  } else if (next.activeAgentId === shard.agentId) {
     next.activeAgentId = nextRunningShardAgentId(next.reviewShards);
   }
   appendEvent(
@@ -1192,7 +1263,10 @@ export function failReviewShard(
       item.detail = clampScopeText(detail, "分片复核失败");
     }
   }
-  if (next.activeAgentId === shard.agentId) {
+  removePermissionWaitingAgent(next, shard.agentId);
+  if (next.permissionWaitingAgentIds && next.permissionWaitingAgentIds.length > 0) {
+    next.activeAgentId = next.permissionWaitingAgentIds[0]!;
+  } else if (next.activeAgentId === shard.agentId) {
     next.activeAgentId = nextRunningShardAgentId(next.reviewShards);
   }
   appendEvent(
@@ -1213,11 +1287,13 @@ export function cancelActiveReviewShards(
   assertNotTerminal(run);
   const hasActive = Boolean(
     run.reviewShards?.some((shard) => shard.status === "queued" || shard.status === "running") ||
-      run.plan?.items?.some((item) => item.state === "reviewing"),
+      run.plan?.items?.some((item) => item.state === "reviewing") ||
+      run.permissionWaitingAgentIds?.length,
   );
   if (!hasActive) return run;
   const next = cloneNext(run, nowIso);
   cancelInFlightShardsInPlace(next, nowIso, reason);
+  delete next.permissionWaitingAgentIds;
   next.activeAgentId = null;
   const trimmed = reason?.trim();
   appendEvent(
@@ -1371,6 +1447,8 @@ export function finalizeParallelReview(
   const next = cloneNext(run, nowIso);
   delete next.remoteActivity;
   delete next.evidenceOnly;
+  delete next.permissionWaitingAgentIds;
+  delete next.reviewBaselineFingerprints;
   let mergedReport = FactoryReviewReportSchema.parse({
     verdict,
     summary,
@@ -1592,6 +1670,8 @@ export function completeDelivery(
   next.activeSlot = null;
   next.activeAgentId = null;
   next.lastError = null;
+  delete next.permissionWaitingAgentIds;
+  delete next.reviewBaselineFingerprints;
   next.completedAt = nowIso;
   cancelInFlightShardsInPlace(next, nowIso);
   appendEvent(next, "user", "delivery_completed", parsed.summary, nowIso);
@@ -1610,6 +1690,8 @@ export function discardRun(
   next.phase = "canceled";
   next.status = "canceled";
   delete next.remoteActivity;
+  delete next.permissionWaitingAgentIds;
+  delete next.reviewBaselineFingerprints;
   next.activeSlot = null;
   next.activeAgentId = null;
   next.completedAt = nowIso;
@@ -1634,6 +1716,7 @@ export function pauseRun(
   next.status = "interrupted";
   next.activeSlot = run.activeSlot ?? defaultSlotForPhase(run);
   next.activeAgentId = null;
+  delete next.permissionWaitingAgentIds;
   const trimmed = note?.trim();
   cancelInFlightShardsInPlace(next, nowIso, trimmed ? `已暂停：${trimmed}` : "用户暂停执行");
   appendEvent(next, "user", "run_paused", trimmed ? `已暂停：${trimmed}` : "用户暂停执行", nowIso);
@@ -1653,6 +1736,7 @@ export function markInterrupted(
   next.status = "interrupted";
   next.activeSlot = run.activeSlot ?? defaultSlotForPhase(run);
   next.activeAgentId = null;
+  delete next.permissionWaitingAgentIds;
   next.lastError = reason.trim() || "服务重启导致任务中断，可一键续跑";
   appendEvent(next, "host", "run_interrupted", next.lastError, nowIso);
   return next;
@@ -1718,6 +1802,8 @@ export function reconcileInterruptedPr(
   next.review = null;
   cancelInFlightShardsInPlace(next, nowIso);
   delete next.reviewShards;
+  delete next.reviewBaselineFingerprints;
+  delete next.permissionWaitingAgentIds;
   next.delivery = null;
   next.autopilot = false;
   next.autoMergePr = false;
@@ -1816,9 +1902,13 @@ export function resumeRun(
   if (run.status !== "interrupted") {
     throw new Error(`当前状态（${run.status}）无法续跑`);
   }
+  if (run.recoveryPending) {
+    throw new Error("任务仍在等待恢复核对，无法直接续跑");
+  }
   const next = cloneNext(run, nowIso);
   next.lastError = null;
   next.activeAgentId = null;
+  delete next.permissionWaitingAgentIds;
   if (run.phase === "review") {
     next.status = "ready";
     next.activeSlot = null;
@@ -1846,6 +1936,10 @@ export function failRun(
   next.activeSlot = run.activeSlot ?? defaultSlotForPhase(run);
   next.activeAgentId = null;
   next.lastError = error.trim() || "执行失败";
+  delete next.permissionWaitingAgentIds;
+  if (next.recoveryPending) {
+    next.recoveryPending = false;
+  }
   cancelInFlightShardsInPlace(next, nowIso, next.lastError);
   appendEvent(next, "host", "run_failed", next.lastError, nowIso);
   return next;
@@ -2069,9 +2163,17 @@ export function retryRun(
   if (run.status !== "failed" && run.status !== "interrupted") {
     throw new Error(`当前状态（${run.status}）无法重试`);
   }
+  if (run.status === "interrupted" && run.recoveryPending) {
+    throw new Error("任务仍在等待恢复核对，无法直接重试");
+  }
   const next = cloneNext(run, nowIso);
   next.lastError = null;
   next.activeAgentId = null;
+  delete next.permissionWaitingAgentIds;
+  delete next.reviewBaselineFingerprints;
+  if (next.recoveryPending) {
+    next.recoveryPending = false;
+  }
   if (run.phase === "review") {
     next.status = "ready";
     next.activeSlot = null;

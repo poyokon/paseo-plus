@@ -130,6 +130,7 @@ import {
   attachWorktree,
   bindSlotAgent,
   changeConversationRequirement,
+  clearPermissionWaiting,
   completeDelivery,
   createRun,
   discardRun as applyDiscardRun,
@@ -142,6 +143,7 @@ import {
   assertCheckCapacity,
   recordCheckRun,
   recordDiffStats,
+  recordPermissionWaiting,
   recordPlan,
   recordPrOpened,
   recordPreview,
@@ -668,8 +670,8 @@ export class FactoryRunner {
         return previous;
       }
       const next = markInterrupted(previous, "服务重启，正在核对原岗位和工作区", timestamp);
-      const hasRunningShards = Boolean(previous.reviewShards?.some((shard) => shard.status === "running"));
-      if (previous.slotExecution !== undefined || previous.activeAgentId || hasRunningShards ||
+      const hasReviewShards = Boolean(previous.reviewShards?.length);
+      if (previous.slotExecution !== undefined || previous.activeAgentId || hasReviewShards ||
           Object.values(previous.slotAgentIds ?? {}).some(Boolean)) {
         next.recoveryPending = true;
         this.startupCandidates.add(next.id);
@@ -840,6 +842,7 @@ export class FactoryRunner {
       runAgentIds: (run) => this.runAgentIds(run),
       retireRunAgents: (run, candidateIds, paseo) => this.retireRunAgents(run, candidateIds, paseo),
       collectDiffStatsSafe: (run, observedFiles) => this.collectDiffStatsSafe(run, observedFiles),
+      collectWorktreeFingerprints: (run) => this.collectWorktreeFingerprints(run),
       collectCommitEvidence: (run, submittedSha) => this.collectCommitEvidence(run, submittedSha),
       raceWithAbort: (promise, signal, timeout) => this.raceWithAbort(promise, signal, timeout),
       awaitAgentTurn: (run, slot, agent, signal, isCurrent, shardId) =>
@@ -878,7 +881,12 @@ export class FactoryRunner {
         });
       },
       collectDiffStatsSafe: (run, observedFiles) => this.collectDiffStatsSafe(run, observedFiles),
+      collectWorktreeFingerprints: (run) => this.collectWorktreeFingerprints(run),
       collectCommitEvidence: (run, submittedSha) => this.collectCommitEvidence(run, submittedSha),
+      holdForRecovery: (run, reason) => this.holdForRecovery(run, reason),
+      registerRecoveryPeer: (runId, agentId, revision) => {
+        this.recoveryPeers.set(runId, { agentId, revision });
+      },
       ensureSlotWorkspaces: (run, paseo, isCurrent, turnOwners, preparation) =>
         this.ensureSlotWorkspaces(run, paseo, isCurrent, turnOwners, preparation),
       awaitAgentTurn: (run, slot, agent, signal, isCurrent, shardId) =>
@@ -1087,15 +1095,25 @@ export class FactoryRunner {
     return current;
   }
 
-  private enqueueCheck<T>(runId: string, operation: () => Promise<T>): Promise<T> {
-    const previous = this.checkQueues.get(runId) ?? Promise.resolve();
-    const current = previous.catch(() => {}).then(operation);
+  private enqueueCheck<T>(
+    runId: string,
+    repoId: string | null,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const queueKey = repoId === null ? runId : `${runId}::${repoId}`;
+    const blockers: Promise<unknown>[] =
+      repoId === null
+        ? this.pendingCheckQueuesForRun(runId)
+        : [this.checkQueues.get(runId), this.checkQueues.get(queueKey)].filter(
+            (entry): entry is Promise<unknown> => Boolean(entry),
+          );
+    const current = Promise.all(blockers.map((task) => task.catch(() => {}))).then(operation);
     const tracked = current.catch(() => {}).finally(() => {
-      if (this.checkQueues.get(runId) === tracked) {
-        this.checkQueues.delete(runId);
+      if (this.checkQueues.get(queueKey) === tracked) {
+        this.checkQueues.delete(queueKey);
       }
     });
-    this.checkQueues.set(runId, tracked);
+    this.checkQueues.set(queueKey, tracked);
     return current;
   }
 
@@ -1781,14 +1799,13 @@ export class FactoryRunner {
         if (!isCurrent() || signal.aborted) return;
         const latest = this.runs.get(run.id);
         if (!latest || latest.status !== "running") return;
-        const waiting = recordProgress(
+        const waiting = recordPermissionWaiting(
           latest,
           slot,
-          "permission_waiting",
+          agent.id,
           `正在等待权限确认：${pending.title ?? pending.name}`,
           this.now(),
         );
-        if (shardId) waiting.activeAgentId = agent.id;
         await this.commitRun(waiting);
       });
       if (!isCurrent() || signal.aborted) return null;
@@ -1798,20 +1815,8 @@ export class FactoryRunner {
       await this.enqueue(run.id, async () => {
         const latest = this.runs.get(run.id);
         if (!isCurrent() || signal.aborted || !latest || latest.status !== "running") return;
-        if (!shardId && (latest.activeAgentId !== agent.id ||
-            !isFactoryPermissionWaiting(latest) || latest.events.at(-1)?.slot !== slot)) return;
-        const cleared = recordProgress(latest, slot, "permission_cleared", "授权等待已结束", this.now());
-        if (shardId) {
-          const runningSibling = cleared.reviewShards?.find(
-            (shard) => shard.status === "running" && shard.agentId && shard.agentId !== agent.id,
-          );
-          const selfRunning = cleared.reviewShards?.some(
-            (shard) => shard.id === shardId && shard.status === "running" && shard.agentId === agent.id,
-          );
-          if (cleared.activeAgentId === agent.id && !selfRunning) {
-            cleared.activeAgentId = runningSibling?.agentId ?? null;
-          }
-        }
+        if (!shardId && (latest.activeAgentId !== agent.id || !isFactoryPermissionWaiting(latest))) return;
+        const cleared = clearPermissionWaiting(latest, slot, agent.id, "授权等待已结束", this.now());
         await this.commitRun(cleared);
       });
       if (!isCurrent() || signal.aborted) return null;
@@ -3688,10 +3693,10 @@ export class FactoryRunner {
     const initialTargetRepo = input.withPreview
       ? null
       : findRunRepo(initialRun, input.repoId) ?? getRunRepos(initialRun)[0] ?? null;
-    const queueKey = input.withPreview
-      ? input.runId
-      : `${input.runId}::${initialTargetRepo?.projectId ?? initialRun.projectId}`;
-    return this.enqueueCheck(queueKey, async () => {
+    const targetRepoKey = input.withPreview
+      ? null
+      : initialTargetRepo?.projectId ?? initialRun.projectId;
+    return this.enqueueCheck(input.runId, targetRepoKey, async () => {
       const checkAbort = new AbortController();
       this.registerCheckAbort(input.runId, checkAbort);
       try {
@@ -4848,6 +4853,29 @@ export class FactoryRunner {
     };
   }
 
+  private async collectWorktreeFingerprints(run: FactoryRun): Promise<Record<string, string> | null> {
+    const meta = this.worktreeMeta.get(run.id);
+    if (run.executionKind !== "git-code" || (meta && !meta.isGitRepo)) {
+      return {};
+    }
+    const gitRepos = getRunRepos(run).filter((repo) => repo.isGitRepo && !repo.merged);
+    if (gitRepos.length === 0) return {};
+    if (typeof this.hostChecks.collectWorktreeFingerprint !== "function") {
+      return null;
+    }
+    const fingerprints: Record<string, string> = {};
+    for (const repo of gitRepos) {
+      try {
+        const fingerprint = await this.hostChecks.collectWorktreeFingerprint({ cwd: repo.cwd });
+        if (!fingerprint || typeof fingerprint !== "string") return null;
+        fingerprints[repo.projectId] = fingerprint;
+      } catch {
+        return null;
+      }
+    }
+    return fingerprints;
+  }
+
   private async collectCommitEvidence(run: FactoryRun, submittedSha?: string | null): Promise<FactoryCommitEvidence> {
     const repos = getRunRepos(run);
     const evidence: Array<[string, FactoryCommitEvidence[string]]> = [];
@@ -5048,6 +5076,7 @@ export class FactoryRunner {
     const terminal = isFactoryTerminalPhase(run.phase);
     const waiting = run.phase === "review" && run.status === "ready";
     const boundSlots = Object.values(run.slotAgentIds ?? {});
+    const hasTrackedShards = (run.reviewShards?.length ?? 0) > 0;
     const runningShardAgentIds = new Set(
       (run.reviewShards ?? [])
         .filter((shard) => shard.status === "running" && shard.agentId)
@@ -5077,7 +5106,7 @@ export class FactoryRunner {
     for (const id of candidates) {
       if (this.closed || id === run.originAgentId) continue;
       if (!terminal && (id === run.slotExecution?.agentId || runningShardAgentIds.has(id) ||
-          run.recoveryPending && (id === run.activeAgentId || (!run.slotExecution && runningShardAgentIds.size === 0)))) continue;
+          run.recoveryPending && (id === run.activeAgentId || (!run.slotExecution && !hasTrackedShards)))) continue;
       try {
         const handle = paseo.agents.ref(id);
         const agent = (await handle.refresh())?.agent;
@@ -5995,6 +6024,10 @@ export class FactoryRunner {
           if (!isCurrent()) return;
           const latest = this.runs.get(runId);
           if (!latest || latest.status !== "running") return;
+          if (latest.recoveryPending) {
+            await this.commitRun(this.holdForRecovery(latest, formatError(error)));
+            return;
+          }
           await this.commitRun(failRun(latest, formatError(error), this.now()));
         });
         return;

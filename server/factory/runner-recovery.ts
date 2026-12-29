@@ -18,6 +18,7 @@ import {
 } from "./delivery";
 import type { PaseoApi } from "./profiles";
 import {
+  failRun,
   finalizeParallelReview,
   isServiceInterruptedRun,
   reconcileInterruptedPr,
@@ -25,6 +26,10 @@ import {
   recordProgress,
   recordReconcileHold,
 } from "./state-machine";
+import {
+  areWorktreeFingerprintsMatching,
+  invalidateStaleParallelReviewShards,
+} from "./runner-parallel-review";
 import type { FactoryStore } from "./store";
 import type { verifyFactoryWorkspace } from "./workspace-prep";
 import {
@@ -80,6 +85,7 @@ export interface RecoveryHost {
     run: FactoryRun,
     observedFiles?: string[],
   ): Promise<{ aggregate: FactoryDiffStats | null; byRepo?: Record<string, FactoryDiffStats | null> }>;
+  collectWorktreeFingerprints(run: FactoryRun): Promise<Record<string, string> | null>;
   collectCommitEvidence(run: FactoryRun, submittedSha?: string | null): Promise<FactoryCommitEvidence>;
   raceWithAbort<T>(
     promise: Promise<T>,
@@ -489,6 +495,7 @@ export async function recoverExecution(
         const firstHandle = [...reattached.values()][0]!;
         next.status = "running";
         next.activeAgentId = firstHandle.id;
+        next.recoveryPending = true;
         next.lastError = null;
         await host.commitRun(next);
         if (deadAgentIds.length > 0) {
@@ -532,15 +539,32 @@ export async function recoverExecution(
         const observedFiles: string[] = [];
         const diff = await host.collectDiffStatsSafe(run, observedFiles);
         const commitEvidence = await host.collectCommitEvidence(run);
+        const currentFingerprints = await host.collectWorktreeFingerprints(run);
         host.assertOpen();
         const allApproved = ownedShards.every((shard) => shard.verdict === "approved");
         if (
           allApproved &&
           run.executionKind === "git-code" &&
           (!diff.aggregate ||
-            (diff.byRepo && run.repos.some((repo) => repo.isGitRepo && !diff.byRepo?.[repo.projectId])))
+            (diff.byRepo && run.repos.some((repo) => repo.isGitRepo && !repo.merged && !diff.byRepo?.[repo.projectId])))
         ) {
           throw new Error("未能核对完整差异，禁止批准");
+        }
+        if (!areWorktreeFingerprintsMatching(run, run.reviewBaselineFingerprints, currentFingerprints)) {
+          const invalidated = invalidateStaleParallelReviewShards(run);
+          for (const shard of ownedShards) {
+            const snap = completedShards.get(shard.id) ?? null;
+            finishDispatch(invalidated, shard.executionId, snap, invalidated.updatedAt, true);
+          }
+          const held = holdForRecovery(
+            host,
+            invalidated,
+            "并行复核期间工作树文件或提交发生变更，已作废旧分片回执并阻断批准，请核对后重试",
+          );
+          host.invalidateRunAgents(run);
+          await host.persistRun(held);
+          await host.retireRunAgents(held, host.runAgentIds(run), paseo);
+          return host.publishRunChange(run, held);
         }
         const runningBase: FactoryRun = { ...run, status: "running", activeSlot: "reviewer" };
         let next = finalizeParallelReview(runningBase, host.now(), observedFiles, commitEvidence);
@@ -566,6 +590,28 @@ export async function recoverExecution(
       }
 
       const isRetry = control.action === "retry";
+      if (!isRetry && completedOwned.length > 0) {
+        const currentFingerprints = await host.collectWorktreeFingerprints(run);
+        host.assertOpen();
+        if (!areWorktreeFingerprintsMatching(run, run.reviewBaselineFingerprints, currentFingerprints)) {
+          const invalidated = invalidateStaleParallelReviewShards(run);
+          for (const shard of ownedShards) {
+            const snap = completedShards.get(shard.id) ?? null;
+            finishDispatch(invalidated, shard.executionId, snap, invalidated.updatedAt, true);
+          }
+          const failed = failRun(
+            invalidated,
+            "并行复核期间工作树文件或提交发生变更，已作废旧分片回执并阻断批准，请核对后重试",
+            host.now(),
+          );
+          failed.recoveryPending = false;
+          failed.slotExecution = null;
+          host.invalidateRunAgents(run);
+          await host.persistRun(failed);
+          await host.retireRunAgents(failed, host.runAgentIds(run), paseo);
+          return host.publishRunChange(run, failed);
+        }
+      }
       const next = recordProgress(
         run,
         "user",
@@ -579,6 +625,7 @@ export async function recoverExecution(
       }
       if (isRetry) {
         delete next.reviewShards;
+        delete next.reviewBaselineFingerprints;
         for (const item of next.plan?.items ?? []) {
           if (item.state === "reviewing" || item.state === "failed" || item.state === "verified") {
             item.state = "ready";
@@ -694,15 +741,29 @@ export async function recoverExecution(
   } catch (error) {
     host.assertOpen();
     const held = await host.commitRun(holdForRecovery(host, run, formatError(error)));
-    if (
-      error instanceof BusyPeerError &&
-      !control &&
-      !incomingReceipt &&
-      ((run.slotExecution && error.agentId !== run.slotExecution.agentId) ||
-        (run.reviewShards?.some((shard) => shard.status === "running") &&
-          !run.reviewShards.some((shard) => shard.agentId === error.agentId)))
-    ) {
-      onBusyPeer?.(error.agentId, held.revision);
+    if (error instanceof BusyPeerError && !control && !incomingReceipt) {
+      const hasCurrentRoundShards = Boolean(
+        run.reviewShards?.some(
+          (shard) =>
+            shard.requirementRevision === run.requirementRevision &&
+            shard.reworkRound === run.reworkRound,
+        ),
+      );
+      const isRunningOwnedShard = Boolean(
+        run.reviewShards?.some(
+          (shard) =>
+            shard.requirementRevision === run.requirementRevision &&
+            shard.reworkRound === run.reworkRound &&
+            shard.status === "running" &&
+            shard.agentId === error.agentId,
+        ),
+      );
+      if (
+        (run.slotExecution && error.agentId !== run.slotExecution.agentId) ||
+        (hasCurrentRoundShards && !isRunningOwnedShard)
+      ) {
+        onBusyPeer?.(error.agentId, held.revision);
+      }
     }
     return held;
   }

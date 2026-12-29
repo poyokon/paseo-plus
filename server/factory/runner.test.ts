@@ -378,6 +378,7 @@ function createFakeHostChecks(overrides: {
     signal?: AbortSignal;
   }) => Promise<FactoryPreview>;
   collectWorktreeDiff?: (opts: { cwd: string; baseSha?: string | null }) => Promise<FactoryDiff>;
+  collectWorktreeFingerprint?: (opts: { cwd: string }) => Promise<string>;
 } = {}) {
   const releasedRunIds: string[] = [];
   let closed = false;
@@ -443,6 +444,10 @@ function createFakeHostChecks(overrides: {
         patch: "+export const ok = true;\n",
         truncated: false,
       };
+    },
+    collectWorktreeFingerprint: async (opts: { cwd: string }): Promise<string> => {
+      if (overrides.collectWorktreeFingerprint) return overrides.collectWorktreeFingerprint(opts);
+      return `fp-${opts.cwd}`;
     },
     close: async () => {
       closed = true;
