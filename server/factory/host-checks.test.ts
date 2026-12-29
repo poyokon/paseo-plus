@@ -737,6 +737,52 @@ test("runHostCheck executes real commands, serves full logs, enforces timeout/ab
   }
 });
 
+test("close preserves remote previews for a new manager to restore and explicitly release by run", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "factory-preview-reload-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(join(cwd, "compose.yaml"), "services: {}\n");
+  await writeFile(join(cwd, ".paseo-factory.json"), JSON.stringify({
+    version: 1, target: "remote-docker", preview: { composeFile: "compose.yaml" },
+  }));
+  const settings = FactorySettingsSchema.parse({
+    dockerEnvironments: [{ id: "test", name: "Test", sshHost: "preview.test", previewDomain: "preview.test" }],
+  });
+  const calls: string[] = [];
+  const createManager = () => new HostChecksManager({
+    reportsRoot: join(cwd, "reports"),
+    execFile: async (file, args) => {
+      if (file === "ssh") calls.push(args.at(-1)!);
+      return { stdout: "", stderr: "" };
+    },
+  });
+  const original = createManager();
+  const first = await original.syncHybridPreview({ runId: "one", cwd, settings });
+  const other = await original.syncHybridPreview({ runId: "one--other", cwd, settings });
+  assert.equal(first.status, "ready");
+  assert.equal(other.status, "ready");
+  assert.ok(first.remoteLease && other.remoteLease);
+  const beforeClose = calls.length;
+  await original.close();
+  await original.close();
+  await assert.rejects(original.releaseRunPreview("one", ["one"]), /无法确认/);
+  assert.equal(calls.length, beforeClose);
+
+  const restored = createManager();
+  t.after(() => restored.close());
+  const env = settings.dockerEnvironments[0]!;
+  restored.restorePreviewLease("one", "one", JSON.parse(JSON.stringify(first)), env);
+  restored.restorePreviewLease("one--other", "one--other", other, env);
+  assert.equal(calls.length, beforeClose);
+  await restored.releaseRunPreview("one", ["one"]);
+  await restored.releaseRunPreview("one");
+  assert.equal(calls.length, beforeClose + 1);
+  assert.ok(calls.at(-1)!.includes("# factory-lease " + first.remoteLease.marker));
+  assert.match(calls.at(-1)!, /compose -p 'paseo-one' -f 'compose.yaml'.*down -v.*rm -rf/);
+  await restored.releaseRunPreview("one--other", ["one--other"]);
+  assert.equal(calls.length, beforeClose + 2);
+  assert.ok(calls.at(-1)!.includes("# factory-lease " + other.remoteLease.marker));
+});
+
 test("Hybrid preview manager handles unavailable, local-host ready/failed, and remote-docker on-demand/failure without throwing", async (t) => {
   if (!(await canBindLoopback())) {
     t.skip("loopback bind EPERM in sandbox");

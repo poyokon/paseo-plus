@@ -818,21 +818,28 @@ test("restored preview release checks the current generation before invoking com
   await mkdir(dir);
   const file = join(dir, "compose.paseo.override.yml");
   const marker = "ba85783e-7173-40ad-b237-43aa24464ba3";
+  let remaining = "";
   const runtime = new RemoteDockerRuntime({
     execFile: async (file, args) => {
       assert.equal(file, "ssh");
       const command = args.at(-1)!;
       assert.ok(command.includes(dir));
-      return execFileAsync("/bin/sh", ["-c", 'log="$PWD/calls"; docker() { echo "$*" >> "$log"; }; ' + command], { cwd: root });
+      const mock = 'log="$PWD/calls"; docker() { echo "$*" >> "$log"; if [ "$1" = ps ]; then echo "$REMAINING"; fi; }; ';
+      return execFileAsync("/bin/sh", ["-c", mock + command], { cwd: root, env: { ...process.env, REMAINING: remaining } });
     },
   });
   const settings = FactoryRemoteSettingsSchema.parse({ remoteDockerHost: "preview-host", remoteBaseDir: root });
   const run = { id: "demo", previewMarker: marker, previewEnv: null };
   await writeFile(file, "# factory-lease other-generation\n");
-  await assert.rejects(runtime.release(settings, run));
+  await assert.rejects(runtime.release(settings, run), { stderr: /租约标记缺失或不匹配/ });
   assert.deepEqual(await readdir(root), ["demo"]);
   await writeFile(file, "# factory-lease " + marker + "\n");
   await runtime.release(settings, run);
   assert.deepEqual(await readdir(root), ["calls"]);
   assert.match(await readFile(join(root, "calls"), "utf8"), /compose -p paseo-demo down/);
+  await runtime.release(settings, run);
+  remaining = "orphan";
+  await assert.rejects(runtime.release(settings, run), { stderr: /目录缺失但容器仍存在/ });
+  const calls = (await readFile(join(root, "calls"), "utf8")).trim().split("\n");
+  assert.deepEqual(calls.slice(1), Array(2).fill("ps -aq --filter label=com.docker.compose.project=paseo-demo"));
 });
