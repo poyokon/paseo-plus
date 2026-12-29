@@ -573,7 +573,10 @@ export async function runParallelReview(
     }
 
     const evidenceIndex =
-      current.checkRuns.length || current.build?.proofs?.length
+      current.checkRuns.length ||
+      current.build?.proofs?.length ||
+      current.preview ||
+      current.repos.some((repo) => Boolean(repo.preview))
         ? (await bounded(() => host.hostChecks.reports.writeEvidenceIndex(current))) ?? null
         : null;
     if (!isCurrent() || turnAbort.signal.aborted) return;
