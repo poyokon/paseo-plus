@@ -1,3 +1,4 @@
+import { OutlinePanel } from "../outline/panel";
 import { useWindowDimensions } from "react-native";
 import { BotPanel } from "./BotPanel";
 import { BotsSurface } from "./BotsSurface";
@@ -74,6 +75,7 @@ export function BotsPanel({ title, theme, store, launcher, initialId, chatId, aw
   const [panelBot, setPanelBot] = useState("");
   const { hostId, bots } = store;
   const savedView = hostId ? launcher.sidebarViews.get(hostId) : undefined;
+  const [outlineOpen, showOutline] = useState(savedView?.outlineOpen ?? false);
   const [listWidth, resizeList] = useState(savedView?.listWidth ?? 320);
   const [panelWidth, resizePanel] = useState(savedView?.panelWidth ?? 320);
   const [fallback, setFallback] = useState<{ botId: string; chatId?: string }>();
@@ -81,8 +83,8 @@ export function BotsPanel({ title, theme, store, launcher, initialId, chatId, aw
   const [searchCollapsed, setSearchCollapsed] = useState<string[]>([]);
   const [query, search] = useState(savedView?.query ?? "");
   useLayoutEffect(() => {
-    if (hostId) launcher.sidebarViews.set(hostId, { query, collapsed, listWidth, panelWidth });
-  }, [launcher, hostId, query, collapsed, listWidth, panelWidth]);
+    if (hostId) launcher.sidebarViews.set(hostId, { query, collapsed, listWidth, panelWidth, outlineOpen });
+  }, [launcher, hostId, query, collapsed, listWidth, panelWidth, outlineOpen]);
   const [term, filter] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -126,7 +128,7 @@ export function BotsPanel({ title, theme, store, launcher, initialId, chatId, aw
   useLayoutEffect(() => { filter(""); setError(""); }, [route]);
   const bot = selected?.bot;
   const binding = bot?.threads.find(thread => thread.agentId === currentId);
-  const panelOpen = !profile && !!bot && panelBot === bot.id;
+  const panelOpen = !profile && !!bot && (panelBot === bot.id || outlineOpen);
   const columns = botColumns(width, compactLayout, panelOpen, listWidth, panelWidth);
   useLayoutEffect(() => { if (!panelOpen) setPanelBot(""); }, [bot?.id, profile]);
   const activeView = useRef(false);
@@ -185,10 +187,23 @@ export function BotsPanel({ title, theme, store, launcher, initialId, chatId, aw
       <Button theme={theme} label="关闭" onPress={() => setError("")} />
     </Notice>}
     <BotsSurface theme={theme} columns={columns} resizeList={resizeList} resizePanel={resizePanel}
-      settingsPanel={panelOpen && hostId && bot && <BotPanel openWorkspace={openWorkspace} key={bot.id} bot={bot} hostId={hostId}
+      settingsPanel={panelOpen && hostId && bot && <View style={{ flex: 1, minHeight: 0 }}>
+        <View style={{ ...row, padding: t.space.xs, flexWrap: "wrap" }}>
+          <Button theme={theme} label="Bot 档案" size="sm" variant="ghost" selected={!outlineOpen}
+            onPress={() => { setPanelBot(bot.id); showOutline(false); }} />
+          <Button theme={theme} label="会话大纲" size="sm" variant="ghost" selected={outlineOpen}
+            onPress={() => showOutline(true)} />
+          {outlineOpen && <Button theme={theme} label="" icon="X" accessibilityLabel="收起会话大纲" size="sm" variant="ghost"
+            onPress={() => { showOutline(false); setPanelBot(""); }} />}
+        </View>
+        {outlineOpen ? current && current.live?.unavailable !== "invalid" && !draft && !awaitingTopic
+          ? <OutlinePanel openAgent={open} theme={theme} hostId={hostId} agentId={current.agentId} />
+          : <Text style={muted}>选择已有话题查看大纲</Text>
+        : <BotPanel openWorkspace={openWorkspace} key={bot.id} bot={bot} hostId={hostId}
         theme={theme} store={store} launcher={launcher} compact={compact} activeThreadId={currentId}
         open={open} select={id => { setPanelBot(""); openChat(bot, id); }}
         onEdit={() => edit({ kind: "edit", id: bot.id })} onClose={() => setPanelBot("")} />}
+      </View>}
       sidebar={(!compact || (!bot && !draft)) && <BotSidebar title={title} theme={theme} query={query}
         setQuery={value => { search(value); setSearchCollapsed([]); filter(""); }} footer={<>
           <Button theme={theme} icon="Plus" label="新建 Bot" size="sm" variant="ghost" disabled={disabled}
@@ -247,7 +262,7 @@ export function BotsPanel({ title, theme, store, launcher, initialId, chatId, aw
           </View>
           {display.control}
           {bot && <Button theme={theme} size="sm" label="" icon="PanelRight" variant="ghost" accessibilityLabel="Bot 档案与配置" selected={panelOpen}
-            onPress={() => setPanelBot(panelOpen ? "" : bot.id)} />}
+            onPress={() => { showOutline(false); setPanelBot(panelOpen ? "" : bot.id); }} />}
         </View>
         {draft ? <BotTopicDraft key={draft.id} draft={draft} store={store} launcher={launcher} theme={theme} composers={composers}
           leave={cancelled => {

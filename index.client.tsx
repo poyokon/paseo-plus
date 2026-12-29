@@ -1,3 +1,7 @@
+import { OutlineSettings } from "./client/outline/settings";
+import { OutlineAgentPanel } from "./client/outline/panel";
+import { OUTLINE_ID } from "./shared/outline";
+import type { PluginAgentCommandContext, PluginAgentPanelProps } from "@getpaseo/plugin/client";
 import { providerGlyphs } from "./shared/providers";
 import { ProviderSettings } from "./client/provider-settings";
 import { Platform } from "react-native";
@@ -128,25 +132,61 @@ function resolveFactorySlashOrigin(
   };
 }
 
-function registerFactoryHeaderButtons(client: PluginClientContext) {
-  const buttons = new Map<string, PluginButtonRegistration<PluginText>>();
+function openOutlineBeside(layout: PluginAgentCommandContext["workspaceLayout"], agentId: string) {
+  layout.open({ panelId: OUTLINE_ID, params: { agentId } }, { placement: { type: "beside" } });
+}
+
+function openWorkspaceOutline(client: PluginClientContext, workspaceId: string) {
+  const layout = client.workspaceLayout(workspaceId);
+  const { tabs, panes, focusedTabId } = layout.get();
+  const agents = new Map<string, string>();
+  for (const tab of tabs) {
+    if (tab.panelId !== "paseo/agent") continue;
+    const id = normalizeNonEmptyId(tab.params.agentId);
+    if (id) agents.set(tab.id, id);
+  }
+  const agentId = (focusedTabId && agents.get(focusedTabId))
+    || panes.map(pane => pane.activeTabId && agents.get(pane.activeTabId)).find(Boolean)
+    || agents.values().next().value;
+  if (agentId) openOutlineBeside(layout, agentId);
+  else console.info("[session-outline] 请先在当前工作区打开会话");
+}
+
+function registerWorkspaceHeaderButtons(client: PluginClientContext) {
+  type Button = PluginButtonRegistration<PluginText>;
+  const buttons = new Map<string, { factory: Button; outline?: Button }>();
   let disposed = false;
   let release: (() => void) | undefined;
 
   function add(workspaceId: string) {
-    if (disposed || buttons.has(workspaceId)) return;
-    buttons.set(workspaceId, client.addHeaderButton({
-      id: "open-software-factory",
+    if (disposed) return;
+    let pair = buttons.get(workspaceId);
+    if (!pair) {
+      const factory = client.addHeaderButton({
+        id: "open-software-factory",
+        workspaceId,
+        button: {
+          title: "打开软件工厂看板", icon: "Factory",
+          behavior: { kind: "action", onPress: () => openFactoryPanel(client.workspaceLayout(workspaceId)) },
+        },
+      });
+      pair = { factory };
+      buttons.set(workspaceId, pair);
+    }
+    pair.outline ??= client.addHeaderButton({
+      id: "open-session-outline",
       workspaceId,
       button: {
-        title: "打开软件工厂看板", icon: "Factory",
-        behavior: { kind: "action", onPress: () => openFactoryPanel(client.workspaceLayout(workspaceId)) },
+        title: "打开会话大纲", icon: "ListTree",
+        behavior: { kind: "action", onPress: () => openWorkspaceOutline(client, workspaceId) },
       },
-    }));
+    });
   }
 
   function remove(workspaceId: string) {
-    buttons.get(workspaceId)?.remove();
+    const pair = buttons.get(workspaceId);
+    pair?.factory.remove();
+    pair?.outline?.remove();
     buttons.delete(workspaceId);
   }
 
@@ -272,7 +312,7 @@ export default function contribute(client: PluginClientContext) {
       openFactoryPanel(workspaceLayout, run.id);
     },
   });
-  const removeFactoryHeaderButtons = registerFactoryHeaderButtons(client);
+  const removeWorkspaceHeaderButtons = registerWorkspaceHeaderButtons(client);
   const stopFactoryStore = connectFactoryStore(client);
   const removeConversationTimeline = registerConversationTimeline(
     client,
@@ -458,6 +498,19 @@ export default function contribute(client: PluginClientContext) {
     Component: withFactoryStore(client, (props: Omit<Parameters<typeof BotsScreen>[0], "launcher" | "openScreen" | "openSettings" | "workspaceLayout" | "composers">) =>
       <BotList><BotsScreen {...props} composers={selector => client.composers(selector)} launcher={launcher} openScreen={openBotsScreen} openSettings={(id) => client.openSettings(id)}
         workspaceLayout={botWorkspaceLayout} /></BotList>) });
+  function openOutline({ agent, workspaceLayout }: PluginAgentCommandContext) {
+    openOutlineBeside(workspaceLayout, agent.id);
+  }
+  const removeOutline = [
+    client.addSettingsScreen({ id: OUTLINE_ID, title: "会话大纲", icon: "ListTree", Component: OutlineSettings }),
+    client.addAgentPanel({ id: OUTLINE_ID, title: "会话大纲", icon: "ListTree",
+      locations: ["explorer", "workspace"], Component: withFactoryStore(client, (props: PluginAgentPanelProps) =>
+        <BotList><OutlineAgentPanel {...props} /></BotList>) }),
+    client.addCommandCenterItem({ id: "open-outline", title: "并排打开会话大纲", icon: "ListTree",
+      context: "agent", onSelect: openOutline }),
+    client.addSlashCommand({ name: "outline", description: "并排打开会话大纲", argumentHint: "",
+      context: "agent", onSubmit: openOutline }),
+  ];
   const removeBotProfile = client.addAgentPanel({
     id: "bots-profile", title: "Bot 档案", icon: "Bot",
     Component: withFactoryStore(client, (props: Omit<Parameters<typeof BotAgentPanel>[0], "openScreen" | "workspaceLayout" | "openDraft">) =>
@@ -637,7 +690,7 @@ export default function contribute(client: PluginClientContext) {
     removeConversationPill();
     removeConversationTimeline();
     stopFactoryStore();
-    removeFactoryHeaderButtons();
+    removeWorkspaceHeaderButtons();
     removeFactorySlashCommand();
     removeDesignInbox();
     removeFactoryOverviewCommand();
@@ -653,6 +706,7 @@ export default function contribute(client: PluginClientContext) {
     removeManageBotsCommand();
     removeAdoptBotCommand();
     removeCreateBotCommand();
+    for (const remove of removeOutline) remove();
     removeBotProfile();
     removeBotComposer();
     removeBotProjectPickerFilter();

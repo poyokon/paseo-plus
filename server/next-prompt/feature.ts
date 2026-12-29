@@ -107,11 +107,12 @@ async function probeGitRemote(
 
 export function registerNextPrompt(
   server: PluginServerContext,
-  options?: { onSettingsReader?: (read: () => Promise<NextPromptSettingsValues>) => void },
+  options?: { onSettingsReader?: (read: (strict?: boolean) => Promise<NextPromptSettingsValues>) => void },
 ) {
   const settings = server.registerSettings(nextPromptSettings);
-  options?.onSettingsReader?.(async () => {
+  options?.onSettingsReader?.(async (strict) => {
     const state = await settings.read();
+    if (strict && state.status !== "ready") throw new PredictionError("Next Prompt settings unavailable");
     return state.status === "ready" ? state.values : DEFAULT_NEXT_PROMPT_SETTINGS;
   });
   const pending = new Map<string, {
