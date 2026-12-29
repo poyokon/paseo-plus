@@ -803,6 +803,44 @@ test("recordCheckRun and recordPreview bound history arrays while keeping unique
   assert.match(manyEvents.events.at(-1)?.detail ?? "", /tick 209/);
 });
 
+test("legacy execution records load unchanged and recovery limits survive a store round trip", async t => {
+  const path = join(await makeTempDir(t), "factory-runs.json");
+  const run = toBuildReadyForReview();
+  const execution = {
+    id: "eba879cb-77df-44f4-ab8c-20e3ccd92cd8", agentId: "reviewer-1", slot: "reviewer",
+    workspaceId: run.workspaceId, requirementRevision: run.requirementRevision, reworkRound: 0, received: false,
+  };
+  await writeFile(path, JSON.stringify([{ ...run, slotExecution: execution }, { ...run, id: "legacy" }]));
+  const store = new FactoryStore(path);
+  const [loaded, legacy] = await store.load();
+  assert.equal(store.storageWarning, null);
+  assert.deepEqual(loaded!.slotExecution, execution);
+  assert.equal(legacy!.slotExecution, undefined);
+  assert.equal(loaded!.autoResume, undefined);
+  assert.equal(loaded!.previewPending, undefined);
+  const interrupted = markInterrupted(loaded!, "restart", T5);
+  interrupted.autoResume = { requirementRevision: run.requirementRevision, reworkRound: 0, attempts: 2 };
+  interrupted.slotExecution!.rescueAttempts = 1;
+  await store.save([interrupted, legacy!]);
+  const reloaded = await new FactoryStore(path).load();
+  assert.deepEqual(reloaded.find(item => item.id === run.id), interrupted);
+  assert.deepEqual(reloaded.find(item => item.id === "legacy"), legacy);
+  assert.equal(FactoryRunSchema.safeParse({ ...run, slotExecution: { ...execution, rescueAttempts: -1 } }).success, false);
+  assert.equal(FactoryRunSchema.safeParse({
+    ...run, autoResume: { ...interrupted.autoResume, attempts: 0.5 },
+  }).success, false);
+});
+
+test("preview checkpoint survives serialization and clears on synchronization or a requirement change", () => {
+  const ready = FactoryRunSchema.parse(toStage3Ready());
+  assert.equal(ready.previewPending, true);
+  assert.equal(recordPreview(ready, makePreview(), T6).previewPending, undefined);
+  assert.equal(recordCheckRun(ready, makeCheck(), makePreview(), T6).previewPending, undefined);
+  assert.equal(requestChangesFromReview(ready, ready.revision, "Add tests", [], T6).previewPending, undefined);
+  const built = recordPreview(toBuildReadyForReview(), makePreview(), T4);
+  assert.equal(recordReview(built, makeReview(), T5).previewPending, undefined);
+});
+
 test("FactoryStore persists atomically, retains active runs over terminal ones, and guards corrupt files", async (t) => {
   const dir = await makeTempDir(t);
   const runsPath = join(dir, "factory-runs.json");

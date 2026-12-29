@@ -67,6 +67,7 @@ export type SubmissionTracker = {
   agentId: string | null;
   turnToken: number;
   expectedTool: FactoryToolName;
+  rescueReceipt?: boolean;
   received: boolean;
 };
 
@@ -104,6 +105,7 @@ export type FactoryRunnerOptions = {
   store?: FactoryStore;
   conversationNotificationStorage?: ConversationNotificationStorage;
   notificationTimeoutMs?: number;
+  shutdownDrainTimeoutMs?: number;
   hostChecks?: HostChecksManager;
   verifyWorkspace?: typeof verifyFactoryWorkspace;
   prepareInvestigation?: typeof prepareInvestigationWorkspace;

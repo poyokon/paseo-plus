@@ -47,7 +47,8 @@ export interface DeliveryHost {
   readonly closed: boolean;
   readonly runs: Map<string, FactoryRun>;
   readonly worktreeMeta: Map<string, WorktreeMeta>;
-  readonly criticalRemoteSteps: Map<string, CriticalRemoteStep>;
+  beginRemoteStep(runId: string, step: CriticalRemoteStep): void;
+  endRemoteStep(runId: string, step: CriticalRemoteStep): void;
   readonly ciPollIntervalMs: number;
   readonly ciPollMaxAttempts: number;
   readonly exec?: DeliveryCommandRunner;
@@ -520,7 +521,7 @@ export async function runAutopilotDeliveryIfEnabled(
         ...recordProgress(latest, "host", "pr_opening", "正在推送分支并创建 PR…", host.now()),
         remoteActivity: "automatic",
       });
-      host.criticalRemoteSteps.set(runId, "pr_opening");
+      host.beginRemoteStep(runId, "pr_opening");
       return { acquired: true as const, blockReason: null };
     });
     if (!openCheck.acquired) {
@@ -555,9 +556,7 @@ export async function runAutopilotDeliveryIfEnabled(
         (latest, receipt) => host.applyOpenedPr(latest, receipt),
       );
     } finally {
-      if (host.criticalRemoteSteps.get(runId) === "pr_opening") {
-        host.criticalRemoteSteps.delete(runId);
-      }
+      host.endRemoteStep(runId, "pr_opening");
     }
     if (!isCurrent()) return false;
 
@@ -715,7 +714,7 @@ export async function runAutopilotDeliveryIfEnabled(
       const committed = await host.commitRun(
         recordProgress(latest, "host", "pr_merging", "正在核对 PR 的合并条件…", host.now()),
       );
-      host.criticalRemoteSteps.set(runId, "pr_merging");
+      host.beginRemoteStep(runId, "pr_merging");
       return { acquired: true as const, blockReason: null, run: committed };
     });
     if (!mergeCheck.acquired || !mergeCheck.run) {
@@ -774,9 +773,7 @@ export async function runAutopilotDeliveryIfEnabled(
         return host.publishRunChange(latest, finalRun);
       });
     } finally {
-      if (host.criticalRemoteSteps.get(runId) === "pr_merging") {
-        host.criticalRemoteSteps.delete(runId);
-      }
+      host.endRemoteStep(runId, "pr_merging");
     }
 
     if (completed) {
@@ -952,7 +949,7 @@ export async function runMultiRepoAutopilotDelivery(
       ),
       remoteActivity: "automatic",
     });
-    host.criticalRemoteSteps.set(runId, "pr_opening");
+    host.beginRemoteStep(runId, "pr_opening");
     return { acquired: true as const, blockReason: null };
   });
   if (!openCheck.acquired) {
@@ -1015,9 +1012,7 @@ export async function runMultiRepoAutopilotDelivery(
       }
     }
   } finally {
-    if (host.criticalRemoteSteps.get(runId) === "pr_opening") {
-      host.criticalRemoteSteps.delete(runId);
-    }
+    host.endRemoteStep(runId, "pr_opening");
   }
   if (!isCurrent()) return false;
 
@@ -1198,7 +1193,7 @@ export async function runMultiRepoAutopilotDelivery(
     const committed = await host.commitRun(
       recordProgress(latest, "host", "pr_merging", `正在核对 ${openedPrs.length} 个 PR 的合并条件…`, host.now()),
     );
-    host.criticalRemoteSteps.set(runId, "pr_merging");
+    host.beginRemoteStep(runId, "pr_merging");
     return { acquired: true as const, run: committed };
   });
   if (!mergeCheck.acquired || !mergeCheck.run) {
@@ -1450,9 +1445,7 @@ export async function runMultiRepoAutopilotDelivery(
       return host.publishRunChange(latest, finalRun);
     });
   } finally {
-    if (host.criticalRemoteSteps.get(runId) === "pr_merging") {
-      host.criticalRemoteSteps.delete(runId);
-    }
+    host.endRemoteStep(runId, "pr_merging");
   }
 
   if (completed) {
