@@ -333,6 +333,8 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     return handles.get(id);
   }
   const bindings = new Map<string, import("../shared/upstream-bots").UpstreamBinding>();
+  let avatarKeySource: "saved" | "environment" | "none" = "saved";
+  const avatarKeyCalls: Array<string | null> = [];
   const mods: Record<string, unknown> = {
     "../../shared/upstream-bots": upstreamContracts,
     react: { ...renderer.react, memo: <T,>(component: T) => component }, "react/jsx-runtime": renderer.reactRuntime,
@@ -376,6 +378,13 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
         if (contract.name === "bots.avatar.generate") return { id: "b".repeat(32) };
         if (contract.name === "bots.avatar.preview") return { state: "ready", image: "fixture" };
         if (contract.name === "bots.avatar.apply") return { id: "b".repeat(32) };
+        if (contract.name === shared.avatarKeyStatusRpc.name) return { source: avatarKeySource };
+        if (contract.name === shared.saveAvatarKeyRpc.name) {
+          const next = (input as { key: string | null }).key;
+          avatarKeyCalls.push(next);
+          avatarKeySource = next ? "saved" : "none";
+          return { source: avatarKeySource };
+        }
         throw new Error("Unexpected RPC");
       },
       useComposer: () => composer, useComposers: () => composerSnapshot, useNewWorkspace: () => ({ host }),
@@ -406,7 +415,16 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
         } },
       }),
     },
-    "@tanstack/react-query": { useQuery, useQueryClient: () => ({ setQueryData() {} }) },
+    "@tanstack/react-query": {
+      useQuery,
+      useQueryClient: () => ({
+        async cancelQueries() {},
+        setQueryData(queryKey: unknown, data: unknown) {
+          const cached = queries.get(JSON.stringify(queryKey));
+          if (cached) cached.data = data;
+        },
+      }),
+    },
     "../../shared/factory": factory, "../../shared/factory-card": cards,
     "../../shared/quick-choices": choices, "../../shared/rich-reply": rich, "../quick-choices/model": choiceModel,
     "../rich-reply/card": { RichReplyCardContent: widget("RichCard") },
@@ -521,7 +539,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       emit({ held: false, items });
     },
     pointers, watchedStarts: () => watchedStarts, withMessages() { richMessages = true; }, withFailure() { failedTool = true; },
-    bindings, prefs, displayPrefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
+    bindings, avatarKeyCalls, prefs, displayPrefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
     showSidebar() { sidebar = true; },
     submitEditor: (value: typeof bot) => submitEditor(value),
     delayTopics() { delayTopics = true; },
@@ -2994,7 +3012,40 @@ test("sidebar toggle hides only the Plus row and upstream settings save and remo
   assert.equal(binding.autonomy.mode, "custom");
   assert.ok(!binding.autonomy.allowedActions.includes("factory_control_retry"));
   h.press("移除绑定");
+  assert.equal(h.button("保存绑定"), undefined);
+  assert.ok(h.button("取消"));
+  assert.ok(h.button("确认移除绑定"));
+  assert.ok(findAll(h.render(), node => node.type === "Text" && String(node.props.children).includes("原版 Bot 本身不会被删除")).length > 0);
+  h.press("取消");
+  assert.ok(h.button("保存绑定"));
+  assert.ok(h.button("移除绑定"));
+  assert.equal(h.bindings.size, 1);
+  h.press("移除绑定");
   h.press("确认移除绑定");
   await tick(0);
   assert.equal(h.bindings.size, 0);
+});
+
+test("avatar key settings isolates clear confirmation with ConfirmBar before deleting saved key", async t => {
+  const h = await setup(t);
+  h.settings();
+  h.render();
+  await tick(0);
+  assert.ok(h.button("保存头像密钥"));
+  assert.ok(h.button("清除密钥"));
+  h.press("清除密钥");
+  assert.equal(h.button("保存头像密钥"), undefined);
+  assert.ok(h.button("取消"));
+  assert.ok(h.button("确认清除密钥"));
+  assert.ok(findAll(h.render(), node => node.type === "Text" && String(node.props.children).includes("清除本机保存的 AI 头像密钥")).length > 0);
+  assert.deepEqual(h.avatarKeyCalls, []);
+  h.press("取消");
+  assert.ok(h.button("保存头像密钥"));
+  assert.ok(h.button("清除密钥"));
+  assert.deepEqual(h.avatarKeyCalls, []);
+  h.press("清除密钥");
+  h.press("确认清除密钥");
+  await tick(0);
+  assert.deepEqual(h.avatarKeyCalls, [null]);
+  assert.equal(h.button("清除密钥"), undefined);
 });
