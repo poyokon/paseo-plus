@@ -19,7 +19,7 @@ static NSString *prompt(const char *label) {
 }
 
 static NSData *derive(NSString *pin, NSData *salt) {
-    requireOK((pin.length == 4 || pin.length == 6) && [pin rangeOfCharacterFromSet:
+    requireOK(pin.length >= 4 && pin.length <= 10 && [pin rangeOfCharacterFromSet:
         [[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet]].location == NSNotFound);
     NSMutableData *hash = [NSMutableData dataWithLength:32];
     requireOK(CCKeyDerivationPBKDF(kCCPBKDF2, pin.UTF8String, pin.length, salt.bytes, salt.length,
@@ -126,9 +126,8 @@ int main(int argc, const char **argv) {
             }
             NSDictionary *account = identity(enroll ? fields : nil);
             NSString *master = enroll ? fields[@"master"] : prompt("Vaultwarden master password: ");
-            NSString *pin = enroll ? fields[@"pin"] : prompt("New 4-digit PIN: ");
+            NSString *pin = enroll ? fields[@"pin"] : prompt("New PIN: ");
             requireOK(master.length > 0 && [master rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location == NSNotFound);
-            requireOK(pin.length == 4);
             if (setup) requireOK([pin isEqualToString:prompt("Repeat PIN: ")]);
             NSMutableData *salt = [NSMutableData dataWithLength:16];
             requireOK(SecRandomCopyBytes(kSecRandomDefault, salt.length, salt.mutableBytes) == errSecSuccess);
@@ -170,7 +169,6 @@ int main(int argc, const char **argv) {
         if ([action isEqual:@"change"]) {
             NSMutableData *salt = [NSMutableData dataWithLength:16];
             requireOK(SecRandomCopyBytes(kSecRandomDefault, salt.length, salt.mutableBytes) == errSecSuccess);
-            requireOK([fields[@"next"] length] == 4);
             record[@"hash"] = derive(fields[@"next"], salt);
             record[@"salt"] = salt;
             requireOK(SecItemUpdate((__bridge CFDictionaryRef)query,

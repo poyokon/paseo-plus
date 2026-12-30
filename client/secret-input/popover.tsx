@@ -1,6 +1,7 @@
+import { OperationApproval } from "./approval";
 import { PasswordLibrary } from "./password-library";
 import { Badge, Button, Card, Notice, SectionHeader, SegmentedControl, row } from "../ui/primitives";
-import { fieldFrame, font, popoverSize, space } from "../ui/tokens";
+import { readableSurfaceTheme, fieldFrame, font, popoverSize, space } from "../ui/tokens";
 import { useMemo, useState } from "react";
 import {
   type PluginAgentPanelProps,
@@ -59,8 +60,8 @@ interface PillEntry {
 
 const DEFAULT_PILL_APPEARANCE = {
   icon: "KeyRound",
-  label: "加密输入",
-  title: "临时加密输入",
+  label: "凭据",
+  title: "凭据",
 } as const;
 
 function pillAppearanceFor(summary?: SecretAgentSummary) {
@@ -74,8 +75,8 @@ function pillAppearanceFor(summary?: SecretAgentSummary) {
   if (summary && summary.count > 0) {
     return {
       icon: "ShieldCheck",
-      label: `加密输入 (${summary.count})`,
-      title: `临时加密输入（当前会话已暂存 ${summary.count} 条）`,
+      label: `凭据 (${summary.count})`,
+      title: `凭据（当前会话已暂存 ${summary.count} 条）`,
     };
   }
   return DEFAULT_PILL_APPEARANCE;
@@ -195,7 +196,7 @@ function SecretInputPopover(props: PluginButtonContentProps) {
     return (
       <View style={{ padding: 14 }}>
         <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 13 }}>
-          请在具体会话中使用临时加密输入。
+          请在具体会话中使用凭据。
         </Text>
       </View>
     );
@@ -205,7 +206,7 @@ function SecretInputPopover(props: PluginButtonContentProps) {
       key={`${props.host.id}:${agentId}`}
       hostId={props.host.id}
       agentId={agentId}
-      theme={props.theme}
+      theme={readableSurfaceTheme(props.theme)}
       layout={props.layout}
       mode="popover"
       onClose={props.close}
@@ -220,7 +221,7 @@ export function SecretInputAgentPanel({ host, params, theme, layout }: PluginAge
         key={`${host.id}:${params.agentId}`}
         hostId={host.id}
         agentId={params.agentId}
-        theme={theme}
+        theme={readableSurfaceTheme(theme)}
         layout={layout}
         mode="panel"
       />
@@ -250,8 +251,9 @@ function SecretInputBody({
   const store = useAgentSecrets(agentId, hostId);
   const toast = useToast();
 
-  const [activeView, setActiveView] = useState<ActiveView>("create");
-  const [draft, setDraft] = useState<SecretDraftState>(() => createInitialDraft("credentials"));
+  const [activeView, setActiveView] = useState<ActiveView>("vault");
+  const [draft, setDraft] = useState<SecretDraftState>(() => createInitialDraft("token"));
+  const [advanced, setAdvanced] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [showToken, setShowToken] = useState(false);
   const [showOptionalCreds, setShowOptionalCreds] = useState(false);
@@ -523,20 +525,20 @@ function SecretInputBody({
         return;
       }
       if (!nextEnabled) {
-        toast.show("已关闭临时加密输入默认注入（对新会话或重载后的会话生效）", { variant: "info" });
+        toast.show("已关闭凭据默认注入（对新会话或重载后的会话生效）", { variant: "info" });
         return;
       }
       if (autoReload && !toolsReady) {
         const outcome = await reloadSessionForTools();
         if (outcome === "done") {
-          toast.show("已开启临时加密输入并重新加载当前会话", { variant: "success" });
+          toast.show("已开启凭据并重新加载当前会话", { variant: "success" });
         } else if (outcome === "busy") {
-          toast.show("已开启临时加密输入；当前会话运行中，请待本轮结束后点击「重新加载当前会话」或新建会话", { variant: "info" });
+          toast.show("已开启凭据；当前会话运行中，请待本轮结束后点击「重新加载当前会话」或新建会话", { variant: "info" });
         } else {
-          toast.show("已开启临时加密输入；请重新加载当前会话或新建会话以加载凭据工具", { variant: "info" });
+          toast.show("已开启凭据；请重新加载当前会话或新建会话以加载凭据工具", { variant: "info" });
         }
       } else {
-        toast.show("已开启临时加密输入（新会话将自动加载凭据工具）", { variant: "success" });
+        toast.show("已开启凭据（新会话将自动加载凭据工具）", { variant: "success" });
       }
     } catch (error) {
       toast.error(`更新设置失败：${errorMessage(error)}`);
@@ -553,7 +555,7 @@ function SecretInputBody({
     } else if (outcome === "busy") {
       toast.show("当前会话正在运行，请待本轮结束后再重试", { variant: "info" });
     } else {
-      toast.error("无法重新加载当前会话，请新建会话后使用临时加密输入。");
+      toast.error("无法重新加载当前会话，请新建会话后使用凭据。");
     }
   }
 
@@ -563,7 +565,7 @@ function SecretInputBody({
       setFormError(
         settingsEnabled
           ? "当前会话尚未加载加密凭据工具，请先点击「重新加载当前会话」或新建会话。"
-          : "临时加密输入当前处于关闭状态，请先开启并加载到当前会话后再暂存凭据。",
+          : "凭据当前处于关闭状态，请先开启并加载到当前会话后再暂存凭据。",
       );
       return;
     }
@@ -654,57 +656,48 @@ function SecretInputBody({
 
   const effectiveOneTime = draft.allowPlaintextRead ? true : draft.oneTime;
   const activeCount = store.secrets.length;
-  const pending = store.pending;
-
-  async function decide(approve: boolean) {
-    if (!pending || store.deciding) return;
-    try {
-      if (!await store.decide(pending.id, approve)) toast.error("请求已失效。");
-    } catch {
-      toast.error("无法确认请求，请检查连接。");
-    }
+  if (store.pending) {
+    return <View style={styles.root} key={store.pending.id}>
+      <OperationApproval store={store} theme={theme} />
+    </View>;
   }
 
-  if (pending) {
-    const heading = { exec: "执行命令", write: "写入持久文件", materialize: "生成临时文件" }[pending.action];
-    const caution = {
-      exec: "命令可访问凭据、写入文件或联网。输出会尝试脱敏，仍可能包含敏感内容。请核对命令及全部参数。",
-      write: "文件会包含明文。撤销凭据或关闭会话后，该文件仍会保留。请核对目标路径和覆盖选项。",
-      materialize: "工具将获得明文文件路径。临时文件到期后由插件清理，其他程序可能在此之前读取或复制它。",
-    }[pending.action];
-    return (
-      <View style={styles.root} key={pending.id}>
-        <View style={styles.header}>
-          <SectionHeader theme={theme} title={`确认使用凭据 · ${heading}`} />
-        </View>
-        <ScrollView keyboardShouldPersistTaps="handled" style={styles.scroll} contentContainerStyle={styles.scrollContent}>
-          <Notice theme={theme} message={caution} tone="warning" />
-          <Text style={styles.fieldLabel}>以下内容由会话工具提供，凭据保留为占位符。</Text>
-          <Text selectable style={{ fontSize: 12, color: theme.colors.foreground }}>{pending.preview}</Text>
-          <Text style={[styles.mutedText, styles.centered]}>本次确认仅生效一次。请求超过两分钟自动拒绝。</Text>
-          <Button theme={theme} label="仅允许这一次" variant="primary" accessibilityLabel="确认本次使用凭据"
-            disabled={store.deciding} onPress={() => void decide(true)} />
-        </ScrollView>
-        <View style={styles.footer}>
-          <Button theme={theme} label="拒绝" accessibilityLabel="拒绝本次使用凭据"
-            disabled={store.deciding} onPress={() => void decide(false)} />
-        </View>
-      </View>
-    );
+  if (store.request && store.request.agentId === agentId) {
+    return <View style={styles.root}>
+      <PasswordLibrary key={store.request.id} theme={theme} request={store.request} />
+    </View>;
   }
 
   return (
     <View style={styles.root}>
       <View style={styles.header}>
-        <SectionHeader theme={theme} title={activeView === "vault" ? "Vaultwarden" : "临时加密输入"}>
-          {activeView !== "vault" && <Badge theme={theme} label="会话内加密暂存" icon="Lock" />}
-        </SectionHeader>
-        <SegmentedControl<ActiveView> theme={theme} value={activeView}
-          options={[["create", "新增凭据"], ["list", `已暂存 (${activeCount})`], ["vault", "密码库"]]}
+        <SegmentedControl<"vault" | "create"> theme={theme} value={activeView === "vault" ? "vault" : "create"}
+          options={[["vault", "密码库"], ["create", "临时凭据"]]}
           onChange={view => {
+            if (view === activeView) return;
             setActiveView(view);
+            setDraft(createInitialDraft("token"));
+            setAdvanced(false);
+            setShowPassword(false);
+            setShowToken(false);
+            setShowOptionalCreds(false);
+            setFormError(null);
             setConfirmClearAll(false);
           }} />
+        {activeView !== "vault" && <SectionHeader theme={theme} title={activeView === "list" ? "本会话" : "暂存凭据"}>
+          <Button theme={theme} variant="ghost" size="sm" label={activeView === "list" ? "新增" : "已暂存 (" + activeCount + ")"}
+            icon={activeView === "list" ? "Plus" : "List"} disabled={store.creating}
+            onPress={() => {
+              setDraft(createInitialDraft("token"));
+              setAdvanced(false);
+              setShowPassword(false);
+              setShowToken(false);
+              setShowOptionalCreds(false);
+              setFormError(null);
+              setConfirmClearAll(false);
+              setActiveView(activeView === "list" ? "create" : "list");
+            }} />
+        </SectionHeader>}
       </View>
 
       {activeView === "vault" ? <PasswordLibrary key={hostId + ":" + agentId} theme={theme} /> : activeView === "create" ? (
@@ -714,7 +707,7 @@ function SecretInputBody({
               <Notice
                 theme={theme}
                 tone="warning"
-                message="临时加密输入默认关闭，以避免向普通会话注入额外工具与提示词。开启并重载当前会话（或新建会话）后即可安全暂存凭据。"
+                message="开启凭据工具后，Agent 可发起保存和使用请求。"
               >
                 <Button
                   theme={theme}
@@ -729,7 +722,7 @@ function SecretInputBody({
               <Notice
                 theme={theme}
                 tone="warning"
-                message="已开启临时加密输入，但当前会话尚未加载凭据工具（在开启前创建，或属于后台/子代理会话）。"
+                message="重新加载会话后可使用凭据工具。"
               >
                 <Button
                   theme={theme}
@@ -741,40 +734,6 @@ function SecretInputBody({
                 />
               </Notice>
             ) : null}
-            {settingsReady && (settingsEnabled || toolsReady) ? (
-              <View style={styles.toggleCard}>
-                <Pressable
-                  accessibilityRole="checkbox"
-                  accessibilityState={{ checked: settingsEnabled, disabled: savingSettings }}
-                  disabled={savingSettings}
-                  onPress={() => void handleToggleSecretInput(!settingsEnabled, false)}
-                  style={styles.toggleRow}
-                >
-                  <View style={styles.toggleMeta}>
-                    <Text style={styles.toggleTitle}>新会话默认启用临时加密输入工具</Text>
-                    <Text style={styles.toggleHint}>
-                      关闭后新会话不再自动注入 5 个凭据工具与提示词，仅在已暂存凭据或重新开启时加载。
-                    </Text>
-                  </View>
-                  <View
-                    style={[
-                      styles.checkbox,
-                      {
-                        borderColor: settingsEnabled ? theme.colors.accent : theme.colors.border,
-                        backgroundColor: settingsEnabled ? theme.colors.accent : "transparent",
-                      },
-                    ]}
-                  >
-                    {settingsEnabled ? (
-                      <Icon name="Check" size={12} color={theme.colors.accentForeground} />
-                    ) : null}
-                  </View>
-                </Pressable>
-              </View>
-            ) : null}
-            <Text style={styles.mutedText}>
-              名称和字段名会出现在聊天中。执行命令或写入文件前，请在此核对并确认操作。
-            </Text>
             <View style={row}>
               {KIND_OPTIONS.map(option => <Button key={option.kind} theme={theme} size="sm"
                 label={option.label} icon={option.icon} selected={draft.kind === option.kind}
@@ -782,26 +741,8 @@ function SecretInputBody({
                   setFormError(null);
                   setShowPassword(false);
                   setShowToken(false);
-                  setDraft(prev => ({ ...prev, kind: option.kind, allowPlaintextRead: false }));
+                  if (option.kind !== draft.kind) setDraft(createInitialDraft(option.kind));
                 }} />)}
-            </View>
-
-            <View style={styles.fieldGroup}>
-              <Text style={styles.fieldLabel}>名称 / 用途（非敏感标签）</Text>
-              <View style={styles.inputWrap}>
-                <TextInput
-                  accessibilityLabel="凭据名称"
-                  placeholder="名称会出现在聊天中，留空使用默认名称"
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  maxLength={80}
-                  value={draft.label}
-                  onChangeText={(label) => {
-                    setFormError(null);
-                    setDraft((prev) => ({ ...prev, label }));
-                  }}
-                  style={styles.input}
-                />
-              </View>
             </View>
 
             {draft.kind === "credentials" ? (
@@ -1016,6 +957,28 @@ function SecretInputBody({
               </View>
             )}
 
+            <Button theme={theme} variant="ghost" label={advanced ? "收起选项" : "名称、有效期与权限"}
+              icon={advanced ? "ChevronUp" : "ChevronDown"} expanded={advanced} onPress={() => setAdvanced(!advanced)} />
+            {!advanced && draft.allowPlaintextRead && <Notice theme={theme} tone="warning" message="已允许 Agent 明文读取一次" />}
+            {advanced && <>
+            <View style={styles.fieldGroup}>
+              <Text style={styles.fieldLabel}>名称 / 用途（非敏感标签）</Text>
+              <View style={styles.inputWrap}>
+                <TextInput
+                  accessibilityLabel="凭据名称"
+                  placeholder="名称会出现在聊天中，留空使用默认名称"
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  maxLength={80}
+                  value={draft.label}
+                  onChangeText={(label) => {
+                    setFormError(null);
+                    setDraft((prev) => ({ ...prev, label }));
+                  }}
+                  style={styles.input}
+                />
+              </View>
+            </View>
+
             <View style={styles.fieldGroup}>
               <Text style={styles.fieldLabel}>过期自动销毁</Text>
               <View style={styles.ttlRow}>
@@ -1125,12 +1088,44 @@ function SecretInputBody({
               ) : null}
             </View>
 
+            {settingsReady && (settingsEnabled || toolsReady) ? (
+              <View style={styles.toggleCard}>
+                <Pressable
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: settingsEnabled, disabled: savingSettings }}
+                  disabled={savingSettings}
+                  onPress={() => void handleToggleSecretInput(!settingsEnabled, false)}
+                  style={styles.toggleRow}
+                >
+                  <View style={styles.toggleMeta}>
+                    <Text style={styles.toggleTitle}>新会话默认启用凭据工具</Text>
+                    <Text style={styles.toggleHint}>
+                      允许新会话发起凭据请求，使用前仍需确认。
+                    </Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.checkbox,
+                      {
+                        borderColor: settingsEnabled ? theme.colors.accent : theme.colors.border,
+                        backgroundColor: settingsEnabled ? theme.colors.accent : "transparent",
+                      },
+                    ]}
+                  >
+                    {settingsEnabled ? (
+                      <Icon name="Check" size={12} color={theme.colors.accentForeground} />
+                    ) : null}
+                  </View>
+                </Pressable>
+              </View>
+            ) : null}
+            </>}
             {formError && <Notice theme={theme} tone="danger" message={formError} />}
           </ScrollView>
-          <View style={styles.footer}>
-            <Button theme={theme} label={store.creating ? "正在加密暂存…" : !canCreateSecret && store.status === "ready" ? "请先开启并加载凭据工具" : "加密暂存并插入占位符"}
+          {canCreateSecret && <View style={styles.footer}>
+            <Button theme={theme} label={store.creating ? "正在加密暂存…" : "暂存并插入引用"}
               icon="Lock" variant="primary" disabled={store.creating || !canCreateSecret} onPress={() => void handleCreate()} />
-          </View>
+          </View>}
         </>
       ) : (
         <>
@@ -1148,7 +1143,7 @@ function SecretInputBody({
                 <Icon name="ShieldCheck" size={20} color={theme.colors.foregroundMuted} />
                 <Text style={[styles.mutedText, styles.centered]}>当前会话没有暂存的加密凭据。</Text>
                 <Text style={[styles.mutedText, styles.centered]}>
-                  在「新增凭据」中输入内容。名称和字段名会随占位符进入聊天。
+                  点「新增」暂存本会话需要的凭据。
                 </Text>
               </View>
             ) : (

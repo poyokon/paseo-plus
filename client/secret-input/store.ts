@@ -24,6 +24,7 @@ export interface AgentSecretsStore {
   secrets: SecretMetadata[];
   toolsReady: boolean;
   creating: boolean;
+  request?: SecretListSnapshot["request"];
   pending: SecretApproval | null;
   deciding: boolean;
   decide(id: string, approve: boolean): Promise<boolean>;
@@ -98,6 +99,7 @@ export function useAgentSecrets(agentId: string, hostId = ""): AgentSecretsStore
     secrets: query.data?.secrets ?? [],
     toolsReady: query.data?.toolsReady ?? false,
     creating,
+    request: query.data?.request,
     pending: query.data?.pending ?? null,
     deciding: decision.isPending,
     async decide(id, approve) {
