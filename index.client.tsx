@@ -1,3 +1,4 @@
+import { registerCredentialFooter } from "./client/secret-input/footer";
 import { registerOutlineFooter } from "./client/outline/footer";
 import { OutlineSettings } from "./client/outline/settings";
 import { OutlineAgentPanel } from "./client/outline/panel";
@@ -365,13 +366,13 @@ export default function contribute(client: PluginClientContext) {
   });
   const removeSecretInputPanel = client.addAgentPanel({
     id: SECRET_INPUT_PANEL_ID,
-    title: "临时加密输入",
+    title: "凭据",
     icon: "KeyRound",
     Component: SecretInputAgentPanel,
   });
   const removeSecretInputCommand = client.addCommandCenterItem({
     id: "open-secret-input",
-    title: "打开临时加密输入",
+    title: "打开凭据",
     icon: "KeyRound",
     context: "agent",
     onSelect({ agent, workspaceLayout }) {
@@ -580,6 +581,7 @@ export default function contribute(client: PluginClientContext) {
     },
   });
   const removeBookmarkPills = registerPromptBookmarkPills(client);
+  const removeCredentialFooter = registerCredentialFooter(client);
   const removeSecretInputPills = registerSecretInputPills(client);
   const unmountNextPromptPills = mountNextPromptPills(client);
   const stopNextPromptStore = connectNextPromptStore(client);
@@ -587,7 +589,7 @@ export default function contribute(client: PluginClientContext) {
   const stopFingerprintStore = connectFingerprintStore(client);
   const removeSecretSlashCommand = client.addSlashCommand({
     name: "secret",
-    description: "打开临时加密输入面板，安全暂存凭据并插入占位符",
+    description: "打开密码库和临时凭据",
     argumentHint: "",
     context: "agent",
     onSubmit({ agent, workspaceLayout }) {
@@ -747,6 +749,7 @@ export default function contribute(client: PluginClientContext) {
     removeSecretSlashCommand();
     unmountFingerprintPills();
     stopFingerprintStore();
+    removeCredentialFooter();
     removeSecretInputPills();
     removeSecretInputCommand();
     removeSecretInputPanel();

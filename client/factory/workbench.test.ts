@@ -1847,6 +1847,7 @@ test("Workbench surfaces the conversation action and /factory slash command star
     "./client/next-prompt/store": { connectNextPromptStore: () => () => {} },
     "./client/prompt-bookmark-popover": { registerPromptBookmarkPills: () => () => {} },
     "./client/prompt-bookmark-settings": { PromptBookmarkSettings: () => null },
+    "./client/secret-input/footer": { registerCredentialFooter: () => () => {} },
     "./client/secret-input/popover": { registerSecretInputPills: () => () => {}, SecretInputAgentPanel: () => null },
     "./client/sidebar-view/use-pending": { connectSidebarPending: () => () => lifecycle.push("stop pending") },
     "./client/sidebar-view/view": { GroupedSidebarView: () => null },

@@ -1,3 +1,6 @@
+import { registerVaultwarden, vaultSessions } from "./vaultwarden";
+import { credentialRequests } from "./requests";
+import { answerCredential } from "../../shared/vaultwarden";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { link, lstat, mkdir, open, rename, unlink } from "node:fs/promises";
@@ -41,6 +44,7 @@ const SECRET_SYSTEM_PROMPT = [
   SECRET_INPUT_PROMPT_MARKER,
   "Never ask the user to paste credentials into chat; tell them to use the secret input panel instead.",
   "Call paseo_secret_list only when the user explicitly states they provided a session secret, includes a {{secret:...}} reference, or authorizes checking session credentials. Never probe paseo_secret_list during read-only diagnostics or after unrelated authentication failures.",
+  "For explicit password library save or use requests call paseo_credential_request with a public name, purpose, kind and optional non-sensitive site or username. The user enters secrets only in the credentials card. Saving never authorizes use. Never retry uncertain writes. For use, the user selects the entry and separately confirms the concrete operation.",
   "Use references such as {{secret:<id>.<field>}} only for the task the user requested.",
   "paseo_secret_exec, paseo_secret_write_file and paseo_secret_materialize require approval in the secret input panel.",
   "Tell the user to review the pending operation there. Prefer stdin or environment variables. Never print credentials.",
@@ -487,7 +491,15 @@ export function registerSecretInput(
 ): () => Promise<void> {
   const settings = server.registerSettings(secretInputSettings);
   const vault = new SecretVault(options);
-  const agentTools = createSecretAgentTools(vault);
+  const sessions = vaultSessions();
+  const stopSessions = registerVaultwarden(server, sessions);
+  const requests = credentialRequests(vault, sessions, agentId => {
+    if (disposed) return;
+    if (requests.get(agentId)) trackAgentSecrets(agentId);
+    vault.emit(agentId);
+  });
+  server.handle(answerCredential, input => requests.answer(input));
+  const agentTools = [...createSecretAgentTools(vault), requests.tool];
   const secretToolNames = new Set(agentTools.map((tool) => tool.name));
   const toolsInjectedAgents = new Set<string>();
   const trackedAgentWatches = new Map<string, () => void>();
@@ -498,6 +510,7 @@ export function registerSecretInput(
 
   const snapshotFor = (agentId: string, base = vault.list(agentId)): SecretListSnapshot => ({
     ...base,
+    ...(requests.get(agentId) ? { request: { ...requests.get(agentId)! } } : {}),
     toolsReady: toolsInjectedAgents.has(agentId),
   });
 
@@ -550,7 +563,7 @@ export function registerSecretInput(
     unsubscribe = vault.subscribe(agentId, (snapshot) => {
       if (disposed || released) return;
       const count = snapshot.secrets.length;
-      const hasPending = Boolean(snapshot.pending);
+      const hasPending = Boolean(snapshot.pending || requests.get(agentId));
       const prev = activeSummaries.get(agentId);
       if (count === 0 && !hasPending) {
         stop();
@@ -684,16 +697,20 @@ export function registerSecretInput(
 
   const removeCloseHook = server.addHook("agent.close.after", async ({ agent }) => {
     setToolsReady(agent.id, false);
+    requests.cancel(agent.id);
     await vault.revokeAll(agent.id);
   });
 
   const removeArchiveHook = server.addHook("agent.archive.after", async ({ agent }) => {
     setToolsReady(agent.id, false);
+    requests.cancel(agent.id);
     await vault.revokeAll(agent.id);
   });
 
   return async () => {
     disposed = true;
+    requests.dispose();
+    stopSessions();
     removeOpenHook();
     removeCloseHook();
     removeArchiveHook();

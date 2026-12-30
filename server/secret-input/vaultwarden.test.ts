@@ -88,11 +88,13 @@ test("require explicit destination, preserve password whitespace and validate si
     assert.equal(addLogin.input.safeParse({ ...input, ...field }).success, false);
 });
 
-test("four-digit PIN and legacy six-digit unlock preserve leading zeros", () => {
-  for (const pin of ["", "123", "12a4", "12345", "0000000", "00000a", " 000000", 123456])
+test("PIN unlock accepts 4 through 10 digits and preserves leading zeros", () => {
+  for (const pin of ["", "123", "12a4", "12345678901", "１２３４", "00000a", " 000000", 123456])
     assert.equal(unlockVault.input.safeParse({ pin }).success, false);
-  assert.equal(unlockVault.input.parse({ pin: "0012" }).pin, "0012");
-  assert.equal(unlockVault.input.parse({ pin: "001234" }).pin, "001234");
+  for (let length = 4; length <= 10; length++) {
+    const pin = "0".repeat(length);
+    assert.equal(unlockVault.input.parse({ pin }).pin, pin);
+  }
 });
 
 test("after 5 minutes no stale token may renew, reveal, or return a pending result", async () => {
@@ -146,11 +148,17 @@ test("reject simultaneous and rapid attempts before calling helper", async () =>
 });
 
 const setupForm = { server: "https://example.org", email: "demo@example.org", master: "dummy value", pin: "0123", method: "0" as const };
-test("only four-digit new PINs are accepted for enrollment and rotation", () => {
+test("enrollment, rotation and logout use the same PIN rules", () => {
   const change = { action: "change", session: input.session, pin: "001234", next: "0001" };
   assert.equal(manageVault.input.safeParse(change).success, true);
   assert.equal(manageVault.input.safeParse({ ...change, pin: "0123" }).success, true);
-  for (const pin of ["123", "12345", "001234", "12 4", "abcd"]) {
+  for (let length = 4; length <= 10; length++) {
+    const pin = "0123456789".slice(0, length);
+    assert.equal(loginForm.safeParse({ ...setupForm, pin }).success, true);
+    assert.equal(manageVault.input.safeParse({ ...change, pin, next: pin }).success, true);
+    assert.equal(manageVault.input.safeParse({ action: "logout", session: input.session, pin }).success, true);
+  }
+  for (const pin of ["123", "12345678901", "12 4", "abcd"]) {
     assert.equal(loginForm.safeParse({ ...setupForm, pin }).success, false);
     assert.equal(manageVault.input.safeParse({ ...change, next: pin }).success, false);
   }
