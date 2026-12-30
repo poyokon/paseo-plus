@@ -712,7 +712,7 @@ test("short bursts never gain stream evidence from silence or overlapping waits"
         at: NOW + Math.floor(span * i / (frames - 1)) });
     }
     const end = NOW + span;
-    assert.equal(tracker.liveTokPerSec(3, 2_000, end), null);
+    assert.equal(tracker.liveTokPerSec(3, end), null);
     assert.equal(tracker.summary(end + silence).decodeTokPerSec, null);
     tracker.dispatch({ t: "tool_started", at: end + silence });
     tracker.dispatch({ t: "user_wait_started", at: end + silence + Math.floor(wait / 2) });
