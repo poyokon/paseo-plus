@@ -157,7 +157,7 @@ test("registerSecretInputPills uses one global active summary watch, avoids per-
     if (id === "react" || id === "react/jsx-runtime") {
       return { jsx: () => null, jsxs: () => null, Fragment: Symbol("Fragment"), useMemo: (f: () => unknown) => f(), useState: (v: unknown) => [v, () => {}] };
     }
-    if (id === "react-native" || id === "@getpaseo/plugin/client" || id === "@getpaseo/plugin/client/ui" || id === "./store" || id === "../ui/primitives" || id === "../ui/tokens") {
+    if (id === "react-native" || id === "@getpaseo/plugin/client" || id === "@getpaseo/plugin/client/ui" || id === "./password-library" || id === "./store" || id === "../ui/primitives" || id === "../ui/tokens") {
       return {};
     }
     throw new Error(`Unexpected import: ${id}`);
