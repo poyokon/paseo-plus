@@ -1,3 +1,4 @@
+import { selectDesign, trackDesign, confirmDelivery, recordDesignReview } from "./design";
 import { upstreamOwnerKey } from "../../shared/upstream-bots";
 import { upstreamBotId, isUpstreamRoutine, boundBotId } from "../../shared/bots";
 import { evaluateBotToolAction } from "../bots/autonomy";
@@ -384,6 +385,7 @@ export class FactoryRunner {
 
   private readonly bots?: FactoryBotsBridge;
 
+  private readonly designRules?: FactoryRunnerOptions["designRules"];
   private readonly onDesignFeedback?: FactoryRunnerOptions["onDesignFeedback"];
 
   private captureDesign(run: FactoryRun, feedback: string[], paths: string[] = []) {
@@ -394,6 +396,7 @@ export class FactoryRunner {
   }
 
   constructor(options: FactoryRunnerOptions) {
+    this.designRules = options.designRules;
     this.onDesignFeedback = options.onDesignFeedback;
     this.bots = options.bots;
     this.serverPaseo = options.serverPaseo;
@@ -5180,6 +5183,8 @@ export class FactoryRunner {
           },
           this.now(),
         );
+        const shard = current.reviewShards?.find(s => s.id === shardId);
+        if (shard) recordDesignReview(next, shard.executionId, input.designChecks ?? []);
         await this.persistRun(next);
         const tracker = this.reviewShardTrackers.get(binding.runId)?.get(shardId);
         if (tracker && tracker.turnToken === binding.turnToken) {
@@ -5225,6 +5230,9 @@ export class FactoryRunner {
       );
       if (aggregate) {
         next = recordDiffStats(next, aggregate, this.now(), byRepo);
+      }
+      if (current.slotExecution && next.review) {
+        recordDesignReview(next, current.slotExecution.id, input.designChecks ?? [], next.review, observedFiles);
       }
       if (next.slotExecution) next.slotExecution.received = true;
       await this.persistRun(next);
@@ -5530,6 +5538,7 @@ export class FactoryRunner {
         observedModel: snapshot?.model ?? null,
         observedEffort: snapshot?.effectiveThinkingOptionId ?? snapshot?.thinkingOptionId ?? null,
       };
+      trackDesign(bound, entry);
       bound.dispatches = [...(live.dispatches ?? []), entry].slice(-60);
       bound.slotExecution = {
         id: executionId, agentId: agent.id, workspaceId: live.workspaceId, slot,
@@ -5546,6 +5555,12 @@ export class FactoryRunner {
       await agent.send(this.withExecutionId(prompt, executionId), {
         activeTurnBehavior: "queue", messageId: executionId,
       });
+      if (!decision.advisory && run.design?.some(s => s.revision === run.requirementRevision && s.bindings.length)) {
+        await this.enqueue(run.id, async () => {
+          const next = confirmDelivery(this.requireRun(run.id), executionId);
+          if (next) await this.commitRun(next);
+        });
+      }
     } catch (error) {
       if (!this.closed) await this.enqueue(run.id, async () => {
         const live = this.requireRun(run.id);
@@ -6129,6 +6144,21 @@ export class FactoryRunner {
         const isolated = await this.ensureSlotWorkspaces(current, paseo, isCurrent, turnOwners, settings);
         if (!isolated || !isCurrent()) return;
         current = isolated;
+        if (slot === "builder" && this.designRules && current.executionKind === "git-code" &&
+            !current.design?.some(s => s.revision === isolated.requirementRevision)) {
+          const read = this.designRules;
+          current = await this.enqueue(runId, async () => {
+            const live = this.requireRun(runId);
+            if (!isCurrent() || live.workspaceId !== isolated.workspaceId || live.requirementRevision !== isolated.requirementRevision ||
+              live.activeSlot !== "builder" || live.status !== "running") throw new Error("选取规则前任务轮次已变化");
+            const next = structuredClone(live);
+            selectDesign(next, read);
+            if (next.design?.length === live.design?.length) return live;
+            next.revision++;
+            return this.commitRun(next);
+          });
+          if (!isCurrent()) return;
+        }
         const meta = this.worktreeMeta.get(runId);
         const detectedCommands =
           meta?.detectedCommands ?? (await this.detectCommandsImpl(current.cwd).catch(() => []));

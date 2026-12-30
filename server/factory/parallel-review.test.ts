@@ -37,6 +37,7 @@ const { HostChecksManager: RealHostChecksManager } = await import("./host-checks
 const { FactoryStore } = await import("./store");
 const { getVerificationBlockReason, latestCheckRunsByCommand } = await import("../../shared/factory-evidence");
 const { createRun, failRun, finalizeParallelReview, recordBuild, initParallelReviewShards, startReviewShard, recordReviewShard } = await import("./state-machine");
+const { qualityFor, recordDesignReview } = await import("./design");
 loader.deregister();
 
 const execFileAsync = promisify(execFile);
@@ -592,6 +593,8 @@ test("bounded parallel review (6 items, concurrency 3): enforces cap, streams li
     }),
   });
 
+  const id = "d".repeat(64);
+  const check = "测量首行距顶至少八像素";
   let activeShards = 0;
   let peakActiveShards = 0;
   const startedShardIds: string[] = [];
@@ -628,6 +631,7 @@ test("bounded parallel review (6 items, concurrency 3): enforces cap, streams li
           });
           const idx = Number(ctx.shardId.replace("shard-", ""));
           const itemId = `M${idx}`;
+          assert.equal(ctx.prompt.includes(check), idx === 1);
           await ctx.handlers.onSubmitReview(
             ctx.agentId,
             {
@@ -637,6 +641,8 @@ test("bounded parallel review (6 items, concurrency 3): enforces cap, streams li
               advisories: [],
               unverified: [],
               commitSha: null,
+              designChecks: [{ id, version: 1, itemId: "M1", check, file: "src/m1.ts", passed: true,
+                observed: { method: "geometry", viewportWidth: 390, readings: [{ metric: "padding-top", value: 12, unit: "px" }] } }],
               coverage: {
                 items: [{ id: itemId, passed: true, evidence: `${itemId} checked`, files: [`src/m${idx}.ts`] }],
                 outsideScope: [],
@@ -654,6 +660,9 @@ test("bounded parallel review (6 items, concurrency 3): enforces cap, streams li
 
   runner = new TestFactoryRunner({
     store,
+    designRules: () => [{ id, version: 1, projectId: "proj-1", component: "侧栏", platform: "插件",
+      adopted: makeClock()(), paused: false,
+      draft: { problem: "侧栏留白过小", condition: "窄屏显示侧栏时", advice: "侧栏顶部保留空白", check } }],
     hostChecks: hostChecks.manager,
     settings: async () => makeSettings({ reviewConcurrency: 3 }),
     prepareWorktree: async () => makePreparedWorktree(),
@@ -673,7 +682,8 @@ test("bounded parallel review (6 items, concurrency 3): enforces cap, streams li
       projectId: "proj-1",
       title: "并行复核 6 项测试",
       requirement: "实现 M1-M6",
-      approvedPlan: makeApprovedPlan(6),
+      approvedPlan: { ...makeApprovedPlan(6), taskKind: "frontend",
+        acceptance: ["插件侧栏布局", ...makeApprovedPlan(6).acceptance.slice(1)] },
       originAgentId: "origin-supervisor-1",
       originWorkspaceId: "origin-ws-1",
       stopAt: "preview",
@@ -702,6 +712,7 @@ test("bounded parallel review (6 items, concurrency 3): enforces cap, streams li
 
   const afterFirst = (await runner.getRun(started.id))!;
   assert.equal(afterFirst.phase, "build");
+  assert.equal(qualityFor([afterFirst], id)[0]?.state, "待验证");
   assert.equal(afterFirst.plan?.items?.filter((i) => i.state === "verified").length, 1);
   assert.equal(peakActiveShards, 3);
 
@@ -717,6 +728,8 @@ test("bounded parallel review (6 items, concurrency 3): enforces cap, streams li
   await runner.waitForIdle(started.id);
   const finalRun = (await runner.getRun(started.id))!;
   assert.equal(finalRun.phase, "review");
+  assert.deepEqual(qualityFor([finalRun], id).map(r => [r.state, r.itemId, r.file]), [["已验证", "M1", "src/m1.ts"]]);
+  assert.match(qualityFor([finalRun], id)[0].observed!, /几何测量.*390px.*padding-top = 12px/s);
   assert.equal(finalRun.status, "ready");
   assert.equal(finalRun.review?.verdict, "approved");
   assert.equal(peakActiveShards, 3);
@@ -1106,6 +1119,61 @@ test("shard callback isolation rejects cross-shard coverage, duplicate submit, a
   assert.equal(finalRun.phase, "review");
   assert.equal(finalRun.status, "ready");
   assert.equal(errors.length, 1, "duplicate submit must be rejected");
+});
+
+const visualRule = {
+  id: "b".repeat(64), version: 1, projectId: "proj-1", component: "侧栏", platform: "插件",
+  adopted: makeClock()(), paused: false, draft: {
+    problem: "侧栏留白过小", condition: "窄屏显示侧栏时", advice: "侧栏顶部保留空白", check: "测量首行距顶至少八像素",
+  },
+} as const;
+
+test("parallel rework without coverage keeps the observed design failure separate from the next round", async t => {
+  const store = new FactoryStore(join(await makeTempDir(t), "runs.json"));
+  const runner = new TestFactoryRunner({
+    store, hostChecks: createFakeHostChecks().manager, designRules: () => [visualRule],
+    settings: async () => makeSettings({ reviewConcurrency: 2 }),
+    prepareWorktree: async () => makePreparedWorktree(), now: makeClock(),
+  });
+  t.after(() => runner.close());
+  let builds = 0;
+  const harness = createFakePaseoHarness({
+    getHandlers: () => runner.getToolHandlers(),
+    script: async ({ slot, agentId, handlers, caller, shardId }) => {
+      if (slot === "builder") {
+        builds++;
+        await handlers.onRunChecks(agentId, { command: "npm test" }, caller);
+        await handlers.onSubmitBuild(agentId, { summary: "调整间距", changedFiles: ["src/m1.ts", "src/m2.ts"], commitSha: null }, caller);
+        return;
+      }
+      assert.ok(shardId);
+      const sidebar = shardId === "shard-1";
+      const itemId = sidebar ? "M1" : "M2";
+      const file = sidebar ? "src/m1.ts" : "src/m2.ts";
+      const failed = sidebar && builds === 1;
+      const observed = { method: "geometry" as const, viewportWidth: 390,
+        readings: [{ metric: "padding-top", value: failed ? 3 : 12, unit: "px" as const }] };
+      await handlers.onSubmitReview(agentId, {
+        verdict: failed ? "rework" : "approved", summary: itemId, blockers: failed ? ["实测侧栏首行间距仅 3px"] : [],
+        advisories: [], unverified: [], commitSha: null,
+        designChecks: sidebar ? [{ id: visualRule.id, version: 1, itemId, check: visualRule.draft.check, file, observed, passed: !failed }] : [],
+        ...(!failed ? { coverage: { items: [{ id: itemId, passed: true, evidence: "检查通过", files: [file] }], outsideScope: [] } } : {}),
+      }, caller);
+    },
+  });
+  const started = await runner.startRun({
+    projectId: "proj-1", requirement: "调整插件侧栏布局",
+    approvedPlan: { ...makeApprovedPlan(2), taskKind: "frontend", acceptance: ["检查插件侧栏布局", "检查标题"] },
+    stopAt: "preview",
+  }, harness.paseo);
+  await runner.waitForIdle(started.id);
+  const [run] = await new FactoryStore(store.filePath).load();
+  assert.equal(run.review?.verdict, "approved", run.lastError ?? "");
+  assert.equal(builds, 2);
+  assert.deepEqual(qualityFor([run], visualRule.id).map(r => [r.round, r.state, r.file, r.observed]), [
+    [0, "未通过", "src/m1.ts", "几何测量 · 视口 390px\npadding-top = 3px"],
+    [1, "已验证", "src/m1.ts", "几何测量 · 视口 390px\npadding-top = 12px"],
+  ]);
 });
 
 test("unclaimed diff file and rework shard trigger single rework round, clear stale shards on rebuild, and succeed on round 2", async (t) => {
@@ -2337,7 +2405,7 @@ test("restart recovery: all-received shards auto-finalize; stopped incomplete sh
 
   {
     const storePath = join(dir, "all-received.json");
-    const { run } = buildSeedRun("run-all-received");
+    const { run, e1 } = buildSeedRun("run-all-received");
     let seeded = recordReviewShard(
       run,
       "shard-1",
@@ -2368,6 +2436,18 @@ test("restart recovery: all-received shards auto-finalize; stopped incomplete sh
       },
       now(),
     );
+    const { id, projectId, component, platform, version, draft: { condition, advice, check } } = visualRule;
+    seeded.design = [{ revision: seeded.requirementRevision,
+      bindings: [{ id, version, projectId, component, platform, alias: "proj-1", itemId: "M1", condition, advice, check }],
+      attempts: [
+        { slot: "builder", round: 0, executionId: "build-1", agentId: "builder-1", itemIds: ["M1"], sent: true },
+        { slot: "reviewer", round: 0, executionId: e1, agentId: "run-all-received-a1", itemIds: ["M1"], sent: true },
+      ],
+    }];
+    const receipt = { id, version, itemId: "M1", check, file: "src/m1.ts", passed: true,
+      observed: { method: "source" as const, readings: [{ line: 8, metric: "padding-top", value: 12, unit: "px" as const }] } };
+    recordDesignReview(seeded, e1, [receipt]);
+    assert.equal(qualityFor([seeded], id)[0].state, "待验证");
     await new FactoryStore(storePath).save([FactoryRunSchema.parse(seeded)]);
 
     let runner!: InstanceType<typeof TestFactoryRunner>;
@@ -2403,6 +2483,14 @@ test("restart recovery: all-received shards auto-finalize; stopped incomplete sh
     assert.equal(finalRun.phase, "review");
     assert.equal(finalRun.status, "ready");
     assert.equal(finalRun.recoveryPending, false);
+    const [reloaded] = await new FactoryStore(storePath).load();
+    const recovered = reloaded.design!.at(-1)!.attempts[1];
+    assert.equal(recovered.pending, undefined);
+    assert.deepEqual(recovered.checks, [receipt]);
+    const [quality] = qualityFor([reloaded], id);
+    assert.equal(quality.state, "已验证");
+    assert.equal(quality.reviewer, e1);
+    assert.equal(quality.observed, "源码核对\n第 8 行 · padding-top = 12px");
   }
 
   {

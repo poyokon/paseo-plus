@@ -16,6 +16,7 @@ import {
   reconcileInterruptedGitRun,
   type DeliveryCommandRunner,
 } from "./delivery";
+import { finishDesignShards } from "./design";
 import type { PaseoApi } from "./profiles";
 import {
   failRun,
@@ -636,6 +637,7 @@ export async function recoverExecution(
           diff.byRepo,
         );
         let next = finalizeParallelReview(runningBase, host.now(), observedFiles, commitEvidence);
+        finishDesignShards(next, runningBase, observedFiles);
         if (diff.aggregate) {
           next = recordDiffStats(next, diff.aggregate, host.now(), diff.byRepo);
         }

@@ -67,7 +67,14 @@ const { routeSlot, availableQuota } = await import("./routing");
 const { FactoryStore } = await import("./store");
 const { RemoteDeliveryDriftError, deliverRun } = await import("./delivery");
 const { registerFactory } = await import("./service");
-const { createFactoryTools } = await import("./tools");
+const { createFactoryTools, FactorySubmitReviewInputSchema } = await import("./tools");
+const { selectDesign, designFor, qualityFor, recordDesignReview, finishDesignShards } = await import("./design");
+const { buildReviewShardPrompt, buildSlotPrompt } = await import("./runner-prompts");
+const { sidebar, answerFromPixels } = await import("../../test-support/design-sidebar");
+const { saveMaterial, visualExtractor, changeRule, readProjectRules, materials } = await import("../design-inbox/visual");
+const { visualQuality } = await import("../../shared/design-visual");
+const { visionTarget } = await import("../design-inbox/vision");
+const { DEFAULT_NEXT_PROMPT_SETTINGS: defaultVisualSettings } = await import("../../shared/next-prompt");
 loader.deregister();
 
 type TurnContext = {
@@ -1277,7 +1284,7 @@ test("auto-rework reuses builder session, enforces hard cap at 2, and requestCha
         await handlers.onSubmitPlan(agentId, {
           summary: "Plan",
           steps: ["Do work"],
-          acceptance: ["Tests pass"],
+          acceptance: ["插件前端侧栏布局"],
           commands: ["npm test"],
           affectedAreas: ["src/x.ts"],
           questions: [],
@@ -1299,6 +1306,10 @@ test("auto-rework reuses builder session, enforces hard cap at 2, and requestCha
           await handlers.onSubmitReview(agentId, {
             verdict: "rework",
             summary: `Blocker round ${reviewCalls}`,
+            designChecks: [{ id: sidebarRule.id, itemId: "M1", version: 1, check: sidebarRule.draft.check,
+              file: reviewCalls === 2 ? "src/not-changed.ts" : "src/index.ts",
+              observed: { method: "geometry", viewportWidth: 390,
+                readings: [{ metric: "padding-top", value: 3, unit: "px" }] }, passed: reviewCalls === 3 }],
             blockers: [`P1: defect #${reviewCalls}`],
             advisories: ["P2: polish log line"],
             unverified: [],
@@ -1324,6 +1335,7 @@ test("auto-rework reuses builder session, enforces hard cap at 2, and requestCha
 
   const feedback: string[][] = [];
   runner = new FactoryRunner({
+    designRules: () => [{ ...sidebarRule, paused: builderCalls > 0 }],
     onDesignFeedback: (_, lines) => {
       feedback.push(lines);
       if (feedback.length === 1) throw new Error("storage unavailable");
@@ -1352,6 +1364,11 @@ test("auto-rework reuses builder session, enforces hard cap at 2, and requestCha
   assert.equal(atCap.status, "ready");
   assert.equal(atCap.reworkRound, 2);
   assert.equal(builderCalls, 3);
+  assert.equal(createdAgents.find(a => a.slot === "builder")?.prompts.filter(p => p.includes(sidebarRule.draft.advice)).length, 3);
+  assert.equal(atCap.review?.coverage, undefined);
+  const designReport = qualityFor(await new FactoryStore(store.filePath).load(), sidebarRule.id);
+  assert.deepEqual(designReport.map(e => [e.round, e.state]), [[0, "未通过"], [1, "待验证"], [2, "待验证"]]);
+  assert.equal(designReport[0].observed, "几何测量 · 视口 390px\npadding-top = 3px");
   assert.equal(reviewCalls, 3);
   assert.equal(
     createdAgents.filter((a) => a.slot === "builder").length,
@@ -16274,4 +16291,370 @@ test("Preview library samples exist only in snapshots and cannot enter recovery 
   assert.deepEqual((await preview.snapshot({ projectId: "unrelated" })).runs, []);
   assert.deepEqual(await preview.readRunsForWorktreeManager(), []);
   assert.deepEqual(await store.load(), []);
+});
+
+const sidebarRule = {
+  id: "c".repeat(64), version: 1, adopted: "2026-12-30T00:00:00.000Z", paused: false,
+  projectId: "proj-1", component: "侧栏", platform: "插件",
+  draft: { problem: "不应发送的原始描述", condition: "窄屏显示侧栏时", advice: "侧栏顶部保留空白", check: "测量首行距顶至少八像素" },
+} as const;
+
+test("design snapshot scopes both reviewer paths to assigned frontend repository, item and revision", () => {
+  const run = createRun({ id: "demo", projectId: "proj-1", projectName: "demo", workspaceId: "demo", workspaceName: "demo",
+    cwd: "/demo", branch: "demo", baseSha: null, worktreeIsolated: true, requirement: "调整侧栏" }, makeClock()());
+  run.plan = { taskKind: "frontend", summary: "插件前端", acceptance: ["侧栏", "按钮"], commands: [], questions: [],
+    steps: ["调整布局"], affectedAreas: [], items: [
+      { id: "M1", criterion: "插件侧栏布局", state: "pending" }, { id: "M2", criterion: "按钮配色", state: "pending" },
+    ] };
+  const read = () => [sidebarRule, { ...sidebarRule, projectId: "server" }];
+  for (const skip of [{ executionKind: "ops-local" as const }, { worktreeIsolated: false }, { projectId: "different" },
+    { plan: { ...run.plan, taskKind: "operations" as const } }, { plan: { ...run.plan, summary: "Web", items: undefined } }]) {
+    const copy = { ...run, ...skip };
+    selectDesign(copy, read);
+    assert.deepEqual(designFor(copy), []);
+  }
+  const repo = { alias: "ui", projectId: "proj-1", isGitRepo: true, worktreeIsolated: true, role: "frontend" } as FactoryRun["repos"][number];
+  run.repos = [repo, { ...repo, projectId: "server", role: "backend", alias: "api" }];
+  selectDesign(run, read);
+  assert.equal(designFor(run).length, 1);
+  assert.equal(designFor(run)[0].alias, "ui");
+  const shard = (id: string) => buildReviewShardPrompt(run, { id: "s", itemIds: [id] }, [], null, null);
+  assert.match(shard("M1"), /测量首行距顶/);
+  assert.match(shard("M1"), /"targets":\[{"metric":"padding-top","unit":"px","value":8,"op":">="}/);
+  assert.match(shard("M1"), /readings/);
+  assert.doesNotMatch(shard("M2"), /readings/);
+  assert.doesNotMatch(buildSlotPrompt(run, "builder", [], null, null), /"targets"|readings/);
+  assert.doesNotMatch(shard("M2"), /测量首行距顶/);
+  assert.doesNotMatch(buildSlotPrompt(run, "planner", [], null, null), /侧栏顶部/);
+  run.reworkRound++;
+  selectDesign(run, () => []);
+  assert.match(buildSlotPrompt(run, "builder", [], null, null), /侧栏顶部/);
+  run.requirementRevision++;
+  selectDesign(run, () => [{ ...sidebarRule, paused: true }]);
+  assert.deepEqual(designFor(run), []);
+});
+
+test("factory dispatch freezes project design after workspace attachment and sends checks to independent reviewer", async t => {
+  const dir = await makeTempDir(t);
+  const hostChecks = createFakeHostChecks();
+  const old = process.env.PASEO_PLUS_DATA_DIR;
+  process.env.PASEO_PLUS_DATA_DIR = dir;
+  const store = new FactoryStore();
+  t.after(() => {
+    if (old === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+    else process.env.PASEO_PLUS_DATA_DIR = old;
+  });
+  const { id } = saveMaterial(sidebar(), "侧栏视觉层级");
+  const settings = { ...defaultVisualSettings, backend: "openai-compatible" as const, model: "test-vision" };
+  const vision = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const url = JSON.parse(String(init.body)).messages[1].content[1].image_url.url;
+    return Response.json({ choices: [{ message: { content: JSON.stringify({
+      ...sidebarRule.draft, region: "左侧", evidence: "深灰色侧栏有五条浅灰色横条", proof: answerFromPixels(url),
+    }) } }] });
+  });
+  const extract = visualExtractor({ readNextPromptSettings: async () => settings });
+  const { problem, advice, condition, check: criterion } = await extract({ id, consentTarget: visionTarget(settings) });
+  vision.mock.restore();
+  changeRule({ id, action: "confirm", projectId: "proj-1", component: "侧栏", platform: "插件",
+    draft: { problem, advice, condition, check: criterion } });
+  let reads = 0;
+  const runner = new FactoryRunner({ store, settings: async () => DEFAULT_FACTORY_SETTINGS,
+    prepareInvestigation: makeFakePrepareInvestigation(dir), prepareWorktree: makeFakePrepareWorktree(dir),
+    hostChecks: hostChecks.manager, designRules: () => { reads++; return readProjectRules(); }, now: makeClock() });
+  t.after(() => runner.close());
+  const { paseo, sentPrompts } = createFakePaseo(() => runner.getToolHandlers(), async ({ slot, agentId, handlers }) => {
+    if (slot === "builder") {
+      changeRule({ id, action: "pause" });
+      await handlers.onRunChecks(agentId, { command: "npm test" });
+      await handlers.onSubmitBuild(agentId, { summary: "built", changedFiles: ["src/index.ts"], commitSha: null });
+    } else if (slot === "reviewer") {
+      await handlers.onSubmitReview(agentId, { verdict: "approved", summary: "independent check", blockers: [], advisories: [],
+        designChecks: [{ id, itemId: "M1", version: 1, check: sidebarRule.draft.check,
+          file: "src/index.ts", observed: { method: "computed-style", viewportWidth: 390,
+            readings: [{ metric: "padding-top", value: 12, unit: "px" }] }, passed: true }],
+        unverified: [], commitSha: null });
+    }
+  });
+  const started = await runner.startRun({ projectId: "proj-1", requirement: "插件前端侧栏布局", skipPlanConfirm: true,
+    approvedPlan: { summary: "插件前端侧栏布局", taskKind: "frontend", executionKind: "git-code", steps: ["调整侧栏"],
+      acceptance: ["插件侧栏顶部留白"], commands: ["npm test"], affectedAreas: [], questions: [] }, stopAt: "preview" }, paseo);
+  await runner.waitForIdle(started.id);
+  const result = await runner.getRun(started.id);
+  assert.equal(result?.status, "ready", result?.lastError ?? "");
+  assert.equal(reads, 1);
+  assert.match(sentPrompts[0].prompt, /侧栏顶部保留空白/);
+  assert.doesNotMatch(sentPrompts[0].prompt, /不应发送|测量首行/);
+  assert.match(sentPrompts[1].prompt, /测量首行距顶/);
+  assert.match(sentPrompts[1].prompt, /"targets":\[{"metric":"padding-top"/);
+  assert.match(sentPrompts[1].prompt, /computed-style/);
+  assert.notEqual(sentPrompts[0].agentId, sentPrompts[1].agentId);
+  const persisted = FactoryRunSchema.parse(JSON.parse(await readFile(store.filePath, "utf8"))[0]);
+  const report = () => qualityFor([persisted], id)[0];
+  assert.equal(report().state, "已验证");
+  let readReport: ((input: { id: string }) => Promise<unknown>) | undefined;
+  const close = registerFactory({
+    registerSettings: () => ({ subscribe: () => () => {} }),
+    addHook: () => () => {},
+    handle(contract: { name: string }, handler: typeof readReport) {
+      if (contract.name === visualQuality.name) readReport = handler;
+    },
+  } as unknown as PluginServerContext);
+  t.after(close);
+  assert.ok(readReport);
+  assert.deepEqual(visualQuality.output.parse(await readReport({ id })), [report()]);
+  assert.deepEqual(await readReport({ id: "0".repeat(64) }), []);
+  assert.equal(materials()[0].rule?.paused, true);
+  assert.equal(materials()[0].rule?.id, id);
+  assert.doesNotMatch(JSON.stringify(persisted.design), /不应发送|侧栏视觉层级|五条浅灰色横条|data:image/);
+  t.diagnostic("mock vision + fake agents · " + JSON.stringify({ id, ...report() }));
+  const attempts = persisted.design![0].attempts;
+  const check = attempts[1].checks![0];
+  const receipt = (update: Partial<typeof check>) => recordDesignReview(persisted, attempts[1].executionId,
+    [{ ...check, ...update }], persisted.review!, ["src/index.ts"]);
+  assert.equal(report().file, check.file);
+  for (const invalid of [{ version: 2 }, { itemId: "M2" }, { observed: "测试全部通过" }, { file: "elsewhere" },
+    { observed: "开发自述侧栏间距为 12px" }, { check: "其他条件" }]) {
+    receipt(invalid);
+    assert.equal(report().state, "待验证");
+  }
+  receipt({ passed: false });
+  assert.equal(report().state, "待验证");
+  assert.match(report().reason!, /矛盾/);
+  receipt({ passed: false, observed: { method: "geometry", viewportWidth: 390,
+    readings: [{ metric: "padding-top", value: 3, unit: "px" }] } });
+  assert.equal(report().state, "未通过");
+  attempts[1].sent = false;
+  assert.equal(report().state, "已送达");
+  assert.equal(report().reviewer, undefined);
+  attempts[0].sent = false;
+  assert.equal(report().state, "已选用");
+  attempts[1].sent = attempts[0].sent = true;
+  attempts[1].agentId = attempts[0].agentId;
+  assert.notEqual(report().state, "已验证");
+});
+
+test("lost send acknowledgment never promotes selected design constraints to delivered", async t => {
+  const dir = await makeTempDir(t);
+  const runner = new FactoryRunner({ store: new FactoryStore(join(dir, "runs.json")),
+    settings: async () => DEFAULT_FACTORY_SETTINGS, prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir), hostChecks: createFakeHostChecks().manager,
+    designRules: () => [sidebarRule], now: makeClock() });
+  t.after(() => runner.close());
+  const { paseo } = createFakePaseo(() => runner.getToolHandlers(), async () => {},
+    { afterSend: () => { throw new Error("lost acknowledgement"); } });
+  const started = await runner.startRun({ projectId: "proj-1", requirement: "插件前端侧栏布局", skipPlanConfirm: true,
+    approvedPlan: { summary: "插件侧栏", executionKind: "git-code", steps: ["调整侧栏"], acceptance: ["插件侧栏布局"],
+      commands: [], affectedAreas: [], questions: [] }, stopAt: "preview" }, paseo);
+  await runner.waitForIdle(started.id);
+  const run = (await runner.getRun(started.id))!;
+  assert.equal(run.status, "interrupted");
+  assert.equal(qualityFor([run], sidebarRule.id)[0].state, "已选用");
+});
+
+function designReceiptFixture(check = "检查侧栏 CSS 的顶部内边距与条目纵向间距是否均为 12px。") {
+  const run = createRun({ id: "demo", projectId: "proj-1", projectName: "demo", workspaceId: "demo", workspaceName: "demo",
+    cwd: "/demo", branch: "demo", baseSha: null, worktreeIsolated: true, requirement: "Web 侧栏" }, makeClock()());
+  const { id, version, projectId, component, draft: { condition, advice } } = sidebarRule;
+  const file = "sidebar.css", itemId = "M1";
+  run.design = [{ revision: run.requirementRevision, bindings: [
+    { id, version, projectId, component, itemId, alias: "ui", platform: "Web", condition, advice, check },
+  ], attempts: [
+    { slot: "builder", round: 0, executionId: "build", agentId: "dev", itemIds: [itemId], sent: true },
+    { slot: "reviewer", round: 0, executionId: "review", agentId: "qa", itemIds: [itemId], sent: true },
+  ] }];
+  const review = { verdict: "approved" as const, unverified: [] as string[], coverage: { items: [
+    { id: itemId, passed: true, evidence: "独立核对样式表", files: [file] },
+  ], outsideScope: [] } };
+  const receipt = { id, version, itemId, check, file, passed: true };
+  const report = () => visualQuality.output.parse(qualityFor([FactoryRunSchema.parse(JSON.parse(JSON.stringify(run)))], id))[0];
+  function submit(observed: import("../../shared/factory").DesignCheck["observed"], passed = true) {
+    recordDesignReview(run, "review", [{ ...receipt, observed, passed }], review, [file]);
+    return report();
+  }
+  function historical(observed: string) {
+    run.design![0].attempts[1].checks = [{ ...receipt, observed }];
+    const before = JSON.stringify(run);
+    const row = report();
+    assert.equal(JSON.stringify(run), before);
+    return row;
+  }
+  return { run, review, receipt, report, submit, historical };
+}
+
+const sourceObservation = "独立读取 sidebar.css、index.html 及 git diff：nav.sidebar 采用 flex-direction: column 纵向排列链接，sidebar.css 第 8 行 padding: 12px 16px（顶部内边距 12px），第 9 行 gap: 12px（条目纵向间距 12px），均使用直接像素值且均为 12px。";
+
+const rangeObservation = "核对 CSS、HTML 与 Git 差异：index.html 为 nav.sidebar 垂直导航并引入 sidebar.css；sidebar.css 第 2-10 行 .sidebar 为 flex column，padding 为 12px 16px（顶部内边距 12px），gap 为 12px（条目纵向间距 12px），均为直接像素值且 .sidebar a 无额外外边距。";
+
+test("design receipt historical source ranges are locations, never extra measurements", () => {
+  const { historical } = designReceiptFixture();
+  for (const location of ["第 2-10 行", "第2–10行", "第 2 至 10 行", "第 2 行", ""]) {
+    const text = rangeObservation.replace("第 2-10 行", location);
+    assert.equal(historical(text).state, "已验证", location);
+    assert.equal(historical(text).observed, text);
+  }
+  for (const text of [rangeObservation.replace("第 2-10 行", "2-10px"), rangeObservation + "另测得 21px。",
+    rangeObservation.replace("gap 为 12px", "gap 为 2-12px"), rangeObservation.replace("第 2-10 行", "第 2-10px 行")]) {
+    assert.equal(historical(text).state, "待验证", text);
+  }
+});
+
+const nonObservations = ["跳过实测，顶部内边距和条目间距均为 12px。", "明日实测顶部内边距和条目间距均为 12px。",
+  "照抄检查项，核对 CSS 顶部内边距和条目间距均为 12px。", "下周独立读取 padding-top: 12px，row-gap: 12px。",
+  "核对 CSS，明日实测顶部内边距和条目间距均为 12px。", "读取样式表后跳过核对，padding-top: 12px，row-gap: 12px。"];
+
+test("design receipt history requires affirmative inspection, not embedded action words", () => {
+  const { historical } = designReceiptFixture();
+  for (const text of nonObservations) assert.equal(historical(text).state, "待验证", text);
+});
+
+test("design receipt new review schema excludes all free text including valid historical evidence", () => {
+  const { review, receipt } = designReceiptFixture();
+  for (const observed of [...nonObservations, sourceObservation, rangeObservation]) {
+    const result = FactorySubmitReviewInputSchema.safeParse({ ...review, summary: "逐项核验", designChecks: [{ ...receipt, observed }] });
+    assert.equal(result.success, false, observed);
+    assert.match(result.error!.message, /readings/);
+  }
+});
+
+test("design receipt direct submission cannot fall back to historical parsing", () => {
+  const { submit } = designReceiptFixture();
+  for (const text of [...nonObservations, sourceObservation]) {
+    const row = submit(text);
+    assert.equal(row.state, "待验证", text);
+    assert.match(row.reason!, /readings/);
+  }
+});
+
+test("design receipt requires the full target, including qualitative conditions", () => {
+  const observed = { method: "source" as const, readings: [{ line: 5, metric: "width", unit: "px" as const, value: 160 }] };
+  for (const check of ["检查侧栏宽度为 160px，文案须清晰可见。", "检查侧栏宽度为 160px 并保持可读。",
+    "文字清晰，检查侧栏宽度为 160px。", "检查侧栏宽度为 160px；支持滚动。"]) {
+    const { run, receipt, review, report } = designReceiptFixture(check);
+    review.coverage.items[0].evidence = "只核对了 sidebar.css 第 5 行宽度为 160px";
+    const parsed = FactorySubmitReviewInputSchema.parse({ ...review, summary: "逐项核验", designChecks: [{ ...receipt, observed }] });
+    recordDesignReview(run, "review", parsed.designChecks!, review, [receipt.file]);
+    assert.equal(report().state, "待验证", check);
+    assert.match(report().reason!, /完整/);
+  }
+  assert.equal(designReceiptFixture("检查侧栏宽度为 160px。").submit(observed).state, "已验证");
+});
+
+test("design receipt accepts equivalent independent observations without depending on CSS case", () => {
+  const { historical } = designReceiptFixture();
+  for (const text of [sourceObservation, sourceObservation.replaceAll("css", "CSS"), sourceObservation.replace("读取", "核对"),
+    rangeObservation.replace("核对 CSS", "独立查阅 css"), "已核对 sidebar.css 第 3—7 行，padding-top:12px，row-gap:12px。",
+    "独立查阅样式表，padding-top: 12PX，row-gap: 12px。", "实际量得顶部内边距和条目纵向间距均为 12 像素。",
+    "复查 CSS，padding 为 12px 16px，gap 为 12px。", "通过 getComputedStyle 读取 paddingTop=12px，rowGap=12px。"]) {
+    assert.equal(historical(text).state, "已验证", text);
+  }
+});
+
+test("design receipt does not trust positive flags for plans, missing, conflicting or uncertain data", () => {
+  const { historical } = designReceiptFixture();
+  for (const text of ["尚未实际测量顶部内边距，目标是 12px。", "计划检查侧栏间距，设计要求为 12px。",
+    "已测量侧栏顶部为 4px，条目间距为 21px。", "尚未实际测量顶部内边距和条目间距，均应为 12px。",
+    "已核对侧栏顶部内边距为 12px。", "实测顶部内边距和条目间距可能均为 12px。",
+    "独立读取 padding-top: 4px，gap: 21px，设计目标均为 12px。", sourceObservation.replace("12px 16px", "4px 16px"),
+    sourceObservation.replace("gap: 12px", "gap: 21px"), sourceObservation + "但实测间距为 21px。",
+    "开发说实测顶部内边距和条目间距均为 12px。", "实测顶部内边距为 12em，条目间距为 12px。",
+    "明天核对 padding-top: 12px，gap: 12px。", "实测顶部内边距为 12px，column-gap: 12px。",
+    "检查侧栏 CSS 的顶部内边距与条目纵向间距均为 12px。", sourceObservation + "实际间距有矛盾。"]) {
+    assert.equal(historical(text).state, "待验证", text);
+  }
+});
+
+test("design receipt compares each measurement against the snapshot, preserving reasons and evidence across reload", () => {
+  const { submit, receipt, review, run, report } = designReceiptFixture();
+  const top = { metric: "padding-top", value: 12, unit: "px" as const, line: 8 };
+  const gap = { metric: "row-gap", value: 12, unit: "px" as const, line: 9 };
+  const observed = { method: "source" as const, readings: [top, gap] };
+  const payload = { ...review, summary: "逐项核验", designChecks: [{ ...receipt, observed }] };
+  assert.deepEqual(FactorySubmitReviewInputSchema.parse(payload).designChecks, payload.designChecks);
+  for (const invalid of [{ ...observed, method: "planned" }, { ...observed, expected: 12 }, { ...observed, readings: [] }]) {
+    assert.equal(FactorySubmitReviewInputSchema.safeParse({ ...payload, designChecks: [{ ...receipt, observed: invalid }] }).success, false);
+  }
+  const row = submit(observed);
+  assert.equal(row.state, "已验证");
+  assert.match(row.observed!, /源码核对.*第 8 行.*padding-top = 12px.*第 9 行.*row-gap = 12px/s);
+  for (const readings of [[top], [top, top], [gap, { ...top, value: 4 }], [top, { ...gap, unit: "rem" as const }],
+    [top, gap, { ...gap, value: 21 }], [top, { ...gap, line: undefined }], [top, { ...gap, metric: "width" }]]) {
+    const rejected = submit({ ...observed, readings });
+    assert.equal(rejected.state, "待验证");
+    assert.ok(rejected.reason);
+    assert.equal(rejected.observed, undefined);
+  }
+  assert.equal(submit({ ...observed, method: "geometry" }).state, "待验证");
+  const failed = { ...observed, readings: [{ ...top, value: 4 }, { ...gap, value: 21 }] };
+  assert.equal(submit(failed, false).state, "未通过");
+  assert.equal(submit(failed, true).state, "待验证");
+  review.unverified.push("缺少独立检查");
+  assert.match(submit(observed).reason!, /未验证/);
+  review.unverified = [];
+  review.coverage.items[0].files = [];
+  assert.match(submit(observed).reason!, /验收项/);
+  recordDesignReview(run, "review", [], review, [receipt.file]);
+  assert.equal(report().state, "待验证");
+  assert.match(report().reason!, /未收到/);
+  recordDesignReview(run, "review", [...payload.designChecks, ...payload.designChecks], review, [receipt.file]);
+  assert.match(report().reason!, /重复/);
+});
+
+test("design receipt revalidates legacy data without reconstructing missing evidence or persisting rejected content", () => {
+  const { run, receipt, report, submit } = designReceiptFixture();
+  const old = run.design![0].attempts[1];
+  old.checks = [{ ...receipt, observed: "已测量侧栏顶部为 4px，条目间距为 21px。" }];
+  const before = JSON.stringify(run);
+  assert.equal(report().state, "待验证");
+  assert.equal(JSON.stringify(run), before);
+  old.checks = [{ ...receipt, observed: sourceObservation }];
+  assert.equal(report().state, "已验证");
+  old.checks = [];
+  assert.equal(report().state, "待验证");
+  assert.equal(submit(sourceObservation + " token=private-test").state, "待验证");
+  assert.doesNotMatch(JSON.stringify(run), /private-test/);
+  const bounded = designReceiptFixture("检查按钮字号至少 14px，圆角不超过 6px。");
+  assert.equal(bounded.historical("读取样式表 font-size: 15px; border-radius: 4px").state, "已验证");
+  assert.equal(bounded.historical("读取样式表 font-size: 15px; border-radius: 8px").state, "待验证");
+  assert.equal(designReceiptFixture("检查按钮布局是否合理").historical("检查按钮宽度为 12px。").state, "待验证");
+});
+
+test("design receipt shard finalization keeps rejection reasons, verifies assignment and never revives invalid readings", () => {
+  const { run, receipt, review } = designReceiptFixture();
+  const executionId = randomUUID();
+  run.design![0].attempts[1].executionId = executionId;
+  run.reviewShards = [{ id: "s1", executionId, agentId: "qa", status: "approved", received: true,
+    requirementRevision: run.requirementRevision, reworkRound: 0, itemIds: ["M1"], workspaceId: null, verdict: "approved",
+    summary: "ok", blockers: [], advisories: [], unverified: [], commitSha: null, startedAt: null, finishedAt: null, error: null }];
+  run.review = { ...review, summary: "ok", blockers: [], advisories: [], at: makeClock()(), commitSha: null };
+  function finalize(observed: import("../../shared/factory").DesignCheck["observed"], itemId = "M1") {
+    run.reviewShards![0].itemIds = [itemId];
+    recordDesignReview(run, executionId, [{ ...receipt, observed }]);
+    const copy = FactoryRunSchema.parse(JSON.parse(JSON.stringify(run)));
+    assert.equal(qualityFor([copy], receipt.id)[0].state, "待验证");
+    finishDesignShards(copy, run, [receipt.file]);
+    return qualityFor([copy], receipt.id)[0];
+  }
+  for (const text of [...nonObservations, sourceObservation]) {
+    const row = finalize(text);
+    assert.equal(row.state, "待验证");
+    assert.match(row.reason!, /readings/);
+  }
+  const readings = [{ metric: "padding-top", value: 12, unit: "px" as const, line: 8 },
+    { metric: "row-gap", value: 12, unit: "px" as const, line: 9 }];
+  const measured = { method: "source" as const, readings };
+  const rejected = finalize({ ...measured, readings: [readings[0], { ...readings[1], value: 21 }] });
+  assert.equal(rejected.state, "待验证");
+  assert.match(rejected.reason!, /矛盾/);
+  assert.equal(finalize(measured, "M2").state, "待验证");
+  assert.equal(finalize(measured).state, "已验证");
+  // Recovery must not promote a persisted text pending entry into a new check.
+  const attempt = run.design![0].attempts[1];
+  attempt.pending = [{ ...receipt, observed: rangeObservation }];
+  const resumed = FactoryRunSchema.parse(run);
+  finishDesignShards(resumed, run, [receipt.file]);
+  assert.match(qualityFor([resumed], receipt.id)[0].reason!, /readings/);
+  assert.equal(attempt.pending[0].observed, rangeObservation);
+  receipt.check += "文案须清晰可见。";
+  run.design![0].bindings[0].check = receipt.check;
+  assert.match(finalize(measured).reason!, /完整/);
 });

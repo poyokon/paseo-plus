@@ -1,3 +1,4 @@
+import { designPrompt } from "./design";
 import { createHash } from "node:crypto";
 import {
   FACTORY_DOCKER_MODE_LABELS,
@@ -294,6 +295,7 @@ export function buildSlotPrompt(
       : `用户需求：\n${run.requirement}`,
     ...formatDockerEnvSection(previewEnv, stagingEnv),
     ...formatUserConstraintsSection(run),
+    ...designPrompt(run, slot),
     ...(run.recoveryLimits ?? []).map(limit => `恢复限制（持续有效，不扩大范围）：${limit}`),
     ...(run.projectMvps ?? []).map(mvp => `用户确认的项目 MVP（按项目隔离，仅作边界）：${JSON.stringify(mvp)}`),
     ...(run.plan?.items ? [
@@ -489,6 +491,7 @@ export function buildReviewShardPrompt(
     ...(run.requirementRevision > 1 ? [`需求修订版本：v${run.requirementRevision}`] : []),
     ...(run.branch ? [`隔离分支：${run.branch}`] : []),
     ...formatMultiRepoSection(run, options?.repoDetectedCommands),
+    ...designPrompt(run, "reviewer", shard.itemIds),
     `原始背景（只保留限制，不据此增项）：\n${run.requirement}`,
     ...formatDockerEnvSection(previewEnv, stagingEnv),
     ...formatUserConstraintsSection(run),

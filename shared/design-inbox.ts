@@ -65,6 +65,7 @@ export const proposal = z.strictObject({
     z.strictObject({ kind: z.literal("external-radar"), sourceUrl: z.url({ protocol: /^https$/ }), name: text }),
   ]),
   diffSummary: text.max(2000), draft: ruleSchema, previousDraft: ruleSchema.optional(),
+  refined: z.boolean().optional(), previousRefined: z.boolean().optional(),
   appliedAt: z.iso.datetime().optional(), appliedPath: text.optional(),
 });
 export type Proposal = z.infer<typeof proposal>;

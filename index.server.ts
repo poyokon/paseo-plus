@@ -7,6 +7,7 @@ import { registerObservatoryStats } from "./server/observatory-stats/service";
 import { botsSettings, DEFAULT_BOTS_SETTINGS } from "./shared/bots";
 import { registerBots } from "./server/bots/service";
 import { UpstreamBots } from "./server/bots/upstream";
+import { registerVisual, readProjectRules } from "./server/design-inbox/visual";
 import { registerDesignInbox } from "./server/design-inbox/service";
 import { proposalActions } from "./server/design-inbox/actions";
 import { InboxStore } from "./server/design-inbox/store";
@@ -88,6 +89,7 @@ export default function contribute(server: PluginServerContext) {
   });
   const inbox = new InboxStore();
   const designAI = { readNextPromptSettings: () => readNextPromptSettings(true) };
+  registerVisual(server, designAI);
   const radar = new Radar(inbox, designAI);
   registerDesignInbox(server, inbox, {
     ...proposalActions(inbox, designAI), scan: force => radar.scan(force), reschedule: () => radar.reschedule(),
@@ -95,6 +97,7 @@ export default function contribute(server: PluginServerContext) {
   radar.reschedule();
   const cleanupFactory = registerFactory(server, {
     bots: cleanupBots.bridge,
+    designRules: readProjectRules,
     onDesignFeedback: (run, feedback, paths) => {
       const candidates = learn(run, feedback, paths);
       if (candidates.length) return inbox.collect(candidates);
