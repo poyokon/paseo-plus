@@ -2335,8 +2335,9 @@ function reviewSeedFactory(now: () => string) {
   };
 }
 
-for (const drift of [false, true]) {
-  test(`Bot recovery tracks both reviewers and reuses only unchanged evidence (drift=${drift})`, async t => {
+for (const scenario of ["clean", "drift", "late-receipt"]) {
+  test(`Bot recovery tracks both reviewers and reuses only unchanged evidence (${scenario})`, async t => {
+    const drift = scenario === "drift";
     const dir = await makeTempDir(t);
     const now = makeClock();
     const buildSeedRun = reviewSeedFactory(now);
@@ -2385,6 +2386,13 @@ for (const drift of [false, true]) {
       runId: run.id, expectedRevision: failed.revision, originAgentId: "lead", originWorkspaceId: "ws-lead", action: "retry",
     }, harness.paseo);
     assert.equal(waiting.botRecovery?.workers.length, 2);
+    if (scenario === "late-receipt") {
+      const caller = { workspaceId: run.workspaceId, cwd: run.cwd,
+        executionId: run.reviewShards![1]!.executionId, paseo: harness.paseo };
+      await assert.rejects(async () => runner.getToolHandlers().onSubmitReview(second.id, {
+        verdict: "approved", summary: "Late M2", blockers: [], advisories: [], unverified: [], commitSha: null,
+      }, caller), /核对回执/);
+    }
     second.status = "idle";
     await runner.peerTurnEnded(second.id, harness.paseo);
     assert.equal(harness.createdAgents.length, 0);
@@ -2392,6 +2400,11 @@ for (const drift of [false, true]) {
     await runner.peerTurnEnded(first.id, harness.paseo);
     await runner.waitForIdle(run.id);
     const result = (await runner.getRun(run.id))!;
+    if (scenario === "late-receipt") {
+      assert.equal(result.botRecovery?.state, "held");
+      assert.equal(harness.createdAgents.length, 0);
+      return;
+    }
     assert.deepEqual(harness.createdAgents.map(agent => agent.shardId), drift ? [] : ["shard-2"]);
     if (drift) assert.match(result.lastError ?? "", /作废/);
     else assert.equal(result.status, "ready", result.lastError ?? "");

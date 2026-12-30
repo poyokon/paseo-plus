@@ -1,5 +1,22 @@
 import { getRunRepos, type FactoryRun } from "../../shared/factory";
 
+export function endsUserPause(kind: string) {
+  return ["run_interrupted", "run_resumed", "run_retried", "execution_resumed", "execution_preserved",
+    "requirement_changed", "changes_requested"].includes(kind);
+}
+
+export function interruptionSource(run: FactoryRun) {
+  if (run.status !== "interrupted") return;
+  if (run.pausedByUser) return "user";
+  const events = run.events ?? [];
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index]!;
+    if (event.kind === "run_paused" && event.slot === "user") return "user";
+    if (event.kind === "run_interrupted") return "host";
+    if (endsUserPause(event.kind)) break;
+  }
+}
+
 export function isIsolatedLocalBuild(run: FactoryRun): boolean {
   return run.executionKind === "git-code" && !run.archivedAt && !run.legacyRemoteRecovery && !run.delivery &&
     !run.prUrl && !run.prNumber && !run.permissionWaitingAgentIds?.length &&
@@ -31,6 +48,14 @@ export function currentBotRecovery(run: FactoryRun) {
 export function waitingForBotRecovery(run: FactoryRun) {
   const entry = currentBotRecovery(run);
   return entry?.state === "waiting" ? entry : undefined;
+}
+
+export function isPendingBotDispatch(run: FactoryRun) {
+  if (run.slotExecution || run.phase !== "build" || run.reviewShards?.some(shard => shard.status === "running")) {
+    return false;
+  }
+  if (run.evidenceOnly && (run.botEvidence?.owner || run.botEvidence?.fingerprints)) return true;
+  return currentBotRecovery(run)?.state === "attempted";
 }
 
 export function isPendingPreview(run: FactoryRun): boolean {

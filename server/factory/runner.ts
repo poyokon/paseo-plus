@@ -201,12 +201,14 @@ import {
   matchesSlot,
   progressDetailForSlot,
 } from "./runner-prompts";
-import { currentBotRecovery, isHostCheckpoint, isPendingPreview, waitingForBotRecovery } from "./recovery-policy";
+import { currentBotRecovery, isHostCheckpoint, isPendingBotDispatch, isPendingPreview, waitingForBotRecovery } from "./recovery-policy";
+import { recoverBotCheckpoint } from "./bot-checkpoint";
 import { recoverBotTask } from "./bot-recovery";
 import { checkBotEvidence, startBotEvidence } from "./bot-evidence";
 import { BotRecoveryWatches } from "./bot-recovery-watches";
 import {
   MAX_BUSY_WINDOWS,
+  matchesRecoveryReceipt,
   holdForRecovery as holdForRecoveryHelper,
   inspectRecoveryAgents as inspectRecoveryAgentsHelper,
   isReconcileCandidate as isReconcileCandidateHelper,
@@ -697,6 +699,7 @@ export class FactoryRunner {
         if (botRecovery.state === "waiting") this.startupCandidates.add(previous.id);
         return previous;
       }
+      if (previous.status === "interrupted" && isPendingBotDispatch(previous)) return previous;
       if (["ready", "needs_input"].includes(previous.status) && previous.slotExecution?.received) {
         const next = { ...previous, recoveryPending: true };
         recoveredTransitions.push({ previous, next });
@@ -882,7 +885,8 @@ export class FactoryRunner {
         }
         if (isFactoryTerminalPhase(run.phase) || !run.recoveryPending || !(isServiceInterruptedRun(run) ||
             ["ready", "needs_input"].includes(run.status))) return;
-        await this.recoverExecution(run, paseo);
+        if (isPendingBotDispatch(run)) await recoverBotCheckpoint(this.recoveryHost(), this.bots, run, paseo);
+        else await this.recoverExecution(run, paseo);
       }).then(() => {
         const run = this.runs.get(id);
         if (this.recoveredAgents.has(id) || this.recoveredShardAgents.has(id) || run?.status === "running" ||
@@ -896,10 +900,10 @@ export class FactoryRunner {
     if (!this.closed) this.botWatches.update(run, paseo, id => this.peerTurnEnded(id, paseo));
   }
 
-  private recoverBot(run: FactoryRun, paseo: PaseoApi, start?: { input: ConversationAction; botId: string }) {
+  private recoverBot(run: FactoryRun, paseo: PaseoApi, start?: { input: ConversationAction; botId: string }, receiptAgentId?: string) {
     this.assertNoCriticalRemoteStep(run.id, "自动恢复");
     return recoverBotTask(this.recoveryHost(), this.bots, run, paseo,
-      (current, retried) => this.commitRetry(current, retried, paseo), start);
+      (current, retried) => this.commitRetry(current, retried, paseo), start, receiptAgentId);
   }
 
   private recoveryHost(): RecoveryHost {
@@ -4659,8 +4663,11 @@ export class FactoryRunner {
   private async resolveSlotCallback(
     agentId: string, caller: SlotToolCaller | undefined, receiptSlot?: FactorySlot,
   ): Promise<AgentBinding> {
+    const watched = caller && receiptSlot && [...this.runs.values()].find(item =>
+      waitingForBotRecovery(item)?.workers.includes(agentId) && matchesRecoveryReceipt(item, agentId, caller, receiptSlot));
+    if (watched) this.startupCandidates.delete(watched.id);
     if (caller) this.bindPaseo(caller.paseo);
-    const run = [...this.runs.values()].find(
+    const run = watched || [...this.runs.values()].find(
       (item) =>
         item.recoveryPending &&
         (item.slotExecution?.agentId === agentId ||
@@ -4669,36 +4676,23 @@ export class FactoryRunner {
           )),
     );
     if (run) {
-      await this.startupRecovery.get(run.id);
-      await this.runQueues.get(run.id);
+      if (!watched) {
+        await this.startupRecovery.get(run.id);
+        await this.runQueues.get(run.id);
+      }
       if (caller && receiptSlot) await this.enqueue(run.id, async () => {
         const current = this.requireRun(run.id);
-        const execution = current.slotExecution;
-        const matchingSerial =
-          execution &&
-          !execution.received &&
-          execution.agentId === agentId &&
-          execution.slot === receiptSlot &&
-          execution.workspaceId === caller.workspaceId &&
-          current.cwd === caller.cwd &&
-          execution.id === caller.executionId;
-        const matchingShard =
-          receiptSlot === "reviewer" &&
-          current.reviewShards?.some(
-            (shard) =>
-              shard.status === "running" &&
-              !shard.received &&
-              shard.agentId === agentId &&
-              shard.workspaceId === caller.workspaceId &&
-              current.cwd === caller.cwd &&
-              shard.executionId === caller.executionId,
-          );
-        if (current.recoveryPending && isServiceInterruptedRun(current) && (matchingSerial || matchingShard)) {
-          const next = await this.recoverExecution(current, caller.paseo, undefined, true);
-          if ((this.recoveredAgents.has(run.id) || this.recoveredShardAgents.has(run.id)) && next.status === "running") {
-            const paseo = this.serverPaseo ?? caller.paseo;
-            setImmediate(() => this.scheduleDrive(run.id, paseo));
-          }
+        if (!matchesRecoveryReceipt(current, agentId, caller, receiptSlot)) return;
+        const waiting = waitingForBotRecovery(current);
+        if (!waiting && (!current.recoveryPending || !isServiceInterruptedRun(current) ||
+            currentBotRecovery(current)?.state === "held")) return;
+        const next = waiting
+          ? await this.recoverBot(current, caller.paseo, undefined, agentId)
+          : await this.recoverExecution(current, caller.paseo, undefined, true);
+        if (waiting && next.status !== "running") throw new Error(next.lastError ?? "原岗位回执待核实");
+        if ((this.recoveredAgents.has(run.id) || this.recoveredShardAgents.has(run.id)) && next.status === "running") {
+          const paseo = this.serverPaseo ?? caller.paseo;
+          setImmediate(() => this.scheduleDrive(run.id, paseo));
         }
       });
     }

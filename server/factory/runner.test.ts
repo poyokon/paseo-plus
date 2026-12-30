@@ -13426,8 +13426,8 @@ async function recoveryFixture(t: TestContext, originalSlot: FactorySlot = "buil
   };
 }
 
-async function botRecoveryFixture(t: TestContext, realGit = false) {
-  const f = await recoveryFixture(t);
+async function botRecoveryFixture(t: TestContext, realGit = false, slot: "builder" | "reviewer" = "builder") {
+  const f = await recoveryFixture(t, slot);
   const bot = botRecordSchema.parse({
     id: "bot", name: "Recovery", roleTitle: "", avatar: { kind: "icon", value: "Bot", accent: "#aabbcc" },
     scope: { mode: "selected_projects", projectIds: ["proj-1"] }, persona: { systemPrompt: "", tone: "" },
@@ -13439,6 +13439,10 @@ async function botRecoveryFixture(t: TestContext, realGit = false) {
   const bots = { autonomy, resolveBotForAgent: async () => bot, resolveActiveAgentForBot: async () => bot };
   const run = FactoryRunSchema.parse({ ...f.original, status: "failed", activeAgentId: null, autoMergePr: false,
     originBotId: bot.id, originAgentId: "lead", originWorkspaceId: "ws-lead", lastError: "Transport closed" });
+  if (slot === "reviewer") {
+    run.build = submittedCheckpoint(run).build;
+    f.head(run.build!.commitSha!);
+  }
   const command = promisify(execFile);
   const git = async (cwd: string, ...args: string[]) => (await command("git", [
     "-C", cwd, "-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgSign=false",
@@ -13551,6 +13555,167 @@ for (const scenario of ["verified", "missing-proof", "wrong-proof", "wrong-comma
     assert.equal(f.fake.createdAgents.length, 1);
   });
 }
+
+test("Bot recovery keeps a manual pause through checks and reload until manual resume", async t => {
+  const f = await botRecoveryFixture(t);
+  const runner = f.boot();
+  const waiting = await f.request(runner);
+  f.autonomy.clearAutomatedTurn("lead");
+  const paused = await runner.controlRun({ runId: f.run.id, expectedRevision: waiting.revision, action: "pause" }, f.paseo);
+  assert.equal(paused.status, "interrupted");
+  f.state("idle");
+  const { run: checked } = await runner.runChecks({ runId: f.run.id, command: "npm test" }, f.paseo);
+  await runner.close();
+  const reloaded = f.boot();
+  await reloaded.observeHost(f.paseo);
+  await reloaded.waitForIdle(f.run.id);
+  f.autonomy.markAutomatedTurn("lead", { botId: f.bot.id, messageId: "notification" });
+  const tools = createFactoryTools(reloaded.getToolHandlers()).autopilotTools;
+  const context = { agent: { id: "lead", workspaceId: "ws-lead" }, paseo: f.paseo } as never;
+  const query = tools.find(tool => tool.name === "factory_autopilot_status")!;
+  const response = await query.execute({ runId: f.run.id }, context);
+  const control = tools.find(tool => tool.name === "factory_control")!;
+  const input = { runId: f.run.id, expectedRevision: checked.revision, action: "resume" as const };
+  const result = await control.execute(input, context);
+  assert.equal(result.isError, true, result.text);
+  assert.equal(JSON.parse(response.text!).runs[0].nextStep.kind, "user_paused");
+  assert.equal(f.builders(), 0);
+  f.autonomy.clearAutomatedTurn("lead");
+  const resumed = await reloaded.controlRun(input, f.paseo);
+  assert.equal(resumed.status, "running");
+  await reloaded.waitForIdle(f.run.id);
+  assert.equal(f.builders(), 1);
+});
+
+for (const phase of ["retry", "evidence"] as const) {
+  for (const scenario of ["revoked", "valid", "drift"] as const) {
+    test(`Bot recovery checks pre-dispatch ${phase} on restart (${scenario})`, async t => {
+      const f = await botRecoveryFixture(t);
+      f.state("idle");
+      if (phase === "evidence") {
+        await f.store.save([FactoryRunSchema.parse({
+          ...f.run, phase: "review", status: "ready", lastError: null, slotExecution: null, activeSlot: null,
+          build: { summary: "implemented", changedFiles: ["work.txt"], commitSha: null, at: makeClock()() },
+          review: { verdict: "approved", summary: "ok", blockers: [], advisories: [], unverified: ["preview"],
+            commitSha: null, at: makeClock()() },
+        })]);
+      }
+      const first = f.boot();
+      const snapshot = phase === "evidence" ? await first.handleConversationAction({
+        runId: f.run.id, expectedRevision: f.run.revision, action: "retry", evidenceOnly: true,
+        originAgentId: "lead", originWorkspaceId: "ws-lead",
+      }, f.paseo) : await f.request(first);
+      assert.equal(snapshot.status, "running");
+      assert.equal(snapshot.slotExecution, null);
+      await first.waitForIdle(f.run.id);
+      await first.close();
+      const offset = f.fake.createdAgents.length;
+      await f.store.save([snapshot]);
+      if (scenario === "revoked") f.bot.autonomy.allowedActions = [];
+      if (scenario === "drift" && phase === "retry") await writeFile(f.file, "unconfirmed changes");
+      f.autonomy.clearAutomatedTurn("lead");
+      const second = f.boot(scenario === "drift" && phase === "evidence" ? {
+        hostChecks: createFakeHostChecks({ collectWorktreeFingerprint: async () => "changed" }).manager,
+      } : {});
+      await second.observeHost(f.paseo);
+      await second.waitForIdle(f.run.id);
+      const after = (await second.getRun(f.run.id))!;
+      const dispatched = () => f.fake.createdAgents.slice(offset).map(agent => agent.slot);
+      if (scenario === "valid") {
+        assert.deepEqual(dispatched(), phase === "retry" ? ["builder", "reviewer"] : ["reviewer"], after.lastError ?? "");
+        return;
+      }
+      assert.deepEqual(dispatched(), []);
+      assert.equal(after.status, "interrupted");
+      assert.deepEqual(after.autoResume, snapshot.autoResume);
+      assert.match(after.lastError ?? "", scenario === "revoked" ? /权限|授权|允许|启用/ : /改动|工作树|指纹/);
+      await second.close();
+      const third = f.boot();
+      await third.observeHost(f.paseo);
+      await third.waitForIdle(f.run.id);
+      assert.deepEqual(dispatched(), []);
+    });
+  }
+}
+
+test("Bot recovery accepts one matching late receipt without repeating the original build", async t => {
+  const f = await botRecoveryFixture(t);
+  const runner = f.boot();
+  const waiting = await f.request(runner);
+  assert.equal(waiting.botRecovery?.state, "waiting");
+  assert.equal((await f.submit(runner, undefined, "foreign")).isError, true);
+  assert.equal((await f.submit(runner, "99e2a0bf-3810-426f-9759-fdfdc702d4e5")).isError, true);
+  assert.equal((await runner.getRun(f.run.id))!.revision, waiting.revision);
+  const submission = await f.submit(runner);
+  assert.equal(submission.isError, undefined, submission.text);
+  assert.equal((await f.submit(runner)).isError, true);
+  const saved = (await runner.getRun(f.run.id))!;
+  assert.equal(saved.slotExecution?.received, true);
+  assert.equal(f.fake.createdAgents.length, 0);
+  f.state("idle");
+  f.turnEnded.open();
+  await runner.peerTurnEnded(f.worker, f.paseo);
+  await runner.waitForIdle(f.run.id);
+  const result = (await runner.getRun(f.run.id))!;
+  assert.equal(f.builders(), 0);
+  assert.equal(result.build?.summary, "Original result");
+  assert.equal(result.events.filter(event => event.kind === "build_submitted").length, 1);
+  assert.equal(result.status, "ready", result.lastError ?? "");
+});
+
+test("Bot recovery accepts the original review after reloading a pending watch", async t => {
+  const f = await botRecoveryFixture(t, false, "reviewer");
+  const first = f.boot();
+  const waiting = await f.request(first);
+  await first.close();
+  const runner = f.boot();
+  await runner.observeHost(f.paseo);
+  const submit = () => createFactoryTools(runner.getToolHandlers()).submitReview.execute({
+    verdict: "approved", summary: "Original review", executionId: waiting.slotExecution!.id,
+  }, { agent: { id: f.worker, workspaceId: waiting.workspaceId, cwd: waiting.cwd }, paseo: f.paseo } as never);
+  const results = await Promise.all([submit(), submit()]);
+  assert.equal(results.filter(item => !item.isError).length, 1, results.map(item => item.text).join(" "));
+  f.state("idle");
+  f.turnEnded.open();
+  await runner.peerTurnEnded(f.worker, f.paseo);
+  await runner.waitForIdle(f.run.id);
+  const result = (await runner.getRun(f.run.id))!;
+  assert.equal(result.status, "ready", result.lastError ?? "");
+  assert.equal(result.review?.summary, "Original review");
+  assert.equal(f.fake.createdAgents.length, 0);
+});
+
+test("Bot recovery accepts the original idle worker's receipt as the first callback on reload", async t => {
+  const f = await botRecoveryFixture(t);
+  const first = f.boot();
+  await f.request(first);
+  await first.close();
+  f.state("idle");
+  f.turnEnded.open();
+  const runner = f.boot();
+  const submission = await f.submit(runner);
+  await runner.waitForIdle(f.run.id);
+  assert.equal(f.builders(), 0);
+  assert.equal(submission.isError, undefined, submission.text);
+  const result = (await runner.getRun(f.run.id))!;
+  assert.equal(result.build?.summary, "Original result");
+  assert.equal(result.status, "ready", result.lastError ?? "");
+});
+
+test("Bot recovery holds a late submission after revocation instead of retrying", async t => {
+  const f = await botRecoveryFixture(t);
+  const runner = f.boot();
+  await f.request(runner);
+  f.bot.autonomy.allowedActions = [];
+  assert.equal((await f.submit(runner)).isError, true);
+  f.state("idle");
+  await runner.peerTurnEnded(f.worker, f.paseo);
+  await runner.waitForIdle(f.run.id);
+  const result = (await runner.getRun(f.run.id))!;
+  assert.equal(result.botRecovery?.state, "held");
+  assert.equal(result.slotExecution?.received, false);
+  assert.equal(f.fake.createdAgents.length, 0);
+});
 
 test("Bot recovery waits for its original writer and coalesces duplicate completion events", async t => {
   const f = await botRecoveryFixture(t, true);

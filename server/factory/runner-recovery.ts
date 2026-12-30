@@ -17,7 +17,8 @@ import {
   type DeliveryCommandRunner,
 } from "./delivery";
 import type { PaseoApi } from "./profiles";
-import { isHostCheckpoint, isPendingPreview, nextAutoResume } from "./recovery-policy";
+import { isHostCheckpoint, isPendingPreview, nextAutoResume, waitingForBotRecovery } from "./recovery-policy";
+import type { SlotToolCaller } from "./tools";
 import {
   failRun,
   finalizeParallelReview,
@@ -449,6 +450,22 @@ export async function inspectExecutionRecovery(
   };
 }
 
+export function matchesRecoveryReceipt(run: FactoryRun, agentId: string, caller: SlotToolCaller, slot: FactorySlot) {
+  if (!caller.executionId || caller.cwd !== run.cwd || caller.workspaceId !== run.workspaceId || slot !== run.activeSlot) {
+    return false;
+  }
+  const waiting = waitingForBotRecovery(run);
+  if (waiting && !waiting.workers.includes(agentId)) return false;
+  const execution = run.slotExecution;
+  if (execution && !execution.received && execution.agentId === agentId && execution.slot === slot &&
+      execution.requirementRevision === run.requirementRevision && execution.reworkRound === run.reworkRound &&
+      execution.workspaceId === caller.workspaceId && execution.id === caller.executionId) return true;
+  return slot === "reviewer" && run.reviewShards?.some(shard =>
+    (shard.status === "running" || waiting) && !shard.received && shard.agentId === agentId &&
+    shard.requirementRevision === run.requirementRevision && shard.reworkRound === run.reworkRound &&
+    shard.workspaceId === caller.workspaceId && shard.executionId === caller.executionId);
+}
+
 export function recoveredStatus(run: FactoryRun, receipt: boolean): FactoryRun["status"] {
   if (run.phase === "review") return "ready";
   if (receipt && run.phase === "prepare" && !run.activeSlot) return "needs_input";
@@ -712,7 +729,8 @@ export async function recoverExecution(
     if (
       original &&
       execution &&
-      (isServiceInterruptedRun(run) || (receipt && ["ready", "needs_input"].includes(run.status)))
+      (isServiceInterruptedRun(run) || (incomingReceipt && botInspection) ||
+        (receipt && ["ready", "needs_input"].includes(run.status)))
     ) {
       const next = recordProgress(
         run,

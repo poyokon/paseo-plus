@@ -859,11 +859,17 @@ const FactoryRemoteDeliveryIntentSchema = z.object({
 export type FactoryRemoteDeliveryIntent = z.infer<typeof FactoryRemoteDeliveryIntentSchema>;
 
 export const FactoryRunSchema = z.object({
+  pausedByUser: z.boolean().optional(),
   evidenceOnly: z.boolean().optional(),
   botEvidence: z.object({
     requirementRevision: nonNegativeInt,
     reworkRound: nonNegativeInt,
     fingerprints: z.record(z.string(), z.string()).optional(),
+    owner: z.object({
+      botId: z.string().min(1),
+      originAgentId: z.string().min(1),
+      originWorkspaceId: z.string().min(1),
+    }).optional(),
   }).optional(),
   adaptiveRouting: z.boolean().optional(),
   criticalAdvisor: z.boolean().optional(),

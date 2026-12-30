@@ -1,5 +1,5 @@
 export { getVerificationBlockReason } from "../../shared/factory-evidence";
-export { waitingForBotRecovery } from "./recovery-policy";
+export { interruptionSource, waitingForBotRecovery } from "./recovery-policy";
 import type { FactoryRun, FactoryStopAt } from "../../shared/factory";
 
 export type StopAt = FactoryStopAt;

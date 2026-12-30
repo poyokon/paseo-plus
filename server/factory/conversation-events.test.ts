@@ -278,6 +278,10 @@ describe("needs_decision, blocked, completed, and canceled transitions", () => {
     assert.equal(conversationEvent(failed, retried), null);
     assert.equal(conversationEvent(retried, hostInterrupted), "blocked");
     assert.equal(conversationEvent(running, userPaused), null);
+    const checked = withAppendedEvent(userPaused, makeEvent("check_run", { phase: "build", slot: "host" }));
+    assert.equal(conversationEvent(running, checked), null);
+    const restarted = withAppendedEvent(checked, makeEvent("run_interrupted", { phase: "build", slot: "host" }));
+    assert.equal(conversationEvent(checked, restarted), "blocked");
     assert.equal(conversationEvent(running, syntheticInterrupted), "blocked");
     const inspecting = { ...hostInterrupted, recoveryPending: true };
     assert.equal(conversationEvent(running, inspecting), null);

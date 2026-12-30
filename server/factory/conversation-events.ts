@@ -1,5 +1,5 @@
 import { isCheckUnsuccessful, latestCheckRunsByCommand } from "../../shared/factory-evidence";
-import { canAutoMerge, canOpenPr, waitingForBotRecovery } from "./conversation-policy";
+import { canAutoMerge, canOpenPr, interruptionSource, waitingForBotRecovery } from "./conversation-policy";
 import type { FactoryEvent, FactoryRun } from "../../shared/factory";
 import type { ConversationNotificationEvent } from "./conversation-notifications";
 
@@ -100,9 +100,7 @@ export function readDeliveryLifecycleState(run: FactoryRun): DeliveryLifecycleSt
 }
 
 export function isUserPaused(run: FactoryRun): boolean {
-  const events = run.events ?? [];
-  const latestEvent = events[events.length - 1];
-  return latestEvent?.kind === "run_paused" && latestEvent.slot === "user";
+  return interruptionSource(run) === "user";
 }
 
 function classifyReviewReady(run: FactoryRun): ConversationNotificationEvent | null {

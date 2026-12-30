@@ -91,6 +91,7 @@ export async function recoverBotTask(
   paseo: PaseoApi,
   commitRetry: (current: FactoryRun, retried: FactoryRun) => Promise<FactoryRun>,
   start?: { input: ConversationAction; botId: string },
+  receiptAgentId?: string,
 ): Promise<FactoryRun> {
   const request = start ? recoveryRequest(run, start.input, start.botId) : waitingForBotRecovery(run);
   if (!request) return run;
@@ -102,6 +103,12 @@ export async function recoverBotTask(
     host.assertOpen();
     if (result.aborted || host.requireRun(run.id).revision !== run.revision) return run;
     checked = result.value;
+    if (receiptAgentId) {
+      const { inspected } = checked;
+      if (inspected.ownedShards.length || (inspected.active ?? inspected.originalIdle)?.id !== receiptAgentId) {
+        throw new Error("原岗位回执到达，但无法安全接续原执行，请核对回执，禁止重新派发");
+      }
+    }
   } catch (error) {
     host.assertOpen();
     if (start) throw error;
@@ -113,6 +120,11 @@ export async function recoverBotTask(
   }
 
   const { workers, inspected } = checked;
+  if (receiptAgentId) {
+    const current: FactoryRun = { ...run, recoveryPending: true,
+      botRecovery: { ...request, state: "attempted", revision: run.revision + 1, workers: [] } };
+    return recoverExecution(host, current, paseo, undefined, true, undefined, inspected);
+  }
   if (workers.length) {
     if (!start) return run;
     const waiting = recordProgress(run, "host", "bot_recovery_waiting", "等待原岗位结束后重新核查", host.now());

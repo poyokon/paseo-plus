@@ -15,6 +15,10 @@ async function inspectEvidence(host: RecoveryHost, run: FactoryRun, paseo: Paseo
       inspected.unverifiedAdvance || inspected.evidenceDrift) {
     throw new Error("原岗位未停写或工作树与提交证据不符，不能自动补证。");
   }
+  return inspectEvidenceFingerprints(host, run);
+}
+
+export async function inspectEvidenceFingerprints(host: RecoveryHost, run: FactoryRun) {
   const fingerprints = await host.collectWorktreeFingerprints(run);
   if (!fingerprints || getRunRepos(run).some(repo => !fingerprints[repo.projectId])) {
     throw new Error("无法核实补证工作树指纹。");
@@ -42,7 +46,10 @@ export async function startBotEvidence(host: RecoveryHost, bots: FactoryBotsBrid
   host.assertOpen();
   if (result.aborted || host.requireRun(run.id).revision !== run.revision) throw new Error("补证条件发生变化，请刷新任务。");
   const next = startEvidenceReview(run, input.expectedRevision, host.now(), "host");
-  next.botEvidence = { requirementRevision: run.requirementRevision, reworkRound: run.reworkRound, fingerprints: result.value };
+  next.botEvidence = {
+    requirementRevision: run.requirementRevision, reworkRound: run.reworkRound, fingerprints: result.value,
+    owner: { botId, originAgentId: input.originAgentId, originWorkspaceId: input.originWorkspaceId },
+  };
   return host.commitRun(next);
 }
 

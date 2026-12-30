@@ -40,6 +40,8 @@ import {
   type FactoryStopAt,
 } from "../../shared/factory";
 
+import { endsUserPause, interruptionSource } from "./recovery-policy";
+
 const MAX_EVENTS = 50;
 const MAX_CHECK_RUNS = 50;
 export const NO_CHECK_RUNS_UNVERIFIED_NOTE = "尚未执行自动验证命令";
@@ -184,6 +186,7 @@ export function invalidateStaleEvidence(run: FactoryRun): void {
 
 function cloneNext(run: FactoryRun, nowIso: string): FactoryRun {
   const next = structuredClone(run);
+  if (interruptionSource(run) === "user") next.pausedByUser = true;
   next.revision = run.revision + 1;
   next.updatedAt = nowIso;
   return next;
@@ -197,6 +200,8 @@ function appendEvent(
   nowIso: string,
 ): void {
   const id = `${run.id}:e${run.revision}:${run.events.length}`;
+  if (kind === "run_paused" && slot === "user") run.pausedByUser = true;
+  else if (run.status !== "interrupted" || endsUserPause(kind)) delete run.pausedByUser;
   run.events.push({
     id,
     at: nowIso,
@@ -940,7 +945,10 @@ export function startEvidenceReview(run: FactoryRun, revision: number, nowIso: s
   next.activeSlot = "reviewer";
   next.activeAgentId = null;
   next.evidenceOnly = true;
-  if (next.botEvidence) delete next.botEvidence.fingerprints;
+  if (next.botEvidence) {
+    delete next.botEvidence.fingerprints;
+    delete next.botEvidence.owner;
+  }
   delete next.reviewShards;
   delete next.reviewBaselineFingerprints;
   delete next.permissionWaitingAgentIds;
@@ -1810,14 +1818,8 @@ export type ReconciledPrEvidence = {
 export function isServiceInterruptedRun(run: FactoryRun): boolean {
   if (run.status !== "interrupted") return false;
   if (isFactoryTerminalPhase(run.phase)) return false;
-  const events = run.events ?? [];
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index]!;
-    if (event.kind === "run_paused" && event.slot === "user") return false;
-    if (event.kind === "run_interrupted") return true;
-    if (["run_resumed", "run_retried", "execution_resumed", "execution_preserved"].includes(event.kind)) break;
-  }
-  return Boolean(run.lastError?.trim());
+  const source = interruptionSource(run);
+  return source ? source === "host" : Boolean(run.lastError?.trim());
 }
 
 export function reconcileInterruptedPr(
