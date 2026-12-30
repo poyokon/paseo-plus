@@ -631,6 +631,7 @@ export const FactoryReviewScopeNotesSchema = z.array(z.object({
 export type FactoryReviewScopeNotes = z.infer<typeof FactoryReviewScopeNotesSchema>;
 
 export const FactoryReviewReportSchema = z.object({
+  proofs: FactoryProofsSchema.optional(),
   coverage: FactoryCoverageSchema.optional(),
   failureKind: FactoryFailureKindSchema.optional(),
   verdict: FactoryReviewVerdictSchema,
@@ -859,6 +860,11 @@ export type FactoryRemoteDeliveryIntent = z.infer<typeof FactoryRemoteDeliveryIn
 
 export const FactoryRunSchema = z.object({
   evidenceOnly: z.boolean().optional(),
+  botEvidence: z.object({
+    requirementRevision: nonNegativeInt,
+    reworkRound: nonNegativeInt,
+    fingerprints: z.record(z.string(), z.string()).optional(),
+  }).optional(),
   adaptiveRouting: z.boolean().optional(),
   criticalAdvisor: z.boolean().optional(),
   advisorReport: FactoryReviewReportSchema.optional(),
@@ -945,6 +951,19 @@ export const FactoryRunSchema = z.object({
     requirementRevision: z.number().int().positive(),
     reworkRound: nonNegativeInt,
     attempts: nonNegativeInt,
+  }).optional(),
+  botRecovery: z.object({
+    state: z.enum(["waiting", "attempted", "held"]),
+    action: z.enum(["resume", "retry"]),
+    revision: nonNegativeInt,
+    requirementRevision: nonNegativeInt,
+    reworkRound: nonNegativeInt,
+    phase: FactoryPhaseSchema,
+    slot: FactorySlotSchema.nullable(),
+    botId: z.string().min(1),
+    originAgentId: z.string().min(1),
+    originWorkspaceId: z.string().min(1),
+    workers: strings,
   }).optional(),
   previewPending: z.boolean().optional(),
   recoveryPending: z.boolean().optional(),

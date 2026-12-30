@@ -931,7 +931,7 @@ export function recordBuild(
   return next;
 }
 
-export function startEvidenceReview(run: FactoryRun, revision: number, nowIso: string): FactoryRun {
+export function startEvidenceReview(run: FactoryRun, revision: number, nowIso: string, actor: "user" | "host" = "user"): FactoryRun {
   assertExpectedRevision(run, revision);
   if (!canSupplementEvidence(run)) throw new Error("仅允许对无代码阻断、验证不足的空闲任务补证");
   const next = cloneNext(run, nowIso);
@@ -940,6 +940,7 @@ export function startEvidenceReview(run: FactoryRun, revision: number, nowIso: s
   next.activeSlot = "reviewer";
   next.activeAgentId = null;
   next.evidenceOnly = true;
+  if (next.botEvidence) delete next.botEvidence.fingerprints;
   delete next.reviewShards;
   delete next.reviewBaselineFingerprints;
   delete next.permissionWaitingAgentIds;
@@ -949,7 +950,7 @@ export function startEvidenceReview(run: FactoryRun, revision: number, nowIso: s
   next.stopAt = "preview";
   next.autoMergePr = false;
   next.lastError = null;
-  appendEvent(next, "user", "evidence_requested", "仅补证复核，保留实现和检查记录，停在预览", nowIso);
+  appendEvent(next, actor, "evidence_requested", "仅补证复核，保留实现和检查记录，停在预览", nowIso);
   return next;
 }
 
@@ -975,6 +976,7 @@ export function recordReview(
     return next;
   }
   delete next.evidenceOnly;
+  if (next.botEvidence) delete next.botEvidence.fingerprints;
   delete next.reviewBaselineFingerprints;
   next.review = parsed;
   if (run.advisorReport) {
@@ -2203,6 +2205,7 @@ export function retryRun(
   expectedRevision: number,
   note: string | undefined,
   nowIso: string,
+  actor: "user" | "host" = "user",
 ): FactoryRun {
   assertExpectedRevision(run, expectedRevision);
   assertNotTerminal(run);
@@ -2240,7 +2243,7 @@ export function retryRun(
     }
   }
   const trimmed = note?.trim();
-  if (trimmed) next.recoveryLimits = appendConfirmedConstraints(next.recoveryLimits ?? [], [trimmed]);
-  appendEvent(next, "user", "run_retried", trimmed ? `重试当前阶段：${trimmed}` : "重试当前阶段", nowIso);
+  if (trimmed && actor === "user") next.recoveryLimits = appendConfirmedConstraints(next.recoveryLimits ?? [], [trimmed]);
+  appendEvent(next, actor, "run_retried", trimmed ? `重试当前阶段：${trimmed}` : "重试当前阶段", nowIso);
   return next;
 }

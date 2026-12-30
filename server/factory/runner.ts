@@ -93,6 +93,7 @@ import {
 import {
   assertConversationDelivery,
   assertConversationOrigin,
+  automatedControlBlock,
   getVerificationBlockReason,
   isConversationRun,
   canOpenPr,
@@ -200,10 +201,12 @@ import {
   matchesSlot,
   progressDetailForSlot,
 } from "./runner-prompts";
+import { currentBotRecovery, isHostCheckpoint, isPendingPreview, waitingForBotRecovery } from "./recovery-policy";
+import { recoverBotTask } from "./bot-recovery";
+import { checkBotEvidence, startBotEvidence } from "./bot-evidence";
+import { BotRecoveryWatches } from "./bot-recovery-watches";
 import {
   MAX_BUSY_WINDOWS,
-  isHostCheckpoint,
-  isPendingPreview,
   holdForRecovery as holdForRecoveryHelper,
   inspectRecoveryAgents as inspectRecoveryAgentsHelper,
   isReconcileCandidate as isReconcileCandidateHelper,
@@ -353,6 +356,7 @@ export class FactoryRunner {
   private readonly activeLoops = new Map<string, Promise<void>>();
   private readonly startupRecovery = new Map<string, Promise<void>>();
   private readonly recoveryPeers = new Map<string, { agentId: string; revision: number }>();
+  private readonly botWatches = new BotRecoveryWatches();
   private readonly notificationCounts = { deferred: 0, queued: 0, deduplicated: 0, rechecks: 0, sends: 0, botSends: 0, blockedSends: 0 };
   private readonly startupCandidates = new Set<string>();
   private startupWaitingWorkersChecked = false;
@@ -688,6 +692,11 @@ export class FactoryRunner {
         return next;
       }
       if (isFactoryTerminalPhase(previous.phase) || previous.archivedAt) return previous;
+      const botRecovery = currentBotRecovery(previous);
+      if (botRecovery) {
+        if (botRecovery.state === "waiting") this.startupCandidates.add(previous.id);
+        return previous;
+      }
       if (["ready", "needs_input"].includes(previous.status) && previous.slotExecution?.received) {
         const next = { ...previous, recoveryPending: true };
         recoveredTransitions.push({ previous, next });
@@ -818,6 +827,7 @@ export class FactoryRunner {
   }
 
   async peerTurnEnded(agentId: string, paseo: PaseoApi, reviewWorkspace?: string | null): Promise<void> {
+    if (this.closed) return;
     await this.observeHost(paseo);
     if (this.startupRecovery.size) await Promise.allSettled(this.startupRecovery.values());
     if (this.closed || this.store.storageWarning) return;
@@ -828,6 +838,14 @@ export class FactoryRunner {
         const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
         if (agent?.id === agentId) await this.retireIndependentReview(terminal, agent, paseo);
       }
+    }
+    for (const [id, watch] of this.botWatches.matches(agentId)) {
+      await this.enqueue(id, async () => {
+        const latest = this.requireRun(id);
+        if (latest.revision !== watch.revision || !waitingForBotRecovery(latest)) return;
+        const result = await this.recoverBot(latest, paseo);
+        if (result.status === "running") this.scheduleDrive(result.id, paseo);
+      });
     }
     for (const [id, peer] of this.recoveryPeers) {
       if (peer.agentId !== agentId) continue;
@@ -857,6 +875,11 @@ export class FactoryRunner {
       const recovery = this.enqueue(id, async () => {
         const run = this.requireRun(id);
         if (recheck?.id === id && run.revision !== recheck.revision) return;
+        if (waitingForBotRecovery(run)) {
+          this.watchBotRecovery(run, paseo);
+          await this.recoverBot(run, paseo);
+          return;
+        }
         if (isFactoryTerminalPhase(run.phase) || !run.recoveryPending || !(isServiceInterruptedRun(run) ||
             ["ready", "needs_input"].includes(run.status))) return;
         await this.recoverExecution(run, paseo);
@@ -867,6 +890,16 @@ export class FactoryRunner {
       }).catch(() => {}).finally(() => this.startupRecovery.delete(id));
       this.startupRecovery.set(id, recovery);
     }
+  }
+
+  private watchBotRecovery(run: FactoryRun, paseo: PaseoApi) {
+    if (!this.closed) this.botWatches.update(run, paseo, id => this.peerTurnEnded(id, paseo));
+  }
+
+  private recoverBot(run: FactoryRun, paseo: PaseoApi, start?: { input: ConversationAction; botId: string }) {
+    this.assertNoCriticalRemoteStep(run.id, "自动恢复");
+    return recoverBotTask(this.recoveryHost(), this.bots, run, paseo,
+      (current, retried) => this.commitRetry(current, retried, paseo), start);
   }
 
   private recoveryHost(): RecoveryHost {
@@ -1618,7 +1651,7 @@ export class FactoryRunner {
       : first.messageId;
     const recipient = latestBot ?? upstream;
     if (recipient?.autonomy.mode === "internal_autonomous" || recipient?.autonomy.mode === "custom") {
-      message = autonomousNotification(message, recipient.autonomy.allowedActions);
+      message = autonomousNotification(grouped ? message : first, recipient.autonomy.allowedActions);
     }
     if (recipient) this.bots?.autonomy.markAutomatedTurn(originAgentId, { botId: recipient.id, messageId });
     try {
@@ -2357,6 +2390,7 @@ export class FactoryRunner {
   }
 
   private async publishRunChange(previous: FactoryRun | undefined, next: FactoryRun): Promise<FactoryRun> {
+    if (this.lastPaseo && (previous?.botRecovery || next.botRecovery)) this.watchBotRecovery(next, this.lastPaseo);
     if (!next.recoveryPending || next.status !== "interrupted") this.recoveryPeers.delete(next.id);
     void this.broadcast();
     if (!this.closed && this.lastPaseo && !this.store.storageWarning &&
@@ -3029,10 +3063,8 @@ export class FactoryRunner {
       assertConversationOrigin(current, input.originAgentId, input.originWorkspaceId);
     }
     const restricted = this.bots?.autonomy.getAutomatedTurn(input.originAgentId);
-    if (restricted &&
-        (current.stopAt !== "preview" || current.autoMergePr || current.remoteDelivery?.length || current.remoteActivity)) {
-      throw new Error("自动化轮次只能推进停在预览且未进入远端交付的任务");
-    }
+    const block = restricted && automatedControlBlock(current);
+    if (block) throw new Error(block);
     if (current.revision !== input.expectedRevision) {
       throw new Error(
         `任务状态已变更（当前版本 v${current.revision}，请求版本 v${input.expectedRevision}），请刷新后重试`,
@@ -3042,6 +3074,25 @@ export class FactoryRunner {
     if (input.action === "change" && restricted &&
         scopeDirective.test(input.feedback ?? "")) {
       throw new Error("自动轮次不能变更批准范围，请用户明确授权");
+    }
+    if (input.evidenceOnly && (!restricted || input.action !== "retry" || input.evidenceOnly !== true)) {
+      throw new Error("仅补证须由获授权的原 Bot 自动化轮次单独请求。");
+    }
+    if (restricted && (input.action === "resume" || input.action === "retry")) {
+      if (restricted.kind === "schedule") throw new Error("定时巡检轮次仅允许只读查询");
+      this.bindPaseo(paseo);
+      const result = await this.enqueue(input.runId, async () => {
+        const latest = this.requireRun(input.runId);
+        if (input.evidenceOnly) {
+          this.assertNoCriticalRemoteStep(latest.id, "自动补证");
+          return startBotEvidence(this.recoveryHost(), this.bots!, latest, paseo, input, restricted.botId);
+        }
+        const next = await this.recoverBot(latest, paseo, { input, botId: restricted.botId });
+        if (!waitingForBotRecovery(next)) return next;
+        return this.recoverBot(this.requireRun(next.id), paseo);
+      });
+      if (result.status === "running") this.scheduleDrive(result.id, paseo);
+      return result;
     }
     switch (input.action) {
       case "pause":
@@ -3590,6 +3641,15 @@ export class FactoryRunner {
         return this.commitRun(startEvidenceReview(current, input.expectedRevision, this.now()));
       }
       if (input.action === "pause") {
+        if (waitingForBotRecovery(current)) {
+          if (input.expectedRevision !== current.revision) throw new Error("任务状态已变更，请刷新后重试");
+          const paused = recordProgress(current, "user", "run_paused", "已取消自动恢复等待，保留原岗位和工作区", this.now());
+          delete paused.botRecovery;
+          paused.lastError = null;
+          paused.status = "interrupted";
+          paused.recoveryPending = true;
+          return this.commitRun(paused);
+        }
         const paused = pauseRun(current, input.expectedRevision, input.note, this.now());
         const isHandoffWindowParallelPause =
           current.activeSlot === "reviewer" &&
@@ -3688,14 +3748,7 @@ export class FactoryRunner {
         if (check.aborted) throw new Error("原岗位停写核对中断");
         retried.slotExecution = null;
       }
-      await this.persistRun(retried);
-      this.invalidateRunAgents(current);
-      this.bumpTurnToken(current.id);
-      this.pendingSubmissions.delete(current.id);
-      this.reviewShardTrackers.delete(current.id);
-      this.recoveredShardAgents.delete(current.id);
-      await this.retireRunAgents(retried, this.runAgentIds(current), paseo);
-      return this.publishRunChange(current, retried);
+      return this.commitRetry(current, retried, paseo);
     });
 
     if (
@@ -3709,6 +3762,17 @@ export class FactoryRunner {
       this.scheduleDrive(updated.id, paseo);
     }
     return updated;
+  }
+
+  private async commitRetry(current: FactoryRun, retried: FactoryRun, paseo: PaseoApi): Promise<FactoryRun> {
+    await this.persistRun(retried);
+    this.invalidateRunAgents(current);
+    this.bumpTurnToken(current.id);
+    this.pendingSubmissions.delete(current.id);
+    this.reviewShardTrackers.delete(current.id);
+    this.recoveredShardAgents.delete(current.id);
+    await this.retireRunAgents(retried, this.runAgentIds(current), paseo);
+    return this.publishRunChange(current, retried);
   }
 
   private async syncRunPreviews(
@@ -4535,6 +4599,7 @@ export class FactoryRunner {
   close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
     this.closed = true;
+    this.botWatches.close();
     this.schedulePrPolling();
     this.closePromise = this.waitForShutdownDrain()
       .finally(() => this.drainOnClose())
@@ -5204,6 +5269,9 @@ export class FactoryRunner {
         throw new Error("未能核对完整差异，禁止批准");
       }
       const commitEvidence = await this.collectCommitEvidence(current, input.commitSha);
+      const evidence = current.evidenceOnly && current.botEvidence?.fingerprints
+        ? checkBotEvidence(current, input, await this.collectWorktreeFingerprints(current))
+        : { unverified: input.unverified };
       this.assertSlotCallbackActive(agentId, binding, this.requireRun(binding.runId), "reviewer", caller);
       let next = recordReview(
         current,
@@ -5214,7 +5282,7 @@ export class FactoryRunner {
           summary: input.summary,
           blockers: input.blockers,
           advisories: input.advisories,
-          unverified: input.unverified,
+          ...evidence,
           ...(input.scopeNotes === undefined ? {} : { scopeNotes: input.scopeNotes }),
           commitSha: input.commitSha,
           commitEvidence,

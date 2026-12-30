@@ -1,6 +1,9 @@
 import { upstreamOwnerKey, type UpstreamPolicy } from "../../shared/upstream-bots";
 import { isUpstreamRoutine, upstreamBotId, UPSTREAM_BOT_LABEL } from "../../shared/bots";
 import { allowsBotRun, mvpTargets } from "./scope";
+import { BOT_RECOVERY_GUIDANCE, botControlIssue, botNextStep } from "./bot-guidance";
+import { automatedControlBlock } from "./conversation-policy";
+import { botRecoveryScopeBlock, currentBotRecovery } from "./recovery-policy";
 import { isUpstreamHelper, BOT_ID_METADATA_KEY, botBindingIssue, allowsBotProject, boundBotId, isActiveBotAgent, isExcludedBotSession, type BotRecord } from "../../shared/bots";
 import { evaluateBotToolAction, type FactoryBotsBridge } from "../bots/autonomy";
 import { shouldSkipPromptAppend } from "../session-open-guard";
@@ -95,6 +98,7 @@ export type ConversationAction = {
   keepWorktree?: boolean;
   crossSessionSupervisor?: boolean;
   preserveChanges?: boolean;
+  evidenceOnly?: boolean;
   feedback?: string;
   answers?: Record<string, string>;
 };
@@ -226,6 +230,7 @@ export type FactorySubmitBuildInput = {
 };
 
 export const FactorySubmitReviewInputSchema = z.object({
+  proofs: FactoryProofsSchema.optional().describe("仅自动补证时逐项提交脱敏实测摘录，label 使用补证清单中的 U1、U2 等编号。"),
   coverage: FactoryCoverageSchema.optional().describe("逐项证据、改动归属及所有越界事项"),
   failureKind: FactoryFailureKindSchema.optional().describe("仅设计或逻辑推理缺陷用 reasoning，编译和实现问题用 implementation。"),
   executionId: z.string().uuid().optional(),
@@ -242,6 +247,7 @@ export const FactorySubmitReviewInputSchema = z.object({
   commitSha: z.string().optional(),
 });
 export type FactorySubmitReviewInput = {
+  proofs?: z.infer<typeof FactoryProofsSchema>;
   coverage?: z.infer<typeof FactoryCoverageSchema>;
   failureKind?: z.infer<typeof FactoryFailureKindSchema>;
   verdict: FactoryReviewVerdict;
@@ -306,13 +312,16 @@ export const FactoryControlInputSchema = z.object({
   runId: z.string().trim().min(1),
   expectedRevision: z.number().int().nonnegative(),
   action: FactoryConversationActionTypeSchema,
+  evidenceOnly: z.boolean().optional().describe("原 Bot 获授权时按 nextStep 使用 retry 加 evidenceOnly=true，仅复核补证，不重派开发。"),
   acceptMode: FactoryDeliveryModeSchema.optional(),
   keepWorktree: z.boolean().optional().describe("验收时明确保留工作树请传 true。省略或 false 沿用清理设置。"),
   crossSession: z.boolean().optional(),
   preserveChanges: z.boolean().optional(),
   feedback: z.string().trim().min(1).optional().describe("仅用户明确授权范围变更时，change 每行使用 新增：验收条件、取消 M2、替代 M1 新条件 或 替代 C1 新约束。普通反馈仅用于范围内修复。"),
   answers: z.record(z.string().trim().min(1), z.string().trim().min(1)).optional(),
-});
+}).refine(input => !input.evidenceOnly || (input.action === "retry" && !input.crossSession && !input.preserveChanges &&
+  input.feedback === undefined && input.answers === undefined && input.acceptMode === undefined && input.keepWorktree === undefined),
+  "仅补证必须单独使用 retry 和 evidenceOnly=true，不能同时修改任务或交付方式。");
 export type FactoryControlInput = z.output<typeof FactoryControlInputSchema>;
 
 export const FactoryArchiveRunsToolInputSchema = z.object({
@@ -852,6 +861,21 @@ export function createFactoryTools(handlers: FactoryToolHandlers, opened?: Pick<
     }
   }
 
+  function nextStepForBot(run: FactoryRun, context: FactoryContext, bot?: BotRecord | UpstreamPolicy) {
+    const step = botNextStep(run);
+    if (!step || !("afterChecks" in step) || !step.afterChecks) return step;
+    const turn = handlers.bots?.autonomy.getAutomatedTurn(context.agent.id);
+    const routine = isUpstreamRoutine(context.agent) || (opened && isUpstreamRoutine(opened));
+    const evidence = "evidenceOnly" in step && step.evidenceOnly;
+    if (evidence && (!turn || run.originAgentId !== context.agent.id || run.originWorkspaceId !== context.agent.workspaceId ||
+        run.originBotId !== turn.botId)) return { kind: step.kind, reason: step.reason };
+    if (!turn && !routine) return step;
+    const blocked = routine ? scheduleDenied : !bot || bot.id !== turn?.botId ? BOT_SCOPE_DENIED
+      : evaluateBotToolAction(bot, FACTORY_TOOL_NAMES.control, { action: step.afterChecks }, turn.kind)
+        ?? automatedControlBlock(run) ?? (evidence ? undefined : botRecoveryScopeBlock(run));
+    return blocked ? { kind: step.kind, reason: step.reason + " " + blocked } : step;
+  }
+
   async function verifyManualUserTurn(context: AgentToolContext, agentId: string): Promise<string | null> {
     const ref = context.paseo?.agents?.ref?.(agentId);
     if (!ref?.timeline?.refetch) {
@@ -1028,6 +1052,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers, opened?: Pick<
     input: FactorySubmitReviewInputSchema,
     execute: async (input, context) => {
       const normalized: FactorySubmitReviewInput = {
+        ...(input.proofs?.length ? { proofs: input.proofs } : {}),
         ...(input.coverage ? { coverage: input.coverage } : {}),
         ...(input.failureKind ? { failureKind: input.failureKind } : {}),
         verdict: input.verdict,
@@ -1278,6 +1303,8 @@ export function createFactoryTools(handlers: FactoryToolHandlers, opened?: Pick<
                 phase: run.phase,
                 status: run.status,
                 ...(run.originBotId ? { botOwned: true } : {}),
+                ...(scope === "session" && isBotCaller
+                  ? { nextStep: nextStepForBot(run, context, resolvedCaller.scopedBot) } : {}),
                 stopAt: readRunStopAt(run),
                 archivedAt: run.archivedAt ?? null,
                 activeSlot: run.activeSlot,
@@ -1476,6 +1503,9 @@ export function createFactoryTools(handlers: FactoryToolHandlers, opened?: Pick<
           execute: async (input, context) => {
             const denied = await guard(context, FACTORY_TOOL_NAMES.control, input);
             if (denied) return toolError(denied);
+            if (input.evidenceOnly !== undefined && !FactoryControlInputSchema.safeParse(input).success) {
+              return toolError("无效的仅补证请求，请单独使用 retry 和 evidenceOnly=true。");
+            }
             const caller = requireCallerOrigin(context);
             if (!caller) {
               return toolError("当前会话缺少有效的 agent.id 或 workspaceId，拒绝执行工厂任务控制");
@@ -1520,6 +1550,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers, opened?: Pick<
               originAgentId: caller.originAgentId,
               originWorkspaceId: caller.originWorkspaceId,
               action: actionParsed.data,
+              ...(input.evidenceOnly ? { evidenceOnly: true } : {}),
               ...(acceptMode !== undefined ? { acceptMode } : {}),
               ...(input.keepWorktree ? { keepWorktree: true } : {}),
               ...(crossSession ? { crossSessionSupervisor: true } : {}),
@@ -1532,6 +1563,9 @@ export function createFactoryTools(handlers: FactoryToolHandlers, opened?: Pick<
                 return toolError(resolvedCaller.error);
               }
               const isBotCaller = Boolean(resolvedCaller.bot || resolvedCaller.scopedBot || boundBotId(context.agent));
+              if (input.evidenceOnly && (!isBotCaller || !handlers.bots?.autonomy.getAutomatedTurn(caller.originAgentId))) {
+                return toolError("仅补证须由获授权的原 Bot 自动化轮次发起。");
+              }
               if (crossSession) {
                 if (isExcludedBotSession(context.agent)) {
                   return toolError(EXCLUDED_SESSION_TOOL_ERROR);
@@ -1545,22 +1579,35 @@ export function createFactoryTools(handlers: FactoryToolHandlers, opened?: Pick<
                 }
               } else if (handlers.bots) {
                 const target = (await autopilotHandlers.onGetStatus(runId)).find((run) => run.id === runId);
+                if (input.evidenceOnly && (!target?.originBotId || target.originAgentId !== caller.originAgentId ||
+                    target.originWorkspaceId !== caller.originWorkspaceId)) return toolError(BOT_SCOPE_DENIED);
                 if (caller.upstream && (!target || !allowsBotRun(caller.upstream, target) ||
                     target.originBotId !== caller.upstream.id)) return toolError(BOT_SCOPE_DENIED);
                 if (target?.originBotId && !(await matchesCallerOrigin(target, caller, handlers.bots))) {
                   return toolError("仅归属 Bot 的当前活跃线程可以控制此任务");
                 }
+                if (isBotCaller && target?.originBotId) {
+                  const automated = handlers.bots.autonomy.getAutomatedTurn(caller.originAgentId);
+                  const issue = botControlIssue(target, actionPayload, Boolean(automated));
+                  if (issue) return toolError(issue);
+                }
               }
               const run = await autopilotHandlers.onConversationAction(actionPayload, context.paseo);
-              const error = factoryControlInterruption(actionParsed.data, run);
-              const notice = factoryRecoveryNotice(actionParsed.data, run);
+              const recovery = isBotCaller ? currentBotRecovery(run) : undefined;
+              const pending = recovery?.state === "waiting";
+              const error = pending ? null : recovery?.state === "held" ? run.lastError : factoryControlInterruption(actionParsed.data, run);
+              const nextStep = isBotCaller ? nextStepForBot(run, context, resolvedCaller.scopedBot) : undefined;
+              const notice = nextStep ? null : input.evidenceOnly ? "已启动仅补证复核，请回查实际验证结果。" : factoryRecoveryNotice(actionParsed.data, run);
               const payload = {
                 ok: error === null,
+                ...(input.evidenceOnly ? { evidenceOnly: true } : {}),
+                ...(pending ? { pending: true } : {}),
                 ...(notice === null ? {} : { notice }),
                 ...(error === null ? {} : { error }),
                 runId: run.id,
                 revision: run.revision ?? 0,
                 action: actionParsed.data,
+                ...(nextStep ? { nextStep } : {}),
                 title: run.title,
                 phase: run.phase,
                 status: run.status,
@@ -1791,7 +1838,7 @@ export function createFactoryOpenHook(handlers: FactoryToolHandlers): FactoryOpe
       const upstream = upstreamId ? await handlers.bots?.resolveUpstream?.(upstreamId).catch(() => undefined) : undefined;
       const prompt = handlers.bots && (botId || upstream?.enabled)
         ? FACTORY_AUTOPILOT_SYSTEM_PROMPT.replace(REPORT_ONLY_NOTIFICATION_INSTRUCTION,
-          "For automated factory notifications, follow the Bot-specific internal authorization in the footer within server-enforced limits. If the footer is report-only, query status and report to the user.")
+          "For automated factory notifications, follow the Bot-specific internal authorization in the footer within server-enforced limits. If the footer is report-only, query status and report to the user.\n" + BOT_RECOVERY_GUIDANCE)
         : FACTORY_AUTOPILOT_SYSTEM_PROMPT;
       return {
         ...request,

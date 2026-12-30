@@ -32,6 +32,8 @@ const {
   isFactoryPermissionWaiting,
 } = await import("../../shared/factory");
 const { FactoryRunner: ProductionRunner } = await import("./runner");
+const { botRecordSchema } = await import("../../shared/bots");
+const { createBotAutonomy } = await import("../bots/autonomy");
 const { applyFingerprintCheckEvidenceGate } = await import("./runner-parallel-review");
 const { HostChecksManager: RealHostChecksManager } = await import("./host-checks");
 const { FactoryStore } = await import("./store");
@@ -2274,11 +2276,8 @@ test("restart recovery: reattaches to multiple active shards without BusyPeerErr
   );
 });
 
-test("restart recovery: all-received shards auto-finalize; stopped incomplete shards hold then resume/retry cleanly; unknown busy peer still holds", async (t) => {
-  const dir = await makeTempDir(t);
-  const now = makeClock();
-
-  const buildSeedRun = (id: string) => {
+function reviewSeedFactory(now: () => string) {
+  return function buildSeedRun(id: string) {
     let run = createRun(
       {
         id,
@@ -2334,6 +2333,75 @@ test("restart recovery: all-received shards auto-finalize; stopped incomplete sh
     run.reviewBaselineFingerprints = { "proj-1": "fp-/tmp/factory-wt-1" };
     return { run, e1, e2 };
   };
+}
+
+for (const drift of [false, true]) {
+  test(`Bot recovery tracks both reviewers and reuses only unchanged evidence (drift=${drift})`, async t => {
+    const dir = await makeTempDir(t);
+    const now = makeClock();
+    const buildSeedRun = reviewSeedFactory(now);
+    const { run } = buildSeedRun("bot-partial");
+    const seeded = recordReviewShard(run, "shard-1", {
+      verdict: "approved", summary: "M1 ok", blockers: [], advisories: [], unverified: [], commitSha: null, at: now(),
+      coverage: { items: [{ id: "M1", passed: true, evidence: "ok", files: ["src/m1.ts"] }], outsideScope: [] },
+    }, now());
+    const bot = botRecordSchema.parse({
+      id: "bot", name: "Bot", roleTitle: "", avatar: { kind: "icon", value: "Bot", accent: "#aabbcc" },
+      scope: { mode: "all_projects", projectIds: [] }, persona: { systemPrompt: "", tone: "" },
+      runtime: { provider: "codex", model: "test" }, createdAt: now(), updatedAt: now(),
+      activeAgentId: "lead", activeWorkspaceId: "ws-lead",
+    });
+    const failed = failRun(seeded, "workspace unavailable", now());
+    const store = new FactoryStore(join(dir, "runs.json"));
+    await store.save([{ ...failed, originAgentId: "lead", originWorkspaceId: "ws-lead",
+      originBotId: bot.id, stopAt: "preview", autoMergePr: false }]);
+    const autonomy = createBotAutonomy();
+    autonomy.markAutomatedTurn("lead", { botId: bot.id, messageId: "notice" });
+    let runner!: InstanceType<typeof TestFactoryRunner>;
+    const harness = createFakePaseoHarness({
+      getHandlers: () => runner.getToolHandlers(),
+      script: async ctx => {
+        if (ctx.slot !== "reviewer") return;
+        await ctx.handlers.onSubmitReview(ctx.agentId, {
+          verdict: "approved", summary: "M2 ok", blockers: [], advisories: [], unverified: [], commitSha: null,
+          coverage: { items: [{ id: "M2", passed: true, evidence: "ok", files: ["src/m2.ts"] }], outsideScope: [] },
+        }, ctx.caller);
+      },
+    });
+    harness.registerExternalAgent({ id: "lead", workspaceId: "ws-lead", cwd: dir });
+    const [first, second] = [1, 2].map(n => harness.registerExternalAgent({
+      id: run.id + "-a" + n, cwd: run.cwd, workspaceId: run.workspaceId, status: "running",
+      labels: { [FACTORY_RUN_LABEL]: run.id, [FACTORY_SLOT_LABEL]: "reviewer", [FACTORY_SHARD_LABEL]: "shard-" + n },
+    }).state);
+    runner = new TestFactoryRunner({
+      bots: { autonomy, resolveBotForAgent: async () => bot, resolveActiveAgentForBot: async () => bot },
+      store, hostChecks: createFakeHostChecks({ collectWorktreeFingerprint: async () => drift ? "changed" : "fp-" + run.cwd }).manager,
+      settings: async () => makeSettings({ reviewConcurrency: 2 }),
+      exec: async (_cmd, args) => ({ stdout: args.includes("rev-parse") ? "a".repeat(40) : "", stderr: "" }),
+      now,
+    });
+    t.after(() => runner.close());
+    const waiting = await runner.handleConversationAction({
+      runId: run.id, expectedRevision: failed.revision, originAgentId: "lead", originWorkspaceId: "ws-lead", action: "retry",
+    }, harness.paseo);
+    assert.equal(waiting.botRecovery?.workers.length, 2);
+    second.status = "idle";
+    await runner.peerTurnEnded(second.id, harness.paseo);
+    assert.equal(harness.createdAgents.length, 0);
+    first.status = "idle";
+    await runner.peerTurnEnded(first.id, harness.paseo);
+    await runner.waitForIdle(run.id);
+    const result = (await runner.getRun(run.id))!;
+    assert.deepEqual(harness.createdAgents.map(agent => agent.shardId), drift ? [] : ["shard-2"]);
+    if (drift) assert.match(result.lastError ?? "", /作废/);
+    else assert.equal(result.status, "ready", result.lastError ?? "");
+  });
+}
+
+test("restart recovery: all-received shards auto-finalize; stopped incomplete shards hold then resume/retry cleanly; unknown busy peer still holds", async (t) => {
+  const dir = await makeTempDir(t);
+  const now = makeClock();
+  const buildSeedRun = reviewSeedFactory(now);
 
   {
     const storePath = join(dir, "all-received.json");

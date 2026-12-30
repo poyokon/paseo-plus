@@ -885,10 +885,13 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
     ]) {
       assert.equal(review.input.safeParse({ ...baseInput, scopeNotes: invalid }).success, false);
     }
-    const input = review.input.parse({ ...baseInput, scopeNotes, unverified: ["Check PR CI"] });
+    const proofs = [{ label: "U1", excerpt: "Preview returned the expected project list" }];
+    assert.equal(review.input.safeParse({ ...baseInput, proofs: [{ label: "U1", excerpt: " " }] }).success, false);
+    const input = review.input.parse({ ...baseInput, scopeNotes, proofs, unverified: ["Check PR CI"] });
     const result = await review.execute(input, makeToolContext("reviewer-1"));
     assert.equal(result.isError, undefined);
     assert.deepEqual(reviewCalls[0]?.input.scopeNotes, scopeNotes);
+    assert.deepEqual(reviewCalls[0]?.input.proofs, proofs);
     const rework = review.input.parse({ verdict: "rework", summary: "Defect", blockers: ["A"], failureKind: "reasoning" });
     await review.execute(rework, makeToolContext("reviewer-1"));
     assert.equal(reviewCalls[1]?.input.failureKind, "reasoning");
@@ -1767,6 +1770,7 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
     assert.ok(newThread);
     assert.equal(newThread.tools.length, 7);
     assert.ok(newThread.appendSystemPrompt?.some((chunk) => chunk.includes("Bot-specific internal authorization")));
+    assert.ok(newThread.appendSystemPrompt?.some(chunk => chunk.includes("nextStep") && chunk.includes("无新事实不重发")));
 
     const normalInteractive = await hook({
       request: makeOpenRequest({
@@ -1778,6 +1782,7 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
     }, ctx);
     assert.ok(normalInteractive);
     assert.equal(normalInteractive.tools.length, 7);
+    assert.ok(!normalInteractive.appendSystemPrompt?.some(chunk => chunk.includes("nextStep")));
     assert.ok(normalInteractive.appendSystemPrompt?.some((chunk) => chunk.includes(FACTORY_AUTOPILOT_PROMPT_MARKER)));
     assert.equal(
       normalInteractive.appendSystemPrompt?.some((chunk) => chunk.includes("Bot-specific internal authorization")),

@@ -1,7 +1,14 @@
 export { getVerificationBlockReason } from "../../shared/factory-evidence";
+export { waitingForBotRecovery } from "./recovery-policy";
 import type { FactoryRun, FactoryStopAt } from "../../shared/factory";
 
 export type StopAt = FactoryStopAt;
+
+export function automatedControlBlock(run: FactoryRun): string | undefined {
+  if (run.stopAt !== "preview" || run.autoMergePr || run.remoteDelivery?.length || run.remoteActivity) {
+    return "自动化轮次只能推进停在预览且未进入远端交付的任务";
+  }
+}
 
 type ConversationContext = Partial<Pick<FactoryRun, "stopAt" | "originAgentId" | "originWorkspaceId">>;
 

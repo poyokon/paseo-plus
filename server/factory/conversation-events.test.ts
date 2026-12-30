@@ -847,6 +847,20 @@ describe("auto-delivery PR/merge suppression and CI timeout/error/awaiting-merge
   });
 });
 
+test("Bot evidence notification waits for reviewer idle and fires once", () => {
+  const pending = makeRun({
+    phase: "review", status: "ready", activeSlot: null, originBotId: "bot", autoMergePr: false,
+    review: makeReview(), checkRuns: [makeCheck("test", { exitCode: 1 })],
+    slotExecution: { id: "execution", workspaceId: "ws-1", agentId: "worker", slot: "reviewer",
+      requirementRevision: 1, reworkRound: 0, received: true },
+  });
+  const idle = { ...pending, slotExecution: null };
+  assert.equal(conversationEvent(undefined, pending), null);
+  assert.equal(conversationEvent(pending, idle), "blocked");
+  assert.equal(conversationEvent(idle, { ...idle, revision: 2 }), null);
+  assert.equal(conversationEvent(undefined, { ...pending, originBotId: null }), "blocked");
+});
+
 describe("purity and module constraints", () => {
   test("does not mutate previous or next inputs", () => {
     const prev = makeRun({ phase: "build", status: "running" });
