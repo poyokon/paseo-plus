@@ -1,3 +1,4 @@
+import { getInsightsRoot } from "../../shared/insights";
 import { sidebarBotsRpc, upstreamAvatarRpc, type SidebarBot } from "../../shared/upstream-bots";
 import { settingsRpc, type RpcInput, type RpcOutput } from "@getpaseo/plugin";
 import { captureTodo } from "../../shared/todos";
@@ -14,6 +15,7 @@ export type BotHost = {
   capture(input: RpcInput<typeof captureTodo>): Promise<RpcOutput<typeof captureTodo>>;
   readUpstreamAvatar(botId: string, imageId: string): Promise<string | null>;
   directory?: Directory;
+  insightsRoot?: string;
   readAvatar(id: string): Promise<{ image: string }>;
 };
 
@@ -71,14 +73,20 @@ export function registerBotHost(client: PluginClientContext, feed: ReturnType<ty
     } catch {}
   }
   let directory: Directory | undefined;
+  let insightsRoot: string | undefined;
   let generation = 0;
   let disposed = false;
   function update() {
     const { snapshot } = feed.read();
     source.update(snapshot?.hostId ? {
-      hostId: snapshot.hostId, host: { bots: snapshot.bots, directory, readAvatar, upstream, readUpstreamAvatar, sessions, capture },
+      hostId: snapshot.hostId, host: { bots: snapshot.bots, directory, insightsRoot, readAvatar, upstream, readUpstreamAvatar, sessions, capture },
     } : null);
   }
+  void client.rpc(getInsightsRoot, {}).then(path => {
+    if (disposed || typeof path !== "string") return;
+    insightsRoot = path;
+    update();
+  }).catch(() => {});
   const stopList = feed.subscribe(update);
   const stopSessions = watchUpstreamSessions(client.paseo.agents, next => {
     sessions = next;

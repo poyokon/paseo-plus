@@ -303,6 +303,7 @@ function mountMultiHostTodos(options: {
     "react/jsx-runtime": renderer.reactRuntime,
     "react-native": reactNative,
     "@getpaseo/plugin/client": pluginClient,
+    "../insights/projects": { useVisibleProjects: pluginClient.useProjects },
     "@getpaseo/plugin/client/ui": clientUi,
     "../../shared/bots": botContracts,
     "../../shared/todos": todoContracts,

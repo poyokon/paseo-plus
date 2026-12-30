@@ -183,6 +183,7 @@ function renderTodos(compact: boolean, night: boolean, device = todoDevice()) {
     },
     "./host-registry": { ...todoHostRegistry, useTodoHosts: () => new Map(), getTodoHost: () => undefined },
   });
+  modules["../insights/projects"] = { useVisibleProjects: (modules["@getpaseo/plugin/client"] as { useProjects: unknown }).useProjects };
   const dialogs = load("todos/dialogs");
   modules["./dialogs"] = dialogs;
   modules["../sidebar-view/device-queue"] = deviceQueue;

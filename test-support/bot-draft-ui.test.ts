@@ -429,6 +429,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     "../../shared/quick-choices": choices, "../../shared/rich-reply": rich, "../quick-choices/model": choiceModel,
     "../rich-reply/card": { RichReplyCardContent: widget("RichCard") },
     "../factory/conversation-card": { ConversationCard: widget("FactoryCard") },
+    "../insights/projects": { useVisibleProjects: () => [] },
     "../factory/store": { useFactoryFeed: () => ({ runs: [] }) },
     "./management-tabs": { BotMemoryTab: widget("Memory"), BotSchedulesTab: widget("Schedules") },
     "../../shared/bot-messages": botMessages, "../../shared/bots": shared, "./tokens": tokens, "../ui/tokens": tokens,

@@ -2,17 +2,23 @@ import { backgroundPaseo } from "../background-paseo";
 import { basename } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { active, changeInsights, getDirectory, readInsights, inRange, type Command, type Directory, type Job } from "../../shared/insights";
+import { active, changeInsights, getDirectory, getInsightsRoot, readInsights, inRange, type Command, type Directory, type Job } from "../../shared/insights";
 import { readProfiles, type PaseoApi } from "../factory/profiles";
 import { mature, reportFor, suggest } from "./analysis";
 import { blockPermission, marker } from "./engine";
 import { clean, explain, InsightError } from "./privacy";
+import { insightsRoot } from "./workspace";
 import { InsightStore } from "./store";
 
 type Start = Extract<Command, { op: "start" | "suggest" }>;
 function cooling({jobs,settings}: import("../../shared/insights").Insights, source: string, now: number) {
   return jobs.some(j => j.source === source && now - j.at < settings.cooldownHours * 3600000);
 }
+type Workspace = Awaited<ReturnType<PaseoApi["workspaces"]["list"]>>["entries"][number];
+function selectable(workspace: Workspace) {
+  return !workspace.internal && !workspace.background && !workspace.archivingAt && !workspace.metadata?.[marker];
+}
+
 async function directory(paseo: PaseoApi): Promise<Directory> {
   const agents: Directory["agents"] = [];
   const cursors = new Set<string>();
@@ -30,7 +36,7 @@ async function directory(paseo: PaseoApi): Promise<Directory> {
     cursors.add(cursor);
   } while (cursors.size < 50);
   const profiles = (await readProfiles(paseo).catch(() => [])).map(p => ({ id: p.id, name: p.name.slice(0, 160) }));
-  const workspaces = (await paseo.workspaces.list().catch(() => null))?.entries.filter(w => !w.internal && !w.background && !w.archivingAt)
+  const workspaces = (await paseo.workspaces.list().catch(() => null))?.entries.filter(selectable)
     .map(w => ({ id: w.id, name: [w.projectDisplayName, w.title || w.name].filter(Boolean).join(" · ").slice(0, 180) || w.id })) ?? [];
   return clean({ agents: agents.sort((a,b) => b.updated - a.updated), profiles, workspaces });
 }
@@ -40,7 +46,7 @@ async function deliver(paseo: PaseoApi, input: Extract<Command,{ op: "send" }>, 
   const state = await store.read();
   if (input.workspace) {
     if (!state.advice.some(a => a.id === input.id)) throw new InsightError("建议已更新");
-    const workspace = (await paseo.workspaces.list()).entries.find(w => w.id === input.workspace && !w.internal && !w.background && !w.archivingAt);
+    const workspace = (await paseo.workspaces.list()).entries.find(w => w.id === input.workspace && selectable(w));
     if (!workspace) throw new InsightError("工作区不可用");
     const profile = (await readProfiles(paseo)).find(p => p.id === input.profile);
     if (!profile) throw new InsightError("没有可用 Profile");
@@ -183,6 +189,7 @@ export class InsightService {
 export function registerInsights(server: PluginServerContext) {
   const service = new InsightService();
   server.handle(readInsights, () => service.store.read());
+  server.handle(getInsightsRoot, () => insightsRoot());
   server.handle(getDirectory, (_, {paseo}) => directory(paseo));
   server.handle(changeInsights, (input, context) => {
     const paseo = input.op === "start" || input.op === "suggest" ? backgroundPaseo(server, context) : context.paseo;

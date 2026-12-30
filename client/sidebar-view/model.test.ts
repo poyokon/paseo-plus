@@ -17,6 +17,7 @@ const loader = registerHooks({
   },
 });
 
+const insights = await import("../../shared/insights");
 const [model, shared, factoryShared, botModel, upstream, bots, supervisor, renderer, pendingStore, factoryStore] = await Promise.all([
   import("./model"),
   import("../../shared/sidebar-view"),
@@ -2137,6 +2138,24 @@ test("pending signals stay with their upstream agent and host through ignore and
   assert.equal(alert.pending.length, 0);
 });
 
+test("project pickers exclude only the isolated root per host and retain caller filters", () => {
+  const rootPath = "/data/insights-workspace";
+  const hosts = new Map([["h",{insightsRoot:rootPath}],["remote",{insightsRoot:"D:\\data\\insights-workspace"}]]);
+  const projects = [
+    {hostId:"h",rootPath:rootPath+"/"}, {hostId:"remote",rootPath}, {hostId:"remote",rootPath:"D:/data/insights-workspace"},
+    {hostId:"loading",rootPath}, {hostId:"h",rootPath:"/repo/insights-workspace"}, {hostId:"h",rootPath:"/other"},
+  ];
+  const modules: Record<string, unknown> = {
+    "../../shared/insights": insights,
+    "../bots/store": { useBotHosts: () => hosts },
+    "@getpaseo/plugin/client": { useProjects: ({where}:{where:(p:typeof projects[number])=>boolean}) => projects.filter(where) },
+  };
+  const exports: Record<string, unknown> = {};
+  renderer.compileTsx(new URL("../insights/projects.ts", import.meta.url))(exports, id => modules[id]);
+  const visible = exports.useVisibleProjects as typeof import("../insights/projects").useVisibleProjects;
+  assert.deepEqual(visible({where: p => p.rootPath !== "/other"}), [projects[1],projects[4]]);
+});
+
 test("sidebar SDK projection follows background and visible chats, mixed workspaces and shell visibility", async () => {
   const { createCollectionQuery } = await import(new URL("./query.js", import.meta.resolve("@getpaseo/plugin/client")).href);
   const hostId = "h";
@@ -2152,9 +2171,15 @@ test("sidebar SDK projection follows background and visible chats, mixed workspa
     ({ id, hostId: workspace.hostId, ref: ref("agent", id, workspace.hostId), workspace: workspace.ref, workspaceId: workspace.ref.id,
       labels, status: "idle", requiresAttention: false, background: false, title: id, metadata: {} });
   const hosts = [{ serverId: hostId, status: "online" }];
-  const workspaces = [visible, hidden];
+  const rootPath = "/custom/data/insights-workspace";
+  const isolatedProject = { hostId, ref: ref("project", "insights"), displayName: "analysis", rootPath };
+  const projects = [project, isolatedProject];
+  const metadata = { "paseo-plus.insights": "1" };
+  const isolated = { ...workspace("analysis", true, hostId, metadata), project: isolatedProject.ref };
+  const workspaces = [visible, hidden, isolated];
   const feeds = new Map<string, import("../factory/store").FactoryHostFeed>();
-  const agents = [agent("a", hidden), agent("b", visible), agent("c", visible)];
+  const agents = [agent("a", hidden), agent("b", visible), agent("c", visible),
+    { ...agent("analysis", isolated, {}), background: true, metadata, requiresAttention: true, status: "running" }];
   const decisions = [{ hostId, kind: "decision", workspaceId: "visible", agentId: "c", turnId: "t" }];
   const modules: Record<string, unknown> = {
     react: { useMemo: (fn: () => unknown) => fn() },
@@ -2162,11 +2187,11 @@ test("sidebar SDK projection follows background and visible chats, mixed workspa
       useHosts: () => hosts, useSettings: () => ({ status: "loading" }),
       useAgents: (query: unknown) => createCollectionQuery()(agents, query),
       useWorkspaces: (query: unknown) => createCollectionQuery()(workspaces, query),
-      useProjects: (query: unknown) => createCollectionQuery()([project], query),
+      useProjects: (query: unknown) => createCollectionQuery()(projects, query),
     },
-    "../../shared/bots": bots, "../../shared/supervisor-workspaces": supervisor,
+    "../../shared/insights": insights, "../../shared/bots": bots, "../../shared/supervisor-workspaces": supervisor,
     "./model": model, "./upstream": upstream, "../bots/model": botModel,
-    "../bots/store": { useBotList: () => ({}), useBotHosts: () => new Map() },
+    "../bots/store": { useBotList: () => ({}), useBotHosts: () => new Map([[hostId, { bots: [], insightsRoot: rootPath }]]) },
     "../factory/store": { useFactoryHosts: () => feeds, useFactoryFeed: () => ({ snapshot: null }) },
     "../bots/use-task-owner": { useTaskOwner: () => () => null },
     "./use-pending": { useSidebarPending: () => ({ hostId, decisions }) },
@@ -2188,6 +2213,12 @@ test("sidebar SDK projection follows background and visible chats, mixed workspa
   assert.equal(first.projection.emptyProjectCount, 0);
   assert.equal(first.projection.mainGroups.length, 0);
   assert.equal(read(false).projection.totalVisibleWorkspaces, 1);
+  assert.equal(read(false).projection.emptyProjectCount, 0);
+  assert.deepEqual(ids(first.standardRunningWorkspaces), []);
+  assert.deepEqual(chatGroups("analysis", 1, { background: true, metadata }), []);
+  projects.push({ ...isolatedProject, ref: ref("project", "other"), rootPath: "/repo/insights-workspace" });
+  assert.equal(read().projection.emptyProjectCount, 1);
+  projects.pop();
   agents[0].status = "running";
   agents[1].requiresAttention = true;
   const next = read();

@@ -1,3 +1,4 @@
+import { isInsightsProject } from "../../shared/insights";
 import { activityGroup, mergeActivity, mergeUpstreamConversations, upstreamGroup, upstreamSections, type ActivityRow } from "./upstream";
 import { useTaskOwner } from "../bots/use-task-owner";
 import type { PluginProjectSnapshot, PluginWorkspaceSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
@@ -719,6 +720,7 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
 
   const consolidatedProjectGroups = useProjects({
     where: (project) => {
+      if (isInsightsProject(project, registered)) return false;
       const matchesHost = !hostFilter || hostFilter.includes(project.hostId);
       if (matchesHost && !isHiddenBotProject(project)) {
         return true;
