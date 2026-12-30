@@ -302,7 +302,7 @@ test("registerSecretInput wires hooks idempotently and purges secrets on agent c
       {},
     )) as { appendSystemPrompt?: string[]; tools: Array<{ name: string }> };
 
-    assert.equal(openRes.tools.length, 5);
+    assert.equal(openRes.tools.length, 6);
     assert.equal(await openHook({ request: openRes }, {}), undefined);
     assert.equal(await openHook({ request: { background: true, tools: [] } }, {}), undefined);
     assert.equal(await openHook({
@@ -317,7 +317,7 @@ test("registerSecretInput wires hooks idempotently and purges secrets on agent c
     const limited = await openHook({
       request: { tools: [], capabilities: { tools: true, disabledTools: ["paseo_secret_exec"], appendSystemPrompt: false } },
     }, {}) as typeof openRes;
-    assert.equal(limited.tools.length, 4);
+    assert.equal(limited.tools.length, 5);
     assert.ok(!limited.tools.some((tool) => tool.name === "paseo_secret_exec"));
     assert.equal(limited.appendSystemPrompt, undefined);
     assert.ok(openRes.appendSystemPrompt?.some((chunk) => chunk.includes(SECRET_INPUT_PROMPT_MARKER)));
@@ -552,7 +552,7 @@ test("registerSecretInput gates injection on settings.enabled or active secrets,
       appendSystemPrompt?: string[];
     };
     assert.ok(activeSecretRes);
-    assert.equal(activeSecretRes.tools.length, 5);
+    assert.equal(activeSecretRes.tools.length, 6);
     assert.ok(activeSecretRes.appendSystemPrompt?.some((chunk) => chunk.includes(SECRET_INPUT_PROMPT_MARKER)));
     assert.equal(await openHook({ request: makeReq({ agentId: "agent-other" }) }, {}), undefined);
 
@@ -581,7 +581,7 @@ test("registerSecretInput gates injection on settings.enabled or active secrets,
         {},
       )) as { tools: Array<{ name: string }>; appendSystemPrompt?: string[] };
       assert.ok(codexResume);
-      assert.equal(codexResume.tools.length, 5);
+      assert.equal(codexResume.tools.length, 6);
       assert.equal(codexResume.appendSystemPrompt, undefined);
     }
 
@@ -590,7 +590,7 @@ test("registerSecretInput gates injection on settings.enabled or active secrets,
       {},
     )) as { tools: Array<{ name: string }>; appendSystemPrompt?: string[] };
     assert.ok(antigravityResume);
-    assert.equal(antigravityResume.tools.length, 5);
+    assert.equal(antigravityResume.tools.length, 6);
     assert.ok(antigravityResume.appendSystemPrompt?.some((chunk) => chunk.includes(SECRET_INPUT_PROMPT_MARKER)));
   } finally {
     await cleanup();
@@ -681,7 +681,7 @@ test("registerSecretInput tracks toolsReady across opens/closes and broadcasts a
       },
       {},
     )) as { tools: import("@getpaseo/plugin/server").AgentToolDefinition[] };
-    assert.equal(openRes.tools.length, 5);
+    assert.equal(openRes.tools.length, 6);
     assert.equal(sessionEvents.at(-1)?.toolsReady, true);
     assert.equal((listHandler({ agentId: "a1" }, {}) as { toolsReady?: boolean }).toolsReady, true);
 
@@ -750,4 +750,94 @@ test("registerSecretInput tracks toolsReady across opens/closes and broadcasts a
   } finally {
     await cleanup();
   }
+});
+
+const { credentialRequests } = await import("./requests");
+const { answerCredential } = await import("../../shared/vaultwarden");
+const intent = { action: "use", kind: "apiKey", name: "Test key", purpose: "Read build status" } as const;
+const itemId = "9ad67c18-974c-40d3-b96b-0bc1cb566761";
+const approval = { agentId: "a", itemId, session: "a".repeat(64), action: "use" as const };
+const testRow = { type: 1, id: itemId, name: "Test key", reprompt: 0,
+  login: { username: "API Key", password: "synthetic-private-value" }, organizationId: null };
+
+function requestFixture(t: import("node:test").TestContext, lifetime = 120000) {
+  const vault = new SecretVault({ sweepIntervalMs: 0 });
+  const calls: string[] = [];
+  const requests = credentialRequests(vault, {
+    async use(token, task) {
+      assert.equal(token, approval.session);
+      return task(async args => {
+        calls.push(args.join(" "));
+        return testRow;
+      });
+    },
+  }, () => {}, lifetime);
+  t.after(async () => { requests.dispose(); await vault.dispose(); });
+  return { requests, vault, calls };
+}
+
+test("vault requests require live session scope, explicit selection and a second operation decision", async t => {
+  const { requests, vault, calls } = requestFixture(t);
+  const context = createToolContext("a", ".");
+  const pending = requests.tool.execute(intent, context);
+  const requestId = requests.get("a")!.id;
+  const input = { ...approval, requestId };
+  assert.equal((await requests.tool.execute(intent, context)).isError, true);
+  assert.equal(await requests.answer({ ...input, agentId: "b" }), "expired");
+  assert.equal(await requests.answer({ ...input, requestId: itemId }), "expired");
+  assert.deepEqual(calls, []);
+  const first = requests.answer(input);
+  assert.equal(await requests.answer(input), "expired");
+  assert.equal(await first, "authorized");
+  const result = await pending;
+  assert.ok(!JSON.stringify(result).includes(testRow.login.password));
+  assert.ok(!JSON.stringify(result).includes(approval.session));
+  const { reference } = result.structuredContent as { reference: string };
+  const secret = vault.list("a").secrets[0];
+  assert.equal(secret.oneTime, true);
+  assert.equal(secret.allowPlaintextRead, false);
+  assert.equal(Date.parse(secret.expiresAt!) - Date.parse(secret.createdAt), 300000);
+  assert.throws(() => vault.readPlaintextOnce("a", secret.id));
+  assert.throws(() => vault.resolveBatch("b", [reference]));
+  const operation = vault.requestUse("a", "exec", { command: "demo" }, [reference], context.signal);
+  const decision = vault.list("a").pending!;
+  assert.ok(decision);
+  assert.equal(vault.decide("b", decision.id, true), false);
+  assert.equal(vault.decide("a", decision.id, false), true);
+  await assert.rejects(operation);
+  assert.equal(await requests.answer(input), "expired");
+});
+
+test("save returns only the verified receipt, never grants use, and cannot be replayed", async t => {
+  const { requests, vault, calls } = requestFixture(t);
+  const context = createToolContext("a", ".");
+  const pending = requests.tool.execute({ ...intent, action: "save" }, context);
+  const requestId = requests.get("a")!.id;
+  const input = answerCredential.input.parse({ agentId: "a", action: "save", requestId,
+    login: { session: approval.session, name: testRow.name, ...testRow.login, site: "", target: null } });
+  assert.equal(await requests.answer({ ...approval, requestId }), "expired");
+  assert.equal(await requests.answer(input), "saved");
+  assert.equal(await requests.answer(input), "expired");
+  assert.deepEqual((await pending).structuredContent, { status: "saved", itemId });
+  assert.equal(calls.filter(cmd => cmd === "create item").length, 1);
+  assert.deepEqual(vault.list("a").secrets, []);
+});
+
+test("reject, cancel, expire, close and malformed public metadata never access the vault", async t => {
+  const { requests, vault, calls } = requestFixture(t, 35);
+  const context = createToolContext("a", ".");
+  for (const bad of [{ site: "invalid" }, { password: "forbidden" }, { site: "https://a:b@example.org" }, { name: "a\nb" }])
+    assert.equal((await requests.tool.execute({ ...intent, ...bad }, context)).isError, true);
+  for (const action of ["reject", "abort", "close", "expire"]) {
+    const signal = new AbortController();
+    const pending = requests.tool.execute(intent, { ...context, signal: signal.signal });
+    const requestId = requests.get("a")!.id;
+    if (action === "reject") await requests.answer({ action, requestId, agentId: "a" });
+    if (action === "abort") signal.abort();
+    if (action === "close") requests.cancel("a");
+    assert.ok((await pending).isError);
+    assert.equal(await requests.answer({ ...approval, requestId }), "expired");
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(vault.list("a").secrets, []);
 });

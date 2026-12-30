@@ -157,7 +157,7 @@ test("registerSecretInputPills uses one global active summary watch, avoids per-
     if (id === "react" || id === "react/jsx-runtime") {
       return { jsx: () => null, jsxs: () => null, Fragment: Symbol("Fragment"), useMemo: (f: () => unknown) => f(), useState: (v: unknown) => [v, () => {}] };
     }
-    if (id === "react-native" || id === "@getpaseo/plugin/client" || id === "@getpaseo/plugin/client/ui" || id === "./password-library" || id === "./store" || id === "../ui/primitives" || id === "../ui/tokens") {
+    if (id === "react-native" || id === "@getpaseo/plugin/client" || id === "@getpaseo/plugin/client/ui" || id === "./approval" || id === "./password-library" || id === "./store" || id === "../ui/primitives" || id === "../ui/tokens") {
       return {};
     }
     throw new Error(`Unexpected import: ${id}`);
@@ -245,7 +245,7 @@ test("registerSecretInputPills uses one global active summary watch, avoids per-
     assert.equal(pills.size, 3);
     assert.equal(pills.get("a1")?.initial.label, "凭据待确认");
     assert.equal(pills.get("a1")?.initial.icon, "AlertTriangle");
-    assert.equal(pills.get("a2")?.initial.label, "加密输入");
+    assert.equal(pills.get("a2")?.initial.label, "凭据");
 
     (agentListener as AgentListener).update({
       type: "agent_update",
@@ -260,12 +260,12 @@ test("registerSecretInputPills uses one global active summary watch, avoids per-
         { agentId: "a2", count: 1, hasPending: false },
       ],
     });
-    assert.equal(pills.get("a1")?.updates.at(-1)?.label, "加密输入 (2)");
-    assert.equal(pills.get("a2")?.updates.at(-1)?.label, "加密输入 (1)");
+    assert.equal(pills.get("a1")?.updates.at(-1)?.label, "凭据 (2)");
+    assert.equal(pills.get("a2")?.updates.at(-1)?.label, "凭据 (1)");
 
     watches[0]!.callback({ agents: [] });
-    assert.equal(pills.get("a1")?.updates.at(-1)?.label, "加密输入");
-    assert.equal(pills.get("a2")?.updates.at(-1)?.label, "加密输入");
+    assert.equal(pills.get("a1")?.updates.at(-1)?.label, "凭据");
+    assert.equal(pills.get("a2")?.updates.at(-1)?.label, "凭据");
   } finally {
     cleanup();
   }
@@ -316,4 +316,99 @@ test("useAgentSecrets scopes React Query keys by hostId to prevent cross-host ca
     ["paseo-plus", "secret-input", "host-a", "agent-1"],
     ["paseo-plus", "secret-input", "host-b", "agent-1"],
   ]);
+});
+
+const { createRenderer, findAll, findPressables, collectText, compileTsx } = await import("../../test-support/tsx-renderer");
+const vaultContracts = await import("../../shared/vaultwarden");
+const uiTokens = await import("../ui/tokens");
+
+async function libraryFixture(action?: "save" | "use", dark = false) {
+  const r = createRenderer();
+  const calls: Array<{ name: string; input: Record<string, unknown> }> = [];
+  const item = { id: "71f31851-ab2e-4ae3-b2aa-b0acdd26a2ed", username: "API Key", name: "Example API", available: true, site: "example.org" };
+  const rpc = ({ name }: { name: string }) => async (input: Record<string, unknown>) => {
+    calls.push({ name, input });
+    if (name === "vaultwarden.state") return "ready";
+    if (name === "vaultwarden.unlock") return { session: "f".repeat(64) };
+    if (name === "vaultwarden.list") return { items: [item], collections: [] };
+    if (name === "vaultwarden.answer") return action === "save" ? "saved" : "authorized";
+    return true;
+  };
+  const primitives = {};
+  const modules: Record<string, unknown> = {
+    react: r.react, "react/jsx-runtime": r.reactRuntime,
+    "react-native": { Pressable: "Pressable", View: "View", Text: "Text", Platform: { OS: "ios" } },
+    "@getpaseo/plugin/client": { useRpc: rpc },
+    "@getpaseo/plugin/client/ui": { ScrollView: "ScrollView", Icon: "Icon", TextInput: "TextInput",
+      useToast: () => ({ show() {}, error() {} }) },
+    "../../shared/vaultwarden": vaultContracts, "../ui/primitives": primitives,
+    "./tokens": uiTokens, "../ui/tokens": uiTokens,
+  };
+  compileTsx(new URL("../ui/primitives.tsx", import.meta.url))(primitives, id => modules[id]);
+  const library: Record<string, unknown> = {};
+  compileTsx(new URL("./password-library.tsx", import.meta.url))(library, id => modules[id]);
+  const colors = dark ? { foreground: "#f5f5f5", foregroundMuted: "#b6b9c5", surface0: "#14161a", surface1: "#21242b",
+    surface2: "#303441", accent: "#91baff", accentForeground: "#121826", border: "#656975" } :
+    { foreground: "#161924", foregroundMuted: "#535a69", surface0: "#ffffff", surface1: "#f5f7fa",
+      surface2: "#e6ebf1", accent: "#2356ae", accentForeground: "#ffffff", border: "#8892a0" };
+  const request = action && { action, purpose: "检查服务连接", id: "338d7d5e-f522-4dce-a855-3daa9ed93162",
+    agentId: "a", kind: "apiKey", name: "Example API", site: "https://example.org", busy: false };
+  const root = r.render(r.reactRuntime.jsx(library.PasswordLibrary, { theme: { colors }, request, inline: !!action }));
+  const ref = findAll(root, n => typeof n.props.ref === "function")[0].props.ref as (node: unknown) => void;
+  ref({});
+  await Promise.resolve();
+  const tree = () => r.rerender();
+  function input(label: string, value: string) {
+    const node = findAll(tree(), n => n.type === "TextInput" && n.props.accessibilityLabel === label)[0];
+    assert.ok(node, label);
+    (node.props.onChangeText as (value: string) => void)(value);
+  }
+  async function press(label: string) {
+    const node = findPressables(tree(), label)[0];
+    assert.ok(node && !node.props.disabled, label);
+    (node.props.onPress as () => void)();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  const locked = tree();
+  input("PIN", "01234");
+  await press("解锁");
+  return { tree, input, press, calls, locked, colors, close: () => ref(null) };
+}
+
+for (const dark of [false, true]) {
+  test("credential card hides public defaults and sends the key only on explicit save, dark=" + dark, async t => {
+    const ui = await libraryFixture("save", dark);
+    t.after(ui.close);
+    assert.deepEqual(findAll(ui.tree(), n => n.type === "TextInput").map(n => n.props.accessibilityLabel), ["密钥"]);
+    ui.input("密钥", "synthetic-test");
+    assert.ok(!collectText(ui.tree()).includes("synthetic-test"));
+    await ui.press("展开详情");
+    assert.ok(findAll(ui.tree(), n => n.props.value === "API Key").length);
+    assert.ok(!ui.calls.some(call => call.name === "vaultwarden.answer"));
+    await ui.press("保存到个人库");
+    const answer = ui.calls.at(-1)!;
+    assert.equal(answer.name, "vaultwarden.answer");
+    assert.equal(answer.input.action, "save");
+    assert.equal((answer.input.login as { target: unknown }).target, null);
+  });
+  test("use card waits for item selection and approval without requesting plaintext, dark=" + dark, async t => {
+    const ui = await libraryFixture("use", dark);
+    t.after(ui.close);
+    assert.equal(findPressables(ui.tree(), "复制").length, 0);
+    await ui.press("Example API 详情");
+    assert.equal(ui.calls.some(call => call.name === "vaultwarden.answer"), false);
+    await ui.press("授权使用一次");
+    assert.equal(ui.calls.at(-1)?.input.action, "use");
+    assert.ok(!ui.calls.some(call => call.name === "vaultwarden.reveal"));
+  });
+}
+test("credential library keeps lock and logout out of the main toolbar", async t => {
+  const ui = await libraryFixture();
+  t.after(ui.close);
+  assert.equal(findPressables(ui.tree(), "退出登录").length, 0);
+  assert.equal(findPressables(ui.tree(), "复制").length, 1);
+  await ui.press("更多操作");
+  await ui.press("锁定");
+  assert.ok(findAll(ui.tree(), n => n.props.accessibilityLabel === "PIN").length);
+  assert.equal(ui.calls.at(-1)?.name, "vaultwarden.lock");
 });

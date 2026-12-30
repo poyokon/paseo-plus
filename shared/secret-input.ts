@@ -111,7 +111,26 @@ export const decideSecretUseRpc = defineRpc({
   output: z.object({ accepted: z.boolean() }),
 });
 
+const publicField = z.string().trim().max(160).regex(/^[^{}\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]*$/);
+export const credentialIntent = z.strictObject({
+  action: z.enum(["save", "use"]),
+  kind: z.enum(["password", "apiKey"]),
+  name: publicField.min(1).max(80),
+  purpose: publicField.min(1),
+  username: publicField.optional(),
+  site: z.url({ protocol: /^https?$/ }).max(512).refine(value => {
+    if (!URL.canParse(value)) return false;
+    const url = new URL(value);
+    return !url.username && !url.password && !url.search && !url.hash;
+  }).optional(),
+});
+export const credentialRequest = credentialIntent.extend({
+  id: z.uuid(), agentId: z.string().min(1), expiresAt: z.number(), busy: z.boolean(),
+});
+export type CredentialRequest = z.infer<typeof credentialRequest>;
+
 export const secretListSnapshotSchema = z.object({
+  request: credentialRequest.optional(),
   pending: secretApprovalSchema.nullable().optional(),
   agentId: z.string().min(1),
   secrets: z.array(secretMetadataSchema),

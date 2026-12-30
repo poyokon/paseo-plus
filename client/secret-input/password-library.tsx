@@ -1,16 +1,33 @@
 import { useCallback, useRef, useState } from "react";
 import { type PluginButtonContentProps, useRpc } from "@getpaseo/plugin/client";
-import { ScrollView, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { Text, View } from "react-native";
-import { addLogin, browseVault, revealLogin, unlockVault, touchVault, lockVault, idleMs, type VaultSnapshot, currentPin, newPinCode, loginForm, loginVault, verifyVault, vaultState, cancelLogin, manageVault, type LoginResult } from "../../shared/vaultwarden";
-import { Button, Card, Notice } from "../ui/primitives";
-import { fieldFrame } from "../ui/tokens";
+import { Icon, ScrollView, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { Pressable, Text, View } from "react-native";
+import type { CredentialRequest } from "../../shared/secret-input";
+import { answerCredential, addLogin, browseVault, revealLogin, unlockVault, touchVault, lockVault, idleMs, type VaultSnapshot, vaultPin, loginForm, loginVault, verifyVault, vaultState, cancelLogin, manageVault, type LoginResult } from "../../shared/vaultwarden";
+import { Button, Card, Notice, SearchField, SectionHeader, row } from "../ui/primitives";
+import { fieldFrame, font, space, radius, createUiTokens } from "../ui/tokens";
 
 const initial = { server: "", email: "", master: "", method: "0" as "0" | "1", pin: "", confirm: "" };
 const empty = { name: "", username: "", password: "", site: "" };
 type Destination = VaultSnapshot["collections"][number];
 
-export function PasswordLibrary({ theme }: { theme: PluginButtonContentProps["theme"] }) {
+export function PasswordLibrary({ theme, request, inline }: {
+  theme: PluginButtonContentProps["theme"]; request?: CredentialRequest; inline?: boolean;
+}) {
+  const t = createUiTokens(theme);
+  const answer = useRpc(answerCredential);
+  const requestKey = request && { requestId: request.id, agentId: request.agentId };
+  const saving = request?.action === "save";
+  const choosing = request?.action === "use";
+  const [more, setMore] = useState(false);
+  const [detail, setDetail] = useState("");
+  const [recent, setRecent] = useState<string[]>([]);
+  const [expanded, expand] = useState(!saving);
+  const [keyMode, setKeyMode] = useState(request?.kind === "apiKey");
+  function blank() {
+    return { ...empty, name: saving ? request.name : "", site: saving ? request.site ?? "" : "",
+      username: saving ? request.username || (request.kind === "apiKey" ? "API Key" : request.name) : "" };
+  }
   const list = useRpc(browseVault);
   const get = useRpc(revealLogin);
   const add = useRpc(addLogin);
@@ -35,18 +52,19 @@ export function PasswordLibrary({ theme }: { theme: PluginButtonContentProps["th
   const [data, setData] = useState<VaultSnapshot>();
   const [search, setSearch] = useState("");
   const [limit, setLimit] = useState(25);
-  const [draft, setDraft] = useState(empty);
+  const [draft, setDraft] = useState(blank);
   const [target, setTarget] = useState<Destination | null>(null);
-  const [creating, setCreating] = useState(false);
+  const [creating, setCreating] = useState(saving);
   const [visible, show] = useState<{ id: string; password: string }>();
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [working, setBusy] = useState(false);
+  const busy = working || !!request?.busy;
   const pending = useRef(false);
   const active = useRef(false);
   const timeout = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const text = { color: theme.colors.foreground, fontSize: 13 };
-  const muted = { color: theme.colors.foregroundMuted, fontSize: 12 };
-  const line = { flexDirection: "row", flexWrap: "wrap", gap: 6 } as const;
+  const text = { color: t.foreground, fontSize: font.body };
+  const muted = { color: t.muted, fontSize: font.small };
+  const line = row;
 
   const trackPanel = useCallback((node: View | null) => {
     active.current = node !== null;
@@ -67,8 +85,12 @@ export function PasswordLibrary({ theme }: { theme: PluginButtonContentProps["th
   }, [revoke, inspect, cancel]);
 
   function resetForm() {
-    setDraft(empty);
-    setCreating(false);
+    setDraft(blank());
+    setCreating(saving);
+    setKeyMode(request?.kind === "apiKey");
+    setDetail("");
+    setMore(false);
+    expand(!saving);
     setTarget(null);
     setError("");
     show(undefined);
@@ -86,6 +108,7 @@ export function PasswordLibrary({ theme }: { theme: PluginButtonContentProps["th
     setOtp("");
     setPin("");
     setSearch("");
+    setRecent([]);
     setData(undefined);
   }
   function valid(session: string) {
@@ -135,7 +158,7 @@ export function PasswordLibrary({ theme }: { theme: PluginButtonContentProps["th
   }
   async function enroll() {
     const value = loginForm.safeParse({ ...form, email: form.email.trim() });
-    if (!value.success) return setError("请填写 HTTPS 服务器地址、有效邮箱、主密码和四位数字 PIN。");
+    if (!value.success) return setError("请填写 HTTPS 服务器地址、有效邮箱、主密码和 PIN。");
     if (form.pin !== form.confirm) return setError("两次输入的 PIN 不一致。");
     edit({ ...initial, server: form.server, email: form.email, method: form.method });
     await handleLogin(await login(value.data));
@@ -156,9 +179,9 @@ export function PasswordLibrary({ theme }: { theme: PluginButtonContentProps["th
   }
   async function updateAccount() {
     const session = token.current;
-    if (!currentPin.safeParse(pin).success) return setError("请输入当前四位 PIN，旧版请使用原六位 PIN。");
-    if (screen === "change" && (!newPinCode.safeParse(form.pin).success || form.pin !== form.confirm || pin === form.pin))
-      return setError("请确认新 PIN 为四位数字、两次输入一致且与原 PIN 不同。");
+    if (!vaultPin.safeParse(pin).success) return setError("请输入当前 PIN。");
+    if (screen === "change" && (!vaultPin.safeParse(form.pin).success || form.pin !== form.confirm || pin === form.pin))
+      return setError("请检查新 PIN 和确认 PIN。");
     setPin("");
     edit(initial);
     const result = await manage(screen === "change" ? { action: "change", session, pin, next: form.pin }
@@ -171,13 +194,13 @@ export function PasswordLibrary({ theme }: { theme: PluginButtonContentProps["th
     toast.show(screen === "logout" ? "已退出登录" : "PIN 已更新，请重新解锁");
   }
   async function connect() {
-    if (!currentPin.safeParse(pin).success) return setError("请输入四位 PIN，旧版请使用原六位 PIN。");
+    if (!vaultPin.safeParse(pin).success) return setError("请输入有效的 PIN。");
     setPin("");
     const result = await unlock({ pin });
     if ("error" in result) {
       setError({
-        invalid: "PIN 不正确，请稍后重试。连续错误 5 次将锁定 15 分钟。",
-        limited: "请稍后重试。连续输错 5 次后需等待 15 分钟。",
+        invalid: "PIN 不正确。",
+        limited: "请稍后重试。",
         unavailable: "解锁失败，请检查 Mac 钥匙串和登录状态。",
       }[result.error]);
       return;
@@ -220,6 +243,7 @@ export function PasswordLibrary({ theme }: { theme: PluginButtonContentProps["th
     const session = token.current;
     const value = await get({ session, id });
     if (!valid(session)) return;
+    setRecent(ids => [id, ...ids.filter(i => i !== id)].slice(0, 5));
     if (copyOnly) await copy(value);
     else {
       clearTimeout(timeout.current);
@@ -235,6 +259,13 @@ export function PasswordLibrary({ theme }: { theme: PluginButtonContentProps["th
       setError("请填写名称、账号和密码。网址可留空，或使用 http:// 或 https:// 开头的完整网址。");
       return;
     }
+    if (saving && requestKey) {
+      const result = await answer({ ...requestKey, action: "save", login: input.data }).catch(() => "uncertain" as const);
+      if (result === "saved") toast.show("凭据已保存");
+      else if (result === "unavailable") setError("请检查权限和保存位置。");
+      else { toast.error(result === "expired" ? "请求已失效" : uncertain); lock(); }
+      return;
+    }
     const result = await add(input.data).catch(() => "uncertain" as const);
     if (!valid(session)) return;
     if (result === "unavailable") {
@@ -247,42 +278,87 @@ export function PasswordLibrary({ theme }: { theme: PluginButtonContentProps["th
     await refresh();
     if (result === "uncertain") setError(uncertain);
   }
+  async function authorize(itemId: string) {
+    if (!requestKey || !choosing || !valid(token.current)) return;
+    const result = await answer({ ...requestKey, action: "use", session: token.current, itemId });
+    if (result === "authorized") toast.show("本会话已获一次性引用，使用前将再次确认");
+    else setError(result === "expired" ? "请求已失效" : "无法授权，请检查条目权限或重新解锁。");
+  }
+  async function reject() {
+    if (!requestKey) return;
+    const result = await answer({ ...requestKey, action: "reject" });
+    if (result !== "rejected") toast.error("请求已失效或正在处理");
+    lock();
+  }
   const uncertain = "无法确认是否保存。请先在 Vaultwarden 核对条目、集合和权限，避免重复新增。";
   const items = data?.items.filter(i =>
     [i.name, i.username, i.site].some(s => s.toLowerCase().includes(search.trim().toLowerCase()))
   ) ?? [];
+  const selected = items.find(i => i.id === detail);
+  const recentItems = search ? [] : recent.flatMap(id => items.filter(i => i.id === id));
+  const remaining = items.filter(i => !recentItems.includes(i));
   function field(label: string, value: string, change: (s: string) => void, secret = false) {
-    return <View style={{ gap: 4 }}>
+    return <View style={{ gap: space.xs }}>
       <Text style={muted}>{label}</Text>
       <View style={fieldFrame(theme)}>
         <TextInput accessibilityLabel={label} value={value} onChangeText={s => { if (activity()) change(s); }}
           editable={!busy} secureTextEntry={secret} autoCapitalize="none" autoCorrect={false}
-          style={{ ...text, minHeight: 22, padding: 0 }} />
+          style={{ ...text, minHeight: space.xl, padding: 0 }} />
       </View>
     </View>;
   }
   function button(label: string, action: () => void, primary = false) {
-    return <Button theme={theme} label={label} size="sm" disabled={busy}
+    return <Button theme={theme} label={label} disabled={busy}
       variant={primary ? "primary" : "secondary"} onPress={() => { if (activity()) action(); }} />;
   }
-  function digits(label: string, value: string, change: (s: string) => void, maxLength = 4) {
-    return <View style={{ gap: 4 }}>
+  function digits(label: string, value: string, change: (s: string) => void, maxLength = 10) {
+    return <View style={{ gap: space.xs }}>
       <Text style={muted}>{label}</Text>
       <View style={fieldFrame(theme)}>
-        <TextInput accessibilityLabel={label} placeholder={maxLength === 8 ? "验证码" : maxLength === 6 ? "四位 PIN（兼容原六位）" : "四位数字"}
+        <TextInput accessibilityLabel={label}
           value={value} maxLength={maxLength} secureTextEntry keyboardType="number-pad" editable={!busy}
           autoCorrect={false} onChangeText={s => { if (activity()) change(s.replace(/[^0-9]/g, "")); }}
-          style={{ ...text, minHeight: 24 }} />
+          style={{ ...text, minHeight: space.xl }} />
       </View>
     </View>;
   }
   const newPin = <>
-    {digits("设置四位 PIN", form.pin, pin => edit({ ...form, pin }))}
-    {digits("确认新 PIN", form.confirm, confirm => edit({ ...form, confirm }))}
+    {digits(screen === "change" ? "新 PIN" : "PIN", form.pin, pin => edit({ ...form, pin }))}
+    {digits("确认 PIN", form.confirm, confirm => edit({ ...form, confirm }))}
   </>;
-  return <View ref={trackPanel} onTouchStart={activity} style={{ flex: 1 }}>
-    <ScrollView keyboardShouldPersistTaps="handled" style={{ flex: 1 }}
-    contentContainerStyle={{ padding: 14, gap: 10 }}>
+  function entry(i: VaultSnapshot["items"][number]) {
+    const isKey = i.username === "API Key";
+    return <View key={i.id} style={{ flexDirection: "row", alignItems: "center", gap: space.sm,
+      borderBottomColor: t.border, borderBottomWidth: t.stroke.thin, paddingVertical: space.xs }}>
+      <Pressable accessibilityRole="button" accessibilityLabel={i.name + " 详情"} disabled={busy}
+        onPress={() => { if (activity()) { show(undefined); setDetail(i.id); } }}
+        style={({ pressed }) => ({ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center",
+          gap: space.md, paddingVertical: space.sm, opacity: pressed ? 0.7 : 1 })}>
+        <View style={{ padding: space.sm, borderRadius: radius.medium, backgroundColor: t.accentSoft }}>
+          <Icon name={isKey ? "KeyRound" : "UserLock"} size={font.heading} color={t.accent} />
+        </View>
+        <View style={{ flex: 1, minWidth: 0, gap: space.xs }}>
+          <Text numberOfLines={1} style={{ ...text, fontWeight: "600" }}>{i.name}</Text>
+          <Text numberOfLines={1} style={muted}>{[i.username, i.site].filter(Boolean).join(" · ") || "登录"}</Text>
+        </View>
+      </Pressable>
+      {choosing ? <Icon name="ChevronRight" size={font.title} color={t.muted} /> :
+        <Button theme={theme} label="" icon={i.available ? "Copy" : "Lock"} variant="ghost"
+          disabled={busy || !i.available} accessibilityLabel={"复制 " + i.name + " 的密码或密钥"}
+          onPress={() => { if (activity()) void run(() => password(i.id, true), "无法复制，请刷新重试。"); }} />}
+    </View>;
+  }
+  return <View ref={trackPanel} onTouchStart={activity} style={inline ? { minWidth: 0 } : { flex: 1 }}>
+    <ScrollView keyboardShouldPersistTaps="handled" style={inline ? { maxHeight: 420 } : { flex: 1 }}
+      contentContainerStyle={{ padding: inline ? space.xs : space.lg, gap: space.md }}>
+    {request && <View style={{ gap: space.sm }}>
+      <SectionHeader theme={theme} title={(saving ? "保存 " : "使用 ") + request.name}>
+        <Button theme={theme} label="拒绝" variant="ghost" disabled={busy}
+          onPress={() => void run(reject, "拒绝失败，请重试。")} />
+      </SectionHeader>
+      <Text style={muted}>Agent 请求 · {request.purpose}</Text>
+      {choosing && <Text style={muted}>选择一条凭据。本会话仅获得一次性引用，5 分钟有效，执行前需再次确认。</Text>}
+    </View>}
     {!!error && <Notice theme={theme} tone="warning" message={error} />}
     {busy && <Text style={muted}>正在与 Vaultwarden 同步…</Text>}
     {screen === "checking" ? <Text style={muted}>正在检查本机钥匙串…</Text> :
@@ -311,58 +387,91 @@ export function PasswordLibrary({ theme }: { theme: PluginButtonContentProps["th
     </> : screen === "change" || screen === "logout" ? <>
       <Text style={text}>{screen === "change" ? "修改 PIN" : "退出 Vaultwarden"}</Text>
       {screen === "logout" && <Notice theme={theme} tone="warning" message="将移除本机插件保存的主密码、PIN 和专用登录缓存。远端密码库条目和独立的 bw 登录不受影响。" />}
-      {digits("当前 PIN", pin, setPin, 6)}
+      {digits("当前 PIN", pin, setPin)}
       {screen === "change" && newPin}
       <View style={line}>
         {button("取消", back)}
         {button(screen === "change" ? "保存新 PIN" : "确认退出", () => void run(updateAccount, "操作未确认，请重新打开密码库。"), true)}
       </View>
     </> : !data ? <>
-      <Text style={text}>解锁 Vaultwarden</Text>
-      <Text style={muted}>5 分钟无操作自动锁定。连续输错 5 次后需等待 15 分钟。</Text>
-      {digits("解锁 PIN", pin, setPin, 6)}
+      {!request && <View style={{ alignItems: "center", gap: space.sm, paddingVertical: space.md }}>
+        <View style={{ backgroundColor: t.accentSoft, borderRadius: radius.large, padding: space.md }}>
+          <Icon name="Lock" size={font.heading} color={t.accent} />
+        </View>
+        <Text style={{ ...text, fontSize: font.title, fontWeight: "600" }}>解锁密码库</Text>
+      </View>}
+      {digits("PIN", pin, setPin)}
       {button("解锁", () => void run(connect, "无法解锁，请检查 Mac 上的密码库设置。"), true)}
     </> : creating ? <>
-      {field("名称", draft.name, name => setDraft({ ...draft, name }))}
-      {field("账号", draft.username, username => setDraft({ ...draft, username }))}
-      {field("密码", draft.password, password => setDraft({ ...draft, password }), true)}
-      {field("网址（可选）", draft.site, site => setDraft({ ...draft, site }))}
-      <Text style={muted}>保存位置</Text>
-      {button("个人密码库", () => setTarget(null), !target)}
-      {data.collections.map(c => <View key={c.collectionId}>
-        {button(c.label, () => setTarget(c), target?.collectionId === c.collectionId)}
-      </View>)}
+      {!saving && <View style={line}>
+        {(["账号密码", "API Key"] as const).map((label, idx) =>
+          <Button key={label} theme={theme} label={label} selected={keyMode === !!idx} disabled={busy}
+            onPress={() => { setKeyMode(!!idx); setDraft({ ...draft, username: idx ? "API Key" : "", password: "" }); }} />)}
+      </View>}
+      {saving && <Text style={muted}>{[draft.name === request?.name ? "" : draft.name, draft.username, draft.site, target?.label ?? "个人密码库"].filter(Boolean).join(" · ")}</Text>}
+      {saving && field(keyMode ? "密钥" : "密码", draft.password, password => setDraft({ ...draft, password }), true)}
+      {saving && <Button theme={theme} label={expanded ? "收起详情" : "展开详情"}
+        variant="ghost" icon={expanded ? "ChevronUp" : "ChevronDown"} disabled={busy}
+        onPress={() => expand(!expanded)} />}
+      {expanded && <>
+        {field("名称", draft.name, name => setDraft({ ...draft, name }))}
+        {(!keyMode || saving) && field("账号", draft.username, username => setDraft({ ...draft, username }))}
+        {!saving && field(keyMode ? "密钥" : "密码", draft.password, password => setDraft({ ...draft, password }), true)}
+        {field("网址（可选）", draft.site, site => setDraft({ ...draft, site }))}
+        <Text style={muted}>保存位置</Text>
+        <Button theme={theme} label="个人密码库" selected={!target} disabled={busy} onPress={() => setTarget(null)} />
+        {data.collections.map(c => <Button key={c.collectionId} theme={theme} label={c.label}
+          selected={target?.collectionId === c.collectionId} disabled={busy} onPress={() => setTarget(c)} />)}
+      </>}
       {target && <Notice theme={theme} tone="warning" message={
         "将共享给 " + target.label + " 的授权成员。" + (target.verified ? "" : "写权限将在保存时校验。")
       } />}
       <View style={line}>
-        {button("取消", resetForm)}
+        {!saving && button("取消", resetForm)}
         {button(target ? "确认共享并保存" : "保存到个人库", () => void run(save, uncertain), true)}
       </View>
+    </> : selected ? <>
+      <Button theme={theme} label="返回列表" icon="ChevronLeft" variant="ghost" disabled={busy}
+        onPress={() => { show(undefined); setDetail(""); }} />
+      <Card theme={theme} compact>
+        <Text style={{ ...text, fontSize: font.title, fontWeight: "600" }}>{selected.name}</Text>
+        {!!selected.username && <Text style={text}>{selected.username}</Text>}
+        {!!selected.site && <Text style={muted}>{selected.site}</Text>}
+        {visible?.id === selected.id && <Text style={text}>{visible.password}</Text>}
+        {!selected.available && <Text style={muted}>该条目不可用，请在原密码库中查看。</Text>}
+        {choosing ? selected.available && button("授权使用一次", () => void run(() => authorize(selected.id), "授权未确认，请检查会话。"), true) :
+          <View style={line}>
+            {!!selected.username && button("复制账号", () => void copy(selected.username))}
+            {selected.available && (visible?.id === selected.id ? button("隐藏", () => show(undefined)) :
+              button("查看", () => void run(() => password(selected.id, false), "密码不可用，请刷新。")))}
+            {selected.available && button("复制密码", () => void run(() => password(selected.id, true), "密码不可用，请刷新。"))}
+          </View>}
+      </Card>
     </> : <>
-      <View style={line}>
-        {button("新增登录", () => { resetForm(); setCreating(true); }, true)}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <SearchField theme={theme} value={search} accessibilityLabel="搜索凭据" placeholder="搜索名称、账号或网站"
+            onChangeText={s => { if (activity()) { setLimit(25); setSearch(s); setMore(false); } }} />
+        </View>
+        {!choosing && <Button theme={theme} icon="Plus" label="" accessibilityLabel="新增凭据"
+          variant="primary" disabled={busy} onPress={() => { resetForm(); setCreating(true); }} />}
+        {!choosing && <Button theme={theme} icon="Ellipsis" label="" accessibilityLabel="更多操作"
+          variant="ghost" expanded={more} disabled={busy} onPress={() => setMore(!more)} />}
+      </View>
+      {more && <View style={line}>
         {button("刷新", () => void run(refresh, "刷新失败"))}
         {button("锁定", lock)}
         {button("修改 PIN", () => { resetForm(); edit(initial); page("change"); })}
-        {button("退出登录", () => { resetForm(); edit(initial); page("logout"); })}
+        <Button theme={theme} variant="danger" disabled={busy} label="退出登录"
+          onPress={() => { resetForm(); edit(initial); page("logout"); }} />
+      </View>}
+      {recentItems.length > 0 && <View><Text style={muted}>最近使用</Text>{recentItems.map(entry)}</View>}
+      <View>
+        <Text style={muted}>{items.length ? (search ? "搜索结果" : "全部凭据") + " · " + items.length :
+          search ? "没有匹配的凭据" : choosing ? "暂无可用凭据" : "密码库为空，点击 ＋ 新增"}</Text>
+        {remaining.slice(0, limit).map(entry)}
       </View>
-      {field("搜索名称、账号或网站", search, s => { show(undefined); setLimit(25); setSearch(s); })}
-      <Text style={muted}>{items.length ? items.length + " 条登录" : "没有匹配的登录"}</Text>
-      {items.slice(0, limit).map(i => <Card key={i.id} theme={theme} compact>
-        <Text style={{ ...text, fontWeight: "600" }}>{i.name}</Text>
-        <Text style={muted}>{[i.username, i.site].filter(Boolean).join(" · ")}</Text>
-        {visible?.id === i.id && <Text style={text}>{visible.password}</Text>}
-        <View style={line}>
-          {!!i.username && button("复制账号", () => void copy(i.username))}
-          {i.available ? <>
-            {visible?.id === i.id ? button("隐藏", () => show(undefined)) :
-              button("查看", () => void run(() => password(i.id, false), "密码不可用，请刷新或重新连接。"))}
-            {button("复制密码", () => void run(() => password(i.id, true), "密码不可用，请刷新或重新连接。"))}
-          </> : <Text style={muted}>密码不可用</Text>}
-        </View>
-      </Card>)}
-      {items.length > limit && button("显示更多", () => setLimit(limit + 25))}
+      {remaining.length > limit && button("显示更多", () => setLimit(limit + 25))}
     </>}
     </ScrollView>
   </View>;

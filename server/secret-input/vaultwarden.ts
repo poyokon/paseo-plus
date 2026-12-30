@@ -75,7 +75,7 @@ export async function reveal(run: Run, id: string) {
   return row.login!.password!;
 }
 
-export async function createLogin(run: Run, input: z.infer<typeof addLogin.input>) {
+export async function createLogin(run: Run, input: z.infer<typeof addLogin.input>, verified?: (id: string) => void) {
   const { target, name, username, password, site } = input;
   await run(["sync"]);
   if (target && !(await destinations(run)).some(c =>
@@ -96,8 +96,10 @@ export async function createLogin(run: Run, input: z.infer<typeof addLogin.input
     const ids = saved.collectionIds ?? [];
     if (saved.id === id && saved.type === 1 && !saved.deletedDate && saved.name === name &&
       saved.login?.username === username && (saved.organizationId ?? null) === payload.organizationId &&
-      ids.length === payload.collectionIds.length && (!target || ids[0] === target.collectionId))
+      ids.length === payload.collectionIds.length && (!target || ids[0] === target.collectionId)) {
+      verified?.(id);
       return "saved" as const;
+    }
   } catch { return "uncertain" as const; }
   return "uncertain" as const;
 }
@@ -172,8 +174,7 @@ export function vaultSessions(open = keychain, now = Date.now) {
   };
 }
 
-export function registerVaultwarden(server: PluginServerContext) {
-  const vault = vaultSessions();
+export function registerVaultwarden(server: PluginServerContext, vault = vaultSessions()) {
   const login = loginFlow();
   server.handle(vaultState, () => safe(state));
   server.handle(loginVault, form => safe(() => login.begin(form)));

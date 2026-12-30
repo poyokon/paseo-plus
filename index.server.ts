@@ -1,4 +1,3 @@
-import { registerVaultwarden } from "./server/secret-input/vaultwarden";
 import { registerOutline } from "./server/outline/service";
 import { registerProviders } from "./server/providers/service";
 import { pluginDataFile } from "./server/data-dir";
@@ -112,7 +111,6 @@ export default function contribute(server: PluginServerContext) {
   const cleanupQuickChoices = registerQuickChoices(server);
   const cleanupRichReply = registerRichReply(server);
   const cleanupSecretInput = registerSecretInput(server);
-  const lockVaultwarden = registerVaultwarden(server);
   const cleanupLiveSpeed = registerLiveSpeed(server, {
     onLiveTiming: (entry) => tokenStats.recordLiveTiming(entry),
     onActivity: () => tokenStats.notifyActivity(),
@@ -130,7 +128,6 @@ export default function contribute(server: PluginServerContext) {
   server.handle(writeLocation, ({ root }) => setLocation(root));
 
   return async () => {
-    lockVaultwarden();
     cleanupOutline();
     cleanupTodos();
     await radar.close();
