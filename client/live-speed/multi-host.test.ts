@@ -940,6 +940,38 @@ test("mergeLiveSpeedSnapshots aligns buckets, sums simultaneous peak, tags agent
   assert.equal(merged.providers[0]?.source, "live-stream");
 });
 
+test("mixed host versions display and sum fast live, decode and rolling rates without clipping", () => {
+  const legacy = makeLiveSpeedSnapshot({
+    now: { ...makeLiveSpeedSnapshot().now, liveTokPerSec: 3_100, activeAgents: 2 },
+    agents: [
+      makeLiveAgent({ key: "live", agentId: "live", liveTokPerSec: 3_100, decodeTokPerSec: 2_500 }),
+      makeLiveAgent({ key: "decode", agentId: "decode", liveTokPerSec: null, decodeTokPerSec: 1_400 }),
+    ],
+  });
+  const rolling = makeLiveSpeedSnapshot({
+    now: { ...legacy.now, output10s: 21_000, liveTokPerSec: 2_100, activeAgents: 1 },
+    agents: [makeLiveAgent({ key: "rolling", output10s: 21_000, liveTokPerSec: 2_100 })],
+  });
+  const merged = mergeLiveSpeedSnapshots([
+    { hostId: "a", snapshot: legacy },
+    { hostId: "b", snapshot: rolling },
+  ])!;
+  assert.deepEqual(merged.agents.map(agent => liveSpeedShared.resolveAgentDisplayRate(agent, merged.generatedAt)), [
+    { rate: 3_100, mode: "live" },
+    { rate: 2_100, mode: "live" },
+    { rate: 1_400, mode: "decode" },
+  ]);
+  assert.equal(merged.now.output10s, 66_000);
+  assert.deepEqual(liveSpeedShared.resolveHeadlineRate(merged), { rate: 6_600, mode: "live" });
+  assert.equal(liveSpeedShared.resolveAgentDisplayRate(legacy.agents[0]!, legacy.generatedAt + 7_000).rate, 0);
+  const { renderer, load } = createUiTestHarness({});
+  const { LiveRateCard } = load("live-speed/live-rate");
+  const card = renderer.render(renderer.reactRuntime.jsx(LiveRateCard, {
+    theme: lightTheme, snapshot: merged, windowMinutes: 30, onWindow: () => {}, onOpenAgent: () => {},
+  }));
+  assert.match(collectText(card), /近 10 秒.*6,600.*3,100.*2,100.*1,400/s);
+});
+
 test("M3 stale-host deadline wakes a silent subscription once and cleans up on replacement", (t) => {
   const now = 1_750_000_100_000;
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });

@@ -10,7 +10,7 @@ export const LIVE_HOST_STALE_MS = 15_000;
 export function liveRateFor(output10s: number): number {
   return output10s / (LIVE_RATE_WINDOW_MS / 1_000);
 }
-export const MAX_AGENT_TOK_PER_SEC = 500;
+
 export const LIVE_SPEED_WINDOWS = [30, 60] as const;
 
 export const LiveSpeedWindowSchema = z.union([z.literal(30), z.literal(60)]);
@@ -191,13 +191,13 @@ export function resolveAgentDisplayRate(
     return { rate: 0, mode: "idle" };
   }
   if (agent.waiting === null && agent.liveTokPerSec !== null &&
-    agent.liveTokPerSec > 0 && agent.liveTokPerSec <= MAX_AGENT_TOK_PER_SEC) {
+    agent.liveTokPerSec > 0 && Number.isFinite(agent.liveTokPerSec)) {
     if (now !== undefined && (outputAt === null || now - outputAt > DECODE_BRIDGE_MS)) {
       return { rate: 0, mode: "idle" };
     }
     return { rate: agent.liveTokPerSec, mode: "live" };
   }
-  if (agent.decodeTokPerSec !== null && agent.decodeTokPerSec > 0 && agent.decodeTokPerSec <= MAX_AGENT_TOK_PER_SEC) {
+  if (agent.decodeTokPerSec !== null && agent.decodeTokPerSec > 0 && Number.isFinite(agent.decodeTokPerSec)) {
     if (now !== undefined && (outputAt === null || now - outputAt > DECODE_BRIDGE_MS)) {
       return { rate: 0, mode: "idle" };
     }
