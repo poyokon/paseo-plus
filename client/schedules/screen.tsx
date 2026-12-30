@@ -17,8 +17,6 @@ import {
   type ScriptScheduleUpsertInput,
 } from "../../shared/schedules";
 import {
-  PLAN_LABELS,
-  SOURCE_LABELS,
   STATE_LABELS,
   fmtSGT,
   fmtSmartTime,
@@ -30,12 +28,13 @@ import {
   type ScheduleViewModel,
 } from "../../shared/schedules-model";
 import { useBotHosts } from "../bots/store";
-import { Button, Notice, SearchField, row } from "../ui/primitives";
+import { Button, Notice, row } from "../ui/primitives";
 import {
   createUiTokens,
   font,
   radius,
   readableSurfaceTheme,
+  readableTextColor,
   space,
   stroke,
 } from "../ui/tokens";
@@ -44,6 +43,7 @@ import { ScheduleInspector } from "./inspector";
 import {
   advanceFeedCursor,
   buildActiveScheduleViewModel,
+  buildScheduleBoard,
   changeHistoryPage,
   createFeedSeqCursor,
   createInitialScheduleUiState,
@@ -55,6 +55,7 @@ import {
   locateFromIncident,
   resetScheduleFilters,
   resolveScheduleSelection,
+  runCategory,
   returnToIncidents,
   selectIncidentRow,
   selectTaskRow,
@@ -63,37 +64,23 @@ import {
   slotToneColor,
   switchSourceMode,
   type FeedSeqCursor,
-  type ScheduleCenterMode,
   type ScheduleIncidentScope,
-  type ScheduleNavGroup,
+  type RunFilter,
   type ScheduleSourceMode,
   type ScheduleUiState,
   type ScheduleUiTokens,
 } from "./model";
-import { SourceListPane } from "./sidebar";
+import { Toolbar, ChipBar, ScheduleStrip, RunFeed } from "./board";
+import { boardSize } from "./board-tokens";
 
 export { SchedulesSidebarItem } from "./sidebar";
 
 const MONO = Platform.OS === "ios" ? "Menlo" : "monospace";
 
-const CENTER_MODES: readonly (readonly [ScheduleCenterMode, string])[] = [
-  ["list", "列表"],
-  ["timeline", "时刻"],
-];
-
 const INCIDENT_SCOPES: readonly ScheduleIncidentScope[] = ["全部", "待核对", "观察中", "已恢复"];
 
 let latestActiveScreenHostId: string | null = null;
 let latestActiveScreenInstance: symbol | null = null;
-
-function navGroupTitle(group: ScheduleNavGroup): string {
-  if (group === "all") return "全部任务";
-  if (group === "attention") return "需关注";
-  if (group === "incidents") return "异常事件";
-  if (group === "healthy") return "运行正常";
-  if (group.startsWith("source:")) return lookupLabel(SOURCE_LABELS, group.slice(7));
-  return "全部任务";
-}
 
 function timelineGlyph(kind: ScheduleSlotKind): string {
   if (kind === "ok" || kind === "succeeded_na") return "✓";
@@ -115,6 +102,10 @@ function RulesQuickModal({
 }) {
   const t = createUiTokens(theme);
   const rules: readonly (readonly [string, string])[] = [
+    [
+      "近 7 天与状态筛选",
+      "按快照时间回看 7 天，重试合为一轮。执行成功率按成功与失败（含超时）轮次计算。状态筛选覆盖全部记录，告警含业务异常、漏跑、缺采、等待与重试。时间均为新加坡时间。",
+    ],
     [
       "四项分离",
       "计划态、执行态、业务健康、采集覆盖各自独立；执行成功但业务未知绝不折算为业务达标。",
@@ -217,215 +208,11 @@ function LegendBar({
   );
 }
 
-function TaskListRow({
-  t,
-  vm,
-  task,
-  selected,
-  selectedSlotKey,
-  compact,
-  onSelectRow,
-  onSelectSlot,
-}: {
-  t: ScheduleUiTokens;
-  vm: ScheduleViewModel;
-  task: ScheduleTaskViewModel;
-  selected: boolean;
-  selectedSlotKey: string | null;
-  compact: boolean;
-  onSelectRow(): void;
-  onSelectSlot(slotKey: string): void;
-}) {
-  const nextInfo = formatTaskNextLabel(task, vm.asOf);
-  const stripCap = 10;
-  const padCount = Math.max(0, stripCap - task.recentStrip.length);
-  const diagColor =
-    task.diagEmphasis === "bad"
-      ? t.danger
-      : task.diagEmphasis === "warn"
-        ? t.warning
-        : t.muted;
-
-  const quietTag =
-    task.raw.plan !== "active"
-      ? lookupLabel(PLAN_LABELS, task.raw.plan)
-      : task.raw.source === SCRIPT_SCHEDULE_SOURCE
-        ? "脚本"
-        : task.raw.policy?.access === "write"
-          ? "外部写入"
-          : null;
-
-  return (
-    <View
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: space.md,
-        minHeight: 54,
-        paddingHorizontal: space.md,
-        paddingVertical: space.xs + 2,
-        borderBottomWidth: stroke.thin,
-        borderColor: t.border,
-        backgroundColor: selected ? t.accentSoft : "transparent",
-      }}
-    >
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`${task.raw.title} ${task.cadenceLabel} ${task.shortDiag}`}
-        accessibilityState={{ selected }}
-        onPress={onSelectRow}
-        style={({ pressed }) => ({
-          flex: 1,
-          minWidth: 0,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: space.sm + 2,
-          minHeight: compact ? 44 : 38,
-          opacity: pressed ? 0.72 : 1,
-        })}
-      >
-        <View
-          style={{
-            width: 8,
-            height: 8,
-            borderRadius: 4,
-            backgroundColor: dotToneColor(t, task.dotTone),
-            flexShrink: 0,
-          }}
-        />
-        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-            <Text
-              numberOfLines={1}
-              style={{
-                fontSize: font.body,
-                fontWeight: "600",
-                color: t.foreground,
-                flexShrink: 1,
-              }}
-            >
-              {task.raw.title}
-            </Text>
-            {quietTag ? (
-              <View
-                style={{
-                  paddingHorizontal: 5,
-                  paddingVertical: 1,
-                  borderRadius: 4,
-                  backgroundColor:
-                    quietTag === "外部写入" ? t.tint(t.warning) : t.surface2,
-                }}
-              >
-                <Text
-                  style={{
-                    fontSize: 10,
-                    fontWeight: "600",
-                    color: quietTag === "外部写入" ? t.warning : t.muted,
-                  }}
-                >
-                  {quietTag}
-                </Text>
-              </View>
-            ) : null}
-          </View>
-          <Text numberOfLines={1} style={{ fontSize: font.small, color: t.muted }}>
-            <Text>{task.cadenceLabel} · </Text>
-            <Text style={{ color: diagColor }}>{task.shortDiag}</Text>
-          </Text>
-        </View>
-      </Pressable>
-
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 3,
-          flexShrink: 0,
-        }}
-      >
-        {Array.from({ length: padCount }, (_, idx) => (
-          <View
-            key={`pad:${idx}`}
-            style={{
-              width: 6,
-              height: 16,
-              borderRadius: 3,
-              backgroundColor: t.surface2,
-              opacity: 0.45,
-            }}
-          />
-        ))}
-        {task.recentStrip.map((slot) => {
-          const active = selected && slot.slotKey === selectedSlotKey;
-          const barColor = slotToneColor(t, slot.kind);
-          if (compact) {
-            return (
-              <View
-                key={slot.slotKey}
-                style={{
-                  width: 6,
-                  height: active ? 20 : 16,
-                  borderRadius: 3,
-                  backgroundColor: barColor,
-                  borderWidth: active ? stroke.thin : stroke.none,
-                  borderColor: t.accent,
-                }}
-              />
-            );
-          }
-          return (
-            <Pressable
-              key={slot.slotKey}
-              accessibilityRole="button"
-              accessibilityLabel={`${task.raw.title} ${fmtSGT(slot.at, "mdhm")}`}
-              accessibilityState={{ selected: active }}
-              hitSlop={{ top: 8, bottom: 8, left: 2, right: 2 }}
-              onPress={() => onSelectSlot(slot.slotKey)}
-              style={({ pressed }) => ({
-                width: 8,
-                height: 24,
-                alignItems: "center",
-                justifyContent: "center",
-                opacity: pressed ? 0.65 : 1,
-              })}
-            >
-              <View
-                style={{
-                  width: 6,
-                  height: active ? 20 : 16,
-                  borderRadius: 3,
-                  backgroundColor: barColor,
-                  borderWidth: active ? stroke.thin : stroke.none,
-                  borderColor: t.foreground,
-                }}
-              />
-            </Pressable>
-          );
-        })}
-      </View>
-
-      <Text
-        numberOfLines={1}
-        style={{
-          width: 62,
-          textAlign: "right",
-          fontSize: font.small,
-          color: nextInfo.isWarn ? t.warning : t.muted,
-          fontFamily: MONO,
-          fontVariant: ["tabular-nums"],
-          flexShrink: 0,
-        }}
-      >
-        {nextInfo.label}
-      </Text>
-    </View>
-  );
-}
-
 function TimelineCenter({
   t,
   vm,
   visibleTasks,
+  runFilter,
   selectedTaskId,
   selectedSlotKey,
   compact,
@@ -437,6 +224,7 @@ function TimelineCenter({
   t: ScheduleUiTokens;
   vm: ScheduleViewModel;
   visibleTasks: ScheduleTaskViewModel[];
+  runFilter: RunFilter | null;
   selectedTaskId: string | null;
   selectedSlotKey: string | null;
   compact: boolean;
@@ -515,7 +303,8 @@ function TimelineCenter({
 
             {inWin.map((task) => {
               const isSel = task.id === selectedTaskId;
-              const byAt = groupSlotsByTimestamp(task.slots);
+              const byAt = groupSlotsByTimestamp(runFilter
+                ? task.slots.filter((slot) => runCategory(slot.kind) === runFilter) : task.slots);
               return (
                 <View
                   key={task.id}
@@ -619,7 +408,7 @@ function TimelineCenter({
                             style={{
                               fontSize: 11,
                               fontWeight: "700",
-                              color: mutedSq ? t.muted : t.accentForeground,
+                              color: mutedSq ? t.muted : readableTextColor(t.accentForeground, bg),
                             }}
                           >
                             {glyph}
@@ -746,6 +535,7 @@ function IncidentsCenter({
   t,
   vm,
   incScope,
+  scopedIncidents,
   incidents,
   selectedIncidentId,
   compact,
@@ -758,6 +548,7 @@ function IncidentsCenter({
   t: ScheduleUiTokens;
   vm: ScheduleViewModel;
   incScope: ScheduleIncidentScope;
+  scopedIncidents: ScheduleIncident[];
   incidents: ScheduleIncident[];
   selectedIncidentId: string | null;
   compact: boolean;
@@ -784,8 +575,8 @@ function IncidentsCenter({
         {INCIDENT_SCOPES.map((scope) => {
           const count =
             scope === "全部"
-              ? vm.incidents.length
-              : vm.incidents.filter((inc) => inc.status === scope).length;
+              ? scopedIncidents.length
+              : scopedIncidents.filter((inc) => inc.status === scope).length;
           const active = incScope === scope;
           return (
             <Pressable
@@ -983,6 +774,8 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
   const instanceEpochRef = useRef(0);
   const refreshTokenRef = useRef(0);
   const actionTokenRef = useRef(0);
+  const actionPending = useRef(false);
+  const submitPending = useRef(false);
   const submitTokenRef = useRef(0);
   const instanceTokenRef = useRef<symbol | null>(null);
   if (instanceTokenRef.current === null) {
@@ -1024,10 +817,7 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
 
   const [ui, setUi] = useState<ScheduleUiState>(() => createInitialScheduleUiState("live"));
   const [width, setWidth] = useState(layout.compact ? 390 : 1280);
-  const [sidebarDocked, setSidebarDocked] = useState(true);
-  const [inspectorDocked, setInspectorDocked] = useState(true);
-  const [sidebarSheetOpen, setSidebarSheetOpen] = useState(false);
-  const [inspectorSheetOpen, setInspectorSheetOpen] = useState(false);
+  const [detailOpen, setDetailOpen] = useState(false);
   const [draftOpen, setDraftOpen] = useState(false);
   const [sheetSessionKey, setSheetSessionKey] = useState(0);
   const [editingScriptConfig, setEditingScriptConfig] = useState<ScriptScheduleConfig | null>(null);
@@ -1043,39 +833,33 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
     [feed, ui.sourceMode],
   );
 
-  const resolved = useMemo(() => resolveScheduleSelection(vm, ui), [vm, ui]);
+  const { navGroup, incidentGroup, focusedId, runFilter, search } = ui;
+  const board = useMemo(
+    () => buildScheduleBoard(vm, { navGroup, incidentGroup, focusedId, runFilter, search }),
+    [vm, navGroup, incidentGroup, focusedId, runFilter, search],
+  );
+  const resolved = useMemo(() => resolveScheduleSelection(vm, ui, board), [vm, ui, board]);
   const isIncidentView = resolved.effectiveNavGroup === "incidents";
+  const inspectedId = useRef<string | null>(null);
+  inspectedId.current = ui.sourceMode === "live" && !isIncidentView ? resolved.selectedTask?.id ?? null : null;
   const subBroken =
     ui.sourceMode === "live" &&
     (subscription.status === "error" || subscription.status === "closed");
 
-  const isWide = !layout.compact && width >= 1040;
-  const isMedium = !layout.compact && width >= 760 && width < 1040;
-  const isCompact = layout.compact || width < 760;
-  const compactTarget = isCompact ? 44 : undefined;
-
-  const showDockedSidebar = (isWide || isMedium) && sidebarDocked;
-  const showDockedInspector = isWide && inspectorDocked;
-
-  const visibleCount = isIncidentView
-    ? resolved.visibleIncidents.length
-    : resolved.visibleTasks.length;
+  const isCompact = layout.compact || width < boardSize.splitAt;
+  const compactTarget = isCompact ? boardSize.compactTarget : undefined;
+  const visibleCount = isIncidentView ? resolved.visibleIncidents.length : resolved.visibleTasks.length;
 
   const handleLayoutWidth = (nextWidth: number) => {
     setWidth(nextWidth);
-    if (!layout.compact && nextWidth >= 1040) {
-      setSidebarSheetOpen(false);
-      setInspectorSheetOpen(false);
-    } else if (!layout.compact && nextWidth >= 760) {
-      setSidebarSheetOpen(false);
-    }
+    if (!layout.compact && nextWidth >= boardSize.splitAt) setDetailOpen(false);
   };
 
   const handleChangeSourceMode = (mode: ScheduleSourceMode) => {
     if (mode === ui.sourceMode) return;
     setOutExpanded(false);
     setUi((prev) => switchSourceMode(prev, mode));
-    toast.show(mode === "demo" ? "已切换到演示场景（8 任务全规范）" : "已切换到本机实时只读视图", {
+    toast.show(mode === "demo" ? "已切换到演示场景（8 任务全规范）" : "已切换到本机实时视图", {
       variant: "info",
     });
   };
@@ -1091,11 +875,6 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
       latestActiveScreenHostId === reqHostId &&
       refreshTokenRef.current === reqToken;
     if (subBroken) {
-      seqCursorRef.current = {
-        instanceId: seqCursorRef.current.instanceId,
-        seq: -1,
-        retiredInstanceIds: seqCursorRef.current.retiredInstanceIds,
-      };
       setWatchGen((prev) => prev + 1);
     }
     void readNow(resetBaseline ? { resetBaseline: true } : {})
@@ -1128,37 +907,23 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
       });
   };
 
-  const handleToggleSidebar = () => {
-    if (isCompact) {
-      setSidebarSheetOpen((prev) => !prev);
-      setInspectorSheetOpen(false);
-    } else {
-      setSidebarDocked((prev) => !prev);
-    }
-  };
-
-  const handleToggleInspector = () => {
-    if (isWide) {
-      setInspectorDocked((prev) => !prev);
-    } else {
-      setInspectorSheetOpen((prev) => !prev);
-      setSidebarSheetOpen(false);
-    }
-  };
-
   const handleSelectTask = (task: ScheduleTaskViewModel) => {
     setUi((prev) => selectTaskRow(prev, task));
-    if (!isWide) setInspectorSheetOpen(true);
+    if (isCompact) setDetailOpen(true);
   };
 
-  const handleSelectSlot = (taskId: string, slotKey: string) => {
-    setUi((prev) => selectTaskSlot(prev, taskId, slotKey, null));
-    if (!isWide) setInspectorSheetOpen(true);
+  const handleSelectSlot = (taskId: string, slotKey: string, attempt: number | null = null) => {
+    const slot = vm.taskMap.get(taskId)?.slots.find((s) => s.slotKey === slotKey);
+    setUi((prev) => {
+      const keepFilter = slot && runCategory(slot.kind) === prev.runFilter;
+      return selectTaskSlot(keepFilter ? prev : { ...prev, runFilter: null }, taskId, slotKey, attempt);
+    });
+    if (isCompact) setDetailOpen(true);
   };
 
   const handleSelectIncident = (inc: ScheduleIncident) => {
     setUi((prev) => selectIncidentRow(prev, inc.id));
-    if (!isWide) setInspectorSheetOpen(true);
+    if (isCompact) setDetailOpen(true);
   };
 
   const handleLocateIncident = (
@@ -1169,8 +934,8 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
   ) => {
     setUi((prev) => locateFromIncident(prev, incidentId, taskId, slotKey, attempt));
     setOutExpanded(true);
-    if (!isWide) {
-      setInspectorSheetOpen(true);
+    if (isCompact) {
+      setDetailOpen(true);
       const targetTitle = vm.taskMap.get(taskId)?.raw.title;
       if (targetTitle) {
         toast.show(`已定位到「${targetTitle}」`, { variant: "info" });
@@ -1197,7 +962,8 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
   };
 
   const handleSubmitScript = (input: ScriptScheduleUpsertInput) => {
-    if (scriptSubmitting) return;
+    if (submitPending.current) return;
+    submitPending.current = true;
     setScriptSubmitting(true);
     setScriptSubmitError(null);
     const reqHostId = host.id;
@@ -1216,11 +982,12 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
         setDraftOpen(false);
         setEditingScriptConfig(null);
         setUi((prev) => ({
-          ...prev,
-          sourceMode: "live",
-          navGroup: "all",
+          ...createInitialScheduleUiState("live"),
+          centerMode: prev.centerMode,
+          focusedId: res.config.id,
           selection: { taskId: res.config.id, slotKey: null, attempt: null },
         }));
+        if (isCompact) setDetailOpen(true);
         toast.show(`已保存脚本定时「${res.config.title}」`, { variant: "success" });
       })
       .catch((err) => {
@@ -1234,13 +1001,15 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
           latestActiveScreenHostId === reqHostId &&
           submitTokenRef.current === reqToken
         ) {
+          submitPending.current = false;
           setScriptSubmitting(false);
         }
       });
   };
 
   const handleToggleScriptPlan = (id: string, nextPlan: ScriptSchedulePlan) => {
-    if (scriptBusyAction) return;
+    if (actionPending.current || inspectedId.current !== id) return;
+    actionPending.current = true;
     setScriptBusyAction("toggle");
     const reqHostId = host.id;
     const capturedEpoch = instanceEpochRef.current;
@@ -1269,13 +1038,15 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
           latestActiveScreenHostId === reqHostId &&
           actionTokenRef.current === reqToken
         ) {
+          actionPending.current = false;
           setScriptBusyAction(null);
         }
       });
   };
 
   const handleRunScriptNow = (id: string) => {
-    if (scriptBusyAction) return;
+    if (actionPending.current || inspectedId.current !== id) return;
+    actionPending.current = true;
     setScriptBusyAction("run");
     const reqHostId = host.id;
     const capturedEpoch = instanceEpochRef.current;
@@ -1290,7 +1061,11 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
       .then((res) => {
         if (!isStillActive()) return;
         acceptFeed(res.feed);
-        setUi((prev) => selectTaskSlot(prev, id, `run:${res.run.id}`, res.run.attempt));
+        if (inspectedId.current === id) {
+          setUi((prev) => prev === ui
+            ? selectTaskSlot({ ...prev, runFilter: null }, id, `run:${res.run.id}`, res.run.attempt)
+            : prev);
+        }
         toast.show(`试跑完成：${lookupLabel(STATE_LABELS, res.run.state)}`, {
           variant: res.run.state === "succeeded" ? "success" : "warning",
         });
@@ -1305,13 +1080,15 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
           latestActiveScreenHostId === reqHostId &&
           actionTokenRef.current === reqToken
         ) {
+          actionPending.current = false;
           setScriptBusyAction(null);
         }
       });
   };
 
   const handleDeleteScript = (id: string) => {
-    if (scriptBusyAction) return;
+    if (actionPending.current || inspectedId.current !== id) return;
+    actionPending.current = true;
     setScriptBusyAction("delete");
     const reqHostId = host.id;
     const capturedEpoch = instanceEpochRef.current;
@@ -1326,7 +1103,10 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
       .then((res) => {
         if (!isStillActive()) return;
         acceptFeed(res.feed);
-        if (!isWide) setInspectorSheetOpen(false);
+        if (inspectedId.current === id) setDetailOpen(false);
+        setUi((prev) => prev.focusedId === id || prev.selection?.taskId === id
+          ? { ...prev, focusedId: null, selection: null, fromIncidentId: null, histPage: 0, histOnlyFail: false }
+          : prev);
         toast.show("已删除脚本定时", { variant: "success" });
       })
       .catch((err) => {
@@ -1339,6 +1119,7 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
           latestActiveScreenHostId === reqHostId &&
           actionTokenRef.current === reqToken
         ) {
+          actionPending.current = false;
           setScriptBusyAction(null);
         }
       });
@@ -1361,21 +1142,24 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
     skippedCount === 0 &&
     vm.lastTrustedAsOf !== null;
 
+  const hasWarnings = subBroken || vm.datasetKind === "stale" || skippedCount > 0 ||
+    !!vm.scriptError || !!vm.mergedTruncatedCount;
+  const refreshError = vm.error || "本机定时任务刷新中断";
   const staleNoticeText = subBroken
     ? "本机定时任务实时订阅连接已中断，请点击立即刷新重连。"
     : vm.lastTrustedAsOf
       ? skippedCount > 0
-        ? `${vm.error}（已保留最后可信采集时间：${fmtSGT(vm.lastTrustedAsOf, "full")}；存在损坏或超限文件，请修复后再刷新）`
-        : `${vm.error}（已保留最后可信采集时间：${fmtSGT(vm.lastTrustedAsOf, "full")}；若已确认删除旧任务，可重建内存基线并放弃旧任务历史保护）`
+        ? `${refreshError}（已保留最后可信采集时间：${fmtSGT(vm.lastTrustedAsOf, "full")}；存在损坏或超限文件，请修复后再刷新）`
+        : `${refreshError}（已保留最后可信采集时间：${fmtSGT(vm.lastTrustedAsOf, "full")}；若已确认删除旧任务，可重建内存基线并放弃旧任务历史保护）`
       : skippedCount > 0
-        ? `${vm.error}（尚无历史可信快照；存在损坏或超限文件，请修复后再刷新）`
-        : `${vm.error}（尚无历史可信快照）`;
+        ? `${refreshError}（尚无历史可信快照；存在损坏或超限文件，请修复后再刷新）`
+        : `${refreshError}（尚无历史可信快照）`;
 
   const renderEmptyCenter = () => {
     if (loadingLive) {
       return (
         <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: space.xl }}>
-          <Text style={{ fontSize: font.small, color: t.muted }}>正在读取本机定时任务目录…</Text>
+          <Text style={{ fontSize: font.small, color: t.muted }}>正在读取 {host.label} 的定时任务目录…</Text>
         </View>
       );
     }
@@ -1411,7 +1195,6 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
               size="sm"
               minTargetSize={compactTarget}
               label="切换演示场景 (8 任务)"
-              variant="primary"
               onPress={() => handleChangeSourceMode("demo")}
             />
             <Button
@@ -1438,7 +1221,7 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
         }}
       >
         <Text style={{ fontSize: font.small, color: t.muted }}>
-          当前筛选条件下没有匹配的任务
+          {visibleCount ? "暂无运行记录" : "当前筛选条件下没有匹配的任务或轮次"}
         </Text>
         {filterActive ? (
           <Button
@@ -1453,13 +1236,14 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
     );
   };
 
-  const activeScriptMeta =
-    ui.sourceMode === "live" && resolved.selectedTask
-      ? feed?.scriptTasks?.[resolved.selectedTask.id]
-      : undefined;
+  const scriptTasks = ui.sourceMode === "live" ? feed?.scriptTasks : undefined;
+  const scriptMeta = resolved.selectedTask?.raw.source === SCRIPT_SCHEDULE_SOURCE
+    ? scriptTasks?.[resolved.selectedTask.id] : undefined;
+  const activeScriptMeta = scriptMeta?.config.id === resolved.selectedTask?.id ? scriptMeta : undefined;
 
   const inspectorNode = (
     <ScheduleInspector
+      key={isIncidentView ? "incidents" : resolved.selectedTask?.id}
       theme={theme}
       vm={vm}
       ui={ui}
@@ -1471,10 +1255,10 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
       scriptMeta={activeScriptMeta}
       botNameMap={botNameMap}
       scriptBusyAction={scriptBusyAction}
-      compact={!isWide}
+      compact={isCompact}
       onStepSlot={(slotKey, attempt) => {
         if (!resolved.selectedTask) return;
-        setUi((prev) => selectTaskSlot(prev, resolved.selectedTask!.id, slotKey, attempt ?? null));
+        handleSelectSlot(resolved.selectedTask.id, slotKey, attempt);
       }}
       onPickAttempt={(attempt) => {
         if (!resolved.selectedTask) return;
@@ -1496,7 +1280,10 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
         setUi((prev) => changeHistoryPage(prev, delta, totalPages))
       }
       onLocateIncident={handleLocateIncident}
-      onReturnToIncidents={() => setUi((prev) => returnToIncidents(prev))}
+      onReturnToIncidents={() => {
+        setDetailOpen(false);
+        setUi((prev) => returnToIncidents(prev));
+      }}
       onToggleScriptPlan={handleToggleScriptPlan}
       onRunScriptNow={handleRunScriptNow}
       onEditScript={handleOpenEditScript}
@@ -1505,367 +1292,163 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
     />
   );
 
+  const detail = isCompact && detailOpen && (isIncidentView ? resolved.selectedIncident : resolved.selectedTask);
+  const sync = refreshing ? "同步中" : subBroken ? "连接中断" : vm.datasetKind === "stale" ? "刷新中断"
+    : loadingLive ? "读取中" : ui.sourceMode === "demo" ? "演示" : "已同步";
+  const chrome = { theme, t, board, ui, setUi, compact: isCompact };
+
   return (
-    <View
-      style={{ flex: 1, backgroundColor: t.surface0 }}
-      onLayout={(event) => handleLayoutWidth(event.nativeEvent.layout.width)}
-    >
-      <View
-        style={{
-          minHeight: 52,
-          paddingHorizontal: space.md,
-          paddingVertical: space.xs,
-          borderBottomWidth: stroke.thin,
-          borderColor: t.border,
-          backgroundColor: t.surface1,
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          flexWrap: "wrap",
-          gap: space.sm,
-        }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-          <Button
-            theme={theme}
-            size="sm"
-            variant="ghost"
-            label=""
-            icon="PanelLeft"
-            minTargetSize={compactTarget}
-            selected={isCompact ? sidebarSheetOpen : showDockedSidebar}
-            accessibilityLabel="切换侧边源列表"
-            onPress={handleToggleSidebar}
-          />
-          <Text style={{ fontSize: font.body + 1, fontWeight: "700", color: t.foreground }}>
-            {navGroupTitle(resolved.effectiveNavGroup)}
+    <View style={{ flex: 1, minHeight: 0, minWidth: 0, backgroundColor: t.surface0 }}
+      onLayout={(event) => handleLayoutWidth(event.nativeEvent.layout.width)}>
+      {detail ? <>
+        <View style={{ ...row, paddingHorizontal: space.sm, borderBottomWidth: stroke.thin, borderColor: t.border }}>
+          <Button theme={theme} variant="ghost" icon="ArrowLeft" label="返回列表"
+            minTargetSize={compactTarget} onPress={() => setDetailOpen(false)} />
+          <Text numberOfLines={1} style={{ flex: 1, fontSize: font.body, color: t.foreground }}>
+            {isIncidentView ? "异常详情" : resolved.selectedTask?.raw.title}
           </Text>
-          <Text
-            style={{
-              fontSize: font.small,
-              color: t.muted,
-              fontFamily: MONO,
-              fontVariant: ["tabular-nums"],
-            }}
-          >
-            {visibleCount}
-          </Text>
-          {vm.datasetKind === "stale" || subBroken ? (
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                paddingHorizontal: 6,
-                paddingVertical: 2,
-                borderRadius: radius.small,
-                backgroundColor: t.tint(t.danger),
-              }}
-            >
-              <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: t.danger }} />
-              <Text style={{ fontSize: 11, fontWeight: "600", color: t.danger }}>
-                {subBroken ? "连接中断" : "刷新中断"}
-              </Text>
+        </View>
+        {inspectorNode}
+      </> : <>
+        <Toolbar key={`toolbar:${ui.sourceMode}`} {...chrome} sync={sync} refreshing={refreshing} hostLabel={host.label}
+          onRefresh={() => handleManualRefresh(false)} onNew={handleOpenNewSheet}
+          onRules={() => setRulesOpen(true)} onSource={handleChangeSourceMode} />
+        <ChipBar {...chrome} />
+        <ScheduleStrip key={`strip:${ui.sourceMode}`} t={t} board={board} compact={isCompact} width={width} asOf={vm.asOf}
+          onFocus={(id) => setUi((prev) => ({
+            ...prev, focusedId: id, fromIncidentId: null, selectedIncidentId: null,
+            selection: id ? { taskId: id, slotKey: null, attempt: null } : null,
+            histPage: 0, histOnlyFail: false,
+          }))} />
+        {isCompact && board.focused && !isIncidentView && <Button theme={theme}
+          label="任务详情" size="sm" minTargetSize={compactTarget} icon="PanelRight"
+          disabled={!resolved.selectedTask} onPress={() => setDetailOpen(true)} />}
+        {hasWarnings && <ScrollView style={{ flexGrow: 0, maxHeight: "25%" }}>
+          {subBroken || vm.datasetKind === "stale" ? (
+            <View style={{ paddingHorizontal: space.md, paddingTop: space.sm }}>
+              <Notice theme={theme} tone="danger" message={staleNoticeText}>
+                <Button
+                  theme={theme}
+                  size="sm"
+                  minTargetSize={compactTarget}
+                  label="立即刷新"
+                  onPress={() => handleManualRefresh(false)}
+                />
+                {canResetBaseline ? (
+                  <Button
+                    theme={theme}
+                    size="sm"
+                    minTargetSize={compactTarget}
+                    label="重建内存基线"
+                    accessibilityLabel="重建内存基线：重新核对目录并放弃旧任务历史保护"
+                    onPress={() => handleManualRefresh(true)}
+                  />
+                ) : null}
+              </Notice>
             </View>
           ) : null}
-        </View>
 
-        {!isIncidentView ? (
+          {vm.skippedFiles && vm.skippedFiles > 0 ? (
+            <View style={{ paddingHorizontal: space.md, paddingTop: space.sm }}>
+              <Notice
+                theme={theme}
+                tone="warning"
+                message={`扫描本机目录时已跳过 ${vm.skippedFiles} 份损坏或超限文件，其余合法记录已正常展示。`}
+              />
+            </View>
+          ) : null}
+
+          {vm.scriptError ? (
+            <View style={{ paddingHorizontal: space.md, paddingTop: space.sm }}>
+              <Notice theme={theme} tone="danger" message={`本地脚本配置异常：${vm.scriptError}`} />
+            </View>
+          ) : null}
+
+          {vm.mergedTruncatedCount && vm.mergedTruncatedCount > 0 ? (
+            <View style={{ paddingHorizontal: space.md, paddingTop: space.sm }}>
+              <Notice
+                theme={theme}
+                tone="warning"
+                message={`合并后的任务总数超出 500 条上限，已截断 ${vm.mergedTruncatedCount} 条记录。`}
+              />
+            </View>
+          ) : null}
+        </ScrollView>}
+
+        {!isIncidentView && ui.fromIncidentId ? (
           <View
             style={{
-              ...row,
-              gap: space.xs,
-              backgroundColor: t.surface2,
-              borderRadius: radius.medium,
-              padding: 2,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingHorizontal: space.md,
+              paddingVertical: space.xs,
+              backgroundColor: t.accentSoft,
+              borderBottomWidth: stroke.thin,
+              borderColor: t.border,
             }}
           >
-            {CENTER_MODES.map(([mode, label]) => (
-              <Button
-                key={mode}
-                theme={theme}
-                size="sm"
-                variant="ghost"
-                minTargetSize={compactTarget}
-                label={label}
-                selected={ui.centerMode === mode}
-                onPress={() => setUi((prev) => ({ ...prev, centerMode: mode }))}
-              />
-            ))}
-          </View>
-        ) : null}
-
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-          {!isCompact ? (
-            <View style={{ width: isWide ? 200 : 156 }}>
-              <SearchField
-                theme={theme}
-                value={ui.search}
-                onChangeText={(search) => setUi((prev) => ({ ...prev, search }))}
-                placeholder="搜索任务、原因码"
-              />
-            </View>
-          ) : null}
-          <Button
-            theme={theme}
-            size="sm"
-            variant="ghost"
-            label=""
-            icon="RefreshCw"
-            minTargetSize={compactTarget}
-            busy={refreshing}
-            showBusyIndicator
-            accessibilityLabel="立即刷新本机定时任务"
-            onPress={() => handleManualRefresh(false)}
-          />
-          <Button
-            theme={theme}
-            size="sm"
-            variant="primary"
-            label={isCompact ? "" : "新建"}
-            icon="Plus"
-            minTargetSize={compactTarget}
-            accessibilityLabel="新建脚本定时或规范草稿"
-            onPress={handleOpenNewSheet}
-          />
-          <Button
-            theme={theme}
-            size="sm"
-            variant="ghost"
-            label=""
-            icon="HelpCircle"
-            minTargetSize={compactTarget}
-            accessibilityLabel="判定规则速查"
-            onPress={() => setRulesOpen(true)}
-          />
-          <Button
-            theme={theme}
-            size="sm"
-            variant="ghost"
-            label=""
-            icon="PanelRight"
-            minTargetSize={compactTarget}
-            selected={isWide ? showDockedInspector : inspectorSheetOpen}
-            accessibilityLabel="切换检视器"
-            onPress={handleToggleInspector}
-          />
-        </View>
-      </View>
-
-      {isCompact ? (
-        <View
-          style={{
-            paddingHorizontal: space.md,
-            paddingVertical: space.xs,
-            borderBottomWidth: stroke.thin,
-            borderColor: t.border,
-            backgroundColor: t.surface0,
-          }}
-        >
-          <SearchField
-            theme={theme}
-            value={ui.search}
-            minTargetSize={compactTarget}
-            onChangeText={(search) => setUi((prev) => ({ ...prev, search }))}
-            placeholder="搜索任务、原因码"
-          />
-        </View>
-      ) : null}
-
-      {subBroken || (vm.datasetKind === "stale" && vm.error) ? (
-        <View style={{ paddingHorizontal: space.md, paddingTop: space.sm }}>
-          <Notice theme={theme} tone="danger" message={staleNoticeText}>
             <Button
               theme={theme}
               size="sm"
+              variant="ghost"
+              icon="ArrowLeft"
               minTargetSize={compactTarget}
-              label="立即刷新"
-              onPress={() => handleManualRefresh(false)}
+              label="返回异常事件"
+              onPress={() => setUi((prev) => returnToIncidents(prev))}
             />
-            {canResetBaseline ? (
-              <Button
-                theme={theme}
-                size="sm"
-                minTargetSize={compactTarget}
-                label="重建内存基线"
-                accessibilityLabel="重建内存基线：重新核对目录并放弃旧任务历史保护"
-                onPress={() => handleManualRefresh(true)}
-              />
-            ) : null}
-          </Notice>
-        </View>
-      ) : null}
-
-      {vm.skippedFiles && vm.skippedFiles > 0 ? (
-        <View style={{ paddingHorizontal: space.md, paddingTop: space.sm }}>
-          <Notice
-            theme={theme}
-            tone="warning"
-            message={`扫描本机目录时已跳过 ${vm.skippedFiles} 份损坏或超限文件，其余合法记录已正常展示。`}
-          />
-        </View>
-      ) : null}
-
-      {vm.scriptError ? (
-        <View style={{ paddingHorizontal: space.md, paddingTop: space.sm }}>
-          <Notice theme={theme} tone="danger" message={`本地脚本配置异常：${vm.scriptError}`} />
-        </View>
-      ) : null}
-
-      {vm.mergedTruncatedCount && vm.mergedTruncatedCount > 0 ? (
-        <View style={{ paddingHorizontal: space.md, paddingTop: space.sm }}>
-          <Notice
-            theme={theme}
-            tone="warning"
-            message={`合并后的任务总数超出 500 条上限，已截断 ${vm.mergedTruncatedCount} 条记录。`}
-          />
-        </View>
-      ) : null}
-
-      {!isIncidentView && ui.fromIncidentId ? (
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            paddingHorizontal: space.md,
-            paddingVertical: space.xs,
-            backgroundColor: t.accentSoft,
-            borderBottomWidth: stroke.thin,
-            borderColor: t.border,
-          }}
-        >
-          <Button
-            theme={theme}
-            size="sm"
-            variant="ghost"
-            icon="ArrowLeft"
-            minTargetSize={compactTarget}
-            label="返回异常事件"
-            onPress={() => setUi((prev) => returnToIncidents(prev))}
-          />
-          <Text style={{ fontSize: 11, color: t.muted }}>已从异常档案定位到该轮</Text>
-        </View>
-      ) : null}
-
-      <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
-        {showDockedSidebar ? (
-          <View style={{ width: 208, flexShrink: 0 }}>
-            <SourceListPane
-              theme={theme}
-              vm={vm}
-              activeNavGroup={resolved.effectiveNavGroup}
-              sourceMode={ui.sourceMode}
-              hostLabel={host.label}
-              compact={false}
-              onSelectNav={(navGroup) =>
-                setUi((prev) => ({ ...prev, navGroup, fromIncidentId: null }))
-              }
-              onChangeSourceMode={handleChangeSourceMode}
-            />
+            <Text style={{ fontSize: 11, color: t.muted }}>已从异常档案定位到该轮</Text>
           </View>
         ) : null}
 
-        <View style={{ flex: 1, minWidth: 0 }}>
-          {isIncidentView ? (
-            <IncidentsCenter
-              theme={theme}
-              t={t}
-              vm={vm}
-              incScope={ui.incScope}
-              incidents={resolved.visibleIncidents}
-              selectedIncidentId={resolved.selectedIncident?.id ?? null}
-              compact={isCompact}
-              filterActive={filterActive}
-              onChangeScope={(incScope) => setUi((prev) => ({ ...prev, incScope }))}
-              onSelectIncident={handleSelectIncident}
-              onResetFilters={() => setUi((prev) => resetScheduleFilters(prev))}
-            />
-          ) : visibleCount === 0 ? (
-            renderEmptyCenter()
-          ) : ui.centerMode === "timeline" ? (
-            <TimelineCenter
-              t={t}
-              vm={vm}
-              visibleTasks={resolved.visibleTasks}
-              selectedTaskId={resolved.selectedTask?.id ?? null}
-              selectedSlotKey={resolved.selectedSlot?.slotKey ?? null}
-              compact={isCompact}
-              outExpanded={outExpanded}
-              onToggleOutExpanded={() => setOutExpanded((prev) => !prev)}
-              onSelectTask={handleSelectTask}
-              onSelectSlot={handleSelectSlot}
-            />
-          ) : (
-            <ScrollView style={{ flex: 1 }}>
-              {resolved.visibleTasks.map((task) => (
-                <TaskListRow
-                  key={task.id}
-                  t={t}
-                  vm={vm}
-                  task={task}
-                  selected={resolved.selectedTask?.id === task.id}
-                  selectedSlotKey={resolved.selectedSlot?.slotKey ?? null}
-                  compact={isCompact}
-                  onSelectRow={() => handleSelectTask(task)}
-                  onSelectSlot={(slotKey) => handleSelectSlot(task.id, slotKey)}
-                />
-              ))}
-            </ScrollView>
-          )}
-
-          <LegendBar
-            t={t}
-            summaryText={isIncidentView ? `${visibleCount} 条异常` : `${visibleCount} 项任务`}
-            hostLabel={ui.sourceMode === "live" ? host.label : undefined}
-            modeNote={
-              ui.sourceMode === "demo"
-                ? "演示视图"
-                : "Paseo 只读观测 · 脚本定时可管理"
-            }
-          />
+        <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
+          <View style={isCompact ? { flex: 1, minWidth: 0 } : {
+            width: Math.min(boardSize.list, width - 340), minHeight: 0,
+          }}>
+            {isIncidentView ? (
+              <IncidentsCenter
+                theme={theme}
+                t={t}
+                vm={vm}
+                incScope={ui.incScope}
+                scopedIncidents={board.incidents}
+                incidents={resolved.visibleIncidents}
+                selectedIncidentId={resolved.selectedIncident?.id ?? null}
+                compact={isCompact}
+                filterActive={filterActive}
+                onChangeScope={(incScope) => setUi((prev) => ({ ...prev, incScope }))}
+                onSelectIncident={handleSelectIncident}
+                onResetFilters={() => setUi((prev) => resetScheduleFilters(prev))}
+              />
+            ) : visibleCount === 0 ? (
+              renderEmptyCenter()
+            ) : ui.centerMode === "timeline" ? (
+              <TimelineCenter
+                t={t}
+                vm={vm}
+                visibleTasks={resolved.visibleTasks}
+                runFilter={runFilter}
+                selectedTaskId={resolved.selectedTask?.id ?? null}
+                selectedSlotKey={resolved.selectedSlot?.slotKey ?? null}
+                compact={isCompact}
+                outExpanded={outExpanded}
+                onToggleOutExpanded={() => setOutExpanded((prev) => !prev)}
+                onSelectTask={handleSelectTask}
+                onSelectSlot={handleSelectSlot}
+              />
+            ) : (
+              board.rows.length ? <RunFeed theme={theme} t={t} rows={board.rows} asOf={vm.asOf}
+                taskId={resolved.selectedTask?.id} slotKey={resolved.selectedSlot?.slotKey}
+                scripts={scriptTasks}
+                onSelect={handleSelectSlot} /> : renderEmptyCenter()
+            )}
+            {ui.centerMode === "timeline" && !isIncidentView && <LegendBar t={t}
+              summaryText={`${visibleCount} 项任务`} hostLabel={host.label}
+              modeNote={ui.sourceMode === "demo" ? "演示视图" : "实时"} />}
+          </View>
+          {!isCompact && <View style={{ flex: 1, minWidth: 0 }}>{inspectorNode}</View>}
         </View>
-
-        {showDockedInspector ? (
-          <View style={{ width: 320, flexShrink: 0 }}>{inspectorNode}</View>
-        ) : null}
-      </View>
-
-      <Modal
-        open={isCompact && sidebarSheetOpen}
-        title="定时任务视图与来源"
-        onOpenChange={setSidebarSheetOpen}
-      >
-        <Modal.Content scrollable={false} style={{ minHeight: 360 }}>
-          <SourceListPane
-            theme={theme}
-            vm={vm}
-            activeNavGroup={resolved.effectiveNavGroup}
-            sourceMode={ui.sourceMode}
-            hostLabel={host.label}
-            compact
-            onSelectNav={(navGroup) => {
-              setUi((prev) => ({ ...prev, navGroup, fromIncidentId: null }));
-              setSidebarSheetOpen(false);
-            }}
-            onChangeSourceMode={(mode) => {
-              handleChangeSourceMode(mode);
-              setSidebarSheetOpen(false);
-            }}
-          />
-        </Modal.Content>
-      </Modal>
-
-      <Modal
-        open={!isWide && inspectorSheetOpen}
-        title={isIncidentView ? "异常详情" : resolved.selectedTask?.raw.title ?? "任务检视器"}
-        onOpenChange={setInspectorSheetOpen}
-      >
-        <Modal.Content scrollable={false} style={{ minHeight: 420 }}>
-          {inspectorNode}
-        </Modal.Content>
-      </Modal>
-
+      </>}
       <DraftSheetModal
         key={sheetSessionKey}
         theme={theme}
@@ -1877,6 +1460,7 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
         submitError={scriptSubmitError}
         onSubmitScript={handleSubmitScript}
         onClose={() => {
+          if (submitPending.current) return;
           submitTokenRef.current += 1;
           setScriptSubmitting(false);
           setDraftOpen(false);

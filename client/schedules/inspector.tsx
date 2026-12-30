@@ -38,8 +38,9 @@ import {
   type ScheduleTaskViewModel,
   type ScheduleViewModel,
 } from "../../shared/schedules-model";
-import { Button, ConfirmBar, row } from "../ui/primitives";
+import { Badge, Button, ConfirmBar, row } from "../ui/primitives";
 import { createUiTokens, font, radius, space, stroke } from "../ui/tokens";
+import { boardPalette } from "./board-tokens";
 import {
   buildHistoryEntries,
   eventToneColor,
@@ -76,9 +77,9 @@ function Section({
     >
       {title ? (
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ fontSize: 11, fontWeight: "600", color: t.muted }}>{title}</Text>
+          <Text style={{ fontSize: font.small, fontWeight: "600", color: t.muted }}>{title}</Text>
           {trailing ? (
-            <Text style={{ fontSize: 11, color: t.muted, fontVariant: ["tabular-nums"] }}>
+            <Text style={{ fontSize: font.small, color: t.muted, fontVariant: ["tabular-nums"] }}>
               {trailing}
             </Text>
           ) : null}
@@ -150,7 +151,7 @@ function QuietTag({
         backgroundColor: bg,
       }}
     >
-      <Text style={{ fontSize: 11, fontWeight: "600", color: fg }}>{label}</Text>
+      <Text style={{ fontSize: font.small, fontWeight: "600", color: fg }}>{label}</Text>
     </View>
   );
 }
@@ -252,7 +253,7 @@ export function ScheduleInspector({
           alignItems: "center",
           justifyContent: "center",
           padding: space.xl,
-          backgroundColor: compact ? t.surface0 : t.surface1,
+          backgroundColor: t.surface0,
         }}
       >
         <Text style={{ fontSize: font.small, color: t.muted }}>暂无选中任务</Text>
@@ -266,6 +267,7 @@ export function ScheduleInspector({
   const nextSlot = pos >= 0 && pos < navSlots.length - 1 ? navSlots[pos + 1] ?? null : null;
   const touchMin = compact ? 44 : 28;
 
+  const colors = boardPalette(t);
   let verdictTitleA = "";
   let verdictColorA = t.muted;
   let verdictLabelA = "执行";
@@ -281,20 +283,20 @@ export function ScheduleInspector({
     verdictTitleA = lookupLabel(STATE_LABELS, selectedRun.state);
     verdictColorA =
       selectedRun.state === "succeeded"
-        ? t.success
+        ? colors.healthy
         : selectedRun.state === "failed" || selectedRun.state === "timeout"
-          ? t.danger
+          ? colors.failed
           : selectedRun.state === "running" || selectedRun.state === "queued"
-            ? t.statusInfo
+            ? colors.running
             : selectedRun.state === "waiting" || selectedRun.state === "retrying"
-              ? t.warning
+              ? colors.warning
               : t.muted;
     verdictTitleB = lookupLabel(HEALTH_LABELS, selectedRun.health);
     verdictColorB =
       selectedRun.health === "ok"
-        ? t.success
+        ? colors.healthy
         : selectedRun.health === "warning" || selectedRun.health === "critical"
-          ? t.warning
+          ? colors.warning
           : t.muted;
     showB = true;
     diagText = buildVerdictSentence(selectedTask.raw, selectedRun);
@@ -450,7 +452,7 @@ export function ScheduleInspector({
     <ScrollView
       style={{
         flex: 1,
-        backgroundColor: compact ? t.surface0 : t.surface1,
+        backgroundColor: t.surface0,
         borderLeftWidth: compact ? stroke.none : stroke.thin,
         borderColor: t.border,
       }}
@@ -478,15 +480,18 @@ export function ScheduleInspector({
             minTargetSize={compactTarget}
             onPress={onReturnToIncidents}
           />
-          <Text style={{ fontSize: 11, color: t.muted }}>已定位到该轮</Text>
+          <Text style={{ fontSize: font.small, color: t.muted }}>已定位到该轮</Text>
         </View>
       ) : null}
 
       <Section t={t}>
-        <Text selectable style={{ fontSize: font.body + 1, fontWeight: "700", color: t.foreground }}>
-          {selectedTask.raw.title}
-        </Text>
-        <Text selectable style={{ fontSize: 11, color: t.muted, fontFamily: MONO }}>
+        <View style={row}>
+          <Text selectable style={{ flexShrink: 1, fontSize: font.title, fontWeight: "700", color: t.foreground }}>
+            {selectedTask.raw.title}
+          </Text>
+          <Badge theme={theme} label={selectedTask.sourceLabel} color={colors.violet} />
+        </View>
+        <Text selectable style={{ fontSize: font.small, color: t.muted, fontFamily: MONO }}>
           {selectedTask.raw.id}
         </Text>
 
@@ -554,7 +559,7 @@ export function ScheduleInspector({
 
         {selectedSlot && selectedSlot.attempts.length > 1 ? (
           <View style={{ ...row, gap: space.xs }}>
-            <Text style={{ fontSize: 11, color: t.muted }}>尝试：</Text>
+            <Text style={{ fontSize: font.small, color: t.muted }}>尝试：</Text>
             {selectedSlot.attempts.map((attemptRun) => {
               const active = selectedRun?.attempt === attemptRun.attempt;
               return (
@@ -577,7 +582,7 @@ export function ScheduleInspector({
                 >
                   <Text
                     style={{
-                      fontSize: 11,
+                      fontSize: font.small,
                       fontWeight: active ? "600" : "400",
                       color: active ? t.accent : t.foreground,
                       fontFamily: MONO,
@@ -616,7 +621,7 @@ export function ScheduleInspector({
         </Text>
 
         {selectedTask.issues.length > 0 ? (
-          <Text style={{ fontSize: 11, color: t.warning, lineHeight: 17 }}>
+          <Text style={{ fontSize: font.small, color: t.warning, lineHeight: 17 }}>
             关注项：{selectedTask.issues.join(" · ")}
           </Text>
         ) : null}
@@ -673,7 +678,7 @@ export function ScheduleInspector({
               />
             </View>
 
-            <Text style={{ fontSize: 11, color: t.muted, lineHeight: 16 }}>
+            <Text style={{ fontSize: font.small, color: t.muted, lineHeight: 16 }}>
               试跑将立即执行脚本（仅抑制自动唤 Bot，不屏蔽脚本自身副作用）。
             </Text>
 
@@ -724,7 +729,7 @@ export function ScheduleInspector({
               <Button
                 theme={theme}
                 size="sm"
-                variant="primary"
+                variant="secondary"
                 icon="ArrowUpRight"
                 label="打开排查会话"
                 minTargetSize={compactTarget}
@@ -778,7 +783,7 @@ export function ScheduleInspector({
                     </Text>
                     <Text
                       style={{
-                        fontSize: 11,
+                        fontSize: font.small,
                         fontWeight: isBad ? "600" : "400",
                         color: isBad ? t.danger : t.muted,
                       }}
@@ -787,7 +792,7 @@ export function ScheduleInspector({
                     </Text>
                   </View>
                   {item.depNames.length > 0 ? (
-                    <Text style={{ fontSize: 11, color: t.muted, paddingLeft: 18 }}>
+                    <Text style={{ fontSize: font.small, color: t.muted, paddingLeft: 18 }}>
                       依赖：{item.depNames.join("、")}
                     </Text>
                   ) : null}
@@ -795,7 +800,7 @@ export function ScheduleInspector({
                     <Text
                       selectable
                       style={{
-                        fontSize: 11,
+                        fontSize: font.small,
                         color: isBad ? t.danger : t.muted,
                         paddingLeft: 18,
                         fontFamily: MONO,
@@ -805,7 +810,7 @@ export function ScheduleInspector({
                     </Text>
                   ) : null}
                   {item.isDownstreamSkipped ? (
-                    <Text style={{ fontSize: 11, color: t.muted, paddingLeft: 18 }}>
+                    <Text style={{ fontSize: font.small, color: t.muted, paddingLeft: 18 }}>
                       上游失败跳过，未推断成功
                     </Text>
                   ) : null}
@@ -862,12 +867,12 @@ export function ScheduleInspector({
                       {inc.reason}
                       {span}
                     </Text>
-                    <Text style={{ fontSize: 11, fontWeight: "600", color: statusColor }}>
+                    <Text style={{ fontSize: font.small, fontWeight: "600", color: statusColor }}>
                       {inc.status}
                     </Text>
                   </View>
                   {inc.recoveryNote ? (
-                    <Text style={{ fontSize: 11, color: t.muted }}>{inc.recoveryNote}</Text>
+                    <Text style={{ fontSize: font.small, color: t.muted }}>{inc.recoveryNote}</Text>
                   ) : null}
                   <View style={{ gap: 4 }}>
                     {compactEvents.map((entry) => {
@@ -875,7 +880,7 @@ export function ScheduleInspector({
                         return (
                           <Text
                             key={entry.key}
-                            style={{ fontSize: 11, color: t.muted, paddingHorizontal: space.xs }}
+                            style={{ fontSize: font.small, color: t.muted, paddingHorizontal: space.xs }}
                           >
                             … 其余 {entry.count} 轮同类异常
                           </Text>
@@ -918,7 +923,7 @@ export function ScheduleInspector({
                             <StatusMiniDot color={eventToneColor(t, ev.tone)} />
                             <Text
                               style={{
-                                fontSize: 11,
+                                fontSize: font.small,
                                 color: isCurrent ? t.accent : t.muted,
                                 fontFamily: MONO,
                                 fontVariant: ["tabular-nums"],
@@ -971,7 +976,7 @@ export function ScheduleInspector({
                 运行历史
               </Text>
             </View>
-            <Text style={{ fontSize: 11, color: t.muted, fontVariant: ["tabular-nums"] }}>
+            <Text style={{ fontSize: font.small, color: t.muted, fontVariant: ["tabular-nums"] }}>
               {allHistory.length} 条
             </Text>
           </Pressable>
@@ -1041,7 +1046,7 @@ export function ScheduleInspector({
                       >
                         <Text
                           style={{
-                            fontSize: 11,
+                            fontSize: font.small,
                             color: isCur ? t.accent : t.muted,
                             fontFamily: MONO,
                             fontVariant: ["tabular-nums"],
@@ -1062,7 +1067,7 @@ export function ScheduleInspector({
                         </Text>
                         <Text
                           style={{
-                            fontSize: 11,
+                            fontSize: font.small,
                             color: t.muted,
                             fontFamily: MONO,
                             fontVariant: ["tabular-nums"],
@@ -1093,7 +1098,7 @@ export function ScheduleInspector({
                     disabled={safePage === 0}
                     onPress={() => onChangeHistPage(-1, totalPages)}
                   />
-                  <Text style={{ fontSize: 11, color: t.muted, fontVariant: ["tabular-nums"] }}>
+                  <Text style={{ fontSize: font.small, color: t.muted, fontVariant: ["tabular-nums"] }}>
                     {safePage + 1} / {totalPages}
                   </Text>
                   <Button
@@ -1132,7 +1137,7 @@ export function ScheduleInspector({
               触发与策略
             </Text>
           </View>
-          <Text style={{ fontSize: 11, color: t.muted }}>
+          <Text style={{ fontSize: font.small, color: t.muted }}>
             {policy ? lookupLabel(ACCESS_LABELS, policy.access) : "只读观察"}
           </Text>
         </Pressable>
@@ -1177,7 +1182,7 @@ function IncidentInspectorBody({
           alignItems: "center",
           justifyContent: "center",
           padding: space.xl,
-          backgroundColor: compact ? t.surface0 : t.surface1,
+          backgroundColor: t.surface0,
         }}
       >
         <Text style={{ fontSize: font.small, color: t.muted }}>暂无选中异常事件</Text>
@@ -1236,14 +1241,14 @@ function IncidentInspectorBody({
     <ScrollView
       style={{
         flex: 1,
-        backgroundColor: compact ? t.surface0 : t.surface1,
+        backgroundColor: t.surface0,
         borderLeftWidth: compact ? stroke.none : stroke.thin,
         borderColor: t.border,
       }}
       contentContainerStyle={{ paddingBottom: space.xl }}
     >
       <Section t={t}>
-        <Text selectable style={{ fontSize: font.body + 1, fontWeight: "700", color: t.foreground }}>
+        <Text selectable style={{ fontSize: font.title, fontWeight: "700", color: t.foreground }}>
           {inc.taskTitle}
         </Text>
         <Text selectable style={{ fontSize: font.small, color: t.muted }}>
@@ -1288,7 +1293,7 @@ function IncidentInspectorBody({
                 <StatusMiniDot color={eventToneColor(t, ev.tone)} />
                 <Text
                   style={{
-                    fontSize: 11,
+                    fontSize: font.small,
                     color: t.muted,
                     fontFamily: MONO,
                     fontVariant: ["tabular-nums"],

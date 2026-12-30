@@ -23,6 +23,7 @@ import {
   computeNextTriggers,
   createScheduleDraftFields,
   fmtSmartTime,
+  fmtSGT,
   getDemoScheduleSnapshot,
   lookupLabel,
   resolveScriptEscalationSessionMode,
@@ -44,6 +45,8 @@ import type { createUiTokens } from "../ui/tokens";
 
 export type ScheduleSourceMode = "live" | "demo";
 export type ScheduleNavGroup = "all" | "attention" | "incidents" | "healthy" | `source:${string}`;
+export type TaskGroup = Exclude<ScheduleNavGroup, "incidents">;
+export type RunFilter = "failed" | "warning" | "running" | "healthy";
 export type ScheduleCenterMode = "list" | "timeline";
 export type ScheduleIncidentScope = "全部" | "待核对" | "观察中" | "已恢复";
 export type ScriptPresetKey = "json_check" | "http_probe" | "custom";
@@ -57,12 +60,16 @@ export interface ScheduleSelectionTuple {
 export interface ScheduleUiState {
   sourceMode: ScheduleSourceMode;
   navGroup: ScheduleNavGroup;
+  incidentGroup: TaskGroup;
+  focusedId: string | null;
+  runFilter: RunFilter | null;
   centerMode: ScheduleCenterMode;
   search: string;
   incScope: ScheduleIncidentScope;
   selection: ScheduleSelectionTuple | null;
   selectedIncidentId: string | null;
   fromIncidentId: string | null;
+  incidentReturn?: { focusedId: string | null; search: string; incidentGroup: TaskGroup };
   histOpen: boolean;
   policyOpen: boolean;
   histPage: number;
@@ -186,6 +193,9 @@ export function createInitialScheduleUiState(
   return {
     sourceMode,
     navGroup: "all",
+    incidentGroup: "all",
+    focusedId: null,
+    runFilter: null,
     centerMode: "list",
     search: "",
     incScope: "全部",
@@ -622,6 +632,7 @@ export function filterScheduleTasks(
         task.cadenceLabel,
         task.shortDiag,
         ...task.issues,
+        ...task.meaningfulSlots.map((slot) => slot.code ?? ""),
         ...task.taskIncidents.map((inc) => `${inc.code ?? ""} ${inc.reason}`),
       ]
         .join(" ")
@@ -656,24 +667,108 @@ export function filterScheduleIncidents(
   });
 }
 
+export function runCategory(kind: ScheduleSlotKind): RunFilter | null {
+  switch (kind) {
+    case "fail": case "timeout": return "failed";
+    case "miss": case "lost": case "warn": case "waiting": case "retrying": return "warning";
+    case "running": case "queued": return "running";
+    case "ok": case "succeeded_na": return "healthy";
+    default: return null;
+  }
+}
+
+function cardRank(task: ScheduleTaskViewModel) {
+  if (task.raw.plan !== "active") return task.raw.plan === "paused" ? 4 : 5;
+  const latest = task.latestSlot && runCategory(task.latestSlot.kind);
+  if (latest === "running") return 0;
+  if (latest === "failed") return 1;
+  return latest === "warning" || task.needsAttention ? 2 : 3;
+}
+
+export function visibleCards<T extends { id: string }>(
+  cards: T[], selectedId: string | null, capacity: number, expanded: boolean,
+) {
+  if (expanded || cards.length <= capacity) return cards;
+  const shown = cards.slice(0, Math.max(1, capacity - 1));
+  const selected = cards.find((task) => task.id === selectedId);
+  if (selected && !shown.includes(selected)) shown[shown.length - 1] = selected;
+  return shown;
+}
+
+export type FeedRow =
+  | { type: "day"; key: string; date: string; count: number; failed: number }
+  | { type: "round"; key: string; task: ScheduleTaskViewModel; slot: ScheduleSlotEntry; time: number };
+
+export function buildScheduleBoard(
+  vm: ScheduleViewModel,
+  ui: Pick<ScheduleUiState, "navGroup" | "incidentGroup" | "focusedId" | "runFilter" | "search">,
+) {
+  const sources = new Map<string, number>();
+  for (const { raw } of vm.tasks) sources.set(raw.source, (sources.get(raw.source) ?? 0) + 1);
+  const group = ui.navGroup === "incidents" ? ui.incidentGroup : ui.navGroup;
+  const taskGroup = group.startsWith("source:") && !sources.has(group.slice(7)) ? "all" : group;
+  const scoped = filterScheduleTasks(vm, taskGroup, "");
+  const focused = scoped.find((task) => task.id === ui.focusedId);
+  const taskIds = new Set(focused ? [focused.id] : scoped.map((task) => task.id));
+  const incidents = filterScheduleIncidents(vm, "全部", ui.search).filter((inc) => taskIds.has(inc.taskId));
+  const cards = (ui.search.trim() ? filterScheduleTasks(vm, taskGroup, ui.search) : scoped)
+    .sort((a, b) => cardRank(a) - cardRank(b));
+  const tasks = focused ? cards.filter((task) => task === focused) : cards;
+  const counts = { failed: 0, warning: 0, running: 0, healthy: 0 };
+  const week = { total: 0, failed: 0, succeeded: 0 };
+  const from = vm.asOfMs - 7 * 86_400_000;
+  const rounds: Extract<FeedRow, { type: "round" }>[] = [];
+  const visibleTasks: ScheduleTaskViewModel[] = [];
+  for (const task of tasks) {
+    const start = rounds.length;
+    for (const slot of task.meaningfulSlots) {
+      const category = runCategory(slot.kind);
+      if (category) counts[category]++;
+      const time = Date.parse(slot.at);
+      if (slot.run && time >= from && time <= vm.asOfMs) {
+        week.total++;
+        if (category === "failed") week.failed++;
+        if (slot.run.state === "succeeded") week.succeeded++;
+      }
+      if (!ui.runFilter || ui.runFilter === category) {
+        rounds.push({ type: "round", key: task.id + ":" + slot.slotKey, task, slot, time });
+      }
+    }
+    if (!ui.runFilter || rounds.length > start) visibleTasks.push(task);
+  }
+  rounds.sort((a, b) => b.time - a.time);
+  const rows: FeedRow[] = [];
+  let day: Extract<FeedRow, { type: "day" }> | undefined;
+  for (const round of rounds) {
+    const date = fmtSGT(round.slot.at, "date");
+    if (day?.date !== date) {
+      day = { type: "day", key: "day:" + date, date, count: 0, failed: 0 };
+      rows.push(day);
+    }
+    day.count++;
+    if (runCategory(round.slot.kind) === "failed") day.failed++;
+    rows.push(round);
+  }
+  return { taskGroup, sources, focused, cards, counts, week, rows, visibleTasks, incidents,
+    pending: incidents.filter((inc) => inc.status === "待核对").length };
+}
+
+export type ScheduleBoard = ReturnType<typeof buildScheduleBoard>;
+
 export function resolveScheduleSelection(
   vm: ScheduleViewModel,
   ui: ScheduleUiState,
+  board = buildScheduleBoard(vm, ui),
 ): ResolvedScheduleSelection {
-  const availableSources = new Set(vm.tasks.map((t) => t.raw.source));
-  const effectiveNavGroup: ScheduleNavGroup =
-    ui.navGroup.startsWith("source:") && !availableSources.has(ui.navGroup.slice(7))
-      ? "all"
-      : ui.navGroup;
-
-  const visibleTasks = filterScheduleTasks(vm, effectiveNavGroup, ui.search);
-  const visibleIncidents = filterScheduleIncidents(vm, ui.incScope, ui.search);
-
+  const effectiveNavGroup = ui.navGroup === "incidents" ? "incidents" : board.taskGroup;
+  const { visibleTasks } = board;
+  const visibleIncidents = board.incidents.filter((inc) => ui.incScope === "全部" || inc.status === ui.incScope);
+  const first = board.rows.find((row) => row.type === "round");
   let selectedTask: ScheduleTaskViewModel | null = null;
   if (visibleTasks.length > 0) {
     selectedTask =
       (ui.selection ? visibleTasks.find((t) => t.id === ui.selection!.taskId) : undefined) ??
-      visibleTasks[0] ??
+      first?.task ?? visibleTasks[0] ??
       null;
   }
 
@@ -688,7 +783,12 @@ export function resolveScheduleSelection(
     const byDefault = selectedTask.defaultSlotKey
       ? selectedTask.slots.find((s) => s.slotKey === selectedTask.defaultSlotKey)
       : undefined;
-    selectedSlot = byKey ?? byDefault ?? selectedTask.latestSlot ?? null;
+    if (ui.runFilter) {
+      const matches = (slot: ScheduleSlotEntry) => runCategory(slot.kind) === ui.runFilter;
+      selectedSlot = byKey && matches(byKey) ? byKey : selectedTask.meaningfulSlots.findLast(matches) ?? null;
+    } else {
+      selectedSlot = byKey ?? (!sameTask && first?.task === selectedTask ? first.slot : byDefault) ?? selectedTask.latestSlot ?? null;
+    }
   }
 
   const sameSlot = Boolean(
@@ -796,8 +896,11 @@ export function locateFromIncident(
     ...ui,
     search: "",
     navGroup: "all",
+    runFilter: null,
+    focusedId: taskId,
     selection: { taskId, slotKey, attempt },
     fromIncidentId: incidentId,
+    incidentReturn: { focusedId: ui.focusedId, search: ui.search, incidentGroup: ui.incidentGroup },
     histPage: 0,
     histOnlyFail: false,
   };
@@ -806,7 +909,10 @@ export function locateFromIncident(
 export function returnToIncidents(ui: ScheduleUiState): ScheduleUiState {
   return {
     ...ui,
+    ...ui.incidentReturn,
+    incidentReturn: undefined,
     navGroup: "incidents",
+    runFilter: null,
     selectedIncidentId: ui.fromIncidentId ?? ui.selectedIncidentId,
     fromIncidentId: null,
   };
@@ -817,6 +923,11 @@ export function resetScheduleFilters(ui: ScheduleUiState): ScheduleUiState {
     ...ui,
     search: "",
     incScope: "全部",
+    fromIncidentId: null,
+    incidentReturn: undefined,
+    focusedId: null,
+    incidentGroup: "all",
+    runFilter: null,
     navGroup: ui.navGroup === "incidents" ? "incidents" : "all",
   };
 }
@@ -837,8 +948,9 @@ export function hasActiveScheduleFilter(
   effectiveNavGroup: ScheduleNavGroup,
 ): boolean {
   return Boolean(
+    ui.focusedId || ui.runFilter || (ui.navGroup === "incidents" && ui.incidentGroup !== "all") ||
     ui.search.trim().length > 0 ||
-      ui.incScope !== "全部" ||
+      (ui.navGroup === "incidents" && ui.incScope !== "全部") ||
       (effectiveNavGroup !== "all" && effectiveNavGroup !== "incidents"),
   );
 }

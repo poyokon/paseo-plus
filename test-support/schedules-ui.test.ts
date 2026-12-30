@@ -9,6 +9,7 @@ const { compileTsx, createRenderer, collectText, findAll } = await import("./tsx
 const uiTokens = await import("../client/ui/tokens");
 const sharedSchedules = await import("../shared/schedules");
 const sharedModel = await import("../shared/schedules-model");
+const boardTokens = await import("../client/schedules/board-tokens");
 const clientModel = await import("../client/schedules/model");
 after(() => loader.deregister());
 
@@ -53,7 +54,20 @@ function assertCompactTouchTargets(tree: unknown, context: string) {
   }
 }
 
+function controls(tree: unknown, match: RegExp) {
+  return findAll(tree, (node) => node.type === "Pressable" &&
+    match.test(String(node.props.accessibilityLabel ?? collectText(node).trim())));
+}
+
+function press(tree: unknown, match: RegExp) {
+  const button = controls(tree, match)[0];
+  assert.ok(button, `Missing control ${match}`);
+  assert.ok(!button.props.disabled);
+  (button.props.onPress as () => void)();
+}
+
 interface FixtureOptions {
+  theme?: PluginHostProps["theme"];
   compact?: boolean;
   host?: { id: string; label: string };
   initialFeed?: ScheduleFeedPayload;
@@ -246,6 +260,11 @@ function mountSchedulesFixture(options: FixtureOptions = {}) {
     "@getpaseo/plugin/client/ui": {
       Icon: "Icon",
       ScrollView: "ScrollView",
+      FlatList: ({ data, renderItem, ...props }: {
+        data: unknown[]; renderItem(args: { item: unknown; index: number }): unknown;
+      }) => renderer.reactRuntime.jsx("FlatList", {
+        ...props, children: data.map((item, index) => renderItem({ item, index })),
+      }),
       SidebarRow: "SidebarRow",
       TextInput: "TextInput",
       copyText: async (text: string) => {
@@ -273,6 +292,7 @@ function mountSchedulesFixture(options: FixtureOptions = {}) {
     "../ui/tokens": uiTokens,
     "./tokens": uiTokens,
     "./model": clientModel,
+    "./board-tokens": boardTokens,
   };
 
   const load = (p: string) => {
@@ -285,6 +305,7 @@ function mountSchedulesFixture(options: FixtureOptions = {}) {
   };
 
   modules["../ui/primitives"] = load("ui/primitives");
+  modules["./board"] = load("schedules/board");
   modules["./sidebar"] = load("schedules/sidebar");
   modules["./inspector"] = load("schedules/inspector");
   modules["./draft-sheet"] = load("schedules/draft-sheet");
@@ -296,7 +317,7 @@ function mountSchedulesFixture(options: FixtureOptions = {}) {
     host = overrideHost;
     return renderer.render(
       renderer.reactRuntime.jsx(SchedulesScreen, {
-        theme: lightTheme,
+        theme: options.theme ?? lightTheme,
         host,
         params: {},
         layout: { compact, platform: compact ? "ios" : "web" },
@@ -314,7 +335,7 @@ function mountSchedulesFixture(options: FixtureOptions = {}) {
     host = overrideHost;
     return renderer.render(
       renderer.reactRuntime.jsx(SchedulesSidebarItem, {
-        theme: lightTheme,
+        theme: options.theme ?? lightTheme,
         host,
         layout: { compact, platform: compact ? "ios" : "web" },
         currentScreen: { screenId: "schedules", params: {} },
@@ -349,7 +370,7 @@ function mountSchedulesFixture(options: FixtureOptions = {}) {
   };
 }
 
-test("H2 compact mode enforces >=44px touch targets across main screen, sidebar drawer, inspector, timeline, incidents, and draft modal", () => {
+test("H2 compact mode enforces >=44px touch targets across main screen, menu, inspector, timeline, incidents, and draft modal", () => {
   const demoFeed: ScheduleFeedPayload = {
     seq: 1,
     datasetKind: "live",
@@ -362,20 +383,18 @@ test("H2 compact mode enforces >=44px touch targets across main screen, sidebar 
   let t = fx.tree();
   assertCompactTouchTargets(t, "compact-list");
 
-  const sideBtn = findAll(t, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "切换侧边源列表")[0]!;
-  (sideBtn.props.onPress as () => void)();
-  t = fx.tree();
-  assertCompactTouchTargets(t, "compact-sidebar-drawer");
-
-  const incNavBtn = findAll(t, (n) => n.type === "Pressable" && String(n.props.accessibilityLabel ?? "").startsWith("异常事件"))[0]!;
-  (incNavBtn.props.onPress as () => void)();
+  press(t, /^更多操作$/);
+  assertCompactTouchTargets(fx.tree(), "compact-menu");
+  press(fx.tree(), /^时刻$/);
+  assertCompactTouchTargets(fx.tree(), "compact-timeline");
+  press(fx.tree(), /^异常事件 /);
   t = fx.tree();
   assertCompactTouchTargets(t, "compact-incidents");
-
-  const insBtn = findAll(t, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "切换检视器")[0]!;
-  (insBtn.props.onPress as () => void)();
+  press(t, /.+ (待核对|观察中|已恢复)$/);
   t = fx.tree();
   assertCompactTouchTargets(t, "compact-incident-inspector");
+  press(t, /^返回列表$/);
+  t = fx.tree();
 
   const newBtn = findAll(t, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "新建脚本定时或规范草稿")[0]!;
   (newBtn.props.onPress as () => void)();
@@ -464,6 +483,8 @@ test("H3 TimelineCenter aggregates same-timestamp multi-runs keeping failure vis
 
   const fx = mountSchedulesFixture({ compact: false, initialFeed: multiRunFeed });
   let t = fx.tree();
+  press(t, /^更多操作$/);
+  t = fx.tree();
   const tlBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "时刻")[0]!;
   (tlBtn.props.onPress as () => void)();
   t = fx.tree();
@@ -644,14 +665,8 @@ test("L13 plan incident shows 查看任务 button and compact locate keeps Inspe
 
   const fx = mountSchedulesFixture({ compact: true, initialFeed: planIncFeed });
   let t = fx.tree();
-  const sideBtn = findAll(t, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "切换侧边源列表")[0]!;
-  (sideBtn.props.onPress as () => void)();
-  t = fx.tree();
-  const incNavBtn = findAll(t, (n) => n.type === "Pressable" && String(n.props.accessibilityLabel ?? "").startsWith("异常事件"))[0]!;
-  (incNavBtn.props.onPress as () => void)();
-  t = fx.tree();
-  const insBtn = findAll(t, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "切换检视器")[0]!;
-  (insBtn.props.onPress as () => void)();
+  press(t, /^异常事件 /);
+  press(fx.tree(), /^无下次时间任务 .*待核对$/);
   t = fx.tree();
   const viewTaskBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "查看任务")[0];
   assert.ok(viewTaskBtn, "Plan incident with slotKey=null must offer 查看任务 button");
@@ -1054,8 +1069,7 @@ test("script schedule create/edit modal validates inputs, submits upsertScriptSc
   });
   let t = fx.tree();
 
-  const insBtn = findAll(t, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "切换检视器")[0]!;
-  (insBtn.props.onPress as () => void)();
+  press(t, /^查看运行 本地巡检脚本/);
   t = fx.tree();
   assertCompactTouchTargets(t, "compact-script-inspector");
 
@@ -1104,6 +1118,8 @@ test("QA regressions: delete cancel=0 RPC, heartbeat read-only, live scriptError
   assert.ok(mainText.includes("本地脚本配置异常：script-schedules.json 语法损坏"), "live scriptError must be rendered");
   assert.ok(mainText.includes("已截断 4 条记录"), "mergedTruncatedCount warning must be rendered");
 
+  press(t, /^搜索$/);
+  t = fx.tree();
   const searchInput = findAll(t, (n) => n.type === "TextInput" && n.props.placeholder === "搜索任务、原因码")[0]!;
   (searchInput.props.onChangeText as (v: string) => void)("心跳");
   t = fx.tree();
@@ -1114,19 +1130,19 @@ test("QA regressions: delete cancel=0 RPC, heartbeat read-only, live scriptError
     (n) => n.type === "Pressable" && String(n.props.accessibilityLabel ?? "").includes("只读Paseo心跳"),
   )[0]!;
   (hbRow.props.onPress as () => void)();
+  press(fx.tree(), /^任务详情$/);
   t = fx.tree();
   assert.equal(findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "试跑").length, 0);
   assert.equal(findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "删除").length, 0);
 
+  press(t, /^返回列表$/);
+  press(fx.tree(), /^取消聚焦 /);
+  t = fx.tree();
   const clearBtn = findAll(t, (n) => n.type === "Pressable" && n.props.accessibilityLabel === "清空搜索")[0]!;
   (clearBtn.props.onPress as () => void)();
   t = fx.tree();
 
-  const scriptRow = findAll(
-    t,
-    (n) => n.type === "Pressable" && String(n.props.accessibilityLabel ?? "").includes("本地巡检脚本"),
-  )[0]!;
-  (scriptRow.props.onPress as () => void)();
+  press(t, /^查看运行 本地巡检脚本/);
   t = fx.tree();
   const delBtn = findAll(t, (n) => n.type === "Pressable" && collectText(n).trim() === "删除")[0]!;
   (delBtn.props.onPress as () => void)();
@@ -1526,11 +1542,7 @@ test("script schedule sessionMode UI submits selected mode, passes compact >=44p
   });
 
   let t = fx.tree();
-  const scriptRow = findAll(
-    t,
-    (n) => n.type === "Pressable" && String(n.props.accessibilityLabel ?? "").includes("本地巡检脚本"),
-  )[0]!;
-  (scriptRow.props.onPress as () => void)();
+  press(t, /^查看运行 本地巡检脚本/);
   t = fx.tree();
   assert.ok(
     collectText(t).includes("每次新异常开新会话"),
@@ -1619,4 +1631,117 @@ test("UI1-UI3 create modal none<->bot toggle defaults to new_thread_per_incident
     const text = collectText(inspFx.tree());
     assert.ok(text.includes(expectedLabel), `Inspector must display ${expectedLabel} for mode=${String(mode)}`);
   }
+});
+
+const darkTheme: PluginHostProps["theme"] = {
+  colors: {
+    ...lightTheme.colors, surface0: "#101217", surface1: "#1A1D24", surface2: "#242832",
+    border: "#363C46", foreground: "#FAFAFA", foregroundMuted: "#C2C6D1", accent: "#A78BFA",
+    accentForeground: "#101217", statusWarning: "#FBBF24", statusSuccess: "#34D399", statusDanger: "#FB7185",
+  },
+};
+
+for (const theme of [lightTheme, darkTheme]) {
+  test(`schedule board adapts to measured widths, card overflow, focus and back in ${theme === lightTheme ? "light" : "dark"} theme`, () => {
+    const fx = mountSchedulesFixture({ theme, initialFeed: makeManagedScriptFeed() });
+    const resize = (width: number) => {
+      const root = findAll(fx.tree(), (n) => n.type === "View" && typeof n.props.onLayout === "function")[0]!;
+      (root.props.onLayout as (e: unknown) => void)({ nativeEvent: { layout: { width } } });
+      return fx.tree();
+    };
+    press(fx.tree(), /^更多操作$/);
+    press(fx.tree(), /^演示场景/);
+    let tree = resize(1440);
+    assert.equal(controls(tree, /切换侧边源列表/).length, 0);
+    assert.equal(controls(tree, /^聚焦 /).length, 5);
+    assert.equal(findAll(tree, (n) => resolveStyle(n.props.style).width === 430).length, 1);
+    assert.equal(findAll(tree, (n) => n.props.accessibilityRole === "header").length, 5);
+    for (const card of controls(tree, /^聚焦 /)) {
+      const style = resolveStyle(card.props.style);
+      assert.equal(style.width, 212);
+      assert.equal(style.borderRadius, 12);
+      const bars = findAll(card, (n) => resolveStyle(n.props.style).width === 9);
+      assert.equal(bars.length, 10);
+      assert.ok(bars.every((bar) => resolveStyle(bar.props.style).height === 14));
+    }
+    assert.equal(resolveStyle(controls(tree, /^另外 3 个任务$/)[0]!.props.style).borderStyle, "dashed");
+    press(tree, /^另外 3 个任务$/);
+    assert.equal(controls(fx.tree(), /^聚焦 /).length, 8);
+    press(fx.tree(), /^聚焦 库存同步/);
+    press(fx.tree(), /^收起$/);
+    tree = fx.tree();
+    const focused = resolveStyle(controls(tree, /^聚焦 库存同步/)[0]!.props.style);
+    assert.equal(focused.borderWidth, 1.5);
+    assert.equal(focused.borderColor, theme.colors.accent);
+    assert.notEqual(focused.backgroundColor, theme.colors.surface0);
+    assert.equal(controls(tree, /^查看运行 /).length, 8);
+    assert.ok(controls(tree, /^查看运行 /).every((n) => String(n.props.accessibilityLabel).includes("库存同步")));
+    press(tree, /^取消聚焦 库存同步$/);
+    tree = resize(390);
+    assert.equal(controls(tree, /^聚焦 /).length, 8);
+    assert.equal(findAll(tree, (n) => n.type === "ScrollView" && n.props.horizontal === true).length, 2);
+    assert.equal(findAll(tree, (n) => n.type === "TextInput").length, 0);
+    assertCompactTouchTargets(tree, "narrow demo");
+    press(tree, /^查看运行 /);
+    tree = fx.tree();
+    assert.equal(controls(tree, /^聚焦 /).length, 0);
+    assert.ok(collectText(tree).includes("本轮信息"));
+    press(tree, /^返回列表$/);
+    tree = resize(320);
+    assertCompactTouchTargets(tree, "smallest demo");
+    press(tree, /^搜索$/);
+    assert.equal(findAll(fx.tree(), (n) => n.type === "TextInput").length, 1);
+    press(fx.tree(), /^搜索$/);
+    assert.equal(findAll(fx.tree(), (n) => n.type === "TextInput").length, 0);
+    press(fx.tree(), /^更多操作$/);
+    press(fx.tree(), /^实时$/);
+    assert.equal(controls(fx.tree(), /^聚焦 /).length, 3);
+  });
+}
+
+test("status chips filter rounds without changing counts, incident scopes and rules stay reachable", () => {
+  const fx = mountSchedulesFixture({ initialFeed: makeManagedScriptFeed() });
+  press(fx.tree(), /^更多操作$/);
+  press(fx.tree(), /^演示场景/);
+  press(fx.tree(), /^失败 3$/);
+  let tree = fx.tree();
+  assert.equal(controls(tree, /^查看运行 /).length, 3);
+  assert.ok(controls(tree, /^查看运行 /).every((n) => /失败|超时/.test(String(n.props.accessibilityLabel))));
+  assert.equal(controls(tree, /^告警 11$/).length, 1);
+  press(tree, /^失败 3$/);
+  assert.equal(controls(fx.tree(), /^查看运行 /).length, 43);
+  press(fx.tree(), /^更多操作$/);
+  press(fx.tree(), /^系统定时器$/);
+  press(fx.tree(), /^聚焦 数据校验/);
+  press(fx.tree(), /^异常事件 2$/);
+  tree = fx.tree();
+  assert.equal(controls(tree, /^待核对 2$/).length, 1);
+  press(tree, /^已恢复 2$/);
+  press(fx.tree(), /^定位$/);
+  press(fx.tree(), /^返回异常事件$/);
+  assert.equal(controls(fx.tree(), /^数据校验 .*已恢复$/).length, 2);
+  press(fx.tree(), /^判定规则速查$/);
+  assert.match(collectText(fx.tree()), /采集缺口/);
+  press(fx.tree(), /^知道了$/);
+});
+
+test("new scripts clear incompatible filters and empty scripts support management on phones", async () => {
+  const fx = mountSchedulesFixture({ compact: true, initialFeed: makeManagedScriptFeed() });
+  press(fx.tree(), /^更多操作$/);
+  press(fx.tree(), /^会话心跳$/);
+  press(fx.tree(), /^失败 /);
+  press(fx.tree(), /^新建脚本定时/);
+  const submit = controls(fx.tree(), /^保存脚本定时$/)[0]!.props.onPress as () => void;
+  submit();
+  submit();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(fx.scriptRpcCalls.length, 1);
+  assert.match(collectText(fx.tree()), /script.created/);
+  assert.equal(controls(fx.tree(), /^编辑$/).length, 1);
+  press(fx.tree(), /^返回列表$/);
+  assert.match(collectText(fx.tree()), /暂无运行记录/);
+  press(fx.tree(), /^任务详情$/);
+  press(fx.tree(), /^启用$/);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(fx.scriptRpcCalls[1], { name: "toggle", input: { id: "script.created", plan: "active" } });
 });
