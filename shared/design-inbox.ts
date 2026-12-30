@@ -86,6 +86,7 @@ const selection = z.strictObject({ id: text, revision: z.int().nonnegative() });
 export const applyProposal = defineRpc({
   name: "design-inbox.apply", input: selection.extend({ target: designSettings.shape.target }), output: proposal,
 });
+export const recoverProposal = defineRpc({ name: "design-inbox.recover", input: selection, output: proposal });
 export const discardProposal = defineRpc({ name: "design-inbox.discard", input: selection, output: proposal });
 export const refineProposal = defineRpc({
   name: "design-inbox.refine",
@@ -105,6 +106,6 @@ export type InboxFile = z.infer<typeof inboxFile>;
 export const DESIGN_INBOX_SCREEN_ID = "design-inbox";
 
 export const designInbox = {
-  list: listInbox, watch: watchInbox, apply: applyProposal, refine: refineProposal, discard: discardProposal,
+  list: listInbox, watch: watchInbox, apply: applyProposal, refine: refineProposal, discard: discardProposal, recover: recoverProposal,
   scanNow: scanInbox, updateSettings: updateInbox,
 };

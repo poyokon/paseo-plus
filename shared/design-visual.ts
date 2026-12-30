@@ -28,7 +28,7 @@ export const projectRule = scope.extend({
 export type ProjectRule = z.infer<typeof projectRule>;
 const change = z.discriminatedUnion("action", [
   scope.extend({ id, action: z.literal("confirm"), draft: suggestion }),
-  z.strictObject({ id, action: z.enum(["ignore", "restore", "pause"]) }),
+  z.strictObject({ id, action: z.enum(["ignore", "restore", "pause", "resume"]) }),
 ]);
 export type Change = z.infer<typeof change>;
 export const changeVisual = defineRpc({ name: "design-inbox.visual-change", input: change, output: z.boolean() });
@@ -58,4 +58,23 @@ const quality = z.object({
 export type Quality = z.infer<typeof quality>;
 export const visualQuality = defineRpc({
   name: "design-inbox.visual-quality", input: z.strictObject({ id }), output: z.array(quality),
+});
+
+const lessonId = z.enum(["draft", "calendar", "type", "motion", "focus", "delete", "selection"]);
+export type LessonId = z.infer<typeof lessonId>;
+const bookmark = z.strictObject({ lesson: lessonId, saved: z.boolean() });
+export type Bookmark = z.infer<typeof bookmark>;
+export const favorites = defineRpc({
+  name: "design-inbox.favorites", input: z.strictObject({ change: bookmark.optional() }), output: z.array(lessonId),
+});
+
+export const density = z.enum(["紧凑", "宽松"]);
+export type Density = z.infer<typeof density>;
+const preference = z.strictObject({
+  projectId: project.shape.id.nullable(), density, paused: z.boolean(), revision: z.int().positive(),
+});
+export type Preference = z.infer<typeof preference>;
+const preferenceChange = preference.extend({ revision: z.int().nonnegative() });
+export const preferences = defineRpc({
+  name: "design-inbox.preferences", input: z.strictObject({ change: preferenceChange.optional() }), output: z.array(preference),
 });

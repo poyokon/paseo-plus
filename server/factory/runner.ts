@@ -395,10 +395,10 @@ export class FactoryRunner {
   private readonly designRules?: FactoryRunnerOptions["designRules"];
   private readonly onDesignFeedback?: FactoryRunnerOptions["onDesignFeedback"];
 
-  private captureDesign(run: FactoryRun, feedback: string[], paths: string[] = []) {
+  private captureDesign(source: "request" | "review", feedback: string[]) {
     const notify = this.onDesignFeedback;
     if (notify && feedback.some(line => line.trim())) {
-      void Promise.resolve().then(() => notify(run, feedback, paths)).catch(() => {});
+      void Promise.resolve().then(() => notify(source, feedback)).catch(() => {});
     }
   }
 
@@ -3483,7 +3483,7 @@ export class FactoryRunner {
             })();
       next.slotExecution = null;
       await this.persistRun(next);
-      this.captureDesign(current, [input.feedback, ...selectedAdvisories]);
+      this.captureDesign("request", [input.feedback, ...selectedAdvisories]);
       this.invalidateRunAgents(current);
       this.bumpTurnToken(current.id);
       this.pendingSubmissions.delete(current.id);
@@ -5301,7 +5301,7 @@ export class FactoryRunner {
       await this.persistRun(next);
       const issues = [...input.blockers, ...input.advisories];
       if (input.verdict === "rework" && !issues.length) issues.push(input.summary);
-      this.captureDesign(current, issues, observedFiles);
+      this.captureDesign("review", issues);
       this.markSubmissionReceived(binding.runId, "reviewer", binding.turnToken);
       return this.publishRunChange(current, next);
     });

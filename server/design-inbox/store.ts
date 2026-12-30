@@ -1,3 +1,4 @@
+import { publicProposal, safeFactoryRule } from "./learning";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import {
@@ -26,7 +27,13 @@ function schedule({ radar, settings }: InboxFile) {
 }
 
 function snapshot({ items, radar, settings }: InboxFile): InboxSnapshot {
-  return { items, radar, settings };
+  return { items: items.flatMap(item => publicProposal(item) ?? []), radar, settings };
+}
+
+function visible(item?: Proposal) {
+  const view = item && publicProposal(item);
+  if (!view) throw new Error("未找到可用提案");
+  return view;
 }
 
 export class InboxStore {
@@ -118,14 +125,22 @@ export class InboxStore {
   collect(candidates: Candidate[], scan?: { results: ScanResult[]; target: string }) {
     return this.write(state => {
       const known = new Set([...state.suppressed, ...state.items.map(item => item.fingerprint)]);
+      const topics = new Set(snapshot(state).items.flatMap(item =>
+        item.source.kind === "factory-rework" ? [item.draft.title] : []));
       let added = 0;
       const insert = ({ key, source, draft, diffSummary }: Candidate) => {
         const fingerprint = createHash("sha256").update(key.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim()).digest("hex");
         if (known.has(fingerprint)) return;
         known.add(fingerprint);
         const id = "ap-inbox-" + fingerprint;
-        state.items.unshift({ id, fingerprint, source, diffSummary, draft: { ...draft, id },
+        const item = publicProposal({ id, fingerprint, source, diffSummary, draft: { ...draft, id },
           createdAt: new Date().toISOString(), revision: 0, status: "pending" });
+        if (!item) return;
+        if (item.source.kind === "factory-rework") {
+          if (topics.has(item.draft.title)) return;
+          topics.add(item.draft.title);
+        }
+        state.items.unshift(item);
         added++;
       };
       candidates.forEach(insert);
@@ -143,17 +158,41 @@ export class InboxStore {
     });
   }
 
+  recover(input: Pick<Proposal, "id" | "revision">) {
+    return this.write(state => {
+      const item = state.items.find(entry => entry.id === input.id);
+      visible(item);
+      if (!item || item.status !== "discarded" || item.revision !== input.revision) throw new Error("提案已变更，请重新核对");
+      state.suppressed = state.suppressed.filter(value => value !== item.fingerprint);
+      item.status = "pending";
+      item.revision++;
+      return visible(item);
+    });
+  }
+
   edit(input: Pick<Proposal, "id" | "revision">, action: Proposal["status"],
     change: (item: Proposal, state: InboxFile) => Promise<void> | void) {
     return this.write(async state => {
       const item = state.items.find(entry => entry.id === input.id);
       if (!item) throw new Error("未找到提案");
-      if (item.status === action && action !== "pending") return item;
+      const view = visible(item);
+      if (item.status === action && action !== "pending") return view;
       if (item.status !== "pending" || item.revision !== input.revision) throw new Error("提案已变更，请重新核对");
-      await change(item, state);
+      await change(view, state);
+      if (view.source.kind === "factory-rework" && !safeFactoryRule(view.draft)) throw new Error("改写缺少安全、可核验的设计依据");
+      if (action === "pending") {
+        item.draft = view.draft;
+        item.refined = view.refined;
+        item.previousDraft = view.previousDraft;
+        item.previousRefined = view.previousRefined;
+      } else if (action === "applied") {
+        item.draft = view.draft;
+        item.appliedAt = view.appliedAt;
+        item.appliedPath = view.appliedPath;
+      }
       item.status = action;
       item.revision++;
-      return item;
+      return visible(item);
     });
   }
 }

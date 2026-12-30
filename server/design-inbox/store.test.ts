@@ -49,7 +49,7 @@ test("settings writes serialize, subscribers stop and corrupt data is preserved"
   });
   const { settings } = await store.list();
   assert.equal(settings.target, target);
-  await store.collect(learn({ id: "run", title: "UI" } as Parameters<typeof learn>[0], ["按钮溢出"], []));
+  await store.collect(learn("review", ["按钮溢出"]));
   await Promise.all([1, 2].map(intervalHours => store.update({ ...settings, intervalHours })));
   controller.abort();
   await store.update({ ...settings, intervalHours: 3 });
@@ -67,7 +67,7 @@ test("settings writes serialize, subscribers stop and corrupt data is preserved"
 
 test("legacy settings hydrate six sources, preserve history and reject unsafe or duplicate sources", async t => {
   const { file, target, store } = await isolated(t);
-  await store.collect(learn({ id: "run", title: "UI" } as Parameters<typeof learn>[0], ["按钮重叠"], []));
+  await store.collect(learn("review", ["按钮重叠"]));
   const legacy = JSON.parse(await readFile(file, "utf8"));
   legacy.settings = { target, enabled: false, intervalHours: 72 };
   await writeFile(file, JSON.stringify(legacy));
@@ -99,7 +99,7 @@ test("radar cleans, deduplicates, coalesces, skips unchanged bodies and isolates
   let calls = 0;
   let requests = 0;
   let body = "正文";
-  const entry = learn({ id: "run", title: "UI" } as Parameters<typeof learn>[0], ["长文本溢出"], [])[0];
+  const entry = learn("review", ["长文本溢出"])[0];
   await writeFile(target, JSON.stringify({ ...entry.draft, id: "ap-known" }));
   const inputs: string[] = [];
   const radar = new Radar(store, { readNextPromptSettings, fetcher: async url => {
@@ -153,11 +153,11 @@ test("unconfigured model reports actionable errors without fabricated proposals"
 
 test("factory filters server-only feedback, masks credentials and deduplicates across runs", async t => {
   const { store } = await isolated(t);
-  const run = { id: "a", title: "server", requirement: "RPC" } as Parameters<typeof learn>[0];
   const issue = ["Fix token=hidden"];
-  assert.deepEqual(learn(run, issue, ["server/api.ts"]), []);
-  const entries = learn(run, issue, ["client/app.tsx"]);
-  await Promise.all([store.collect(entries), store.collect(learn({ ...run, id: "b" }, issue, ["ui/app.tsx"]))]);
+  assert.deepEqual(learn("request", issue), []);
+  assert.deepEqual(learn("review", issue), []);
+  const mixed = [...issue, "工具栏按钮重叠，次要操作应换行"];
+  await Promise.all([store.collect(learn("request", mixed)), store.collect(learn("review", mixed))]);
   const { items } = await store.list();
   assert.equal(items.length, 1);
   assert.doesNotMatch(JSON.stringify(items), /hidden/);
@@ -166,8 +166,7 @@ test("factory filters server-only feedback, masks credentials and deduplicates a
 test("apply validates each line, preserves unrelated rules and converges after replay", async t => {
   const { store, target } = await isolated(t);
   const actions = proposalActions(store, { readNextPromptSettings });
-  const run = { id: "run", title: "UI" } as Parameters<typeof learn>[0];
-  await store.collect(learn(run, ["按钮重叠", "颜色对比度不足"], []).map(item => ({
+  await store.collect(learn("review", ["按钮重叠", "颜色对比度不足"]).map(item => ({
     ...item, source: { kind: "external-radar" as const, name: "指南", sourceUrl: "https://example.com" },
   })));
   const [first, second] = (await store.list()).items;
@@ -196,7 +195,7 @@ test("refine rejects stale writes, restores previous draft, discard suppresses e
     return [JSON.stringify({ ...draft, title: "导航标题自适应", do: "导航标题允许折行", dont: "不要截断导航标题",
       severity: "P0", platforms: ["mobile"], enforcement: "gate2_static", graduation_hint: "检查导航标题行数" })];
   } });
-  const entries = learn({ id: "run", title: "UI" } as Parameters<typeof learn>[0], ["长文本溢出"], []);
+  const entries = learn("review", ["长文本溢出"]);
   await store.collect(entries);
   const [item] = (await store.list()).items;
   const edit = { id: item.id, revision: 0, feedback: "将列表标题改为导航标题 token=private" };
@@ -224,7 +223,7 @@ test("refine rejects stale writes, restores previous draft, discard suppresses e
 
 test("invalid, unchanged and late model results cannot overwrite a proposal", async t => {
   const { store, file } = await isolated(t);
-  await store.collect(learn({ id: "run", title: "UI" } as Parameters<typeof learn>[0], ["按钮误触"], []));
+  await store.collect(learn("review", ["按钮误触"]));
   const [item] = (await store.list()).items;
   const edit = { id: item.id, revision: 0, feedback: "优先处理按钮误触" };
   const before = await readFile(file, "utf8");
@@ -243,7 +242,7 @@ test("invalid, unchanged and late model results cannot overwrite a proposal", as
 
 test("refine preserves comparisons and multiline rules while rejecting markup and control bytes", async t => {
   const { store, file } = await isolated(t);
-  const [entry] = learn({ id: "run", title: "UI" } as Parameters<typeof learn>[0], ["热区过小"], []);
+  const [entry] = learn("review", ["热区过小"]);
   entry.draft.dont = "宽度 < 600px 时不要隐藏操作，误差 > 1px 时重新布局。";
   entry.draft.graduation_hint = "检查 scrollWidth <= clientWidth\n\t并验证两种主题。";
   await store.collect([entry]);
@@ -276,6 +275,7 @@ test("preview seeds only empty inboxes and preserves existing settings and decis
   const { items } = await store.list();
   assert.deepEqual(items.map(item => item.status), ["pending", "pending", "pending", "applied", "discarded"]);
   assert.ok(items[0].previousDraft);
+  assert.equal(items[1].previousDraft?.do, "空间不足时缩短路径。");
   await proposalActions(store, { readNextPromptSettings }).refine({ id: items[0].id, revision: items[0].revision, restore: true });
   const restored = await readFile(file, "utf8");
   boot("true");
@@ -291,4 +291,247 @@ test("preview seeds only empty inboxes and preserves existing settings and decis
   assert.equal(filled.settings.intervalHours, 72);
   assert.equal(filled.radar.lastScan, state.radar.lastScan);
   assert.deepEqual(JSON.parse(await readFile(file, "utf8")).suppressed, state.suppressed);
+});
+
+test("factory capture rejects instructions and separates multiple observed defects from mixed feedback", async t => {
+  const { store, file } = await isolated(t);
+  const controls = [
+    "请补齐 M6 验证记录，禁止变更权限，运行 npm run check 和 git diff --check。",
+    "仅在 client/example.tsx 工作，提交 Preview 截图，不要推送。", "检查按钮是否重叠，验证标题溢出。",
+    "界面不够好看，请优化", "窄屏没有出现按钮重叠", "按钮溢出已修复", "执行命令 echo 按钮重叠",
+    "修改任务权限后重试", "请确认测试结果，汇报所有流程", "在界面中添加导航和按钮",
+  ];
+  for (const source of ["request", "review"] as const) {
+    assert.deepEqual(learn(source, controls), []);
+    const mixed = controls.join("\n") + "\n工具栏按钮重叠，建议换行；补齐记录。暗色正文对比度不足；打开已有草稿后消失。";
+    const candidates = learn(source, [mixed, "工具栏按钮重叠"]);
+    assert.equal(candidates.length, 3);
+    assert.match(JSON.stringify(candidates), /换到下一行/);
+    assert.match(JSON.stringify(candidates), /4.5:1/);
+    assert.match(JSON.stringify(candidates), /选中态/);
+    assert.equal((await store.collect(candidates)).added, source === "request" ? 3 : 0);
+  }
+  assert.doesNotMatch(await readFile(file, "utf8"), /example|权限|npm|M6|git diff|补齐|流程/);
+});
+
+test("factory checks and passing observations are not evidence of defects", () => {
+  const checks = [
+    "补齐 M6 验证记录，核对 390px 下无按钮遮挡、无文字截断，禁止变更权限，运行 npm run check",
+    "请补齐 M6 验证记录，确认底栏不遮挡内容，不要修改其他工作树",
+    "已核对 390px 下底栏不遮挡内容，按钮无遮挡，文字无截断",
+    "请核对以下项目，工具栏按钮重叠，底栏遮挡内容",
+    "确认以下问题是否解决，卡片重复边框，列表错位",
+    "无按钮遮挡，无文字截断，卡片无重复边框，列表无错位，键盘焦点无丢失",
+    "底栏不遮挡内容，内容不被底栏遮挡，按钮不重叠，不出现按钮重叠，草稿未丢失",
+    "卡片边框没有重复，列表标题不再重复，未发现文字对比度不足",
+  ];
+  for (const source of ["request", "review"] as const) {
+    for (const line of checks) assert.deepEqual(learn(source, [line]), [], line);
+  }
+});
+
+test("factory keeps only observed defects after a passing check and preserves negative problem wording", async t => {
+  const { store } = await isolated(t);
+  const mixed = [
+    "390px 下底栏不遮挡内容，但顶部工具栏按钮重叠",
+    "已确认文字无截断，底栏没有遮挡内容，不过顶部工具栏按钮重叠",
+    "内容不被底栏遮挡但顶部工具栏按钮重叠",
+    "已核对底栏不遮挡，实际发现顶部工具栏按钮重叠",
+    "核对按钮重叠问题；确认按钮重叠",
+  ];
+  for (const line of mixed) {
+    const candidates = learn("review", [line]);
+    assert.deepEqual(candidates.map(c => c.draft.components), [["toolbar"]], line);
+    await store.collect(candidates);
+  }
+  assert.equal((await store.list()).items.length, 1);
+  const issues = learn("review", [
+    "草稿不见了，列表未对齐，焦点未恢复，删除没有确认，按钮点不到，文字看不清，深色文字对比度不足",
+  ]);
+  assert.deepEqual(issues.map(c => c.draft.components), [
+    ["sidebar"], ["list"], ["dialog"], ["button"], ["button"], ["label"],
+  ]);
+});
+
+test("old factory history is filtered before snapshots, subscriptions, replay, restore and direct actions", async t => {
+  const { store, file, target } = await isolated(t);
+  await store.collect(learn("review", ["工具栏按钮重叠", "文字对比度过低", "草稿消失", "删除和保存紧邻", "列表文字溢出", "底栏遮挡内容"]));
+  const state = JSON.parse(await readFile(file, "utf8"));
+  const [raw, good, applied, stale, legacy, passed] = state.items;
+  passed.diffSummary = "已核对底栏不遮挡内容，文字无截断";
+  passed.draft.title = passed.diffSummary;
+  passed.draft.dont = "避免再次出现该评审问题：" + passed.diffSummary;
+  const command = "补齐 M6 验证记录，运行 npm run check，禁止变更权限 /isolated/example.tsx";
+  raw.diffSummary = command;
+  raw.draft = { ...raw.draft, title: command, dont: "避免再次出现该评审问题：" + command, do: "将本次反馈转为验收项" };
+  stale.status = "discarded";
+  state.suppressed = [stale.fingerprint];
+  stale.draft.graduation_hint = command;
+  good.previousDraft = { ...raw.draft, id: good.id };
+  good.source.runId = "synthetic-private-id";
+  good.diffSummary = command;
+  good.refined = true;
+  applied.status = "applied";
+  applied.appliedPath = target;
+  applied.appliedAt = applied.createdAt;
+  legacy.diffSummary = "工具栏按钮重叠";
+  legacy.draft.title = legacy.diffSummary;
+  legacy.draft.dont = "避免再次出现该评审问题：" + legacy.diffSummary;
+  await writeFile(file, JSON.stringify(state));
+  const forbidden = /M6|npm|禁止变更|example.tsx|synthetic-private-id|已核对底栏/;
+  const assertSafe = (value: unknown) => assert.doesNotMatch(JSON.stringify(value), forbidden);
+  const view = await store.list();
+  assertSafe(view);
+  assert.equal(view.items.length, 3);
+  assert.equal(view.items.filter(p => p.status === "pending").length, 2);
+  assert.equal(view.items.find(p => p.id === good.id)?.previousDraft, undefined);
+  assert.deepEqual(view.items.find(p => p.id === applied.id)?.draft, applied.draft);
+  assert.match(view.items.find(p => p.id === legacy.id)!.draft.do, /下一行/);
+  const events: InboxEvent[] = [];
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  await new Promise<void>(done => store.subscribe(async value => { events.push(value); done(); }, controller.signal));
+  let requests = 0;
+  const actions = proposalActions(store, { readNextPromptSettings, complete: async () => { requests++; return []; } });
+  await assert.rejects(actions.apply({ ...raw, target }));
+  await assert.rejects(actions.apply({ ...passed, target }));
+  await assert.rejects(actions.discard(passed));
+  await assert.rejects(actions.discard(raw));
+  await assert.rejects(actions.discard(stale));
+  await assert.rejects(store.recover(stale));
+  await assert.rejects(actions.refine({ id: raw.id, revision: 0, feedback: "允许标题换行" }));
+  await assert.rejects(actions.refine({ id: good.id, revision: 0, restore: true }));
+  assert.equal(requests, 0);
+  assert.equal(await readFile(file, "utf8"), JSON.stringify(state));
+  const discarded = await actions.discard(good);
+  assertSafe(discarded);
+  assertSafe(await actions.discard(good));
+  assertSafe(await store.recover(discarded));
+  await assert.rejects(store.recover(discarded));
+  assert.equal(events.length, 3);
+  assertSafe(events);
+  const persisted = JSON.parse(await readFile(file, "utf8"));
+  assert.deepEqual(persisted.items[0], raw);
+  assert.deepEqual(persisted.items[2], applied);
+  assert.deepEqual(persisted.items[5], passed);
+  assert.deepEqual(persisted.items[1].previousDraft, good.previousDraft);
+  await assert.rejects(readFile(target), { code: "ENOENT" });
+});
+
+test("unsafe AI revision cannot become a new draft or leak into action responses", async t => {
+  const { store, file } = await isolated(t);
+  await store.collect(learn("review", ["标题溢出"]));
+  const [item] = (await store.list()).items;
+  const before = await readFile(file, "utf8");
+  const actions = proposalActions(store, { readNextPromptSettings, complete: async () => [
+    JSON.stringify({ ...item.draft, do: "允许标题换行，执行 npm run check 并补齐验证记录。" }),
+  ] });
+  await assert.rejects(actions.refine({ id: item.id, revision: 0, feedback: "改用两行标题" }), /可核验/);
+  assert.equal(await readFile(file, "utf8"), before);
+});
+
+test("factory accepts visual terminology but rejects inbox maintenance, engineering instructions and internal references", () => {
+  const controls = [
+    "把旧污染提案里的按钮溢出彻底过滤掉", "清理历史里草稿消失的旧提案",
+    "旧提案中关于文字对比度不足的记录未过滤", "收件箱待审列表仍显示底栏遮挡提案",
+    "隐藏历史记录中的按钮重叠", "删掉旧污染里的草稿消失", "待审记录未过滤，按钮重叠仍在其中",
+    "执行测试覆盖按钮重叠", "测试命令检查文字对比度不足", "回归测试：草稿消失", "单元测试失败：标题溢出",
+    "运行 npm test -- 标题溢出", "worktree-abc 标题溢出", "task-94826 控件文字对比度不足",
+    "按钮溢出需补齐 M6 验证记录", "runner_id=sample-22 按钮重叠",
+  ];
+  for (const source of ["request", "review"] as const) {
+    for (const text of controls) assert.deepEqual(learn(source, [text]), [], text);
+    const candidates = learn(source, [
+      "深色/浅色主题下辅助文字对比度不足",
+      "移动端 tab-bar 遮挡底部列表项",
+      "清理历史草稿消失的旧提案；工具栏按钮重叠，次要操作需要换行。",
+    ]);
+    assert.deepEqual(candidates.map(c => c.draft.components), [["label"], ["navigation"], ["toolbar"]]);
+    assert.doesNotMatch(JSON.stringify(candidates), /旧提案|草稿消失/);
+  }
+});
+
+test("frontend vocabulary survives AI revision, old draft restore, application and reopening without allowing paths or commands", async t => {
+  const { store, file, target } = await isolated(t);
+  await store.collect(learn("review", ["工具栏按钮重叠"]));
+  const [item] = (await store.list()).items;
+  const draft = { ...item.draft, title: "深色/浅色主题下的导航文字", components: ["tab-bar", "icon-button"],
+    dont: "窄屏标签挤出按钮，aria-label 也缺少可读文本。",
+    do: "缩短 tab-bar 的显示文字，设定 `min-width` 并保留完整的 aria-label。",
+    graduation_hint: "在深色 / 浅色主题下测试键盘焦点和读屏标签。" };
+  let result = draft;
+  const actions = proposalActions(store, { readNextPromptSettings, complete: async () => [JSON.stringify(result)] });
+  const edit = { id: item.id, revision: 0, feedback: "缩短导航文字" };
+  const before = await readFile(file, "utf8");
+  for (const extra of [" /synthetic/private", " client/app/view", " ./example.tsx", " C:\\test\\sample",
+    " run-synthetic-9", " executionId=sample", " 补齐测试记录", " 执行单元测试", " 运行 pnpm test", " 清理收件箱旧提案"]) {
+    result = { ...draft, graduation_hint: draft.graduation_hint + extra };
+    await assert.rejects(actions.refine(edit), /可核验/, extra);
+    assert.equal(await readFile(file, "utf8"), before);
+  }
+  result = draft;
+  const changed = await actions.refine(edit);
+  assert.deepEqual(changed.draft, draft);
+  result = { ...draft, do: "缩短导航文字。" };
+  const next = await actions.refine({ ...edit, revision: changed.revision });
+  assert.deepEqual(next.previousDraft, draft);
+  const restored = await actions.refine({ id: item.id, revision: next.revision, restore: true });
+  assert.deepEqual(restored.draft, draft);
+  const applied = await actions.apply({ id: item.id, revision: restored.revision, target });
+  assert.equal(applied.status, "applied");
+  assert.deepEqual((await new InboxStore().list()).items[0], applied);
+  assert.deepEqual(JSON.parse(await readFile(target, "utf8")), draft);
+});
+
+for (const [kind, advice] of [
+  ["custom advice", "缩短次要按钮标签并保留可读文本。"],
+  ["placeholder", "将本次反馈转为验收项，修改后在相关视口复现并核对交互结果。"],
+]) {
+  test(`applying a refined legacy proposal with ${kind} persists the exact rule shown`, async t => {
+    const { store, file, target } = await isolated(t);
+    const issue = "工具栏按钮重叠";
+    await store.collect(learn("review", [issue]));
+    const state = JSON.parse(await readFile(file, "utf8"));
+    const [item] = state.items;
+    item.refined = true;
+    item.diffSummary = issue;
+    item.draft.title = issue;
+    item.draft.dont = "避免再次出现该评审问题：" + issue;
+    item.draft.do = advice;
+    await writeFile(file, JSON.stringify(state));
+
+    const [preview] = (await store.list()).items;
+    assert.notEqual(preview.draft.do, advice);
+    const actions = proposalActions(store, { readNextPromptSettings });
+    const input = { id: preview.id, revision: preview.revision, target };
+    const applied = await actions.apply(input);
+    assert.equal(applied.status, "applied");
+    assert.deepEqual(applied.draft, preview.draft);
+    assert.deepEqual((await new InboxStore().list()).items, [applied]);
+    assert.deepEqual(await actions.apply(input), applied);
+    assert.deepEqual(JSON.parse(await readFile(target, "utf8")), preview.draft);
+  });
+}
+
+test("safe adopted legacy advice remains visible without disclosing the old capture or editing history", async t => {
+  const { store, file, target } = await isolated(t);
+  await store.collect(learn("review", ["工具栏按钮重叠"]));
+  const state = JSON.parse(await readFile(file, "utf8"));
+  const [item] = state.items;
+  const issue = "在窄屏标题溢出";
+  item.status = "applied";
+  item.appliedPath = target;
+  item.appliedAt = item.createdAt;
+  item.diffSummary = issue;
+  item.draft.title = issue;
+  item.draft.dont = "避免再次出现该评审问题：" + issue;
+  item.draft.do = "缩短标题并设置 min-width 为零。";
+  item.draft.graduation_hint = "测试深色/浅色主题下的标题换行。";
+  const original = JSON.stringify(state);
+  await writeFile(file, original);
+  const view = (await store.list()).items[0];
+  assert.equal(view.status, "applied");
+  assert.equal(view.draft.do, item.draft.do);
+  assert.doesNotMatch(JSON.stringify(view), /在窄屏标题溢出|评审问题/);
+  assert.equal(await readFile(file, "utf8"), original);
 });

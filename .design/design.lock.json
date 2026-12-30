@@ -11,6 +11,7 @@
   "contract_file": ".design/DESIGN_CONTRACT.md",
   "primitives_modules": [
     "client/ui/primitives.tsx",
+    "client/design-inbox/layout.tsx",
     "client/ui/settings-page.tsx",
     "@getpaseo/plugin/client/ui"
   ],

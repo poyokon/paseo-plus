@@ -2,13 +2,13 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Text, View } from "react-native";
-import { scope, suggestion, type Change, type Material, type Project, type ProjectRule } from "../../shared/design-visual";
+import { scope, suggestion, type Change, type Material, type Project, type Preference, type ProjectRule } from "../../shared/design-visual";
 import { Button, row } from "../ui/primitives";
 import { createUiTokens, fieldStyle, font, space } from "../ui/tokens";
 
 const fields = { problem: "问题", advice: "建议", condition: "适用条件", check: "验收检查" };
-export function ProjectEditor({ theme, item, projects, busy, change }: {
-  theme: PluginTheme; item: Material; projects: Project[]; busy: boolean; change(input: Change): void;
+export function ProjectEditor({ theme, item, projects, busy, profiles, change }: {
+  profiles?: Preference[]; theme: PluginTheme; item: Material; projects: Project[]; busy: boolean; change(input: Change): void;
 }) {
   const { id, rule, ignored } = item;
   const t = createUiTokens(theme);
@@ -23,6 +23,7 @@ export function ProjectEditor({ theme, item, projects, busy, change }: {
   const preview = !rule && mode === "preview";
   const content = rule?.draft ?? (editing || preview ? draft : original);
   const target = rule?.projectId ?? projectId;
+  const density = profiles?.find(p => p.projectId === projectId && !p.paused)?.density;
   const name = projects.find(p => p.id === target)?.name;
   const text = { color: t.foreground, fontSize: font.body };
   const muted = { color: t.muted, fontSize: font.small };
@@ -38,7 +39,7 @@ export function ProjectEditor({ theme, item, projects, busy, change }: {
         maxLength={300} editable={!busy} onChangeText={value => setDraft({ ...draft, [key]: value })} /> :
         <Text selectable style={text}>{content[key]}</Text>}
     </View>)}
-    {rule ? !rule.paused && <Button {...button} label="暂停后续任务选用" onPress={() => change({ id, action: "pause" })} /> :
+    {rule ? rule.paused ? <Button {...button} label="恢复后续任务选用" disabled={busy || !name} onPress={() => change({ id, action: "resume" })} /> : <Button {...button} label="暂停后续任务选用" onPress={() => change({ id, action: "pause" })} /> :
       ignored ? <Button {...button} label="恢复候选" onPress={() => change({ id, action: "restore" })} /> :
       editing ? <>
         <Text style={muted}>{projects.length ? "选择项目" : "请先在宿主中添加项目"}</Text>
@@ -56,6 +57,7 @@ export function ProjectEditor({ theme, item, projects, busy, change }: {
             onPress={() => { setDraft(suggestion.parse(draft)); setMode("preview"); }} />
         </View>
       </> : preview ? <>
+        {density && <Text style={text}>此项目偏好{density}列表，建议核对行距和触控区域。此提示不会自动修改规则。</Text>}
         <Text style={muted}>请核对审美偏好、适用范围及冲突。确认后，建议、适用条件与检查项将发送给相关项目的工厂岗位。</Text>
         <View style={row}>
           <Button {...button} label="取消" onPress={() => setMode("view")} />

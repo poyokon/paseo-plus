@@ -5,7 +5,7 @@ import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Image, Text, View } from "react-native";
 import { BOT_IMAGE_BYTES } from "../../shared/bots";
-import { visualQuality, type Quality, changeVisual, type Project, extractVisual, readImage, submitMaterial, visualList, type Material } from "../../shared/design-visual";
+import { visualQuality, type Preference, type Quality, changeVisual, type Project, extractVisual, readImage, submitMaterial, visualList, type Material } from "../../shared/design-visual";
 import { clipboardImages, readImage as readFileImage, type PasteEvent } from "../bots/Composer";
 import { Button, Card, Notice, row } from "../ui/primitives";
 import { createUiTokens, fieldStyle, font, space } from "../ui/tokens";
@@ -17,7 +17,7 @@ const browser = globalThis as unknown as {
   } | null };
 };
 
-export function VisualLearning({ theme, close }: { theme: PluginTheme; close(): void }) {
+export function VisualLearning({ theme, profiles, reports = false, initialId, close }: { theme: PluginTheme; profiles?: Preference[]; reports?: boolean; initialId?: string; close(): void }) {
   const t = createUiTokens(theme);
   const slot = useId();
   const report = useRpc(visualQuality);
@@ -38,7 +38,7 @@ export function VisualLearning({ theme, close }: { theme: PluginTheme; close(): 
   const [error, fail] = useState("");
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
-  async function execute(task: () => Promise<void>) {
+  async function execute(task: () => Promise<unknown>) {
     if (lock.current) return;
     lock.current = true;
     fail("");
@@ -57,10 +57,19 @@ export function VisualLearning({ theme, close }: { theme: PluginTheme; close(): 
     setProjects(result.projects);
     setTarget(result.target);
     select(old => old && result.materials.find(item => item.id === old.id));
+    return result.materials;
   }
-  useLayoutEffect(() => { void execute(refresh); }, []);
+  async function load() {
+    const entries = await refresh();
+    if (!initialId) return;
+    const item = entries.find(entry => entry.id === initialId);
+    if (!item) throw new Error("素材已变更，请返回列表刷新");
+    select(item);
+    setData((await read({ id: initialId })).data);
+  }
+  useLayoutEffect(() => { void execute(load); }, []);
   useLayoutEffect(() => {
-    if (current) return;
+    if (current || reports || initialId) return;
     const element = browser.document?.getElementById(slot);
     const paste = (event: PasteEvent) => {
       const files = event.clipboardData && clipboardImages(event.clipboardData);
@@ -83,12 +92,12 @@ export function VisualLearning({ theme, close }: { theme: PluginTheme; close(): 
   function reset() { select(undefined); setData(""); setBroken(undefined); setQuality(undefined); setNote(""); fail(""); }
   return <View style={{ flex: 1, minHeight: 0 }}>
     <View style={{ ...row, padding: space.md }}>
-      <Button theme={theme} label="设计学习" icon="ChevronLeft" variant="ghost" disabled={busy} onPress={close} />
-      <Text style={title}>AI 学习</Text>
+      <Button theme={theme} label="返回" icon="ChevronLeft" variant="ghost" disabled={busy} onPress={close} />
+      <Text style={title}>{reports ? "质量报告" : "AI 学习"}</Text>
     </View>
     <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled">
       <View style={{ width: "100%", maxWidth: 720, alignSelf: "center", padding: space.md, gap: space.md }}>
-        <Card theme={theme} style={{ gap: space.md }}>
+        {!reports && (!initialId || current) && <Card theme={theme} style={{ gap: space.md }}>
           <Text style={title}>{current ? "素材详情" : "提交素材"}</Text>
           {current ? <Text style={muted}>{current.note || "未填写说明"} · {current.width} × {current.height}</Text> :
             <View nativeID={slot} style={{ gap: space.sm }}>
@@ -112,11 +121,11 @@ export function VisualLearning({ theme, close }: { theme: PluginTheme; close(): 
             <Text style={title}>候选规则</Text>
             <Text style={muted}>{current.model} · {current.observation.region}</Text>
             <Text selectable style={{ color: t.foreground }}>{current.observation.evidence}</Text>
-            <ProjectEditor key={current.id} theme={theme} item={current} projects={projects} busy={busy}
+            <ProjectEditor profiles={profiles} key={current.id} theme={theme} item={current} projects={projects} busy={busy}
               change={input => void execute(async () => { await change(input); await refresh(); })} />
           </>}
           <View style={row}>
-            {current ? <Button theme={theme} label="提交新截图" onPress={reset} disabled={busy} /> : <>
+            {current ? !initialId && <Button theme={theme} label="提交新截图" onPress={reset} disabled={busy} /> : <>
               {!!data && <Button theme={theme} label="移除图片" disabled={busy} onPress={() => { setData(""); fail(""); }} />}
               <Button theme={theme} label="提交素材" variant="primary" disabled={busy || !data || broken === preview}
                 onPress={() => void execute(async () => {
@@ -126,7 +135,7 @@ export function VisualLearning({ theme, close }: { theme: PluginTheme; close(): 
                 })} />
             </>}
           </View>
-        </Card>
+        </Card>}
         {current?.rule && <>
           <Button theme={theme} label={quality ? "刷新质量报告" : "查看质量报告"} disabled={busy}
             onPress={() => void execute(async () => setQuality(await report({ id: current.id })))} />
@@ -141,22 +150,31 @@ export function VisualLearning({ theme, close }: { theme: PluginTheme; close(): 
           </Card>)}
         </>}
         {busy && <Text style={muted}>处理中…</Text>}
-        {!!error && <Notice theme={theme} tone="danger" message={error} />}
+        {!!error && <Notice theme={theme} tone="danger" message={error}><Button theme={theme} label="重新加载" disabled={busy} onPress={() => void execute(load)} /></Notice>}
+        {!initialId && <>
         <View style={row}>
-          <Text style={title}>学习记录</Text>
+          <Text style={title}>{reports ? "项目规则与工厂证据" : "学习记录"}</Text>
           <Button theme={theme} label="刷新" disabled={busy} onPress={() => void execute(refresh)} />
         </View>
-        {items.map(item => <Card key={item.id} theme={theme} style={{ gap: space.sm }}>
+        {items.filter(item => !reports || item.rule).map(item => <Card key={item.id} theme={theme} style={{ gap: space.sm }}>
           <Text style={muted} numberOfLines={2}>{item.id.slice(0, 10)} · {item.rule ? item.rule.paused ? "已暂停" : "已采纳" : item.ignored ? "已忽略" : item.observation ? "待确认" : "待提炼"} · {item.note || "截图"} · {new Date(item.created).toLocaleString()}</Text>
-          <Button theme={theme} label="查看素材" disabled={busy || (!current && !!(note || data))}
+          <Button theme={theme} label={reports ? "查看质量报告" : "查看素材"} disabled={busy || (!current && !!(note || data))}
             onPress={() => void execute(async () => {
+              if (reports) {
+                const results = await report({ id: item.id });
+                select(item);
+                setQuality(results);
+                return;
+              }
               const image = await read({ id: item.id });
               setQuality(undefined);
               setData(image.data);
               select(item);
             })} />
         </Card>)}
-        {!busy && !items.length && <Text style={muted}>还没有素材，粘贴截图开始学习。</Text>}
+        {reports && !busy && !items.some(item => item.rule) && <Text style={muted}>暂无项目规则，采纳截图建议后可在这里追踪工厂证据。</Text>}
+        {!reports && !busy && !items.length && <Text style={muted}>还没有素材，粘贴截图开始学习。</Text>}
+        </>}
       </View>
     </ScrollView>
   </View>;

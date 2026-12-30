@@ -98,8 +98,8 @@ export default function contribute(server: PluginServerContext) {
   const cleanupFactory = registerFactory(server, {
     bots: cleanupBots.bridge,
     designRules: readProjectRules,
-    onDesignFeedback: (run, feedback, paths) => {
-      const candidates = learn(run, feedback, paths);
+    onDesignFeedback: (source, feedback) => {
+      const candidates = learn(source, feedback);
       if (candidates.length) return inbox.collect(candidates);
     },
   });
