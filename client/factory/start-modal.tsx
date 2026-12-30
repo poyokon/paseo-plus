@@ -1,5 +1,6 @@
+import { useVisibleProjects } from "../insights/projects";
 import type { PluginProjectSnapshot, PluginTheme } from "@getpaseo/plugin";
-import { useProject, useProjects, type ProjectRef } from "@getpaseo/plugin/client";
+import { useProject, type ProjectRef } from "@getpaseo/plugin/client";
 import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -583,9 +584,9 @@ function StartModalForm({
     [hostId],
   );
 
-  const allProjectRefs = useProjects(allProjectsQuery);
-  const filteredProjectRefs = useProjects(filteredProjectsQuery);
-  const gitProjectRefs = useProjects(gitProjectsQuery);
+  const allProjectRefs = useVisibleProjects(allProjectsQuery);
+  const filteredProjectRefs = useVisibleProjects(filteredProjectsQuery);
+  const gitProjectRefs = useVisibleProjects(gitProjectsQuery);
   const availableIds = useMemo(() => allProjectRefs.map((ref) => ref.id), [allProjectRefs]);
   const gitProjectIdSet = useMemo(() => new Set(gitProjectRefs.map((ref) => ref.id)), [gitProjectRefs]);
   const refById = useMemo(

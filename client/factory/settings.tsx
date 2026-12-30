@@ -1,7 +1,7 @@
+import { useVisibleProjects } from "../insights/projects";
 import type { PluginProjectSnapshot, PluginTheme } from "@getpaseo/plugin";
 import {
   useProject,
-  useProjects,
   useRpc,
   useSettings,
   type PluginSurfaceProps,
@@ -1032,7 +1032,7 @@ function ProjectGroupEditor({
     }),
     [hostId, projectSearch],
   );
-  const filteredProjectRefs = useProjects(filteredProjectsQuery);
+  const filteredProjectRefs = useVisibleProjects(filteredProjectsQuery);
 
   const previewEnvs = dockerEnvs.filter((env) => env.role === "preview");
   const stagingEnvs = dockerEnvs.filter((env) => env.role === "staging");
@@ -2020,7 +2020,7 @@ export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProp
     }),
     [hostId],
   );
-  const projectRefs = useProjects(allProjectsQuery);
+  const projectRefs = useVisibleProjects(allProjectsQuery);
 
   const values: FactorySettings =
     settings.status === "ready"

@@ -1,5 +1,6 @@
+import { useVisibleProjects } from "../insights/projects";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useRpc, usePaseo, useProject, useProjects, useWorkspace, useWorkspaces, type ProjectRef, type WorkspaceRef } from "@getpaseo/plugin/client";
+import { useRpc, usePaseo, useProject, useWorkspace, useWorkspaces, type ProjectRef, type WorkspaceRef } from "@getpaseo/plugin/client";
 import { Modal, ScrollView, SettingsCard, SettingsSelect, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
@@ -784,7 +785,7 @@ export function BotForm({
   const [customProvider, setCustomProvider] = useState(false);
   const lockedRef = useRef(false);
 
-  const projects = useProjects({
+  const projects = useVisibleProjects({
     hosts: [hostId],
     where: (project) =>
       draft.scope.projectIds.includes(project.ref.id) ||

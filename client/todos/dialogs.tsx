@@ -1,5 +1,6 @@
+import { useVisibleProjects } from "../insights/projects";
 import type { PluginTheme, RpcInput } from "@getpaseo/plugin";
-import { useAgent, useAgents, useComposer, useProject, useProjects, useRpc, type AgentRef, type PluginComposer, type ProjectRef } from "@getpaseo/plugin/client";
+import { useAgent, useAgents, useComposer, useProject, useRpc, type AgentRef, type PluginComposer, type ProjectRef } from "@getpaseo/plugin/client";
 import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Switch, Text, View } from "react-native";
@@ -128,7 +129,7 @@ function LinkChoices({ theme, hostId, currentHostId, bots, field, value, choose,
   theme: PluginTheme; hostId: string; currentHostId?: string; bots: BotRecord[]; field: LinkField;
   value?: string | null; choose(id: string | null): void; busy?: boolean;
 }) {
-  const projects = useProjects({ hosts: [hostId] });
+  const projects = useVisibleProjects({ hosts: [hostId] });
   const botHosts = useBotHosts();
   const registeredBotHost = botHosts.get(hostId);
   const useLocalUpstream = field === "assigneeBotId" && !registeredBotHost && (!currentHostId || hostId === currentHostId);

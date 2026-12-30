@@ -1,5 +1,6 @@
+import { useVisibleProjects } from "../insights/projects";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useProject, useProjects, useWorkspace, type ProjectRef } from "@getpaseo/plugin/client";
+import { useProject, useWorkspace, type ProjectRef } from "@getpaseo/plugin/client";
 import { Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useRef, useState } from "react";
 import { Text, View } from "react-native";
@@ -23,7 +24,7 @@ function ProjectChip({ reference, theme }: { reference: ProjectRef; theme: Plugi
 }
 
 function SelectedProjects({ hostId, projectIds, theme }: { hostId: string; projectIds: readonly string[]; theme: PluginTheme }) {
-  const projects = useProjects({ hosts: [hostId] });
+  const projects = useVisibleProjects({ hosts: [hostId] });
   if (!projectIds.length) return <Text style={{ color: theme.colors.foregroundMuted }}>未选择指定项目</Text>;
   const byId = new Map(projects.map((ref) => [ref.id, ref]));
   return <View style={{ ...row, gap: 4 }}>

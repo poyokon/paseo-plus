@@ -618,6 +618,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     "../../shared/factory": sharedFactory,
     "../../shared/factory-evidence": factoryEvidence,
     "../bots/model": botModel,
+    "../insights/projects": { useVisibleProjects: pluginClient.useProjects },
     "../ui/tokens": uiTokens,
     "./tokens": uiTokens,
     "./model": factoryModel,

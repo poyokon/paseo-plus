@@ -1,5 +1,6 @@
+import { useVisibleProjects } from "../insights/projects";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useProjects, useRpc } from "@getpaseo/plugin/client";
+import { useRpc } from "@getpaseo/plugin/client";
 import { SettingsCard, SettingsInput, SettingsSection, SettingsSwitch, useToast } from "@getpaseo/plugin/client/ui";
 import { useRef, useState } from "react";
 import { Text, View } from "react-native";
@@ -27,7 +28,7 @@ function BindingEditor({ theme, hostId, botId, binding, missing, refresh }: Prop
   });
   const save = useRpc(saveUpstreamBindingRpc);
   const remove = useRpc(deleteUpstreamBindingRpc);
-  const projects = useProjects({ hosts: [hostId] });
+  const projects = useVisibleProjects({ hosts: [hostId] });
   const toast = useToast();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
