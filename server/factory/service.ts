@@ -1,3 +1,5 @@
+import { visualQuality } from "../../shared/design-visual";
+import { qualityFor } from "./design";
 import { backgroundPaseo, serverPaseo } from "../background-paseo";
 import type { FactoryBotsBridge } from "../bots/autonomy";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -29,10 +31,11 @@ import { registerWorktrees } from "../worktrees/service";
 import { FactoryRunner, type FactoryRunnerOptions } from "./runner";
 import { createFactoryOpenHook } from "./tools";
 
-export function registerFactory(server: PluginServerContext, options?: { bots?: FactoryBotsBridge; onDesignFeedback?: FactoryRunnerOptions["onDesignFeedback"] }) {
+export function registerFactory(server: PluginServerContext, options?: { designRules?: FactoryRunnerOptions["designRules"]; bots?: FactoryBotsBridge; onDesignFeedback?: FactoryRunnerOptions["onDesignFeedback"] }) {
   const settings = server.registerSettings(factorySettings);
   const runner = new FactoryRunner({
     bots: options?.bots,
+    designRules: options?.designRules,
     onDesignFeedback: options?.onDesignFeedback,
     serverPaseo: serverPaseo(server),
     async settings() {
@@ -73,6 +76,7 @@ export function registerFactory(server: PluginServerContext, options?: { bots?: 
     });
   });
 
+  server.handle(visualQuality, async ({ id }) => qualityFor(await runner.readRunsForWorktreeManager(), id));
   server.handle(factorySnapshotRpc, (input, { paseo }) => runner.snapshot(input, paseo));
   server.handle(factoryWatchSubscription, (input, context) => {
     const { push, signal } = context;

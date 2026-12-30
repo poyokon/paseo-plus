@@ -23,7 +23,7 @@ import {
   FACTORY_STOP_ATS,
   factoryControlInterruption,
   factoryRecoveryNotice,
-  FactoryScopeFields, FactoryCoverageSchema, FactoryItemProgressSchema, type FactoryProjectMvp,
+  designCheck, FactoryScopeFields, FactoryCoverageSchema, FactoryItemProgressSchema, type FactoryProjectMvp,
   FactoryProofsSchema,
   FactoryExecutionKindSchema,
   FactoryReviewVerdictSchema,
@@ -230,6 +230,7 @@ export type FactorySubmitBuildInput = {
 };
 
 export const FactorySubmitReviewInputSchema = z.object({
+  designChecks: z.array(designCheck).max(80).optional().describe("仅本轮项目视觉规则的逐条独立实测依据，附验收编号与实际改动文件"),
   proofs: FactoryProofsSchema.optional().describe("仅自动补证时逐项提交脱敏实测摘录，label 使用补证清单中的 U1、U2 等编号。"),
   coverage: FactoryCoverageSchema.optional().describe("逐项证据、改动归属及所有越界事项"),
   failureKind: FactoryFailureKindSchema.optional().describe("仅设计或逻辑推理缺陷用 reasoning，编译和实现问题用 implementation。"),
@@ -247,6 +248,7 @@ export const FactorySubmitReviewInputSchema = z.object({
   commitSha: z.string().optional(),
 });
 export type FactorySubmitReviewInput = {
+  designChecks?: z.infer<typeof designCheck>[];
   proofs?: z.infer<typeof FactoryProofsSchema>;
   coverage?: z.infer<typeof FactoryCoverageSchema>;
   failureKind?: z.infer<typeof FactoryFailureKindSchema>;
@@ -1052,6 +1054,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers, opened?: Pick<
     input: FactorySubmitReviewInputSchema,
     execute: async (input, context) => {
       const normalized: FactorySubmitReviewInput = {
+        ...(input.designChecks ? { designChecks: input.designChecks } : {}),
         ...(input.proofs?.length ? { proofs: input.proofs } : {}),
         ...(input.coverage ? { coverage: input.coverage } : {}),
         ...(input.failureKind ? { failureKind: input.failureKind } : {}),

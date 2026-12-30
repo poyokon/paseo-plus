@@ -1,3 +1,4 @@
+import { trackDesign, confirmDelivery, finishDesignShards } from "./design";
 import { randomUUID } from "node:crypto";
 import {
   FACTORY_RUN_LABEL,
@@ -855,13 +856,9 @@ export async function runParallelReview(
             observedModel: actual?.model ?? null,
             observedEffort: actual?.effectiveThinkingOptionId ?? actual?.thinkingOptionId ?? null,
           };
-          const next = await host.commitRun(
-            startReviewShard(
-              live,
-              { shardId: shard.id, executionId: shard.executionId, agentId, dispatch },
-              host.now(),
-            ),
-          );
+          const started = startReviewShard(live, { shardId: shard.id, executionId: shard.executionId, agentId, dispatch }, host.now());
+          trackDesign(started, dispatch);
+          const next = await host.commitRun(started);
           shardTrackers!.set(shard.id, tracker);
           host.invalidatedAgentIds.delete(agentId);
           host.agentBindings.set(agentId, {
@@ -898,6 +895,12 @@ export async function runParallelReview(
           messageId: shard.executionId,
         });
 
+        if (startedRun.design?.some(s => s.attempts.some(a => a.executionId === shard.executionId))) {
+          await host.enqueue(runId, async () => {
+            const next = confirmDelivery(host.requireRun(runId), shard.executionId);
+            if (next) await host.commitRun(next);
+          });
+        }
         await awaitAndSettleShard(shard, created, tracker, false);
       } catch (error) {
         if (!isCurrent() || turnAbort.signal.aborted) {
@@ -1081,6 +1084,7 @@ export async function runParallelReview(
       if (latest.status !== "running" || latest.activeSlot !== "reviewer") return;
       const gated = applyFingerprintCheckEvidenceGate(latest, finalFingerprints, finalDiff.byRepo);
       let next = finalizeParallelReview(gated, host.now(), finalObservedFiles, finalCommitEvidence);
+      finishDesignShards(next, gated, finalObservedFiles);
       if (finalDiff.aggregate) {
         next = recordDiffStats(next, finalDiff.aggregate, host.now(), finalDiff.byRepo);
       }

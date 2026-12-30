@@ -16,6 +16,7 @@ import {
   reconcileInterruptedGitRun,
   type DeliveryCommandRunner,
 } from "./delivery";
+import { finishDesignShards } from "./design";
 import type { PaseoApi } from "./profiles";
 import { isHostCheckpoint, isPendingPreview, nextAutoResume, waitingForBotRecovery } from "./recovery-policy";
 import type { SlotToolCaller } from "./tools";
@@ -635,6 +636,7 @@ export async function recoverExecution(
           diff.byRepo,
         );
         let next = finalizeParallelReview(runningBase, host.now(), observedFiles, commitEvidence);
+        finishDesignShards(next, runningBase, observedFiles);
         if (diff.aggregate) {
           next = recordDiffStats(next, diff.aggregate, host.now(), diff.byRepo);
         }

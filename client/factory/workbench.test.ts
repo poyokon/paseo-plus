@@ -16,6 +16,8 @@ import type {
 
 const loader = registerLocalTs();
 const factoryEvidence = await import("../../shared/factory-evidence");
+const visual = await import("../../shared/design-visual");
+const bots = await import("../../shared/bots");
 const inbox = await import("../../shared/design-inbox");
 const columns = await import("../bots/columns");
 const sharedFactory = await import("../../shared/factory");
@@ -40,6 +42,8 @@ const loadPlanDisclosure = compileTsx("./plan-disclosure.tsx");
 const loadArtifactBench = compileTsx("./artifact-bench.tsx");
 const loadStartModal = compileTsx("./start-modal.tsx");
 const loadSettings = compileTsx("./settings.tsx");
+const loadVisual = compileTsx("../design-inbox/visual.tsx");
+const loadProjectEditor = compileTsx("../design-inbox/project-rule.tsx");
 const loadInbox = compileTsx("../design-inbox/screen.tsx");
 const loadSurface = compileTsx("../bots/BotsSurface.tsx");
 const loadScreen = compileTsx("./screen.tsx");
@@ -224,6 +228,7 @@ function makeProject(project: MockProject): PluginProjectSnapshot & { id: string
 }
 
 type MockEnvOptions = {
+  visualRpc?: (name: string, input: unknown) => Promise<unknown>;
   conversationSample?: true;
   runs?: FactoryRun[];
   batchCleanup?: boolean;
@@ -531,6 +536,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
   };
 
   const reactNative = {
+    Image: "Image",
     Switch: "Switch",
     Platform: { select: (map: Record<string, unknown>) => map.default ?? map.ios ?? "monospace" },
     Pressable: (props: Record<string, unknown>) => ({ type: "Pressable", props, key: null }),
@@ -682,7 +688,16 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     push: (_snapshot: unknown) => {},
     calls: [] as { name: string; input: unknown }[],
   };
+  const editorMod = loadMod(loadProjectEditor, { "../../shared/design-visual": visual });
+  const visualMod = loadMod(loadVisual, {
+    "@getpaseo/plugin/client": {
+      ...pluginClient,
+      useRpc: ({ name }: { name: string }) => (input: unknown) => options.visualRpc?.(name, input),
+    },
+    "./project-rule": editorMod, "../../shared/design-visual": visual, "../../shared/bots": bots, "../bots/Composer": {},
+  });
   const inboxMod = loadMod(loadInbox, {
+    "./visual": visualMod,
     "../../shared/design-inbox": inbox,
     "../bots/columns": columns,
     "../bots/BotsSurface": loadMod(loadSurface, { "./native": { nativeTokens: () => ({}) } }),
@@ -724,6 +739,8 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     },
     screenMod,
     inboxMod,
+    visualMod,
+    editorMod,
     inboxFeed,
     sessionDetailMod,
     startModalMod,
@@ -3649,7 +3666,8 @@ test("design inbox handles standalone sidebar, subscription states, layout thres
   resize(839);
   assert.doesNotMatch(collectText(render()), /应用到规范库/);
   press("处理溢出");
-  assert.match(collectText(render()), /应用到规范库/);
+  assert.doesNotMatch(collectText(render()), /应用到规范库/);
+  assert.match(collectText(render()), /先改进并提炼工单/);
   const direction = () => (findAll(render(), node => node.props.testID === "design-comparison")[0].props.style as { flexDirection: string }).flexDirection;
   assert.equal(direction(), "row");
   resize(390);
@@ -3671,7 +3689,7 @@ test("design inbox handles standalone sidebar, subscription states, layout thres
   press("提交改进");
   await yieldToEventLoop();
   assert.deepEqual(h.inboxFeed.calls.at(-1)?.input, { id: item.id, revision: 0, feedback: "请允许换行" });
-  h.inboxFeed.push({ settings, items: [{ ...item, previousDraft: item.draft, revision: 1 }], radar: {} });
+  h.inboxFeed.push({ settings, items: [{ ...item, previousDraft: item.draft, revision: 1, refined: true }], radar: {} });
   press("恢复上一版");
   await yieldToEventLoop();
   assert.deepEqual(h.inboxFeed.calls.at(-1)?.input, { id: item.id, revision: 1, restore: true });
@@ -3987,4 +4005,69 @@ test("并行复核展示实时条目状态、多路执行中调度记录与分�
   const s2Text = collectText(sessionTree2);
   assert.match(s2Text, /独立复核分片 · M2/);
   assert.match(s2Text, /正在只读核验负责验收项与共享检查证据/);
+});
+
+test("quality report shows the source, rework evidence and recovered verdict on refresh", async () => {
+  const id = "a".repeat(64);
+  const draft = { problem: "侧栏留白过小", condition: "显示侧边栏时", advice: "顶部留白八像素", check: "测量首行距顶至少八像素" };
+  const item = { id, note: "侧栏视觉层级", created: "2026-01-01T00:00:00Z", width: 320, height: 200,
+    observation: { ...draft, region: "左侧", evidence: "深灰色侧栏有五条浅灰色横条" },
+    rule: { id, version: 1, draft, projectId: "proj-1", platform: "插件", component: "侧栏" } };
+  const base = { task: "task-sidebar", revision: 2, version: 1, itemId: "M1", check: draft.check, file: "src/m1.ts" };
+  let recovered = false;
+  const h = createWorkbenchHarness({ visualRpc: async (name, input) => {
+    if (name === visual.visualList.name) return { materials: [item], projects: [], target: "" };
+    assert.deepEqual(input, { id });
+    if (name === visual.readImage.name) return { data: "fixture" };
+    assert.equal(name, visual.visualQuality.name);
+    return visual.visualQuality.output.parse([
+      { ...base, round: 0, state: "未通过", observed: "实测侧栏首行间距仅 3px", reviewerId: "reviewer-a" },
+      { ...base, round: 1, ...(recovered ? { state: "已验证", observed: "复查侧栏首行间距为 12px",
+        reviewerId: "reviewer-b" } : { state: "待验证", reason: "实测指标数量与规则不符" }) },
+    ]);
+  } });
+  const render = () => h.renderer.render({ type: h.visualMod.VisualLearning, key: "visual", props: { theme: baseTheme } });
+  const press = async (label: string) => {
+    (findPressableByText(render(), label).props.onPress as () => void)();
+    await yieldToEventLoop();
+    return collectText(render());
+  };
+  render();
+  await yieldToEventLoop();
+  assert.match(await press("查看素材"), /深灰色侧栏有五条浅灰色横条/);
+  const pending = await press("查看质量报告");
+  assert.match(pending, /未通过.*规则 v\s*1.*M1.*task-sidebar.*需求 v\s*2.*reviewer-a.*src\/m1.ts.*3px/s);
+  assert.match(pending, /待验证.*实测指标数量与规则不符/s);
+  recovered = true;
+  const refreshed = await press("刷新质量报告");
+  assert.match(refreshed, /未通过.*3px.*已验证.*返工\s*1.*reviewer-b.*12px/s);
+  assert.doesNotMatch(refreshed, /实测指标数量与规则不符/);
+  assert.doesNotMatch(await press("提交新截图"), /task-sidebar/);
+});
+
+test("visual draft edits stay local until project and exact content are confirmed", () => {
+  const h = createWorkbenchHarness();
+  const writes: unknown[] = [];
+  const item = { id: "c".repeat(64), observation: { problem: "侧栏留白过小", condition: "显示侧边栏时",
+    advice: "首行需要留白", check: "检查首行边距" } };
+  const render = () => h.renderer.render({ type: h.editorMod.ProjectEditor as (props: Record<string, unknown>) => unknown,
+    key: "rule", props: { theme: baseTheme, item, projects: [{ id: "p1", name: "Design" }], busy: false,
+      change: (value: unknown) => writes.push(value) } });
+  const press = (label: string) => (findPressableByText(render(), label).props.onPress as () => void)();
+  const preview = () => {
+    press("修改与采纳");
+    assert.equal(findPressableByText(render(), "预览应用").props.disabled, true);
+    press("Design");
+    (findInputByLabel(render(), "建议").props.onChangeText as (s: string) => void)("顶部留白八像素");
+    press("预览应用");
+    assert.match(collectText(render()), /顶部留白八像素/);
+    assert.match(collectText(render()), /Design.*p1/);
+  };
+  preview();
+  press("取消");
+  assert.equal(writes.length, 0);
+  preview();
+  press("确认采纳");
+  assert.deepEqual(writes, [{ action: "confirm", id: item.id, projectId: "p1", component: "侧栏", platform: "插件",
+    draft: { ...item.observation, advice: "顶部留白八像素" } }]);
 });

@@ -858,7 +858,37 @@ const FactoryRemoteDeliveryIntentSchema = z.object({
 });
 export type FactoryRemoteDeliveryIntent = z.infer<typeof FactoryRemoteDeliveryIntentSchema>;
 
+const designBinding = z.object({
+  id: z.string(), version: z.int(), projectId: z.string(), alias: z.string(), itemId: z.string(),
+  component: z.string(), platform: z.string(), condition: z.string(), advice: z.string(), check: z.string(),
+});
+export type DesignBinding = z.infer<typeof designBinding>;
+export const designMeasurementHelp = "observed 需提供结构化实测对象 {method, readings:[{metric,value,unit}]}，source 每项附 line，computed-style 或 geometry 附 viewportWidth";
+const designMeasurement = z.strictObject({
+  method: z.enum(["source", "computed-style", "geometry"]),
+  viewportWidth: z.int().positive().max(65535).optional(),
+  readings: z.array(z.strictObject({
+    metric: z.string().min(1).max(48), value: z.number(), unit: z.enum(["px", "dp", "rem", "em", "%"]),
+    line: z.int().positive().optional(),
+  })).min(1).max(12),
+}, { error: designMeasurementHelp }).describe(designMeasurementHelp);
+export const designCheck = z.strictObject({
+  id: z.string().max(64), version: z.int(), itemId: z.string().max(100), check: z.string().max(300),
+  file: z.string().max(512), passed: z.boolean(),
+  observed: designMeasurement,
+});
+const storedDesignCheck = designCheck.extend({ observed: z.union([designMeasurement, z.string().max(400)]) });
+export type DesignCheck = z.infer<typeof storedDesignCheck>;
+const designSnapshot = z.object({
+  revision: z.int(), bindings: z.array(designBinding),
+  attempts: z.array(z.object({ slot: FactorySlotSchema, round: z.int(), executionId: z.string(),
+    agentId: z.string(), itemIds: strings, sent: z.boolean(), pending: z.array(storedDesignCheck).optional(),
+    checks: z.array(storedDesignCheck).optional(),
+    rejections: z.array(z.object({ id: z.string(), itemId: z.string(), reason: z.string() })).optional() })),
+});
+
 export const FactoryRunSchema = z.object({
+  design: z.array(designSnapshot).optional(),
   pausedByUser: z.boolean().optional(),
   evidenceOnly: z.boolean().optional(),
   botEvidence: z.object({

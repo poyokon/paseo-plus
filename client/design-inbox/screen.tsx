@@ -1,3 +1,4 @@
+import { VisualLearning } from "./visual";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl, useRpc, useSubscription, type PluginScreenProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, SidebarRow, TextInput } from "@getpaseo/plugin/client/ui";
@@ -216,8 +217,10 @@ function Actions({ theme, item, target, feed }: Controls & { item: Proposal; tar
     </View>}
     <View style={{ ...row, justifyContent: "space-between", gap: space.lg }}>
       <View style={row}>
-        <Button {...compact} label="应用到规范库" variant="primary" busy={busy === "apply"} showBusyIndicator
-          disabled={disabled || mode === "edit"} onPress={() => void execute("apply", () => feed.apply({ ...selection, target }))} />
+        {item.source.kind === "factory-rework" && !item.refined ?
+          <Text style={{ color: theme.colors.foregroundMuted }}>先改进并提炼工单</Text> :
+          <Button {...compact} label="应用到规范库" variant="primary" busy={busy === "apply"} showBusyIndicator
+          disabled={disabled || mode === "edit"} onPress={() => void execute("apply", () => feed.apply({ ...selection, target }))} />}
         <Button {...compact} label="让 AI 改进" icon="Sparkles" variant="secondary" expanded={mode === "edit"} onPress={() => setMode("edit")} />
       </View>
       <View style={{ marginLeft: "auto" }}>
@@ -287,6 +290,7 @@ export function DesignInbox({ theme, feed, width }: Controls & { width: number }
   const [filter, setFilter] = useState<Proposal["status"]>("pending");
   const [query, search] = useState("");
   const [id, select] = useState("");
+  const [visual, showVisual] = useState(false);
   const [settings, showSettings] = useState(false);
   const [listWidth, resize] = useState(LIST_WIDTH.default);
   const columns = botColumns(width, width < 840, false, Math.max(LIST_WIDTH.default, listWidth));
@@ -295,6 +299,7 @@ export function DesignInbox({ theme, feed, width }: Controls & { width: number }
     <Button theme={theme} label="重试" onPress={feed.retry} />
   </Notice>;
   if (!snapshot) return failure || <ActivityIndicator accessibilityLabel="正在加载设计提案" color={t.accent} />;
+  if (visual) return <VisualLearning theme={theme} close={() => showVisual(false)} />;
   const matches = snapshot.items.filter(item => item.status === filter &&
     [item.draft.title, item.diffSummary, item.draft.do, item.draft.dont, origin(item)].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
   const selected = matches.find(item => item.id === id);
@@ -305,7 +310,8 @@ export function DesignInbox({ theme, feed, width }: Controls & { width: number }
   const scan = <Button theme={theme} label="立即扫描" icon="Radar" size="sm" disabled={disabled}
     busy={busy === "scan"} showBusyIndicator onPress={feed.scan} />;
   const list = <View style={fill}>
-    <View style={{ padding: space.md }}>
+    <View style={{ padding: space.md, gap: space.sm }}>
+      <Button theme={theme} icon="Image" label="提交截图 · AI 学习" onPress={() => showVisual(true)} />
       <SearchField theme={theme} accessibilityLabel="搜索提案" placeholder="搜索提案" value={query}
         onChangeText={next => { search(next); select(""); }} />
     </View>

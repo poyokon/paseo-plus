@@ -167,7 +167,9 @@ test("apply validates each line, preserves unrelated rules and converges after r
   const { store, target } = await isolated(t);
   const actions = proposalActions(store, { readNextPromptSettings });
   const run = { id: "run", title: "UI" } as Parameters<typeof learn>[0];
-  await store.collect(learn(run, ["按钮重叠", "颜色对比度不足"], []));
+  await store.collect(learn(run, ["按钮重叠", "颜色对比度不足"], []).map(item => ({
+    ...item, source: { kind: "external-radar" as const, name: "指南", sourceUrl: "https://example.com" },
+  })));
   const [first, second] = (await store.list()).items;
   const input = { id: first.id, revision: first.revision, target };
   await writeFile(target, '{"id":"ap-invalid"}\n');
@@ -198,6 +200,7 @@ test("refine rejects stale writes, restores previous draft, discard suppresses e
   await store.collect(entries);
   const [item] = (await store.list()).items;
   const edit = { id: item.id, revision: 0, feedback: "将列表标题改为导航标题 token=private" };
+  await assert.rejects(actions.apply({ id: item.id, revision: 0, target: (await store.list()).settings.target }), /提炼/);
   const updated = await actions.refine(edit);
   assert.match(updated.draft.do, /导航标题/);
   assert.doesNotMatch(prompts[0], /private/);
@@ -210,6 +213,7 @@ test("refine rejects stale writes, restores previous draft, discard suppresses e
   const restored = await actions.refine({ id: item.id, revision: 1, restore: true });
   assert.deepEqual(restored.draft, item.draft);
   assert.equal(restored.previousDraft, undefined);
+  await assert.rejects(actions.apply({ id: item.id, revision: 2, target: (await store.list()).settings.target }), /提炼/);
   const discarded = await actions.discard({ id: item.id, revision: 2 });
   assert.equal(discarded.status, "discarded");
   const persisted = JSON.parse(await readFile(file, "utf8"));

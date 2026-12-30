@@ -77,6 +77,7 @@ export function proposalActions(store: InboxStore, ai: DesignAI) {
     apply(input: RpcInput<typeof applyProposal>) {
       return store.edit(input, "applied", async (item, state) => {
         if (input.target !== state.settings.target) throw new Error("规范库路径已变更，请重新核对");
+        if (item.source.kind === "factory-rework" && (!item.refined || !item.diffSummary.trim())) throw new Error("请先通过 AI 提炼工单");
         await upsert(state.settings.target, item.draft);
         item.appliedAt = new Date().toISOString();
         item.appliedPath = state.settings.target;
@@ -93,12 +94,16 @@ export function proposalActions(store: InboxStore, ai: DesignAI) {
           if (!item.previousDraft) throw new Error("没有可恢复的上一版");
           item.draft = item.previousDraft;
           delete item.previousDraft;
+          item.refined = item.previousRefined;
+          delete item.previousRefined;
         });
       }
       const current = (await store.list()).items.find(item => item.id === input.id);
       if (!current || current.status !== "pending" || current.revision !== input.revision) throw new Error("提案已变更，请重新核对");
       const revised = await revise(ai, current.draft, input.feedback);
       return store.edit(input, "pending", item => {
+        item.previousRefined = !!item.refined;
+        item.refined = true;
         item.previousDraft = item.draft;
         item.draft = revised;
       });
