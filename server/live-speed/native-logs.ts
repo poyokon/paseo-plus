@@ -1,5 +1,5 @@
 import { basename, resolve, sep } from "node:path";
-import { validStart } from "./buckets";
+import { MIN_VALID_CALL_MS, validStart } from "./buckets";
 import {
   AntigravityParentIndex,
   createTokenParserState,
@@ -79,6 +79,7 @@ export class NativeLogTailer {
   private readonly onActiveSessions?: (sessions: readonly NativeActiveSession[]) => void;
   private readonly now: () => number;
   private polling: Promise<boolean> | null = null;
+  private targeted: Promise<boolean> | null = null;
   private latestAgyParents = new Map<string, string>();
   private latestAgyActive = new Set<string>();
 
@@ -97,12 +98,36 @@ export class NativeLogTailer {
   }
 
   async poll(rescan: boolean): Promise<boolean> {
+    while (this.targeted) await this.targeted.catch(() => false);
     if (this.polling) return this.polling;
     const run = this.pollInner(rescan).finally(() => {
       if (this.polling === run) this.polling = null;
     });
     this.polling = run;
     return run;
+  }
+
+  async pollCodex(sessions: ReadonlySet<string>): Promise<boolean> {
+    while (this.polling || this.targeted) await (this.polling ?? this.targeted)!.catch(() => false);
+    const files = [...this.files.values()].filter(file =>
+      file.source === "codex" && (!sessions.size || sessions.has(file.state.sessionId)));
+    const found = new Set(files.map(file => file.state.sessionId));
+    if (found.size < sessions.size) return this.poll(true);
+    const run = this.tailCodex(files);
+    this.targeted = run;
+    try {
+      return await run;
+    } finally {
+      this.targeted = null;
+    }
+  }
+
+  private async tailCodex(files: TrackedFile[]): Promise<boolean> {
+    let changed = false;
+    for (const file of files) {
+      if (await this.tail(file)) changed = true;
+    }
+    return changed;
   }
 
   private async refreshAgyMetadata(now: number): Promise<void> {
@@ -245,6 +270,11 @@ export class NativeLogTailer {
     let emitted = false;
     const prevParent = file.state.parentSessionId;
     const sink = (call: NativeLogCall, previous: NativeLogCall | null) => {
+      const inputAt = file.state.openInputAt;
+      if (file.source === "codex" && call.start === null && inputAt !== null && inputAt < call.at &&
+          call.at - inputAt < MIN_VALID_CALL_MS) {
+        call = { ...call, start: inputAt };
+      }
       emitted = true;
       this.onCall(call, previous);
     };

@@ -43,7 +43,6 @@ const MAX_ARCHIVED_KEYS = 32_768;
 const MAX_RETIRED_FOLDED_DIGESTS = 32_768;
 const MAX_FOLDED_KEYS = 131_072;
 const MAX_FOLDED_DIGESTS = 2_000_000;
-const MAX_PLAUSIBLE_TIMING_TPS = 500;
 const MAX_SPEED_SAMPLES = 16;
 const compress = promisify(brotliCompress);
 const UNKNOWN_PROJECT = "未关联项目";
@@ -236,7 +235,7 @@ function parseDimensionsObject(raw: unknown): Dimensions | null {
 }
 
 function roundTps(value: number): number {
-  return Math.round(value * 10) / 10;
+  return Number.isInteger(value) ? value : Math.round(value * 10) / 10;
 }
 
 function parseSpeedSamples(raw: unknown): WeightedSpeed[] | null {
@@ -254,7 +253,7 @@ function parseSpeedSamples(raw: unknown): WeightedSpeed[] | null {
     ) {
       return null;
     }
-    if (item[0] <= MAX_PLAUSIBLE_TIMING_TPS) out.push([roundTps(item[0]), item[1]]);
+    out.push([roundTps(item[0]), item[1]]);
   }
   return out;
 }
@@ -318,9 +317,7 @@ function unpackSummaryTuple(raw: unknown, hour: number): UsageSummary | null {
     ) {
       return null;
     }
-    if (speed[0] <= MAX_PLAUSIBLE_TIMING_TPS) {
-      fastest = { tps: roundTps(speed[0]), output: speed[1], at: hour + speed[2] };
-    }
+    fastest = { tps: roundTps(speed[0]), output: speed[1], at: hour + speed[2] };
   }
   const parsedSpeeds = parseSpeedSamples(speedSamples);
   if (!parsedSpeeds) return null;
@@ -936,14 +933,13 @@ function rankedRows(
 }
 
 function isPlausibleLiveTiming(timing: StoredTiming): boolean {
-  return timing.decodeMs >= MIN_MEASURABLE_WINDOW_MS
-    && (timing.output * 1_000) / timing.decodeMs <= MAX_PLAUSIBLE_TIMING_TPS;
+  return timing.decodeMs >= MIN_MEASURABLE_WINDOW_MS && Number.isSafeInteger(timing.output);
 }
 
 function speedOf(genMs: number, output: number, at: number): UsageSummary["fastest"] {
   if (genMs < 1_000 || output < 100) return null;
   const tps = (output * 1_000) / genMs;
-  return tps <= MAX_PLAUSIBLE_TIMING_TPS ? { tps: roundTps(tps), output, at } : null;
+  return Number.isFinite(tps) ? { tps: roundTps(tps), output, at } : null;
 }
 
 function isFaster(sample: NonNullable<UsageSummary["fastest"]>, best: UsageSummary["fastest"]): boolean {
