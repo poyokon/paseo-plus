@@ -231,6 +231,7 @@ export type ScriptEscalationKind = z.infer<typeof ScriptEscalationKindSchema>;
 
 export const ScriptEscalationSessionModeSchema = z.enum([
   "reuse_active",
+  "reuse_active_thread",
   "dedicated_thread",
   "new_thread_per_incident",
 ]);

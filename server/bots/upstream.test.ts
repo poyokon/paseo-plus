@@ -79,3 +79,27 @@ test("upstream avatar is projected by digest, bounded and invalidated without ex
     assert.equal((await adapter.discover())[0].avatar?.imageId, undefined);
   }
 });
+
+test("scheduled runtime requires enabled binding, stays private and rejects archived, malformed or symlink sources", async t => {
+  const { adapter, source, file } = await fixture(t);
+  const id = "paseo-bots:" + identity.id;
+  const runtime = { model: "m", modeId: "ask", thinkingOptionId: "high", options: { fast_mode: true }, soul: "persona" };
+  const save = (patch = {}) => writeFile(source, JSON.stringify({ values: { bots: [
+    { ...identity, ...runtime, routines: [{ webhook: "excluded" }], credentials: "excluded", ...patch },
+  ] } }));
+  await save();
+  assert.equal(await adapter.scheduledBot(id), undefined);
+  await adapter.update(identity.id, { ...binding, enabled: false });
+  assert.equal(await adapter.scheduledBot(id), undefined);
+  await adapter.update(identity.id, binding);
+  assert.deepEqual(await adapter.discover(), [identity]);
+  assert.deepEqual(await adapter.scheduledBot(id), { ...identity, ...runtime });
+  for (const patch of [{ archived: true }, { enabled: false }, { modeId: 1 }, { options: [] }]) {
+    await save(patch);
+    assert.equal(await adapter.scheduledBot(id), undefined);
+  }
+  await save();
+  const link = source + ".link";
+  await (await import("node:fs/promises")).symlink(source, link);
+  assert.equal(await new UpstreamBots(link, file).scheduledBot(id), undefined);
+});

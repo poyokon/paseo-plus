@@ -52,6 +52,7 @@ export interface DispatchAuthorizedBotMessageInput {
   verifyLease?: () => boolean;
   onBeforeSend?: () => void;
   requireNonUnattended?: boolean;
+  authorizeUpstream?: () => Promise<"thread_gone" | "unauthorized" | undefined>;
 }
 
 export type DispatchAuthorizedBotMessageResult =
@@ -84,9 +85,23 @@ export async function dispatchAuthorizedBotScheduledMessage(
     (verifyLease !== undefined && !verifyLease());
 
   let marked = false;
+  const send = async (handle: ReturnType<Paseo["agents"]["ref"]>): Promise<DispatchAuthorizedBotMessageResult> => {
+    if (isAborted()) return { status: "aborted" };
+    onBeforeSend?.();
+    autonomy?.markAutomatedTurn(agentId, { botId, messageId, kind: "schedule" });
+    marked = true;
+    await handle.send(prompt, { activeTurnBehavior: "queue", messageId });
+    return { status: "queued", agentId, messageId };
+  };
   try {
     if (isAborted()) {
       return { status: "aborted" };
+    }
+    if (input.authorizeUpstream) {
+      if (!requireNonUnattended || !autonomy) return { status: "skipped_no_agent", reason: "unauthorized" };
+      const reason = await input.authorizeUpstream();
+      if (reason) return { status: "skipped_no_agent", reason };
+      return await send(paseo.agents.ref(agentId));
     }
     const bot = await resolveBot();
     if (isAborted()) {
@@ -195,14 +210,7 @@ export async function dispatchAuthorizedBotScheduledMessage(
     ) {
       return { status: "skipped_no_agent", reason: "unauthorized" };
     }
-    if (isAborted()) {
-      return { status: "aborted" };
-    }
-    onBeforeSend?.();
-    autonomy?.markAutomatedTurn(agentId, { botId, messageId, kind: "schedule" });
-    marked = true;
-    await handle.send(prompt, { activeTurnBehavior: "queue", messageId });
-    return { status: "queued", agentId, messageId };
+    return await send(handle);
   } catch {
     if (marked) {
       autonomy?.clearAutomatedTurn(agentId, messageId);

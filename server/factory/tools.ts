@@ -798,6 +798,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers, opened?: Pick<
       if (isUpstreamHelper(agent) || (opened && isUpstreamHelper(opened))) return toolError(EXCLUDED_SESSION_TOOL_ERROR);
       if (!readOnly && (isUpstreamRoutine(agent) || (opened && isUpstreamRoutine(opened)))) return toolError(scheduleDenied);
       const bots = handlers.bots;
+      if (!readOnly && bots?.autonomy.getAutomatedTurn(agent.id)?.kind === "schedule") return toolError(scheduleDenied);
       let policy: UpstreamPolicy | undefined;
       try {
         const ref = bots?.resolveUpstream ? paseo?.agents?.ref?.(agent.id) : undefined;

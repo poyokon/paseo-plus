@@ -46,6 +46,7 @@ import {
   eventToneColor,
   incidentStatusTone,
   resolveEscalatedAgentId,
+  scheduleBotLabel,
   resolveScriptRunMeta,
   shortSlotKindLabel,
   type ScheduleUiState,
@@ -428,11 +429,8 @@ export function ScheduleInspector({
     ? [scriptMeta.config.command, ...scriptMeta.config.args].join(" ")
     : "";
   const scriptBotId = scriptMeta?.config.escalation.botId;
-  const scriptBotLabel = scriptBotId
-    ? botNameMap?.get(scriptBotId)
-      ? `${botNameMap.get(scriptBotId)} (${scriptBotId})`
-      : scriptBotId
-    : "";
+  const scriptBotLabel = scheduleBotLabel(scriptBotId, botNameMap);
+  const deliveredBot = runMeta?.escalatedAgentId ? runMeta.escalatedBotId : scriptMeta?.escalationState.lastEscalatedBotId;
   const scriptInfoRows: (readonly [string, string])[] = scriptMeta
     ? [
         ["命令", scriptCommandText],
@@ -717,6 +715,9 @@ export function ScheduleInspector({
                 : []),
               ...(runMeta?.escalationKind
                 ? ([["唤醒事件", lookupLabel(SCRIPT_ESCALATION_EVENT_LABELS, runMeta.escalationKind)]] as const)
+                : []),
+              ...(escalatedAgentId && deliveredBot && deliveredBot !== scriptBotId
+                ? ([["排查会话所属 Bot", scheduleBotLabel(deliveredBot, botNameMap)]] as const)
                 : []),
               ...(runMeta?.escalationStatus
                 ? ([["唤醒结果", lookupLabel(SCRIPT_ESCALATION_STATUS_LABELS, runMeta.escalationStatus)]] as const)

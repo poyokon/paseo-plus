@@ -40,7 +40,8 @@ export type UpstreamBinding = z.infer<typeof upstreamBindingSchema>;
 
 export const listUpstreamBotsRpc = defineRpc({
   name: "bots.upstream.list", input: z.object({}),
-  output: z.object({ bots: z.array(upstreamBotSchema), bindings: z.array(upstreamBindingSchema) }),
+  output: z.object({ bots: z.array(upstreamBotSchema), bindings: z.array(upstreamBindingSchema),
+    scheduleBotIds: z.array(botIdSchema).optional() }),
 });
 export const saveUpstreamBindingRpc = defineRpc({
   name: "bots.upstream.save", input: upstreamBindingSchema, output: upstreamBindingSchema,

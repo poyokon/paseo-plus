@@ -79,6 +79,8 @@ interface FixtureOptions {
     runNow: (input: unknown) => Promise<unknown>;
     del: (input: unknown) => Promise<unknown>;
   }>;
+  hideSidebarEntry?: boolean;
+  upstream?: { hostId: string; bots: { id: string; name: string }[]; scheduleBotIds: string[] };
   bots?: readonly { id: string; name: string }[];
   clipboardShouldFail?: boolean;
   copyTextImpl?: (text: string) => Promise<void>;
@@ -122,6 +124,7 @@ function mountSchedulesFixture(options: FixtureOptions = {}) {
       ActivityIndicator: "ActivityIndicator",
     },
     "@getpaseo/plugin/client": {
+      useSettings: () => ({ status: "ready", values: { hideSidebarEntry: options.hideSidebarEntry } }),
       useSubscription: (
         _contract: unknown,
         input: { generation?: number },
@@ -288,6 +291,8 @@ function mountSchedulesFixture(options: FixtureOptions = {}) {
     },
     "../../shared/schedules": sharedSchedules,
     "../../shared/schedules-model": sharedModel,
+    "../../shared/bots": { botsSettings: {} },
+    "../bots/use-upstream": { useUpstreamBots: (id: string) => ({ data: options.upstream?.hostId === id ? options.upstream : undefined }) },
     "../bots/store": { useBotHosts: () => botHostsMap },
     "../ui/tokens": uiTokens,
     "./tokens": uiTokens,
@@ -1744,4 +1749,34 @@ test("new scripts clear incompatible filters and empty scripts support managemen
   press(fx.tree(), /^启用$/);
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.deepEqual(fx.scriptRpcCalls[1], { name: "toggle", input: { id: "script.created", plan: "active" } });
+});
+
+test("schedule creation and editing choose original Bot on this host, inspector opens its exact investigation", () => {
+  for (const editing of [false, true]) {
+    const feed = makeManagedScriptFeed();
+    const meta = feed.scriptTasks!["script.probe"]!;
+    meta.config.escalation.botId = "paseo-bots:bot-ops";
+    meta.escalationState.lastEscalatedBotId = meta.config.escalation.botId;
+    for (const run of Object.values(meta.runMetaByKey)) run.escalatedBotId = meta.config.escalation.botId;
+    const fx = mountSchedulesFixture({
+      initialFeed: feed, host: { id: "host-b", label: "乙" }, hideSidebarEntry: true,
+      bots: [{ id: "bot-ops", name: "Plus Ops" }],
+      upstream: { hostId: "host-b", bots: [{ id: "bot-ops", name: "Ops" }], scheduleBotIds: ["bot-ops"] },
+    });
+    assert.match(collectText(fx.tree()), /Ops · 原版 \(paseo-bots:bot-ops\)/);
+    press(fx.tree(), /打开排查会话/);
+    assert.deepEqual(fx.openedAgents, [{ agentId: "agent-triage-42", serverId: "host-b" }]);
+    if (editing) press(fx.tree(), /^编辑/);
+    else {
+      press(fx.tree(), /新建脚本定时或规范草稿/);
+      press(fx.tree(), /唤醒 Bot 会话/);
+    }
+    const chips = controls(fx.tree(), /^(Ops · 原版|Plus Ops)$/);
+    assert.deepEqual(chips.map(n => n.props.accessibilityLabel), ["Ops · 原版", "Plus Ops"]);
+    assert.equal((chips[0].props.accessibilityState as { selected: boolean }).selected, editing);
+    press(fx.tree(), /^Ops · 原版$/);
+    press(fx.tree(), editing ? /保存修改/ : /保存脚本定时/);
+    const saved = fx.scriptRpcCalls.find(call => call.name === "upsert")?.input as { escalation: { botId: string } };
+    assert.equal(saved.escalation.botId, "paseo-bots:bot-ops");
+  }
 });

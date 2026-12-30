@@ -1,5 +1,5 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useRpc, useSubscription, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { useRpc, useSettings, useSubscription, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
@@ -27,6 +27,8 @@ import {
   type ScheduleTaskViewModel,
   type ScheduleViewModel,
 } from "../../shared/schedules-model";
+import { botsSettings } from "../../shared/bots";
+import { useUpstreamBots } from "../bots/use-upstream";
 import { useBotHosts } from "../bots/store";
 import { Button, Notice, row } from "../ui/primitives";
 import {
@@ -56,6 +58,7 @@ import {
   resetScheduleFilters,
   resolveScheduleSelection,
   runCategory,
+  scheduleBotTargets,
   returnToIncidents,
   selectIncidentRow,
   selectTaskRow,
@@ -806,13 +809,12 @@ function SchedulesScreenInner({ theme: hostTheme, host, layout, navigation }: Pl
   const runScriptNow = useRpc(runScriptScheduleNow);
 
   const botHostsMap = useBotHosts();
-  const hostBots = useMemo(
-    () => (botHostsMap.get(host.id)?.bots ?? []).map((b) => ({ id: b.id, name: b.name })),
-    [botHostsMap, host.id],
-  );
-  const botNameMap = useMemo(
-    () => new Map(hostBots.map((b) => [b.id, b.name])),
-    [hostBots],
+  const upstream = useUpstreamBots(host.id);
+  const settings = useSettings(botsSettings);
+  const originalFirst = settings.status === "ready" && settings.values.hideSidebarEntry;
+  const { choices: hostBots, names: botNameMap } = useMemo(
+    () => scheduleBotTargets(botHostsMap.get(host.id)?.bots ?? [], upstream.data, originalFirst),
+    [botHostsMap, host.id, upstream.data, originalFirst],
   );
 
   const [ui, setUi] = useState<ScheduleUiState>(() => createInitialScheduleUiState("live"));

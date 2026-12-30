@@ -717,7 +717,7 @@ test("subscription retries a failed host lookup and caches the recovered ID", as
   assert.equal(lookups, 2);
 });
 
-async function turnFixture(t: TestContext) {
+async function turnFixture(t: TestContext, upstream = false) {
   const { store, service } = await fixture(t);
   const bot = await service.create(draft);
   let readTimeline = (): Promise<object> => Promise.resolve({ entries: [] });
@@ -746,7 +746,8 @@ async function turnFixture(t: TestContext) {
     addHook: (name: string, hook: TurnHook) => { hooks.set(name, hook); return () => hooks.delete(name); },
     handle: () => {},
   } as unknown as Server;
-  const agent = { id: "agent", metadata: { [BOT_ID_METADATA_KEY]: bot.id } };
+  const agent = upstream ? { id: "agent", labels: { "paseo-bots.bot": "demo" } }
+    : { id: "agent", metadata: { [BOT_ID_METADATA_KEY]: bot.id } };
   const start = () => {
     const registration = registerBots(server, store);
     t.after(registration);
@@ -2959,4 +2960,18 @@ test("createScheduledThread enforces B1 unattended/drift checks, B2 abort/error 
     undefined,
     "B1: conflicting unattended entry for same mode ID must veto creation",
   );
+});
+
+test("upstream script turns restore the read-only mark from the prompt and release it before manual use", async t => {
+  const { start, fire, setTimeline } = await turnFixture(t, true);
+  const reg = start();
+  setTimeline(async () => turnPage("inspection", "alert", "[paseo-plus:bot-schedule] 【定时脚本 · 新发现异常】test"));
+  await fire("before", "inspection");
+  assert.equal(reg.isInspection("agent"), true);
+  assert.equal(reg.bridge.autonomy.getAutomatedTurn("agent")?.botId, "paseo-bots:demo");
+  await fire("after", "inspection");
+  setTimeline(async () => turnPage("manual", "next", "manual"));
+  await fire("before", "manual");
+  assert.equal(reg.isInspection("agent"), false);
+  await fire("after", "manual");
 });

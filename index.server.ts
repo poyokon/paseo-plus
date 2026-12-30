@@ -75,7 +75,7 @@ export default function contribute(server: PluginServerContext) {
     claimFactoryRuns: (agentId, botId) => cleanupFactory.claimFactoryRuns(agentId, botId),
     factorySummary: (botId, agentId) => cleanupFactory.botTaskSummary(botId, agentId),
   });
-  const cleanupSchedules = registerSchedules(server, { bots: cleanupBots.bridge });
+  const cleanupSchedules = registerSchedules(server, { bots: cleanupBots.bridge, upstream });
   const cleanupTodos = registerTodos(server, {
     settings: () => readNextPromptSettings(),
     findBot: async id => (await cleanupBots.bridge.resolveBotById?.(id)) ?? upstream.findOwner(id),

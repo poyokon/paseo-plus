@@ -3286,7 +3286,7 @@ test("native display can fork across providers, send the masked history and retu
   assert.equal(findAll(h.render(), n => n.type === "AgentChat").length, 1);
 });
 
-test("sidebar toggle hides only the Plus row and upstream settings save and remove a private binding", async t => {
+test("hide toggle describes both Plus entry points and upstream settings save and remove a private binding", async t => {
   const h = await setup(t);
   h.settings();
   h.showSidebar();
@@ -3296,7 +3296,10 @@ test("sidebar toggle hides only the Plus row and upstream settings save and remo
     (toggle.props.onValueChange as Action)(true);
   };
   assert.ok(h.button("Bots"));
-  switchOn("隐藏 Plus 侧栏 Bots 入口");
+  const label = "隐藏旧 Plus Bots 入口";
+  const toggle = findAll(h.render(), n => n.type === "SettingsSwitch" && n.props.label === label)[0];
+  assert.match(String(toggle.props.hint), /左侧栏.*旧 Bots 入口.*新建工作区页.*旧 Plus Bot 快捷入口/);
+  switchOn(label);
   h.press("保存 Bot 设置");
   await tick(0);
   assert.equal(h.prefs.values.hideSidebarEntry, true);

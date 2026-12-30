@@ -224,7 +224,7 @@ function BotsSettingsBody({ theme, host }: Pick<PluginSurfaceProps, "theme" | "h
     </Notice>}
     <SettingsSection title="Bot 设置">
       <SettingsCard>
-        <SettingsSwitch label="隐藏 Plus 侧栏 Bots 入口" hint="保留原版入口，仍可从命令中心打开「管理 Bots」。"
+        <SettingsSwitch label="隐藏旧 Plus Bots 入口" hint="同时隐藏左侧栏的旧 Bots 入口和新建工作区页的旧 Plus Bot 快捷入口。保留原版入口，仍可从命令中心打开「管理 Bots」。"
           value={hideSidebarEntry} disabled={settings.saving} onValueChange={value => updateDraft({ hideSidebarEntry: value })} />
         <View style={{ paddingHorizontal: space.lg, paddingTop: space.md, paddingBottom: space.xs }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small, lineHeight: 18 }}>

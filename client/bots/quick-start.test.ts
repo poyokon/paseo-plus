@@ -5,6 +5,7 @@ import { registerLocalTs } from "../../test-support/local-ts.mjs";
 const loader = registerLocalTs();
 const { compileTsx, createTestRenderer, findAll, collectText } = await import("../../test-support/component-renderer");
 const uiTokens = await import("../ui/tokens");
+const insights = await import("../../shared/insights");
 const shared = await import("../../shared/bots");
 const launch = await import("./launch");
 const model = await import("./model");
@@ -18,6 +19,7 @@ const loadTopicPicker = compileTsx("./topic-picker.tsx", import.meta.url);
 function renderBotPicker(compact: boolean, composer = false, layer?: unknown) {
   const renderer = createTestRenderer();
   const layout = { compact };
+  const settings = { status: "ready", values: { hideSidebarEntry: false } };
   const hosts = [{ serverId: "host" }];
   const entry: Record<string, unknown> = {};
   const calls: string[] = [];
@@ -45,7 +47,7 @@ function renderBotPicker(compact: boolean, composer = false, layer?: unknown) {
     "react/jsx-runtime": renderer.reactRuntime,
     "react-native": { Text: "Text", View: "View", Pressable: "Pressable", Platform: { OS: "web" } },
     "@getpaseo/plugin/client": {
-      useHosts: () => hosts, useComposer: () => draft,
+      useSettings: () => settings, useHosts: () => hosts, useComposer: () => draft,
       useNewWorkspace: () => ({ host: { id: "host" } }), usePaseo: () => ({ agents: { ref: () => transport } }),
     },
     "@getpaseo/plugin/client/ui": {
@@ -91,7 +93,7 @@ function renderBotPicker(compact: boolean, composer = false, layer?: unknown) {
     (picker().onSelect as (input: { item: { id: string; label: string } }) => void | Promise<void>)({ item: { id, label } });
   const send = () => nodes("Pressable").find(n => n.props.accessibilityLabel === "仅发送文字给 Avery")!;
   const unmount = () => renderer.render({ type: "View", props: {}, key: null });
-  return { hosts, layout, nodes, press, input, search, select, send, requests, calls, draft, transport, renderer, store, launcher, unmount, text: () => collectText(renderer.getTree()) };
+  return { settings, hosts, layout, nodes, press, input, search, select, send, requests, calls, draft, transport, renderer, store, launcher, unmount, text: () => collectText(renderer.getTree()) };
 }
 
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -728,4 +730,49 @@ test("known refusal unlocks editing and ended targets copy to a draft without ta
   assert.equal(ui.launcher.getActive("host", "a")?.text, "Desktop draft");
   assert.equal(ui.draft.prompt, "Desktop draft");
   assert.equal(ui.calls.some(call => call.startsWith("open:")), false);
+});
+
+test("hideSidebarEntry hides and restores desktop shortcuts, composer and compact actions without touching the draft", () => {
+  for (const [compact, composer] of [[false, false], [false, true], [true, false]]) {
+    const ui = renderBotPicker(compact, composer);
+    const actions = () => ui.nodes("Combobox").length + ui.nodes("Pressable").length;
+    assert.ok(actions());
+    ui.settings.values.hideSidebarEntry = true;
+    ui.renderer.rerender();
+    assert.equal(actions(), 0);
+    assert.equal(ui.draft.prompt, "Desktop draft");
+    assert.deepEqual(ui.calls, []);
+    ui.settings.values.hideSidebarEntry = false;
+    ui.renderer.rerender();
+    assert.ok(actions());
+    ui.unmount();
+  }
+});
+
+test("project filter still hides Bot and Insights workspaces while shortcuts are hidden", () => {
+  const renderer = createTestRenderer();
+  const entry: Record<string, unknown> = {};
+  const host = { id: "host" };
+  const roots = ["bot-workspaces", "insights-workspace", "normal"];
+  const projects = roots.map(id => ({ hostId: host.id, ref: { id }, rootPath: "/home/.paseo-plus/" + id, displayName: id }));
+  type Project = typeof projects[number];
+  let hidden: string[] = [];
+  const modules: Record<string, unknown> = {
+    react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
+    "react-native": { Platform: { OS: "web" }, View: "View" },
+    "../../shared/insights": insights, "../../shared/bots": shared, "./model": model,
+    "./store": { useBotHosts: () => new Map(), useBotList: () => ({}) },
+    "@getpaseo/plugin/client": {
+      useNewWorkspace: () => ({ host }),
+      useSettings: () => ({ status: "ready", values: { ...shared.DEFAULT_BOTS_SETTINGS, hideSidebarEntry: true } }),
+      useProjects: ({ where, groupBy }: { where(p: Project): boolean; groupBy(p: Project): unknown }) =>
+        projects.filter(where).map(groupBy),
+    },
+    "../web": { hideNewWorkspaceBotProjects: (_os: string, _node: unknown, target: { projectIds: Set<string> }) => {
+      hidden = [...target.projectIds];
+    } },
+  };
+  compileTsx("./project-picker-filter.tsx", import.meta.url)(entry, id => modules[id]);
+  renderer.render({ type: entry.BotProjectPickerFilter, key: null, props: { host } });
+  assert.deepEqual(hidden, roots.slice(0, 2));
 });
