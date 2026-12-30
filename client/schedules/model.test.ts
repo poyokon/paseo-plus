@@ -16,6 +16,9 @@ const {
   addScriptFormArg,
   advanceFeedCursor,
   buildActiveScheduleViewModel,
+  buildScheduleBoard,
+  runCategory,
+  visibleCards,
   buildHistoryEntries,
   changeHistoryPage,
   createDraftUiState,
@@ -935,4 +938,74 @@ test("I3 + R2-P2-2 suppressed dry-run ok does not recover failed incident and pr
   assert.equal(protoTask.taskIncidents.length, 1);
   assert.equal(protoTask.taskIncidents[0]?.code, "INVALID_JSON_OUTPUT");
   assert.equal(protoTask.taskIncidents[0]?.status, "待核对");
+});
+
+test("board ranks running/failing cards, keeps hidden focus and scopes counts before status filtering", () => {
+  const vm = buildActiveScheduleViewModel(undefined, "demo");
+  const ui = createInitialScheduleUiState("demo");
+  const board = buildScheduleBoard(vm, ui);
+  assert.deepEqual(board.cards.slice(0, 2).map((t) => t.latestSlot?.kind), ["running", "fail"]);
+  const last = board.cards.at(-1)!;
+  assert.deepEqual(visibleCards(board.cards, last.id, 3, false), [board.cards[0], last]);
+  assert.equal(visibleCards(board.cards, last.id, 3, true).length, 8);
+  assert.equal(resolveScheduleSelection(vm, { ...ui, focusedId: last.id }).selectedTask, last);
+  assert.equal(resolveScheduleSelection(vm, { ...ui, focusedId: last.id }).selectedSlot, null);
+  assert.deepEqual(board.counts, { failed: 3, warning: 11, running: 1, healthy: 28 });
+  assert.deepEqual(board.week, { total: 36, failed: 3, succeeded: 32 });
+  assert.equal(board.pending, 5);
+  for (const runFilter of ["failed", "warning", "running", "healthy"] as const) {
+    const filtered = buildScheduleBoard(vm, { ...ui, runFilter });
+    assert.deepEqual(filtered.counts, board.counts);
+    assert.deepEqual(filtered.week, board.week);
+    const rounds = filtered.rows.filter((r) => r.type === "round");
+    assert.equal(rounds.length, board.counts[runFilter]);
+    assert.ok(rounds.every((r) => runCategory(r.slot.kind) === runFilter));
+    assert.equal(runCategory(resolveScheduleSelection(vm, { ...ui, runFilter }).selectedSlot!.kind), runFilter);
+  }
+  const bySource = buildScheduleBoard(vm, { ...ui, navGroup: "source:bot.routine" });
+  assert.equal(bySource.cards.length, 1);
+  assert.equal(bySource.counts.running, 1);
+  assert.equal(bySource.pending, 0);
+  const focused = buildScheduleBoard(vm, { ...ui, focusedId: "demo.data.verify" });
+  assert.equal(focused.pending, 2);
+  assert.equal(focused.cards.length, 8);
+  assert.equal(focused.visibleTasks.length, 1);
+  assert.ok(focused.rows.every((r) => r.type === "day" || r.task.id === "demo.data.verify"));
+  assert.ok(focused.rows.some((r) => r.type === "round" && r.slot.kind === "lost"));
+  assert.equal(runCategory("succeeded_unknown"), null);
+});
+
+test("board groups by Singapore midnight, counts retries once and bounds the seven-day window", () => {
+  const task = sampleLiveFeed.tasks[0]!;
+  const run = task.runs[0]!;
+  const vm = buildActiveScheduleViewModel({
+    ...sampleLiveFeed, tasks: [{ ...task, runs: [
+      ...task.runs,
+      { ...run, id: "old", scheduled_at: "2026-12-22T09:29:59Z" },
+      { ...run, id: "boundary", scheduled_at: "2026-12-22T09:30:00Z" },
+      { ...run, id: "before", scheduled_at: "2026-12-28T15:59:59Z" },
+      { ...run, id: "after", scheduled_at: "2026-12-28T16:00:00Z" },
+    ] }],
+  }, "live");
+  const board = buildScheduleBoard(vm, createInitialScheduleUiState());
+  assert.deepEqual(board.week, { total: 4, failed: 3, succeeded: 1 });
+  assert.equal(board.counts.healthy, 0, "unknown business health is not healthy");
+  assert.deepEqual(board.rows.filter((r) => r.type === "day").map((r) => [r.date, r.count, r.failed]), [
+    ["2026-12-29", 2, 1], ["2026-12-28", 1, 1], ["2026-12-22", 2, 2],
+  ]);
+});
+
+test("returning from a located attempt restores incident scope, search and source without pinning the target", () => {
+  const vm = buildActiveScheduleViewModel(undefined, "demo");
+  const ui = { ...createInitialScheduleUiState("demo"), navGroup: "incidents" as const,
+    incidentGroup: "source:systemd.timer" as const, incScope: "观察中" as const, search: "库存" };
+  const inc = resolveScheduleSelection(vm, ui).selectedIncident!;
+  const ev = inc.events.find((e) => e.slotKey)!;
+  const located = locateFromIncident(ui, inc.id, inc.taskId, ev.slotKey, ev.attempt);
+  assert.equal(resolveScheduleSelection(vm, located).selectedSlot?.slotKey, ev.slotKey);
+  const returned = returnToIncidents(located);
+  assert.equal(returned.focusedId, null);
+  assert.equal(returned.incidentGroup, ui.incidentGroup);
+  assert.equal(returned.search, ui.search);
+  assert.equal(resolveScheduleSelection(vm, returned).selectedIncident?.id, inc.id);
 });
