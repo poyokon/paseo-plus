@@ -1,3 +1,4 @@
+import { dispatchGuidance } from "./engineering-skills";
 import { trackDesign, confirmDelivery, finishDesignShards } from "./design";
 import { randomUUID } from "node:crypto";
 import {
@@ -838,6 +839,7 @@ export async function runParallelReview(
           received: false,
         };
 
+        const guidance = await dispatchGuidance(latestBeforeCreate, decision, shard.itemIds);
         const startedRun = await host.enqueue(runId, async () => {
           if (!isCurrent() || turnAbort.signal.aborted || infraFailures.length > 0 || recoveryHolds.length > 0) {
             return null;
@@ -890,7 +892,7 @@ export async function runParallelReview(
             evidenceIndex,
           },
         );
-        await created.send(host.withExecutionId(prompt, shard.executionId), {
+        await created.send(host.withExecutionId(prompt + guidance, shard.executionId), {
           activeTurnBehavior: "queue",
           messageId: shard.executionId,
         });

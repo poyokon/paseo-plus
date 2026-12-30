@@ -1589,7 +1589,7 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     clearAutomatedTurn: (agentId) => autonomy.clearAutomatedTurn(agentId),
   });
   const removePrompt = registerBotPrompt(server, () => store.read(), (id, file) => store.readHandoff(id, file),
-    (id) => store.readMemory(id), id => upstream.policy(id));
+    (id) => store.readMemory(id), id => upstream.policy(id), id => Boolean(autonomy.getAutomatedTurn(id)));
   const bridge: FactoryBotsBridge = {
     resolveUpstream: id => upstream.policy(id),
     checkWorkspace: (bot, agentId, workspaceId, paseo) => checkFactoryHome(store, bot, agentId, workspaceId, paseo),

@@ -1,3 +1,4 @@
+import { dispatchGuidance } from "./engineering-skills";
 import { selectDesign, trackDesign, confirmDelivery, recordDesignReview } from "./design";
 import { upstreamOwnerKey } from "../../shared/upstream-bots";
 import { upstreamBotId, isUpstreamRoutine, boundBotId } from "../../shared/bots";
@@ -5653,7 +5654,7 @@ export class FactoryRunner {
     const rawProfiles = preRouted?.rawProfiles ?? await readProfiles(paseo);
     const { profile, decision, canonicalModel } = preRouted ??
       await routeSlot(run, slot, rawProfiles, settings, paseo, Date.parse(this.now()));
-    let prompt = makePrompt(Boolean(decision.readOnly));
+    let prompt = makePrompt(Boolean(decision.readOnly)) + await dispatchGuidance(run, decision);
     if (decision.advisory) {
       prompt += "\n本轮仅做只读顾问复核：核实需求漏洞、假设和反例。禁止运行检查、预览或变更，只提交结构化复核结果，后续仍须独立复核。";
     }

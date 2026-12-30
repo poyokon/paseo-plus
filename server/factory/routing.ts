@@ -24,10 +24,14 @@ const excludedTopics = new RegExp(
   "gi",
 );
 
+export function withoutExcludedTopics(text: string) {
+  return text.replace(excludedTopics, " ");
+}
+
 export function classifyTask(run: FactoryRun) {
-  const text = [run.requirement, run.plan?.summary, ...(run.plan?.steps ?? []),
+  const text = withoutExcludedTopics([run.requirement, run.plan?.summary, ...(run.plan?.steps ?? []),
     ...(run.plan?.acceptance ?? []), ...(run.plan?.affectedAreas ?? []), run.planNote,
-    ...Object.values(run.planAnswers), ...run.confirmedConstraints].join("\n").replace(excludedTopics, " ");
+    ...Object.values(run.planAnswers), ...run.confirmedConstraints].join("\n"));
   const architecture = isMultiRepoRun(run) || run.plan?.taskKind === "architecture" || planning.test(text);
   const difficulty = run.plan?.complexity;
   const complexity: FactoryDispatch["complexity"] =
