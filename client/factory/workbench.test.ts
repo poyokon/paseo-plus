@@ -44,6 +44,13 @@ const loadStartModal = compileTsx("./start-modal.tsx");
 const loadSettings = compileTsx("./settings.tsx");
 const loadVisual = compileTsx("../design-inbox/visual.tsx");
 const loadProjectEditor = compileTsx("../design-inbox/project-rule.tsx");
+const loadLearningLayout = compileTsx("../design-inbox/layout.tsx");
+const loadLibrary = compileTsx("../design-inbox/library.tsx");
+const loadCases = compileTsx("../design-inbox/cases.ts");
+const loadSample = compileTsx("../design-inbox/sample.tsx");
+const loadReading = compileTsx("../design-inbox/reading.tsx");
+const loadPreferences = compileTsx("../design-inbox/preferences.tsx");
+const loadDiscover = compileTsx("../design-inbox/discover.tsx");
 const loadInbox = compileTsx("../design-inbox/screen.tsx");
 const loadSurface = compileTsx("../bots/BotsSurface.tsx");
 const loadScreen = compileTsx("./screen.tsx");
@@ -696,7 +703,20 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     },
     "./project-rule": editorMod, "../../shared/design-visual": visual, "../../shared/bots": bots, "../bots/Composer": {},
   });
+  const learningModules: Record<string, unknown> = {
+    "./cases": loadMod(loadCases), "./art": { hero: "hero", covers: Array.from({ length: 7 }, (_, i) => "cover-" + i) },
+    "./layout": loadMod(loadLearningLayout, { "../bots/columns": columns }),
+    "../../shared/design-visual": visual,
+    "@getpaseo/plugin/client": { ...pluginClient, useRpc: ({ name }: { name: string }) => async (input: unknown) =>
+      options.visualRpc?.(name, input) ?? (name === visual.favorites.name || name === visual.preferences.name ? [] : { projects: [], materials: [] }) },
+  };
+  learningModules["./sample"] = loadMod(loadSample, learningModules);
+  learningModules["./reading"] = loadMod(loadReading, learningModules);
+  learningModules["./preferences"] = loadMod(loadPreferences, learningModules);
+  learningModules["./discover"] = loadMod(loadDiscover, learningModules);
+  learningModules["./library"] = loadMod(loadLibrary, learningModules);
   const inboxMod = loadMod(loadInbox, {
+    ...learningModules,
     "./visual": visualMod,
     "../../shared/design-inbox": inbox,
     "../bots/columns": columns,
@@ -3614,6 +3634,7 @@ test("design inbox handles standalone sidebar, subscription states, layout thres
     key: "sidebar",
     props: {
       theme,
+      host: { id: "host-1" },
       currentScreen: active ? { screenId: inbox.DESIGN_INBOX_SCREEN_ID } : null,
       openScreen: (route: unknown) => opened.push(route),
     },
@@ -3658,7 +3679,21 @@ test("design inbox handles standalone sidebar, subscription states, layout thres
   press("重试");
   h.inboxFeed.push({ settings, items: [], radar: {} });
   assert.doesNotMatch(collectText(render()), /无法读取设计收件箱/);
-  const [tabText] = findAll(button("待审"), node => node.type === "Text");
+  assert.match(collectText(render()), /今日精选/);
+  assert.doesNotMatch(collectText(render()), /立即扫描/);
+  assert.equal(findAll(render(), node => node.props.accessibilityRole === "tab").length, 6);
+  press("体验前后对比");
+  press("打开草稿");
+  assert.match(collectText(render()), /暂无话题.*正在编辑/s);
+  press("回到点击前");
+  assert.doesNotMatch(collectText(render()), /暂无话题/);
+  press("返回上一页");
+  press("视觉");
+  assert.match(collectText(render()), /字号相同/);
+  assert.doesNotMatch(collectText(render()), /日程再密/);
+  const libraryTab = () => findAll(render(), node => node.props.accessibilityLabel === "知识库")[0];
+  (libraryTab().props.onPress as () => void)();
+  const [tabText] = findAll(libraryTab(), node => node.type === "Text");
   assert.equal((tabText.props.style as { color: string }).color, theme.colors.statusSuccess);
   press("立即扫描");
   assert.equal(button("立即扫描").props.disabled, true);
@@ -3677,13 +3712,19 @@ test("design inbox handles standalone sidebar, subscription states, layout thres
   assert.match(collectText(render()), /Prefer · DO/);
   press("提案列表");
   resize(840);
-  assert.equal(findAll(render(), node => (node.props.style as { height?: number })?.height === 56).length, 1);
-  assert.equal(direction(), "column");
+  assert.match(collectText(render()), /规则用于指导开发/);
+  press("待确认");
+  type("搜索提案", "列表");
+  press("处理溢出");
+  assert.equal(direction(), "row");
   resize(1440);
   assert.equal(direction(), "row");
   press("改进");
   type("改进反馈", "旧草稿");
+  press("提案列表");
+  assert.equal(findInputByLabel(render(), "搜索提案").props.value, "列表");
   type("搜索提案", "溢出");
+  press("处理溢出");
   press("改进");
   assert.equal(findInputByLabel(render(), "改进反馈").props.value, "");
   type("改进反馈", "请允许换行");
@@ -3701,8 +3742,11 @@ test("design inbox handles standalone sidebar, subscription states, layout thres
   press("确认抛弃");
   await yieldToEventLoop();
   assert.equal(h.inboxFeed.calls.at(-1)?.name, inbox.discardProposal.name);
-  press("已应用");
-  press("待审");
+  press("提案列表");
+  press("已启用");
+  assert.doesNotMatch(collectText(render()), /处理溢出/);
+  press("待确认");
+  press("处理溢出");
   h.inboxFeed.state = { status: "connecting" };
   assert.equal(button("应用到规范库").props.disabled, true);
   h.inboxFeed.state = { status: "live" };
@@ -4071,4 +4115,222 @@ test("visual draft edits stay local until project and exact content are confirme
   press("确认采纳");
   assert.deepEqual(writes, [{ action: "confirm", id: item.id, projectId: "p1", component: "侧栏", platform: "插件",
     draft: { ...item.observation, advice: "顶部留白八像素" } }]);
+});
+
+test("design preferences keep draft local and confirm only the explicitly chosen scope", async () => {
+  const writes: unknown[] = [];
+  const h = createWorkbenchHarness({ visualRpc: async (name, input) => {
+    if (name === visual.visualList.name) return { projects: [{ id: "p1", name: "项目甲" }], materials: [] };
+    const { change } = input as { change?: Record<string, unknown> };
+    if (name !== visual.preferences.name || !change) return [];
+    writes.push(change);
+    return [{ ...change, revision: writes.length }];
+  } });
+  const render = () => h.renderer.render({ type: h.inboxMod.DesignInboxScreen, key: "learning", props: h.screenProps() });
+  const press = (label: string) => (findPressableByText(render(), label).props.onPress as () => void)();
+  press("我的审美");
+  render();
+  await yieldToEventLoop();
+  press("紧凑列表");
+  assert.match(collectText(render()), /尚未确认/);
+  press("仅推荐");
+  press("项目甲");
+  assert.equal(findPressableByText(render(), "确认偏好").props.disabled, true);
+  press("宽松列表");
+  assert.deepEqual(writes, []);
+  press("确认偏好");
+  await yieldToEventLoop();
+  assert.deepEqual(writes, [{ projectId: "p1", density: "宽松", paused: false, revision: 0 }]);
+  press("暂停此偏好");
+  await yieldToEventLoop();
+  press("恢复此偏好");
+  await yieldToEventLoop();
+  assert.equal(writes.length, 3);
+  assert.match(collectText(render()), /宽松\s*的列表/);
+});
+
+function learningLibrary(visualRpc?: (name: string, input: unknown) => Promise<unknown>) {
+  const h = createWorkbenchHarness({ visualRpc });
+  const render = () => h.renderer.render({ type: h.inboxMod.DesignInboxScreen, key: "library", props: h.screenProps() });
+  const button = (label: string) => {
+    const match = findAll(render(), node => node.type === "Pressable" &&
+      (node.props.accessibilityLabel === label || collectText(node).trim() === label))[0];
+    assert.ok(match, "找不到控件 " + label);
+    return match;
+  };
+  const press = async (label: string) => {
+    const control = button(label);
+    assert.ok(!control.props.disabled, label);
+    (control.props.onPress as () => void)();
+    render();
+    await yieldToEventLoop();
+    return collectText(render());
+  };
+  const query = () => findInputByLabel(render(), "搜索提案").props;
+  const search = (value: string) => {
+    (query().onChangeText as (value: string) => void)(value);
+    return collectText(render());
+  };
+  const selected = (label: string) => assert.equal((button(label).props.accessibilityState as { selected: boolean }).selected, true);
+  const settings = inbox.designSettings.parse({ enabled: false, intervalHours: 24, target: "~/anti-patterns.jsonl" });
+  const push = (items: unknown[], error?: string) => h.inboxFeed.push({ items, settings, radar: { error } });
+  const resize = (width: number) => {
+    const view = findAll(render(), node => typeof node.props.onLayout === "function")[0];
+    (view.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width } } });
+  };
+  resize(320);
+  push([]);
+  return { render, button, press, selected, query, search, push, resize, calls: h.inboxFeed.calls };
+}
+
+function libraryProposal(index: number, discarded = false) {
+  const id = "ap-library-" + index;
+  return inbox.proposal.parse({
+    id, revision: 2, createdAt: "2026-12-30T00:00:00Z", fingerprint: id,
+    status: discarded ? "discarded" : "pending",
+    source: { kind: "external-radar", name: "界面指南", sourceUrl: "https://example.org" },
+    diffSummary: "标题过长时挤占操作空间",
+    draft: { id, title: "可换行标题第" + index + "条", category: "layout", platforms: ["web"], components: ["toolbar"],
+      severity: "P1", dont: "固定宽度", do: "允许标题换行", enforcement: "gate3_visual", graduation_hint: "检查窄屏" },
+  });
+}
+
+test("design library bounds wrapped controls and long scan failures, paginates and restores ignored proposals", async () => {
+  const ui = learningLibrary();
+  const warning = "信源不可用" + "很长的信源名称".repeat(40);
+  const ignored = libraryProposal(1, true);
+  const others = Array.from({ length: 41 }, (_, i) => libraryProposal(i + 2));
+  ui.push([ignored, ...others], warning);
+  await ui.press("知识库");
+  for (const width of [320, 390]) {
+    ui.resize(width);
+    for (const label of ["已忽略", "立即扫描", warning]) {
+      const bounded = findAll(ui.render(), node => node.type === "View" &&
+        (node.props.style as { maxWidth?: string })?.maxWidth === "100%" && collectText(node).includes(label));
+      assert.ok(bounded.length, width + " " + label);
+    }
+  }
+  assert.doesNotMatch(await ui.press("规则"), /日程再密|可换行标题第41条/);
+  assert.match(await ui.press("加载更多"), /可换行标题第42条/);
+  assert.match(await ui.press("已忽略"), /可换行标题第1条/);
+  await ui.press(ignored.draft.title);
+  await ui.press("恢复待确认");
+  assert.deepEqual(ui.calls.at(-1), { name: inbox.recoverProposal.name, input: { id: ignored.id, revision: 2 } });
+  ui.push([{ ...ignored, status: "pending", revision: 3 }, ...others]);
+  assert.match(await ui.press("提案列表"), /没有匹配的内容/);
+  ui.selected("已忽略");
+  assert.match(await ui.press("待确认"), /可换行标题第1条/);
+  assert.match(await ui.press("案例"), /日程再密/);
+  assert.doesNotMatch(ui.search("日程"), /可换行标题/);
+  assert.match(await ui.press("日程再密，也能一眼找到今天"), /自己试一试/);
+  await ui.press("返回上一页");
+  ui.selected("案例");
+  assert.equal(ui.query().value, "日程");
+  assert.match(ui.search("无此案例"), /没有匹配的内容/);
+  assert.match(await ui.press("查看全部"), /可换行标题第1条/);
+  ui.selected("全部");
+  assert.equal(ui.query().value, "");
+});
+
+test("design library reloads failed visual reads and refreshes each project decision in the original filter", async () => {
+  const id = "d".repeat(64);
+  const problem = "标题过长会挤占操作区";
+  const entry = visual.material.parse({
+    id, created: "2026-12-30T00:00:00Z", note: "测试素材", width: 320, height: 200,
+    observation: { problem, advice: "为操作留出空间", condition: "标题超出一行时",
+      check: "检查主操作完整可见", region: "中上", evidence: "标题与操作文字在右侧重叠" },
+  });
+  const actions: string[] = [];
+  let fail = true;
+  const ui = learningLibrary(async (name, input) => {
+    if (name === visual.preferences.name || name === visual.favorites.name) return [];
+    if (name === visual.visualList.name) {
+      if (fail) { fail = false; throw new Error("offline"); }
+      return { materials: [structuredClone(entry)], projects: [{ id: "p1", name: "示例项目甲" }], target: "" };
+    }
+    if (name === visual.readImage.name) {
+      assert.deepEqual(input, { id });
+      return { data: "fixture" };
+    }
+    assert.equal(name, visual.changeVisual.name);
+    const change = visual.changeVisual.input.parse(input);
+    assert.equal(change.id, id);
+    actions.push(change.action);
+    if (change.action === "confirm") {
+      assert.equal(change.projectId, "p1");
+      assert.equal(change.component, "工具栏");
+      const { action, ...rule } = change;
+      entry.rule = { ...rule, version: 1, paused: false, adopted: entry.created };
+    } else if (change.action === "ignore" || change.action === "restore") entry.ignored = change.action === "ignore";
+    else entry.rule!.paused = change.action === "pause";
+    return true;
+  });
+  assert.match(await ui.press("知识库"), /项目规则读取失败/);
+  assert.match(await ui.press("重读项目规则"), /标题过长会挤占操作区/);
+  assert.doesNotMatch(await ui.press("案例"), /截图学习/);
+  assert.match(await ui.press("规则"), /截图学习/);
+  await ui.press("待确认");
+  ui.search("截图学习");
+  async function decide(action: string, filter: string) {
+    assert.match(await ui.press(problem), /标题与操作文字在右侧重叠/);
+    await ui.press(action);
+    assert.match(await ui.press("返回"), /没有匹配的内容/);
+    ui.selected(filter);
+  }
+  await decide("忽略候选", "待确认");
+  await ui.press("已忽略");
+  await decide("恢复候选", "已忽略");
+  await ui.press("待确认");
+  await ui.press(problem);
+  await ui.press("修改与采纳");
+  await ui.press("示例项目甲");
+  await ui.press("工具栏");
+  await ui.press("预览应用");
+  await ui.press("确认采纳");
+  assert.match(await ui.press("返回"), /没有匹配的内容/);
+  ui.selected("待确认");
+  assert.equal(ui.query().value, "截图学习");
+  assert.match(await ui.press("已启用"), /示例项目甲.*工具栏/);
+  assert.match(ui.search("示例项目甲"), /标题过长会挤占操作区/);
+  assert.match(ui.search("工具栏"), /标题过长会挤占操作区/);
+  await decide("暂停后续任务选用", "已启用");
+  await ui.press("已暂停");
+  await decide("恢复后续任务选用", "已暂停");
+  assert.equal(ui.query().value, "工具栏");
+  assert.match(await ui.press("已启用"), /标题过长会挤占操作区/);
+  assert.deepEqual(actions, ["ignore", "restore", "confirm", "pause", "resume"]);
+});
+
+test("design preferences enabled confirmation keeps AA text after accent substitution in both themes", async () => {
+  const luminance = (hex: string) => {
+    const [r, g, b] = [1, 3, 5].map(i => {
+      const v = Number.parseInt(hex.slice(i, i + 2), 16) / 255;
+      return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  for (const [overrides, expected] of [
+    [{}, "#10B981"],
+    [{ statusSuccess: "#14161B" }, "#ffffff"],
+    [{ surface0: "#ffffff", surface1: "#fafafa", surface2: "#eeeeee", accent: "#116644" }, "#116644"],
+  ] as const) {
+    const h = createWorkbenchHarness();
+    const theme = { colors: { ...baseTheme.colors, ...overrides } };
+    const render = () => h.renderer.render({ type: h.inboxMod.DesignInboxScreen, key: "contrast", props: h.screenProps({ theme }) });
+    const press = (label: string) => (findPressableByText(render(), label).props.onPress as () => void)();
+    press("我的审美");
+    render();
+    await yieldToEventLoop();
+    press("宽松列表");
+    const button = findPressableByText(render(), "确认偏好");
+    assert.equal(button.props.disabled, false);
+    const style = button.props.style as (state: { pressed: boolean }) => { backgroundColor: string };
+    const { backgroundColor } = style({ pressed: false });
+    const label = findAll(button, node => node.type === "Text")[0];
+    const { color } = label.props.style as { color: string };
+    assert.equal(backgroundColor, expected);
+    const [dark, light] = [luminance(color), luminance(backgroundColor)].sort((a, b) => a - b);
+    const ratio = (light + 0.05) / (dark + 0.05);
+    assert.ok(ratio >= 4.5, color + " on " + backgroundColor + " contrast " + ratio.toFixed(2));
+  }
 });

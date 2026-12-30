@@ -102,7 +102,7 @@ export type VerifiedExternalPr = {
 
 export type FactoryRunnerOptions = {
   designRules?: () => import("../../shared/design-visual").ProjectRule[];
-  onDesignFeedback?: (run: FactoryRun, feedback: string[], paths: string[]) => Promise<unknown> | void;
+  onDesignFeedback?: (source: "request" | "review", feedback: string[]) => Promise<unknown> | void;
   serverPaseo?: PaseoApi;
   bots?: FactoryBotsBridge;
   settings: () => Promise<FactorySettings>;

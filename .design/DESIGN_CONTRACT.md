@@ -15,6 +15,8 @@
 - **Primary vs. Danger Separation**: Destructive actions MUST use `ConfirmBar` or physically separate `variant="danger"` from `variant="primary"` with explicit Verb+Noun labels (never vague "OK/Cancel") and `busy`/`disabled` double-submit guards.
 - **React Native Cross-Platform Boundary**: Zero HTML JSX tags (`<div>`, `<button>`, `<span>`), zero web attributes (`className`, `onClick`), zero DOM globals (`window`, `document`, `localStorage`).
 
+- Design learning uses a measured single scroll surface (1176 max), host-owned title, inline or bottom tabs and compound targets in `client/design-inbox/layout.tsx`. Use `learningLayout` display type in place of a regular tier for editorial headings only. Keep the four-tier cap. Illustration palette is local to cover art and its caption.
+
 ## 2. Tier S / M / L Execution & Gate 1 Budgets
 
 | Tier | Scope | Required Gates |

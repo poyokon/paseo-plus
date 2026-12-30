@@ -1341,9 +1341,11 @@ test("auto-rework reuses builder session, enforces hard cap at 2, and requestCha
   );
 
   const feedback: string[][] = [];
+  const origins: string[] = [];
   runner = new FactoryRunner({
     designRules: () => [{ ...sidebarRule, paused: builderCalls > 0 }],
-    onDesignFeedback: (_, lines) => {
+    onDesignFeedback: (source, lines) => {
+      origins.push(source);
       feedback.push(lines);
       if (feedback.length === 1) throw new Error("storage unavailable");
       return Promise.reject(new Error("analysis unavailable"));
@@ -1401,6 +1403,7 @@ test("auto-rework reuses builder session, enforces hard cap at 2, and requestCha
   assert.equal(afterUserChanges.reworkRound, 0);
   assert.equal(afterUserChanges.review?.verdict, "approved");
   assert.equal(feedback.length, 4);
+  assert.deepEqual(origins, ["review", "review", "review", "request"]);
   assert.deepEqual(feedback[0], ["P1: defect #1", "P2: polish log line"]);
   assert.deepEqual(feedback[3], ["Fix defect #3", "P2: polish log line"]);
 });

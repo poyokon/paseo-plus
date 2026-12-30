@@ -7,7 +7,7 @@ import { deflateSync } from "node:zlib";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
 
 const loader = registerLocalTs();
-const { transaction, changeRule, saveMaterial, imageFor, visualExtractor, materials } = await import("./visual");
+const { readPreferences, bookmarks, transaction, changeRule, saveMaterial, imageFor, visualExtractor, materials } = await import("./visual");
 const { acpImage } = await import("./antigravity-vision");
 const { visionTarget, see, safeVisualLine } = await import("./vision");
 const { DEFAULT_NEXT_PROMPT_SETTINGS } = await import("../../shared/next-prompt");
@@ -172,7 +172,11 @@ test("adoption requires an observation; ignore, conflict, pause and replay survi
   changeRule({ id, action: "pause" });
   changeRule(request);
   assert.equal(materials().find(m => m.id === id)?.rule?.paused, true);
+  assert.equal(changeRule({ id, action: "resume" }), true);
+  assert.equal(materials().find(m => m.id === id)?.rule?.paused, false);
+  changeRule({ id, action: "pause" });
   assert.equal(changeRule(other), true);
+  assert.throws(() => changeRule({ id, action: "resume" }), /冲突/);
 });
 
 test("ACP protocol regression rejects absent vision, model drift, tool requests, partial turns and timeouts", async t => {
@@ -213,4 +217,38 @@ createInterface({ input: process.stdin }).on("line", line => {
   for (const model of ["unavailable", "wrong", "tool", "cancel", "timeout"]) await assert.rejects(request(model));
   assert.equal(await request("ok"), "observed");
   assert.deepEqual(await readdir(root), ["cli"]);
+});
+
+test("bookmarks survive reopening and retries without overwriting other selections", async t => {
+  await isolate(t);
+  assert.deepEqual(bookmarks(), []);
+  bookmarks({ lesson: "calendar", saved: true });
+  bookmarks({ lesson: "draft", saved: true });
+  bookmarks({ lesson: "calendar", saved: true });
+  assert.deepEqual(bookmarks(), ["draft", "calendar"]);
+  bookmarks({ lesson: "draft", saved: false });
+  assert.deepEqual(bookmarks(), ["calendar"]);
+});
+
+test("density confirmation, pause and resume isolate scope, host and stale revisions", async t => {
+  await isolate(t);
+  const home = process.env.PASEO_PLUS_DATA_DIR!;
+  const choice = { revision: 0, paused: false, density: "紧凑", projectId: null } as const;
+  assert.deepEqual(readPreferences(), []);
+  const [saved] = readPreferences(choice);
+  assert.throws(() => readPreferences({ ...choice, density: "宽松" }), /变化/);
+  readPreferences({ ...choice, density: "宽松", projectId: "p1" });
+  const [paused, other] = readPreferences({ ...saved, paused: true });
+  assert.equal(paused.paused, true);
+  assert.equal(other.density, "宽松");
+  assert.equal(other.paused, false);
+  assert.throws(() => readPreferences({ ...saved, paused: false }), /变化/);
+  readPreferences({ ...paused, paused: false });
+  assert.deepEqual(readPreferences(), [{ ...saved, revision: 3 }, other]);
+  bookmarks({ lesson: "draft", saved: true });
+  process.env.PASEO_PLUS_DATA_DIR = join(home, "second");
+  assert.deepEqual(readPreferences(), []);
+  assert.deepEqual(bookmarks(), []);
+  process.env.PASEO_PLUS_DATA_DIR = home;
+  assert.deepEqual(materials(), []);
 });
