@@ -89,6 +89,7 @@ export function usageSig(u: UsageSnapshot): string {
 export interface PendingTurnUsage {
   timingOnly?: boolean;
   provisionalIdle?: boolean;
+  unboundIdle?: boolean;
   awaitingReceipt?: boolean;
   nativeBase?: UsageSnapshot;
   previousUsageSig?: string | null;
@@ -790,7 +791,7 @@ export class UnifiedSpeedLedger {
   hasSupersededTurn(agentId: string, candidate?: UsageSnapshot): boolean {
     for (const turn of this.pendingTurns.values()) {
       if (turn.agentId !== agentId || !turn.superseded || turn.timingOnly) continue;
-      if (!turn.awaitingReceipt || candidate?.output == null) return true;
+      if (candidate?.output == null || (!turn.nativeBase && !turn.awaitingReceipt && !turn.unboundIdle)) return true;
       const sig = usageSig(candidate);
       if (sig === turn.baseline || sig === turn.previousUsageSig) return true;
       const base = turn.nativeBase ?? this.turnUsage(turn);

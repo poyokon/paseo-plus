@@ -3446,11 +3446,22 @@ test("Antigravity accepts a tagged correction when the first native subtotal app
   assert.deepEqual(saved.liveCalls.map(x => [x.key, x.output, x.spans?.[0]?.output]), [["live:cold:a:rem", 150, 100]]);
 });
 
-for (const [output, delivery] of [[25, "idle"], [100, "idle"], [175, "idle"], [100, "after"], [175, "after"]] as const) {
-  test(`Antigravity P1-05 keeps a successor's ${output} tokens via ${delivery} while a native subtotal is pending`, async (t) => {
+for (const [output, delivery, timing] of [
+  [25, "idle", "immediate"], [25, "after", "immediate"], [25, "idle", "tool"], [25, "after", "tool"],
+  [25, "idle", "recovered"], [100, "idle", "recovered"], [175, "idle", "recovered"],
+  [100, "after", "recovered"], [175, "after", "recovered"],
+] as const) {
+  test(`Antigravity keeps a successor's ${output} tokens with a pending native subtotal (${delivery}, ${timing})`, async (t) => {
     const { c } = await runningNativeRequest(t, 100);
+    if (timing === "tool") {
+      const tool = (status: string) => c.emit({ event: { type: "timeline", turnId: "a",
+        item: { type: "tool_call", name: "shell", callId: "wait", status } } });
+      tool("running");
+      t.mock.timers.tick(12_000);
+      tool("completed");
+    }
     c.end("a");
-    t.mock.timers.tick(3_100);
+    if (timing !== "immediate") t.mock.timers.tick(3_100);
     await c.begin("b");
     t.mock.timers.tick(1_000);
     const successor = { inputTokens: 3, cachedInputTokens: 0, outputTokens: output };
@@ -3471,19 +3482,63 @@ for (const [output, delivery] of [[25, "idle"], [100, "idle"], [175, "idle"], [1
   });
 }
 
-test("Antigravity P1-05 ignores an exact replay of the previous native receipt on the successor", async (t) => {
+for (const restart of [false, true]) {
+  test(`Antigravity ignores the previous native receipt on the successor (restart=${restart})`, async (t) => {
+    const { c } = await runningNativeRequest(t, 100);
+    c.end("a");
+    if (restart) {
+      t.mock.timers.tick(28_100);
+      await c.restart();
+      await c.watch();
+    }
+    await c.begin("b");
+    c.snapshot("idle", { inputTokens: 0, cachedInputTokens: 0, outputTokens: 100 });
+    c.end("b");
+    const saved = await c.finish();
+    assert.deepEqual(saved.liveCalls.map(x => [x.key, x.output]), [["live:cold:a:rem", 100]]);
+    assert.deepEqual(saved.pendingTurns?.map(x => x.turnId), restart ? ["b"] : ["a", "b"]);
+  });
+}
+
+for (const confirmation of ["none", "before", "after", "different"] as const) {
+  test(`Antigravity resolves a silent successor's untagged snapshot against the earlier receipt (${confirmation})`, async (t) => {
+    const { c } = await runningNativeRequest(t, 100);
+    c.end("a");
+    t.mock.timers.tick(3_100);
+    await c.begin("b");
+    t.mock.timers.tick(1_000);
+    const receipt = { inputTokens: 10, cachedInputTokens: 0, outputTokens: 150 };
+    c.snapshot("idle", receipt);
+    c.end("b", confirmation === "before" ? receipt : undefined);
+    c.end("a", receipt);
+    c.end("a", receipt);
+    if (confirmation === "after") c.end("b", receipt);
+    if (confirmation === "different") c.snapshot("idle", { ...receipt, outputTokens: 25 });
+    const saved = await c.finish();
+    assert.deepEqual(saved.liveCalls.map(x => [x.key, x.output]).sort(), [
+      ["live:cold:a:rem", 150],
+      ...(confirmation === "none" ? [] : [["live:cold:b:rem", confirmation === "different" ? 25 : 150]]),
+    ]);
+  });
+}
+
+test("Antigravity keeps distinct idle receipts when another turn starts before native timing arrives", async (t) => {
   const { c } = await runningNativeRequest(t, 100);
   c.end("a");
   t.mock.timers.tick(3_100);
-  t.mock.timers.tick(25_000);
-  await c.restart();
-  await c.watch();
   await c.begin("b");
-  c.snapshot("idle", { inputTokens: 0, cachedInputTokens: 0, outputTokens: 100 });
+  t.mock.timers.tick(1_000);
+  c.snapshot("idle", { inputTokens: 3, cachedInputTokens: 0, outputTokens: 175 });
   c.end("b");
+  c.end("a", { inputTokens: 10, cachedInputTokens: 0, outputTokens: 150 });
+  await c.begin("c");
+  t.mock.timers.tick(1_000);
+  c.snapshot("idle", { inputTokens: 4, cachedInputTokens: 0, outputTokens: 120 });
+  c.end("c");
   const saved = await c.finish();
-  assert.deepEqual(saved.liveCalls.map(x => [x.key, x.output]), [["live:cold:a:rem", 100]]);
-  assert.deepEqual(saved.pendingTurns?.map(x => x.turnId), ["b"]);
+  assert.deepEqual(saved.liveCalls.map(x => [x.key, x.output]).sort(), [
+    ["live:cold:a:rem", 150], ["live:cold:b:rem", 175], ["live:cold:c:rem", 120],
+  ]);
 });
 
 for (const delivery of ["attached", "detached", "successor"] as const) {

@@ -1086,6 +1086,18 @@ export function registerLiveSpeed(
     turn: PendingTurnUsage, usage: UsageSnapshot | NativeTurnUsage, provisionalIdle = false, awaitingReceipt = false,
   ): void {
     if (usage.output == null || ledger.pendingFor(turn.agentId, turn.turnId) !== turn) return;
+    if (turn.superseded && !awaitingReceipt && !provisionalIdle) {
+      const sig = usageSig(usage);
+      for (const next of ledger.pendingUsage()) {
+        if (next === turn || !next.unboundIdle || next.nativeBase || next.timingOnly ||
+            next.agentId !== turn.agentId || next.sessionId !== turn.sessionId ||
+            next.startedAt < turn.endedAt || next.baseline !== sig) continue;
+        ledger.removeCall(`live:${next.agentId}:${next.turnId}:rem`);
+        const pending = { ...next, unboundIdle: false, provisionalIdle: false };
+        ledger.deferTurn(pending);
+        scheduleRecovery(pending);
+      }
+    }
     reconcileUsage(turn, usage, { provisionalIdle, awaitingReceipt });
     const current = observers.get(turn.agentId);
     if (current?.deferRunningUsage && current.tracker.state.phase === "running") current.lastUsageSig = usageSig(usage);
@@ -1132,6 +1144,8 @@ export function registerLiveSpeed(
       if (tracker.state.provisional) return;
       usage = undefined;
     }
+    const unboundIdle = provisional && current && usage && !("lastRequestAt" in usage) && !nativeBase &&
+      !tracker.state.sawUsage && !tracker.state.liveChars && ledger.hasSupersededTurn(obs.agentId);
     const extra = (usage?.output ?? 0) - (recorded?.output ?? 0);
     const tail = matches && extra > 0 && progress ? allocateCallAttribution({
       spanSet: { spans: tracker.liveSpans().filter(s => s.start >= progress.at && s.end > s.start), droppedChars: 0 },
@@ -1153,8 +1167,9 @@ export function registerLiveSpeed(
       if (usage?.output != null) {
         const firstIdle = obs.deferRunningUsage && turn.baseline === null && obs.unboundUsageSig === null;
         const repeated = turn.sessionId !== turn.agentId && obs.unboundUsageSig === usageSig(usage);
+        if (unboundIdle) turn.unboundIdle = true;
         reconcileUsage(turn, usage, {
-          provisionalIdle: tracker.state.provisional && (firstIdle || repeated),
+          provisionalIdle: tracker.state.provisional && (firstIdle || repeated || !!unboundIdle),
           awaitingReceipt: tracker.state.provisional && (matches || "lastRequestAt" in usage),
           tail,
         });
