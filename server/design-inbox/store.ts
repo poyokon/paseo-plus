@@ -186,6 +186,7 @@ export class InboxStore {
         item.previousDraft = view.previousDraft;
         item.previousRefined = view.previousRefined;
       } else if (action === "applied") {
+        item.draft = view.draft;
         item.appliedAt = view.appliedAt;
         item.appliedPath = view.appliedPath;
       }

@@ -483,6 +483,36 @@ test("frontend vocabulary survives AI revision, old draft restore, application a
   assert.deepEqual(JSON.parse(await readFile(target, "utf8")), draft);
 });
 
+for (const [kind, advice] of [
+  ["custom advice", "缩短次要按钮标签并保留可读文本。"],
+  ["placeholder", "将本次反馈转为验收项，修改后在相关视口复现并核对交互结果。"],
+]) {
+  test(`applying a refined legacy proposal with ${kind} persists the exact rule shown`, async t => {
+    const { store, file, target } = await isolated(t);
+    const issue = "工具栏按钮重叠";
+    await store.collect(learn("review", [issue]));
+    const state = JSON.parse(await readFile(file, "utf8"));
+    const [item] = state.items;
+    item.refined = true;
+    item.diffSummary = issue;
+    item.draft.title = issue;
+    item.draft.dont = "避免再次出现该评审问题：" + issue;
+    item.draft.do = advice;
+    await writeFile(file, JSON.stringify(state));
+
+    const [preview] = (await store.list()).items;
+    assert.notEqual(preview.draft.do, advice);
+    const actions = proposalActions(store, { readNextPromptSettings });
+    const input = { id: preview.id, revision: preview.revision, target };
+    const applied = await actions.apply(input);
+    assert.equal(applied.status, "applied");
+    assert.deepEqual(applied.draft, preview.draft);
+    assert.deepEqual((await new InboxStore().list()).items, [applied]);
+    assert.deepEqual(await actions.apply(input), applied);
+    assert.deepEqual(JSON.parse(await readFile(target, "utf8")), preview.draft);
+  });
+}
+
 test("safe adopted legacy advice remains visible without disclosing the old capture or editing history", async t => {
   const { store, file, target } = await isolated(t);
   await store.collect(learn("review", ["工具栏按钮重叠"]));
