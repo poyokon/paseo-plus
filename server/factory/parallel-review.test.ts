@@ -22,6 +22,7 @@ import type { FactoryToolHandlers, SlotToolCaller } from "./tools";
 import type { PreparedInvestigationWorkspace, PreparedProjectWorktree } from "./workspace-prep";
 
 const loader = registerLocalTs();
+const { skillHome, deliveredSkills } = await import("../../test-support/engineering-skills");
 
 const {
   DEFAULT_FACTORY_SETTINGS,
@@ -6044,5 +6045,57 @@ test("Go sub-package timeout waiver requires every covering sub-package pass to 
       null,
       "valid same-fingerprint Go timeout waived in exec-1 must remain waived after exec-2 re-runs ./a with fp-B",
     );
+  }
+});
+
+test("skill dispatch isolates shard criteria, shares relevant goals and skips receipt reminders", async t => {
+  const dir = await makeTempDir(t);
+  const design = "design-principles", research = "empirical-research";
+  await skillHome(t, [design, research]);
+  const examples = [
+    { requirement: "修正保存按钮上的一个错字", expected: [[], []] },
+    { requirement: "将订单存储迁移到统一内部模型，确保跨模块并发写入幂等", expected: [[design], [design]] },
+    { requirement: "列表性能反复退化，复现后分析瓶颈并对照延迟基线", expected: [[research], [research]] },
+    { requirement: "完成两项修订", acceptance: ["检验并发迁移的性能假设", "调整按钮文案"], expected: [[design, research], []] },
+  ];
+  for (const [index, example] of examples.entries()) {
+    const harness = createFakePaseoHarness({
+      getHandlers: () => runner.getToolHandlers(),
+      script: async ctx => {
+        if (ctx.slot === "builder") {
+          await ctx.handlers.onRunChecks(ctx.agentId, { command: "npm test" }, ctx.caller);
+          await ctx.handlers.onSubmitBuild(ctx.agentId,
+            { summary: "built", changedFiles: ["src/m1.ts", "src/m2.ts"], commitSha: null }, ctx.caller);
+          return;
+        }
+        if (ctx.turnNumber === 1) return { status: "idle" };
+        const n = ctx.shardId === "shard-1" ? 1 : 2;
+        await ctx.handlers.onSubmitReview(ctx.agentId, {
+          verdict: "approved", summary: "ok", blockers: [], advisories: [], unverified: [], commitSha: null,
+          coverage: { outsideScope: [], items: [{ id: "M" + n, passed: true, evidence: "ok", files: [`src/m${n}.ts`] }] },
+        }, ctx.caller);
+      },
+    });
+    const runner = new TestFactoryRunner({
+      store: new FactoryStore(join(dir, `test-${index}.json`)), hostChecks: createFakeHostChecks().manager,
+      settings: async () => makeSettings({ reviewConcurrency: 2 }), prepareWorktree: async () => makePreparedWorktree(),
+      now: makeClock(),
+    });
+    t.after(() => runner.close());
+    const plan = makeApprovedPlan(2);
+    const started = await runner.startRun({
+      projectId: "proj-1", requirement: example.requirement,
+      approvedPlan: { ...plan, acceptance: example.acceptance ?? plan.acceptance },
+    }, harness.paseo);
+    await runner.waitForIdle(started.id);
+    const final = (await runner.getRun(started.id))!;
+    assert.equal(final.review?.verdict, "approved", final.lastError ?? undefined);
+    for (const [i, skills] of example.expected.entries()) {
+      const agent = harness.createdAgents.find(a => a.shardId === "shard-" + (i + 1))!;
+      assert.equal(agent.prompts.length, 2);
+      assert.deepEqual(deliveredSkills(agent.prompts[0]), skills);
+      assert.match(agent.prompts[1], /factory_submit_review/);
+      assert.doesNotMatch(agent.prompts[1], /\[skill:/);
+    }
   }
 });

@@ -4,6 +4,7 @@ import type { PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/pl
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
 
 const loader = registerLocalTs();
+const { skillHome, deliveredSkills } = await import("../../test-support/engineering-skills");
 after(() => loader.deregister());
 const { appendBotPrompt, registerBotPrompt } = await import("./prompt");
 const { BOT_ID_METADATA_KEY, BOT_PROMPT_MARKER, botRecordSchema } = await import("../../shared/bots");
@@ -254,5 +255,71 @@ test("upstream opens preserve shared prompts and factory cards while excluding h
     assert.deepEqual(await open(result), result);
     const helper = { ...origin, labels: { ...origin.labels, "paseo-bots.helper": "" } };
     assert.deepEqual(await open(helper), helper);
+  }
+});
+
+test("interactive Plus and enabled upstream Bots read only on demand and recheck live access", async t => {
+  const root = await skillHome(t, ["project-goals"]);
+  const { mkdir, writeFile, symlink, link, rm } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const fake = join(root, "../../project/.agents/skills/empirical-research");
+  await mkdir(fake, { recursive: true });
+  await writeFile(join(fake, "SKILL.md"), "---\nname: empirical-research\n---\nwrong-source");
+  for (const plus of [true, false]) {
+    const origin = plus ? request : { ...request, metadata: {}, labels: { "paseo-bots.bot": "demo" } };
+    let automated = false;
+    let active = true;
+    const read = async () => [{ ...bot, activeAgentId: active ? request.agentId : null }];
+    const resolve = async () => ({ id: "paseo-bots:demo", botId: "demo", enabled: active,
+      agentMemorySpace: null, scope: bot.scope, autonomy: bot.autonomy });
+    const result = await appendBotPrompt(origin, read, undefined, undefined, resolve, () => automated);
+    assert.ok(result);
+    const prompt = result.appendSystemPrompt!.join("\n");
+    assert.match(prompt, /目标.*优先级.*project-goals.*反复缺陷.*empirical-research.*巡检.*bot_read_engineering_skill.*不可用/);
+    assert.doesNotMatch(prompt, /fixture-body|design-principles/);
+    assert.equal(await appendBotPrompt(result, read, undefined, undefined, resolve), undefined);
+    const [tool] = result.tools;
+    assert.equal(tool.name, "bot_read_engineering_skill");
+    const agent = { ...origin, id: origin.agentId };
+    const call = async (skill: string, extra = {}, live = agent) => tool.execute({ skill, ...extra }, {
+      agent, signal: new AbortController().signal,
+      paseo: { agents: { ref: () => ({ refresh: async () => ({ agent: live }) }) } },
+    } as unknown as import("@getpaseo/plugin/server").AgentToolContext);
+    assert.deepEqual(deliveredSkills((await call("project-goals")).text!), ["project-goals"]);
+    for (const invalid of ["design-principles", "../other", "$project-goals", "__proto__"]) {
+      assert.equal((await call(invalid)).isError, true);
+    }
+    assert.equal((await call("project-goals", { path: fake })).isError, true);
+    const target = join(root, "empirical-research");
+    const unavailable = async () => {
+      const { text } = await call("empirical-research");
+      assert.match(text!, /\[skill:empirical-research:unavailable\]/);
+      assert.ok(!text!.includes(root));
+      assert.doesNotMatch(text!, /wrong-source|:loaded/);
+    };
+    await unavailable();
+    await symlink(fake, target);
+    await unavailable();
+    await rm(target);
+    await mkdir(target);
+    const entry = join(target, "SKILL.md");
+    await link(join(fake, "SKILL.md"), entry);
+    await unavailable();
+    await rm(entry);
+    await writeFile(entry, "---\nname: other\n---\nwrong-source");
+    await unavailable();
+    await writeFile(entry, "---\nname: empirical-research\n---\nfixture-body-empirical-research");
+    assert.deepEqual(deliveredSkills((await call("empirical-research")).text!), ["empirical-research"]);
+    await rm(target, { recursive: true });
+    automated = true;
+    assert.equal((await call("project-goals")).isError, true);
+    automated = false;
+    assert.equal((await call("project-goals", {}, { ...agent, background: true })).isError, true);
+    active = false;
+    assert.equal((await call("project-goals")).isError, true);
+    const routine = await appendBotPrompt({ ...origin, labels: { ...origin.labels, "paseo-bots.routine": "" } },
+      read, undefined, undefined, async () => ({ ...await resolve(), enabled: true }));
+    assert.equal(routine?.tools.length, 0);
+    assert.doesNotMatch(routine!.appendSystemPrompt!.join("\n"), /project-goals|empirical-research/);
   }
 });
