@@ -17,6 +17,8 @@ import {
   type DeliveryCommandRunner,
 } from "./delivery";
 import type { PaseoApi } from "./profiles";
+import { isHostCheckpoint, isPendingPreview, nextAutoResume, waitingForBotRecovery } from "./recovery-policy";
+import type { SlotToolCaller } from "./tools";
 import {
   failRun,
   finalizeParallelReview,
@@ -179,6 +181,7 @@ export async function inspectRecoveryAgents(
   repos: FactoryRepoTarget[],
   ownedExecution?: NonNullable<FactoryRun["slotExecution"]>,
   ownedShards?: readonly FactoryReviewShard[],
+  botRecovery = false,
 ): Promise<InspectedRecoveryAgents> {
   const execution = run.slotExecution;
   const known = new Set(Object.values(run.slotAgentIds ?? {}).filter(Boolean));
@@ -269,10 +272,11 @@ export async function inspectRecoveryAgents(
         throw new Error(`原会话 ${id} 仍有排队消息，请先处理队列`);
       }
     }
+    if (botRecovery && snapshot.pendingPermissions?.length) throw new Error("原岗位仍在等待权限，请先处理具体授权");
     if (isAgentBusy(snapshot)) {
       if (
         ownedShard &&
-        ownedShard.status === "running" &&
+        (ownedShard.status === "running" || botRecovery) &&
         matchesSlot(snapshot, id, run, "reviewer")
       ) {
         activeShardHandles.set(ownedShard.id, handle);
@@ -311,22 +315,6 @@ export async function inspectRecoveryAgents(
   };
 }
 
-export function isPendingPreview(run: FactoryRun): boolean {
-  return run.phase === "review" && Boolean(run.previewPending && run.review) && !run.preview &&
-    !run.slotExecution && !run.activeSlot && !run.remoteActivity && !run.remoteDelivery?.length &&
-    !run.delivery && !run.prNumber && !run.legacyRemoteRecovery;
-}
-
-export function isHostCheckpoint(run: FactoryRun): boolean {
-  if (run.slotExecution || run.remoteActivity || run.legacyRemoteRecovery) return false;
-  if (run.phase === "build") {
-    return (run.activeSlot === "builder" && run.slotExecution === null) ||
-      (run.activeSlot === "reviewer" && Boolean(run.build));
-  }
-  return (run.phase === "prepare" && run.activeSlot === "planner" && run.slotExecution === null) ||
-    isPendingPreview(run);
-}
-
 function isPlannerHandoff(run: FactoryRun): boolean {
   if (run.executionKind !== "git-code" || run.worktreeIsolated || run.phase !== "build" ||
       run.activeSlot !== "builder" || !run.plan || run.build || run.review || run.reworkRound !== 0 ||
@@ -336,18 +324,11 @@ function isPlannerHandoff(run: FactoryRun): boolean {
   return execution === null && run.events.some(event => event.kind === "plan_submitted" || event.kind === "plan_approved");
 }
 
-function reserveAutoResume(run: FactoryRun): NonNullable<FactoryRun["autoResume"]> {
-  const { requirementRevision, reworkRound, autoResume } = run;
-  const attempts = autoResume?.requirementRevision === requirementRevision && autoResume.reworkRound === reworkRound
-    ? autoResume.attempts : 0;
-  if (attempts >= 2) throw new Error("本轮已达到自动续跑上限，请核对后手动继续");
-  return { requirementRevision, reworkRound, attempts: attempts + 1 };
-}
-
 export async function inspectExecutionRecovery(
   host: Pick<RecoveryHost, "runs" | "verifyWorkspace" | "exec">,
   run: FactoryRun,
   paseo: PaseoApi,
+  botRecovery = false,
 ): Promise<{
   active: AgentHandle | null;
   originalIdle: AgentHandle | null;
@@ -429,6 +410,7 @@ export async function inspectExecutionRecovery(
     repos,
     ownsExecution ? execution : undefined,
     ownedShards,
+    botRecovery,
   );
   const checkpoint = isHostCheckpoint(run) && isServiceInterruptedRun(run);
   const builder = checkpoint && run.phase === "build" && run.activeSlot === "builder";
@@ -437,7 +419,7 @@ export async function inspectExecutionRecovery(
     run.events.some(event => event.kind === "requirement_changed" || event.kind === "changes_requested");
   for (const repo of repos.filter(item => item.worktreeIsolated || (plannerHandoff && !execution && item.isGitRepo))) {
     const gitState = await inspectRecoveryWorktree(repo.cwd, repo.baseSha, host.exec);
-    if (checkpoint && run.phase !== "prepare") {
+    if ((checkpoint || botRecovery) && run.phase !== "prepare") {
       const buildEvidence = run.build?.commitEvidence?.[repo.projectId];
       const evidence = run.phase === "review" || rework
         ? run.review?.commitEvidence?.[repo.projectId] ?? buildEvidence
@@ -446,7 +428,7 @@ export async function inspectExecutionRecovery(
           evidence.headSha.toLowerCase() !== gitState.head.toLowerCase())) {
         evidenceDrift = true;
       }
-      unverifiedAdvance ||= gitState.advanced && !evidence && !revised && !rework;
+      unverifiedAdvance ||= gitState.advanced && !evidence && (botRecovery || (!revised && !rework));
     } else {
       unverifiedAdvance ||= gitState.advanced;
     }
@@ -468,6 +450,22 @@ export async function inspectExecutionRecovery(
   };
 }
 
+export function matchesRecoveryReceipt(run: FactoryRun, agentId: string, caller: SlotToolCaller, slot: FactorySlot) {
+  if (!caller.executionId || caller.cwd !== run.cwd || caller.workspaceId !== run.workspaceId || slot !== run.activeSlot) {
+    return false;
+  }
+  const waiting = waitingForBotRecovery(run);
+  if (waiting && !waiting.workers.includes(agentId)) return false;
+  const execution = run.slotExecution;
+  if (execution && !execution.received && execution.agentId === agentId && execution.slot === slot &&
+      execution.requirementRevision === run.requirementRevision && execution.reworkRound === run.reworkRound &&
+      execution.workspaceId === caller.workspaceId && execution.id === caller.executionId) return true;
+  return slot === "reviewer" && run.reviewShards?.some(shard =>
+    (shard.status === "running" || waiting) && !shard.received && shard.agentId === agentId &&
+    shard.requirementRevision === run.requirementRevision && shard.reworkRound === run.reworkRound &&
+    shard.workspaceId === caller.workspaceId && shard.executionId === caller.executionId);
+}
+
 export function recoveredStatus(run: FactoryRun, receipt: boolean): FactoryRun["status"] {
   if (run.phase === "review") return "ready";
   if (receipt && run.phase === "prepare" && !run.activeSlot) return "needs_input";
@@ -481,9 +479,10 @@ export async function recoverExecution(
   control?: FactoryControlRunInput,
   incomingReceipt = false,
   onBusyPeer?: (agentId: string, revision: number) => void,
+  botInspection?: Awaited<ReturnType<typeof inspectExecutionRecovery>>,
 ): Promise<FactoryRun> {
   try {
-    const inspected = await host.raceWithAbort(
+    const inspected = botInspection ? { aborted: false as const, value: botInspection } : await host.raceWithAbort(
       inspectExecutionRecovery(host, run, paseo),
       host.shutdownAbort.signal,
       {
@@ -682,7 +681,7 @@ export async function recoverExecution(
       }
       const next = recordProgress(
         run,
-        "user",
+        botInspection ? "host" : "user",
         "execution_resumed",
         isRetry ? "已核实原分片停写，重新执行并行复核" : "已核实原分片停写，续跑剩余复核分片",
         host.now(),
@@ -730,7 +729,8 @@ export async function recoverExecution(
     if (
       original &&
       execution &&
-      (isServiceInterruptedRun(run) || (receipt && ["ready", "needs_input"].includes(run.status)))
+      (isServiceInterruptedRun(run) || (incomingReceipt && botInspection) ||
+        (receipt && ["ready", "needs_input"].includes(run.status)))
     ) {
       const next = recordProgress(
         run,
@@ -780,12 +780,15 @@ export async function recoverExecution(
 
     const next = recordProgress(
       run,
-      control ? "user" : "host",
+      control && !botInspection ? "user" : "host",
       control?.preserveChanges ? "execution_preserved" : "execution_resumed",
       control?.preserveChanges ? "保留原工作区改动并继续执行" : "已核实原岗位停写，继续当前阶段",
       host.now(),
     );
-    if (checkpoint && !control) next.autoResume = reserveAutoResume(run);
+    if (checkpoint && !control) {
+      next.autoResume = nextAutoResume(run);
+      if (!next.autoResume) throw new Error("本轮已达到自动续跑上限，请核对后手动继续");
+    }
     if (control?.note?.trim()) (next.recoveryLimits ??= []).push(control.note.trim());
     if (control?.preserveChanges) (next.recoveryLimits ??= []).push("核对并保留原工作区改动，仅完成剩余项，重跑受影响检查");
     next.lastError = null;

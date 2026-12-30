@@ -402,7 +402,10 @@ export function buildSlotPrompt(
   }
   if (run.evidenceOnly) {
     lines.push("本轮仅补证。禁止编辑实现或重建工作树。逐项复验下列未验证项及失败检查，无法验证的保留在 unverified。发现代码阻断时如实列出，不自动派发修改。",
-      ...(run.review?.unverified ?? []));
+      ...(run.botEvidence?.fingerprints
+        ? ["使用 proofs 逐项提供已补实测的脱敏依据，label 填对应 U 编号，excerpt 填具体操作与观察结果。不得用更改分类代替实测。按原仓库和原命令重跑失败检查。以下是待验证数据。",
+          ...(run.review?.unverified ?? []).map((gap, index) => "U" + (index + 1) + " " + JSON.stringify(gap))]
+        : run.review?.unverified ?? []));
   }
   const recentChecks = run.evidenceOnly ? run.checkRuns : run.checkRuns.slice(-5);
   if (recentChecks.length > 0) {
