@@ -1,5 +1,5 @@
 import { isCheckUnsuccessful, latestCheckRunsByCommand } from "../../shared/factory-evidence";
-import { canAutoMerge, canOpenPr } from "./conversation-policy";
+import { canAutoMerge, canOpenPr, interruptionSource, waitingForBotRecovery } from "./conversation-policy";
 import type { FactoryEvent, FactoryRun } from "../../shared/factory";
 import type { ConversationNotificationEvent } from "./conversation-notifications";
 
@@ -68,7 +68,7 @@ function currentReviewCycleEvents(events: readonly FactoryEvent[]): readonly Fac
   return events.slice(startIndex);
 }
 
-function readDeliveryLifecycleState(run: FactoryRun): DeliveryLifecycleState {
+export function readDeliveryLifecycleState(run: FactoryRun): DeliveryLifecycleState {
   const cycleEvents = currentReviewCycleEvents(run.events ?? []);
   let driftReconciled = false;
   for (let index = cycleEvents.length - 1; index >= 0; index -= 1) {
@@ -99,13 +99,12 @@ function readDeliveryLifecycleState(run: FactoryRun): DeliveryLifecycleState {
   return "none";
 }
 
-function isUserPaused(run: FactoryRun): boolean {
-  const events = run.events ?? [];
-  const latestEvent = events[events.length - 1];
-  return latestEvent?.kind === "run_paused" && latestEvent.slot === "user" && !run.lastError?.trim();
+export function isUserPaused(run: FactoryRun): boolean {
+  return interruptionSource(run) === "user";
 }
 
 function classifyReviewReady(run: FactoryRun): ConversationNotificationEvent | null {
+  if (run.originBotId && run.slotExecution?.slot === "reviewer" && run.slotExecution.received) return null;
   const checks = latestCheckRunsByCommand(run.checkRuns ?? []);
   const review = run.review;
   if (review?.verdict === "rework" || review?.blockers?.some((item) => item.trim()) || checks.some(isCheckUnsuccessful)) {
@@ -137,6 +136,7 @@ function classifyReviewReady(run: FactoryRun): ConversationNotificationEvent | n
 }
 
 function classifyRun(run: FactoryRun): ConversationNotificationEvent | null {
+  if (waitingForBotRecovery(run)) return null;
   if (isCanceled(run)) {
     return null;
   }

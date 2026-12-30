@@ -38,7 +38,14 @@ export const CONVERSATION_NOTIFICATION_EVENT_SUMMARIES: Record<ConversationNotif
   completed: "任务已完成交付，请查看软件工厂任务卡片。",
 };
 
-export function autonomousNotification(message: string, allowedActions: readonly string[]): string {
+const BOT_NOTIFICATION_SUMMARIES: Record<ConversationNotificationEvent, string> = {
+  ...CONVERSATION_NOTIFICATION_EVENT_SUMMARIES,
+  blocked: "任务执行受阻，请先查询当前状态，按 nextStep 核对原因和权限。",
+  needs_decision: "请先查询当前状态，按 nextStep 核对缺口，仅对需要用户决定的事项请示。",
+};
+
+export function autonomousNotification(input: ConversationNotificationItem | string, allowedActions: readonly string[]): string {
+  const message = typeof input === "string" ? input : formatConversationNotificationMessage(input, "bot");
   const internal = allowedActions.filter((action) => action.startsWith("factory_"));
   const footer = `已授权内部动作：${internal.join("、") || "无"}。启动任务仅限 stopAt=preview，且禁止 autoMergePr。禁止创建 PR、推送、合并、发布到 Staging、验收、归档及其他外部或不可逆操作。`;
   return message.endsWith(CONVERSATION_NOTIFICATION_REPORT_ONLY_FOOTER)
@@ -240,12 +247,13 @@ export function buildConversationNotificationMessageId(key: string): string {
 
 export function formatConversationNotificationMessage(
   input: Pick<ConversationNotificationKeyParts, "runId" | "revision" | "event">,
+  recipient: "report" | "bot" = "report",
 ): string {
   const runId = validateSafeIdentifier(input.runId, "runId");
   const revision = validateRevision(input.revision);
   const event = ConversationNotificationEventSchema.parse(input.event);
   const eventLabel = CONVERSATION_NOTIFICATION_EVENT_LABELS[event];
-  const summary = CONVERSATION_NOTIFICATION_EVENT_SUMMARIES[event];
+  const summary = (recipient === "bot" ? BOT_NOTIFICATION_SUMMARIES : CONVERSATION_NOTIFICATION_EVENT_SUMMARIES)[event];
   return `[软件工厂｜${eventLabel}] runId=${runId} (v${revision})\n说明：${summary}\n注：${CONVERSATION_NOTIFICATION_REPORT_ONLY_FOOTER}`;
 }
 

@@ -2066,6 +2066,13 @@ test("reconcileInterruptedPr and recordReconcileHold preserve safety, disable le
   // User pause is NOT service-interrupted
   const userPaused = pauseRun(building, building.revision, "manual pause", T3);
   assert.equal(isServiceInterruptedRun(userPaused), false);
+  let legacy = { ...userPaused, lastError: "check failed" } as FactoryRun;
+  delete legacy.pausedByUser;
+  for (let i = 0; i < 55; i++) legacy = recordProgress(legacy, "host", "check_run", "checked", T4);
+  assert.equal(legacy.events.some(event => event.kind === "run_paused"), false);
+  assert.equal(legacy.pausedByUser, true);
+  assert.equal(isServiceInterruptedRun(legacy), false);
+  assert.equal(resumeRun(legacy, legacy.revision, undefined, T5).pausedByUser, undefined);
   for (const kind of ["run_resumed", "run_retried", "execution_resumed", "execution_preserved"]) {
     const resumed = recordProgress(userPaused, "host", kind, "continued", T4);
     const legacyHold = recordProgress(resumed, "host", "execution_recovery_held", "send failed", T5);

@@ -179,6 +179,10 @@ describe("key events, safe identifiers, and fixed message rendering", () => {
   });
 
   test("renders fixed event copy with only safe runId and revision, ignoring extra untrusted fields", async () => {
+    const blocked = { runId: "run-1", revision: 1, event: "blocked" as const };
+    assert.match(formatConversationNotificationMessage(blocked), /需要人工介入/);
+    assert.match(formatConversationNotificationMessage(blocked, "bot"), /nextStep/);
+    assert.doesNotMatch(formatConversationNotificationMessage(blocked, "bot"), /需要人工介入/);
     for (const event of CONVERSATION_NOTIFICATION_EVENTS) {
       const msg = formatConversationNotificationMessage({
         runId: "run-42",

@@ -278,6 +278,10 @@ describe("needs_decision, blocked, completed, and canceled transitions", () => {
     assert.equal(conversationEvent(failed, retried), null);
     assert.equal(conversationEvent(retried, hostInterrupted), "blocked");
     assert.equal(conversationEvent(running, userPaused), null);
+    const checked = withAppendedEvent(userPaused, makeEvent("check_run", { phase: "build", slot: "host" }));
+    assert.equal(conversationEvent(running, checked), null);
+    const restarted = withAppendedEvent(checked, makeEvent("run_interrupted", { phase: "build", slot: "host" }));
+    assert.equal(conversationEvent(checked, restarted), "blocked");
     assert.equal(conversationEvent(running, syntheticInterrupted), "blocked");
     const inspecting = { ...hostInterrupted, recoveryPending: true };
     assert.equal(conversationEvent(running, inspecting), null);
@@ -845,6 +849,20 @@ describe("auto-delivery PR/merge suppression and CI timeout/error/awaiting-merge
     );
     assert.equal(conversationEvent(retriedInReview, retriedTimedOutAgain), "blocked");
   });
+});
+
+test("Bot evidence notification waits for reviewer idle and fires once", () => {
+  const pending = makeRun({
+    phase: "review", status: "ready", activeSlot: null, originBotId: "bot", autoMergePr: false,
+    review: makeReview(), checkRuns: [makeCheck("test", { exitCode: 1 })],
+    slotExecution: { id: "execution", workspaceId: "ws-1", agentId: "worker", slot: "reviewer",
+      requirementRevision: 1, reworkRound: 0, received: true },
+  });
+  const idle = { ...pending, slotExecution: null };
+  assert.equal(conversationEvent(undefined, pending), null);
+  assert.equal(conversationEvent(pending, idle), "blocked");
+  assert.equal(conversationEvent(idle, { ...idle, revision: 2 }), null);
+  assert.equal(conversationEvent(undefined, { ...pending, originBotId: null }), "blocked");
 });
 
 describe("purity and module constraints", () => {
