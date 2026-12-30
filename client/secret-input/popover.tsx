@@ -1,3 +1,4 @@
+import { PasswordLibrary } from "./password-library";
 import { Badge, Button, Card, Notice, SectionHeader, SegmentedControl, row } from "../ui/primitives";
 import { fieldFrame, font, popoverSize, space } from "../ui/tokens";
 import { useMemo, useState } from "react";
@@ -33,7 +34,7 @@ import { useAgentSecrets } from "./store";
 
 type Theme = PluginButtonContentProps["theme"];
 type Layout = PluginButtonContentProps["layout"];
-type ActiveView = "create" | "list";
+type ActiveView = "create" | "list" | "vault";
 
 const KIND_OPTIONS: readonly { kind: SecretKind; label: string; icon: string }[] = [
   { kind: "credentials", label: "账号密码", icon: "UserLock" },
@@ -695,18 +696,18 @@ function SecretInputBody({
   return (
     <View style={styles.root}>
       <View style={styles.header}>
-        <SectionHeader theme={theme} title="临时加密输入">
-          <Badge theme={theme} label="会话内加密暂存" icon="Lock" />
+        <SectionHeader theme={theme} title={activeView === "vault" ? "Vaultwarden" : "临时加密输入"}>
+          {activeView !== "vault" && <Badge theme={theme} label="会话内加密暂存" icon="Lock" />}
         </SectionHeader>
         <SegmentedControl<ActiveView> theme={theme} value={activeView}
-          options={[["create", "新增凭据"], ["list", `已暂存 (${activeCount})`]]}
+          options={[["create", "新增凭据"], ["list", `已暂存 (${activeCount})`], ["vault", "密码库"]]}
           onChange={view => {
             setActiveView(view);
             setConfirmClearAll(false);
           }} />
       </View>
 
-      {activeView === "create" ? (
+      {activeView === "vault" ? <PasswordLibrary key={hostId + ":" + agentId} theme={theme} /> : activeView === "create" ? (
         <>
           <ScrollView keyboardShouldPersistTaps="handled" style={styles.scroll} contentContainerStyle={styles.scrollContent}>
             {settingsReady && !settingsEnabled && !toolsReady ? (
