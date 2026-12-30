@@ -1,6 +1,6 @@
-import { withEngineeringSkills } from "./engineering-skills";
+import { engineeringSkillsForOpen } from "./engineering-skills";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { BOT_HANDOFF_MARKER, BOT_HANDOFF_METADATA_KEY, BOT_PROMPT_MARKER, boundBotId, isExcludedBotSession, type BotRecord, type BotMemoryItem } from "../../shared/bots";
+import { BOT_HANDOFF_MARKER, BOT_HANDOFF_METADATA_KEY, BOT_PROMPT_MARKER, botBindingIssue, boundBotId, isActiveBotAgent, isExcludedBotSession, type BotRecord, type BotMemoryItem } from "../../shared/bots";
 import type { UpstreamPolicy } from "../../shared/upstream-bots";
 import { upstreamBotId, isUpstreamRoutine } from "../../shared/bots";
 import { hasPromptMarker, isCodexResumeOpen, type OpenRequestWithOptionalMeta as OpenRequest } from "../session-open-guard";
@@ -83,27 +83,34 @@ export async function appendBotPrompt(
   resolveUpstream?: ResolveUpstream,
   blocked = () => false,
 ): Promise<OpenRequest | undefined> {
-  if (request.purpose === "history" || request.internal || request.capabilities?.appendSystemPrompt === false ||
-      isExcludedBotSession(request) || isCodexResumeOpen(request)) return;
+  if (request.purpose === "history" || request.internal || isExcludedBotSession(request)) return;
   const existing = request.appendSystemPrompt ?? [];
-
   const id = boundBotId(request);
+  const key = upstreamBotId(request);
+  if (!id && !key) return;
+  const skipPrompt = request.capabilities?.appendSystemPrompt === false || isCodexResumeOpen(request) ||
+    hasPromptMarker(existing, id ? BOT_PROMPT_MARKER : upstreamMarker);
+  const { tools, guidance } = engineeringSkillsForOpen(request, read, resolveUpstream, blocked);
+  const toolsOnly = tools !== request.tools ? { ...request, tools } : undefined;
+  if (skipPrompt && !toolsOnly) return;
+
   if (!id) {
-    const key = upstreamBotId(request);
-    if (!key || !resolveUpstream || hasPromptMarker(existing, upstreamMarker)) return;
+    if (!key || !resolveUpstream) return;
     const policy = await resolveUpstream(key);
     if (!policy?.enabled) return;
-    return withEngineeringSkills(request, upstreamPrompt(policy, isUpstreamRoutine(request)), read, resolveUpstream, blocked);
+    if (skipPrompt) return toolsOnly;
+    const prompt = upstreamPrompt(policy, isUpstreamRoutine(request));
+    return { ...request, tools, appendSystemPrompt: [...existing, prompt + guidance] };
   }
   const bot = (await read()).find((entry) => entry.id === id);
   if (!bot) return;
-  const thread = bot.threads.find((entry) => entry.agentId === request.agentId);
-  if (!hasPromptMarker(existing, BOT_PROMPT_MARKER)) {
-    const prompt = buildBotPrompt(bot);
-    request = thread?.endedAt ? { ...request, appendSystemPrompt: [...existing, prompt] }
-      : withEngineeringSkills(request, prompt, read, resolveUpstream, blocked);
+  if (skipPrompt) {
+    const agent = { id: request.agentId, workspaceId: request.workspaceId };
+    if (!isActiveBotAgent(bot, agent.id) || botBindingIssue(bot, agent)) return;
+    return toolsOnly;
   }
-  const prompts = [...(request.appendSystemPrompt ?? [])];
+  const thread = bot.threads.find((entry) => entry.agentId === request.agentId);
+  const prompts = [...existing, buildBotPrompt(bot) + (thread?.endedAt ? "" : guidance)];
   const file = request.metadata?.[BOT_HANDOFF_METADATA_KEY];
   if (typeof file === "string" && !hasPromptMarker(existing, BOT_HANDOFF_MARKER)) {
     const content = await readHandoff?.(id, file).catch(() => "");
@@ -114,7 +121,7 @@ export async function appendBotPrompt(
     const memory = buildBotMemoryPrompt(bot, items);
     if (memory) prompts.push(memory);
   }
-  if (prompts.length > existing.length) return { ...request, appendSystemPrompt: prompts };
+  return { ...request, tools: thread?.endedAt ? request.tools : tools, appendSystemPrompt: prompts };
 }
 
 export function registerBotPrompt(server: PluginServerContext, read: () => Promise<BotRecord[]>,

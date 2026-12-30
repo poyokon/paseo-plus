@@ -21,10 +21,10 @@ export async function dispatchGuidance(
   const criteria = itemIds
     ? plan?.items?.filter(item => itemIds.includes(item.id)).map(item => item.criterion)
     : plan?.acceptance;
-  const revised = Boolean(plan?.history?.length);
+  const replacedGoal = plan?.history?.some(({ change }) => /^[ \t]*替代[：: \t]+目标[：: \t]+\S/mu.test(change));
   const text = taskTopics([
-    revised ? null : run.requirement, plan?.goal, plan?.summary, ...(criteria ?? []),
-    ...(!itemIds && !revised ? plan?.steps ?? [] : []),
+    run.requirement, plan?.goal, plan?.summary, ...(criteria ?? []),
+    ...(itemIds ? [] : plan?.steps ?? []),
     ...run.confirmedConstraints, run.planNote, ...Object.values(run.planAnswers),
     ...(slot === "builder" && run.reworkRound && run.review?.verdict === "rework" ? run.review.blockers : []),
   ]);
@@ -32,7 +32,7 @@ export async function dispatchGuidance(
   if (slot === "planner" && goals.test(text)) selected.push("project-goals");
   const checksDesign = slot === "planner" ? /架构|architect/i.test(role) :
     slot === "builder" ? /主程|开发|lead|developer|engineer/i.test(role) : true;
-  if (checksDesign && (design.test(text) || isMultiRepoRun(run) || (!revised && plan?.taskKind === "architecture"))) {
+  if (checksDesign && (design.test(text) || isMultiRepoRun(run) || (!replacedGoal && plan?.taskKind === "architecture"))) {
     selected.push("design-principles");
   }
   if (slot !== "builder" && (research.test(text) || (slot === "reviewer" && run.evidenceOnly))) {

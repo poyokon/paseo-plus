@@ -7,7 +7,7 @@ const loader = registerLocalTs();
 const { skillHome, deliveredSkills } = await import("../../test-support/engineering-skills");
 after(() => loader.deregister());
 const { appendBotPrompt, registerBotPrompt } = await import("./prompt");
-const { BOT_ID_METADATA_KEY, BOT_PROMPT_MARKER, botRecordSchema } = await import("../../shared/bots");
+const { BOT_HANDOFF_METADATA_KEY, BOT_ID_METADATA_KEY, BOT_PROMPT_MARKER, botRecordSchema } = await import("../../shared/bots");
 
 const date = new Date().toISOString();
 const bot = botRecordSchema.parse({
@@ -57,7 +57,7 @@ test("appends persona, scope and authorization boundaries once", async () => {
 test("skips inaccessible, unbound and excluded sessions", async () => {
   for (const overrides of [
     { purpose: "history" as const }, { background: true }, { parentAgentId: "parent" },
-    { capabilities: { appendSystemPrompt: false } }, { labels: { "paseo-plus.factory-slot": "builder" } },
+    { capabilities: { appendSystemPrompt: false, tools: false } }, { labels: { "paseo-plus.factory-slot": "builder" } },
     { labels: { "paseo.schedule-id": "schedule" } }, { metadata: {} },
   ]) {
     assert.equal(await appendBotPrompt({ ...request, ...overrides } as Parameters<typeof appendBotPrompt>[0],
@@ -128,6 +128,7 @@ test("skips long-term memory injection for ended threads while keeping it for op
     async () => { assert.fail("ended thread must not load memory"); },
   );
   assert.ok(endedRes?.appendSystemPrompt?.some((chunk) => chunk.includes(BOT_PROMPT_MARKER)));
+  assert.equal(endedRes?.tools.length, 0);
   assert.ok(!endedRes?.appendSystemPrompt?.some((chunk) => chunk.startsWith(BOT_MEMORY_MARKER)));
 
   for (const agentId of ["open-agent", "brand-new-agent"]) {
@@ -141,18 +142,8 @@ test("skips long-term memory injection for ended threads while keeping it for op
   }
 });
 
-test("skips Codex non-create opens while keeping Codex create and non-Codex resume working", async () => {
+test("keeps Codex create and non-Codex resume prompts working", async () => {
   for (const provider of ["codex", "codex/gpt-5"]) {
-    for (const reason of ["resume", "refresh", "import"] as const) {
-      assert.equal(
-        await appendBotPrompt(
-          { ...request, provider, reason },
-          async () => assert.fail("Codex non-create open must not reload Bot prompt"),
-        ),
-        undefined,
-      );
-    }
-
     const created = await appendBotPrompt(
       { ...request, provider, reason: "create" },
       async () => [bot],
@@ -323,3 +314,80 @@ test("interactive Plus and enabled upstream Bots read only on demand and recheck
     assert.doesNotMatch(routine!.appendSystemPrompt!.join("\n"), /project-goals|empirical-research/);
   }
 });
+
+for (const binding of ["Plus", "upstream"]) {
+  const plus = binding === "Plus";
+  const origin = plus ? { ...request, metadata: { ...request.metadata, [BOT_HANDOFF_METADATA_KEY]: "handoff" } }
+    : { ...request, metadata: {}, labels: { "paseo-bots.bot": "demo" } };
+  const name = "bot_read_engineering_skill";
+  const open = (input: Parameters<typeof appendBotPrompt>[0], allowed = () => true, automated = () => false) =>
+    appendBotPrompt(input, async () => {
+      assert.ok(plus);
+      return [{ ...bot, activeAgentId: allowed() ? request.agentId : null, memory: { ...bot.memory, enabled: true } }];
+    }, () => assert.fail("unexpected handoff"), () => assert.fail("unexpected memory"),
+    async () => ({ id: "paseo-bots:demo", botId: "demo", enabled: allowed(), agentMemorySpace: null,
+      scope: bot.scope, autonomy: bot.autonomy }), automated);
+  const execute = (tool: PluginSessionOpenRequest["tools"][number]) => {
+    const agent = { ...origin, id: origin.agentId };
+    return tool.execute({ skill: "project-goals" }, {
+      agent, signal: new AbortController().signal,
+      paseo: { agents: { ref: () => ({ refresh: async () => ({ agent }) }) } },
+    } as unknown as import("@getpaseo/plugin/server").AgentToolContext);
+  };
+
+  test(`${binding} restores the engineering tool without replaying prompts`, async t => {
+    await skillHome(t, ["project-goals"]);
+    for (const provider of ["codex", "codex/gpt-5"]) {
+      for (const variant of [
+        ...(["resume", "refresh", "import"] as const).map(reason => ({ reason })),
+        { capabilities: { appendSystemPrompt: false } },
+        { appendSystemPrompt: [plus ? BOT_PROMPT_MARKER : "[paseo-plus:upstream-bot]"] },
+      ]) {
+        let allowed = true, automated = false;
+        const input = { ...origin, provider, appendSystemPrompt: ["existing"], ...variant };
+        const result = await open(input, () => allowed, () => automated);
+        assert.ok(result);
+        assert.deepEqual(result.tools.map(tool => tool.name), [name]);
+        assert.deepEqual(result.appendSystemPrompt, input.appendSystemPrompt);
+        assert.equal(await open(result), undefined);
+        const tool = result.tools[0];
+        assert.deepEqual(deliveredSkills((await execute(tool)).text!), ["project-goals"]);
+        automated = true;
+        assert.equal((await execute(tool)).isError, true);
+        automated = false;
+        allowed = false;
+        assert.equal((await execute(tool)).isError, true);
+      }
+    }
+    const resume = { ...origin, reason: "resume" as const };
+    assert.equal(await open(resume, () => false), undefined);
+    if (plus) {
+      const ended = { agentId: request.agentId, workspaceId: "workspace", createdAt: date, endedAt: date };
+      assert.equal(await appendBotPrompt(resume, async () => [{ ...bot, activeAgentId: request.agentId, threads: [ended] }]), undefined);
+    }
+    for (const label of ["paseo-bots.routine", "paseo-bots.helper"]) {
+      assert.equal(await open({ ...resume, labels: { ...origin.labels, [label]: "job" } }), undefined);
+    }
+    assert.equal(await open({ ...resume, capabilities: { disabledTools: [name] } }), undefined);
+  });
+
+  test(`${binding} keeps the existing engineering tool when only the prompt is missing`, async t => {
+    await skillHome(t, ["project-goals"]);
+    const input = { ...origin, metadata: plus ? request.metadata : {} };
+    const read = async () => [{ ...bot, activeAgentId: request.agentId }];
+    const resolve = async () => ({ id: "paseo-bots:demo", botId: "demo", enabled: true,
+      scope: bot.scope, autonomy: bot.autonomy, agentMemorySpace: null });
+    const create = await appendBotPrompt(input, read, undefined, undefined, resolve);
+    const reopened = await appendBotPrompt({ ...input, tools: create!.tools }, read, undefined, undefined, resolve);
+    assert.ok(reopened);
+    assert.equal(reopened.tools.length, 1);
+    assert.equal(reopened.tools[0], create!.tools[0]);
+    assert.deepEqual(reopened.appendSystemPrompt, create!.appendSystemPrompt);
+    assert.deepEqual(deliveredSkills((await execute(reopened.tools[0])).text!), ["project-goals"]);
+    for (const capabilities of [{ tools: false }, { disabledTools: [name] }]) {
+      const disabled = await appendBotPrompt({ ...input, capabilities }, read, undefined, undefined, resolve);
+      assert.equal(disabled?.tools.length, 0);
+      assert.match(disabled!.appendSystemPrompt!.join("\n"), /共享读取工具不可用/);
+    }
+  });
+}

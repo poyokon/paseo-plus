@@ -61,6 +61,8 @@ const {
   revisePlan,
   startReviewShard,
 } = await import("./state-machine");
+const { dispatchGuidance } = await import("./engineering-skills");
+const { skillHome, deliveredSkills } = await import("../../test-support/engineering-skills");
 const { FactoryStore, retainRuns } = await import("./store");
 const { buildReviewShardPrompt, buildShardReminderPrompt, buildSlotPrompt } = await import("./runner-prompts");
 const { latestCheckRunsByCommand, getVerificationBlockReason } = await import("../../shared/factory-evidence");
@@ -3771,3 +3773,29 @@ test("Go sub-package timeout waiver requires matching worktreeFingerprint even a
     assert.equal(getVerificationBlockReason(gated), null);
   }
 });
+
+for (const source of ["requirement", "steps", "taskKind"]) {
+  test(`engineering guidance retains ${source} through incremental changes until goal replacement`, async t => {
+    await skillHome(t, ["design-principles"]);
+    const requirement = source === "requirement" ? "跨模块迁移" : "修改订单模块";
+    const plan = makePlan({
+      summary: "修改订单模块", steps: [source === "steps" ? "统一并发状态" : "修改订单"],
+      taskKind: source === "taskKind" ? "architecture" : undefined,
+    });
+    const selected = async (run: FactoryRun, planner = false) => {
+      const decision = planner ? { slot: "planner", role: "架构" } as const : { slot: "builder", role: "主程" } as const;
+      return deliveredSkills(await dispatchGuidance(FactoryRunSchema.parse(run), decision)).includes("design-principles");
+    };
+    const prepared = recordPlan(makeRun({ requirement }), plan, T1);
+    const revised = revisePlan(prepared, prepared.revision, "补充单元测试", T2);
+    let run = makeRun({ requirement, approvedPlan: plan });
+    const results = [await selected(run)];
+    for (const change of ["补充单元测试", "替代 目标 修改订单按钮错字", "补充文档", "替代：目标：处理并发写入"]) {
+      const ready = recordReview(recordBuild(recordCheckRun(run, makeCheck(), undefined, T3), makeBuild(), T4), makeReview(), T5);
+      run = requestChangesFromReview(ready, ready.revision, change, [], T6);
+      results.push(await selected(run));
+    }
+    assert.deepEqual(results, [true, true, false, false, true]);
+    assert.equal(await selected(revised, true), true);
+  });
+}
