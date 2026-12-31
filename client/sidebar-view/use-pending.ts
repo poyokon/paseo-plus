@@ -1,6 +1,7 @@
 import type { PluginClientContext, PluginHostSummary } from "@getpaseo/plugin/client";
 import { useMemo, useSyncExternalStore } from "react";
 import { ignoreSidebarDecision, watchSidebarPending, type SidebarDecision } from "../../shared/sidebar-pending";
+import { collectSecrets, connectSidebarSecrets, secretHosts } from "./secret-hosts";
 import { createHostRegistry } from "../host-registry";
 
 type HostedDecision = SidebarDecision & { hostId: string };
@@ -14,7 +15,8 @@ const runtime = globalThis as typeof globalThis & { [key]?: ReturnType<typeof cr
 export const pendingHosts = runtime[key] ??= createHostRegistry<PendingHost>();
 const turnKey = ({ agentId, turnId }: SidebarDecision) => JSON.stringify([agentId, turnId]);
 
-export function connectSidebarPending(client: Pick<PluginClientContext, "subscribe" | "rpc">) {
+export function connectSidebarPending(client: Pick<PluginClientContext, "subscribe" | "rpc" | "paseo">) {
+  const stopSecrets = connectSidebarSecrets(client);
   const source = pendingHosts.register();
   let generation = 0;
   let failures = 0;
@@ -82,7 +84,7 @@ export function connectSidebarPending(client: Pick<PluginClientContext, "subscri
     }
   }
   connect();
-  return () => { disconnect(); source.dispose(); };
+  return () => { stopSecrets(); disconnect(); source.dispose(); };
 }
 
 export function collectDecisions(feeds: ReadonlyMap<string, PendingHost>,
@@ -101,5 +103,7 @@ export async function ignorePending(decision: SidebarDecision & { hostId?: strin
 export function useSidebarPending(hosts: readonly PluginHostSummary[], hostFilter?: readonly string[]) {
   const feeds = useSyncExternalStore(pendingHosts.subscribe, pendingHosts.read);
   const decisions = useMemo(() => collectDecisions(feeds, hosts, hostFilter), [feeds, hosts, hostFilter]);
-  return { decisions, ignore: ignorePending };
+  const secretFeeds = useSyncExternalStore(secretHosts.subscribe, secretHosts.read);
+  const secrets = useMemo(() => collectSecrets(secretFeeds, hosts), [secretFeeds, hosts]);
+  return { decisions, secrets, ignore: ignorePending };
 }

@@ -19,6 +19,7 @@ import {
   isUpstreamWorkspace,
   pendingLabel,
   parseProjectGroup,
+  SECRET_INPUT_LABEL,
   resolveEffectiveWorkspaceIndicator,
   resolveEffectiveWorkspaceIndicatorLabel,
   type WorkspaceDiffStatDisplay,
@@ -512,6 +513,7 @@ function BotLeadAvatar({ bot, hostId }: { bot: WorkspaceRowBotBadge; hostId: str
 }
 
 export interface WorkspaceRowBotContext {
+  readonly secretWorkspaceKeys?: ReadonlySet<string>;
   readonly resolveBot: (workspace: {
     readonly ref: { readonly key: string };
     readonly hostId: string;
@@ -586,7 +588,8 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   const title = workspace.title?.trim() || workspace.name;
   const isArchiving = Boolean(workspace.archivingAt);
 
-  const effectiveIndicator = resolveEffectiveWorkspaceIndicator(
+  const inputLabel = botContext?.secretWorkspaceKeys?.has(reference.key) ? SECRET_INPUT_LABEL : undefined;
+  const effectiveIndicator = inputLabel ? "needs_input" : resolveEffectiveWorkspaceIndicator(
     workspace.indicator,
     hasRunningAgent,
   );
@@ -617,7 +620,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   if (workspace.branch && workspace.branch.trim().length > 0) {
     metaParts.push(workspace.branch.trim());
   }
-  if (effectiveIndicator !== "done" && effectiveIndicatorLabel) {
+  if (!inputLabel && effectiveIndicator !== "done" && effectiveIndicatorLabel) {
     metaParts.push(effectiveIndicatorLabel);
   }
   const metaText = metaParts.join(" · ");
@@ -625,7 +628,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   const labelSummary = formatWorkspaceRowLabels(workspace.labels);
   return renderActivityRow({
     colors, compact, nested, active, effectivePinned, hitstopActive, isArchiving, title,
-    rowHovered, setRowHovered, effectiveIndicator, metaText, visibleDiffStat, labelSummary,
+    rowHovered, setRowHovered, effectiveIndicator, inputLabel, metaText, visibleDiffStat, labelSummary,
     botName: botBadge?.name, avatar: botBadge && <BotLeadAvatar bot={botBadge} hostId={workspace.hostId} />,
     pendingStatus, onIgnorePending, onOpen: openWorkspace, onTogglePin: onTogglePin && handleTogglePin,
     onArchive: isUpstreamWorkspace(workspace) ? undefined : onRequestArchive && handleRequestArchive,
@@ -635,7 +638,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
 
 export function renderActivityRow({
   colors, compact, nested = false, active, effectivePinned = false, hitstopActive = false,
-  isArchiving = false, title, rowHovered, setRowHovered, effectiveIndicator, metaText, visibleDiffStat,
+  isArchiving = false, title, rowHovered, setRowHovered, effectiveIndicator, inputLabel, metaText, visibleDiffStat,
   labelSummary = formatWorkspaceRowLabels([]), botName, avatar, pendingStatus, onIgnorePending,
   onOpen, onTogglePin, onArchive, onCapture, target = "工作区",
 }: {
@@ -650,6 +653,7 @@ export function renderActivityRow({
   rowHovered: boolean;
   setRowHovered(value: boolean): void;
   effectiveIndicator: WorkspaceIndicator;
+  inputLabel?: string;
   metaText: string;
   visibleDiffStat?: WorkspaceDiffStatDisplay | null;
   labelSummary?: ReturnType<typeof formatWorkspaceRowLabels>;
@@ -671,8 +675,8 @@ export function renderActivityRow({
       ? colors.statusWarning
       : null;
 
-  const statusBadge = pendingStatus ? pendingLabel(pendingStatus) :
-    isUrgentFailed ? "出错" : isUrgentInput ? "待确认" : null;
+  const statusBadge = isUrgentInput ? inputLabel ?? "待确认" :
+    pendingStatus ? pendingLabel(pendingStatus) : isUrgentFailed ? "出错" : null;
   const badgeColor = isUrgentFailed || statusBadge === "待介入" || statusBadge === "预览失败"
     ? colors.statusDanger : colors.statusWarning;
   const accessibilityLabel = [
