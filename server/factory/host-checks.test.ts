@@ -105,7 +105,11 @@ test("validateHostCheckCommand allows standard verification/build/test commands 
     ["vitest run", "test"],
     ["jest", "test"],
     ["pytest -q tests/", "test"],
+    ["python3 -B -m unittest discover -s tests -v", "test"],
+    ["python -B -m py_compile app.py", "check"],
     ["uv run pytest -k smoke", "test"],
+    ["uv run python3 -B -m unittest discover -s tests", "test"],
+    ["uv run python -B -m pytest -q tests/", "test"],
     ["go test ./...", "test"],
     ["go vet ./...", "check"],
     ["cargo test --workspace", "test"],
@@ -149,6 +153,22 @@ test("validateHostCheckCommand allows standard verification/build/test commands 
   if (customDeclared.ok) {
     assert.equal(customDeclared.matchedDeclared, true);
     assert.equal(customDeclared.kind, "test");
+  }
+});
+
+test("Python host checks allow only one optional -B and preserve each module allowlist", () => {
+  for (const prefix of ["python", "python3", "uv run python", "uv run python3"]) {
+    for (const flag of ["-u", "-s", "-E", "-I", "-q", "-O", "-Bu", "-BB", "-B -B", "-B -u"]) {
+      const command = `${prefix} ${flag} -m unittest`;
+      assert.equal(validateHostCheckCommand(command).ok, false, command);
+    }
+    for (const option of ["", "-B "]) {
+      for (const mod of ["pytest", "unittest", "mypy", "ruff", "py_compile"]) {
+        const command = `${prefix} ${option}-m ${mod}`;
+        const allowed = !prefix.startsWith("uv ") || mod === "pytest" || mod === "unittest";
+        assert.equal(validateHostCheckCommand(command).ok, allowed, command);
+      }
+    }
   }
 });
 
@@ -203,6 +223,12 @@ test("validateHostCheckCommand rejects shell injections, destructive ops, and pr
     "npx evil-package",
     "npx playwright install",
     "go test -exec 'sh -c id' ./...",
+    "python3 -c 'print(1)'",
+    "python3 -B -c 'print(1)'",
+    "python3 -B -m http.server",
+    "python3 -B",
+    "uv run python3 -B -c 'print(1)'",
+    "uv run python3 -B -m http.server",
     "NODE_OPTIONS=--require=./evil.js npm test",
     "PATH=/tmp npm test",
     "npm test 'unterminated",

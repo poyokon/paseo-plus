@@ -672,6 +672,11 @@ function isAllowedGit(args: readonly string[]): string | null {
   return `git ${sub ?? ""} 不在允许的只读验证子命令内`;
 }
 
+function isAllowedPythonArgs(args: readonly string[], allowedModules: readonly string[]): boolean {
+  const index = args[0] === "-B" ? 1 : 0;
+  return args[index] === "-m" && allowedModules.includes(args[index + 1] ?? "");
+}
+
 function isAllowedSegment(file: string, args: readonly string[]): string | null {
   const safetyErr = checkHardSafety(file, args);
   if (safetyErr) return safetyErr;
@@ -704,8 +709,8 @@ function isAllowedSegment(file: string, args: readonly string[]): string | null 
     return null;
   }
   if (file === "python" || file === "python3") {
-    if (args[0] !== "-m" || !["pytest", "unittest", "mypy", "ruff", "py_compile"].includes(args[1] ?? "")) {
-      return `${file} 仅允许 -m pytest / unittest / mypy / ruff / py_compile`;
+    if (!isAllowedPythonArgs(args, ["pytest", "unittest", "mypy", "ruff", "py_compile"])) {
+      return `${file} 仅允许 -m pytest / unittest / mypy / ruff / py_compile（可前置 -B）`;
     }
     return null;
   }
@@ -713,7 +718,7 @@ function isAllowedSegment(file: string, args: readonly string[]): string | null 
     if (args[0] !== "run") return "uv 仅允许 uv run 验证命令";
     const target = args[1];
     if (target === "pytest" || target === "mypy" || target === "ruff") return null;
-    if ((target === "python" || target === "python3") && args[2] === "-m" && ["pytest", "unittest"].includes(args[3] ?? "")) {
+    if ((target === "python" || target === "python3") && isAllowedPythonArgs(args.slice(2), ["pytest", "unittest"])) {
       return null;
     }
     return `uv run ${target ?? ""} 不在允许列表内`;
