@@ -41,6 +41,8 @@ export class InboxStore {
   private readonly override = process.env.PASEO_PLUS_ANTI_PATTERNS_PATH?.trim();
   private tail = Promise.resolve();
   private listeners = new Set<Listener>();
+  private scanBase?: InboxSnapshot;
+  private runtime: Pick<InboxSnapshot["radar"], "progress" | "result"> = {};
 
   constructor(path = pluginDataFile("design-inbox.json")) {
     this.path = path;
@@ -62,8 +64,43 @@ export class InboxStore {
     } catch { throw new Error("设计收件箱或目标路径无效，已保留原文件"); }
   }
 
+  private overlay(base: InboxSnapshot): InboxSnapshot {
+    return { ...base, radar: { ...base.radar, ...this.runtime } };
+  }
+
+  private publish(base: InboxSnapshot) {
+    if (this.scanBase) this.scanBase = base;
+    const event = this.overlay(base);
+    for (const notify of this.listeners) notify(event);
+  }
+
   async list() {
-    return snapshot(await this.read());
+    return this.enqueue(async () => this.overlay(snapshot(await this.read())));
+  }
+
+  beginScan(signal: AbortSignal) {
+    return this.enqueue(async () => {
+      const base = snapshot(await this.read());
+      signal.throwIfAborted();
+      this.scanBase = base;
+      return base;
+    });
+  }
+
+  progress(progress: NonNullable<InboxSnapshot["radar"]["progress"]>) {
+    if (!this.scanBase) return;
+    this.runtime = { progress };
+    this.publish(this.scanBase);
+  }
+
+  cancelScan(aborted: boolean) {
+    const base = this.scanBase;
+    this.scanBase = undefined;
+    this.runtime = {};
+    if (aborted && base) this.publish(base);
+    if (!aborted) {
+      for (const notify of this.listeners) notify({ error: "扫描未完成，请检查设计收件箱和文件权限后重试" });
+    }
   }
 
   subscribe(push: (event: InboxEvent) => Promise<void>, signal: AbortSignal): void {
@@ -87,20 +124,24 @@ export class InboxStore {
     });
   }
 
-  private write<T>(change: (state: InboxFile) => T | Promise<T>) {
-    const run = this.tail.then(async () => {
+  private enqueue<T>(task: () => Promise<T>) {
+    const run = this.tail.then(task);
+    this.tail = run.then(() => {}, () => {});
+    return run;
+  }
+
+  private write<T>(change: (state: InboxFile) => T | Promise<T>, committed?: (result: T) => void) {
+    return this.enqueue(async () => {
       const state = await this.read();
       const before = JSON.stringify(state);
       const result = await change(state);
-      if (before !== JSON.stringify(state)) {
-        const validated = inboxFile.parse(state);
-        await writeJsonAtomic(this.path, validated);
-        for (const notify of this.listeners) notify(snapshot(validated));
-      }
+      const changed = before !== JSON.stringify(state);
+      const validated = changed ? inboxFile.parse(state) : state;
+      if (changed) await writeJsonAtomic(this.path, validated);
+      committed?.(result);
+      if (changed || committed) this.publish(snapshot(validated));
       return result;
     });
-    this.tail = run.then(() => {}, () => {});
-    return run;
   }
 
   update(settings: Omit<Settings, "sources" | "sourceStates"> & Partial<Settings>) {
@@ -122,8 +163,11 @@ export class InboxStore {
     });
   }
 
-  collect(candidates: Candidate[], scan?: { results: ScanResult[]; target: string }) {
+  collect(candidates: Candidate[], scan?: { results: ScanResult[]; target: string; signal: AbortSignal }) {
+    let total = 0;
+    let failed = 0;
     return this.write(state => {
+      scan?.signal.throwIfAborted();
       const known = new Set([...state.suppressed, ...state.items.map(item => item.fingerprint)]);
       const topics = new Set(snapshot(state).items.flatMap(item =>
         item.source.kind === "factory-rework" ? [item.draft.title] : []));
@@ -147,15 +191,22 @@ export class InboxStore {
       if (scan && scan.target === state.settings.target) {
         for (const result of scan.results) {
           if (!state.settings.sources.some(source => JSON.stringify(source) === JSON.stringify(result.source))) continue;
+          total++;
+          if (result.state.status === "error") failed++;
           const before = added;
           result.candidates.forEach(insert);
           state.settings.sourceStates[result.source.id] = { ...result.state, addedCount: added - before };
         }
-        state.radar = { lastScan: new Date().toISOString() };
-        schedule(state);
+        if (total) {
+          state.radar = { lastScan: new Date().toISOString() };
+          schedule(state);
+        }
       }
       return { added };
-    });
+    }, scan ? ({ added }) => {
+      this.scanBase = undefined;
+      this.runtime = { result: { added, failed, total } };
+    } : undefined);
   }
 
   recover(input: Pick<Proposal, "id" | "revision">) {
