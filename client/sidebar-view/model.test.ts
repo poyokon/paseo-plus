@@ -18,7 +18,7 @@ const loader = registerHooks({
 });
 
 const insights = await import("../../shared/insights");
-const [model, shared, factoryShared, botModel, upstream, bots, supervisor, renderer, pendingStore, factoryStore] = await Promise.all([
+const [model, shared, factoryShared, botModel, upstream, bots, supervisor, renderer, pendingStore, factoryStore, secretStore] = await Promise.all([
   import("./model"),
   import("../../shared/sidebar-view"),
   import("../../shared/factory"),
@@ -29,6 +29,7 @@ const [model, shared, factoryShared, botModel, upstream, bots, supervisor, rende
   import("../../test-support/tsx-renderer"),
   import("./use-pending"),
   import("../factory/store"),
+  import("./secret-hosts"),
 ]).finally(() => loader.deregister());
 
 const {
@@ -2054,6 +2055,28 @@ test("upstream rows share activity order and recent cap with workspaces, indepen
   assert.deepEqual(mixed, [sections.recent[0], ...refs.slice(0, DEFAULT_RECENT_WORKSPACE_LIMIT - 1)]);
 });
 
+test("Bot permission signals override running and attention, including equal-time live recovery", () => {
+  const running = { status: "running", requiresAttention: false } as const;
+  const idle = chatGroups("bot", 1, running);
+  const error = chatGroups("error", 3, { status: "error", requiresAttention: true });
+  const permission = { id: "p", provider: "codex", name: "check", kind: "tool" } as const;
+  for (const signal of [{ pendingPermissions: [permission] }, { attentionReason: "permission" as const }]) {
+    const waiting = chatGroups("bot", 1, { ...running, ...signal });
+    const live = (groups: typeof idle) => new Map([["h", { upstream: new Map(),
+      sessions: new Map([["bot", JSON.parse(groups[0].title)]]) }]]);
+    for (const rows of [upstream.upstreamSections([...waiting, ...error], null, []),
+      upstream.upstreamSections([...idle, ...error], null, [], live(waiting))]) {
+      const row = rows.unread[0];
+      assert.deepEqual([row.ref.id, row.indicator, row.statusLabel, row.running, row.unread],
+        ["bot", "needs_input", "待确认", false, true]);
+      assert.equal(rows.running.length, 0);
+    }
+    const cleared = upstream.upstreamSections(waiting, null, [], live(idle));
+    assert.equal(cleared.unread.length, 0);
+    assert.equal(cleared.running[0].ref.id, "bot");
+  }
+});
+
 test("closed upstream sessions ignore stale attention, work and decisions until archived", () => {
   const closed = { status: "closed", requiresAttention: true, attentionReason: "permission",
     backgroundWork: { count: 1 }, archivedAt: null } as const;
@@ -2163,7 +2186,7 @@ test("sidebar SDK projection follows background and visible chats, mixed workspa
   const project = { hostId, ref: ref("project", "bots"), displayName: "Bots", rootPath: "/data/paseo-bots/shared/Bots" };
   const workspace = (id: string, background: boolean, hostId = "h", metadata: Record<string, string> = { "paseo-bots.bot": "demo" }) => ({
     ref: ref("workspace", id, hostId), hostId, project: ref("project", "bots", hostId), background, name: id, pinnedAt: null,
-    indicator: hostId === "h" ? "attention" : "done", metadata,
+    indicator: hostId === "h" ? "attention" : "done", metadata, labels: [],
   });
   const visible = workspace("visible", false);
   const hidden = workspace("background", true);
@@ -2180,7 +2203,14 @@ test("sidebar SDK projection follows background and visible chats, mixed workspa
   const feeds = new Map<string, import("../factory/store").FactoryHostFeed>();
   const agents = [agent("a", hidden), agent("b", visible), agent("c", visible),
     { ...agent("analysis", isolated, {}), background: true, metadata, requiresAttention: true, status: "running" }];
+  const secrets = new Map<string, Set<string>>();
   const decisions = [{ hostId, kind: "decision", workspaceId: "visible", agentId: "c", turnId: "t" }];
+  const children = new Map<string, import("./upstream").ChildSession>();
+  const sessions = new Map<string, import("./upstream").Conversation | null>();
+  const registered = new Map([
+    [hostId, { bots: [], insightsRoot: rootPath }],
+    ["remote", { bots: [], upstream: new Map(), sessions, children }],
+  ]);
   const modules: Record<string, unknown> = {
     react: { useMemo: (fn: () => unknown) => fn() },
     "@getpaseo/plugin/client": {
@@ -2191,17 +2221,17 @@ test("sidebar SDK projection follows background and visible chats, mixed workspa
     },
     "../../shared/insights": insights, "../../shared/bots": bots, "../../shared/supervisor-workspaces": supervisor,
     "./model": model, "./upstream": upstream, "../bots/model": botModel,
-    "../bots/store": { useBotList: () => ({}), useBotHosts: () => new Map([[hostId, { bots: [], insightsRoot: rootPath }]]) },
+    "../bots/store": { useBotList: () => ({}), useBotHosts: () => registered },
     "../factory/store": { useFactoryHosts: () => feeds, useFactoryFeed: () => ({ snapshot: null }) },
     "../bots/use-task-owner": { useTaskOwner: () => () => null },
-    "./use-pending": { useSidebarPending: () => ({ hostId, decisions }) },
+    "./use-pending": { useSidebarPending: () => ({ hostId, decisions, secrets }) },
   };
   const exports: Record<string, unknown> = {};
   renderer.compileTsx(new URL("./use-sidebar-data.ts", import.meta.url))(exports, id => modules[id]);
   const useData = exports.useSidebarData as typeof import("./use-sidebar-data").useSidebarData;
-  const read = (hideBotThreads = true, selectedHostId: string | null = null) => useData({
+  const read = (hideBotThreads = true, selectedHostId: string | null = null, query = "") => useData({
     groupingMode: "prefix", collapsedGroups: [], collapsedProjects: [], hideEmptyProjects: true,
-    emptySectionExpanded: true, hideBotThreads, query: "", selectedHostId, activeWorkspaceKey: null,
+    emptySectionExpanded: true, hideBotThreads, query, selectedHostId, activeWorkspaceKey: null,
     optimistic: { pinOverrides: new Map(), pendingArchives: new Map(), hitstopKeys: new Set() },
   });
   const ids = (rows: ReturnType<typeof read>["recentWorkspaces"]) =>
@@ -2225,6 +2255,24 @@ test("sidebar SDK projection follows background and visible chats, mixed workspa
   assert.deepEqual(ids(next.standardRunningWorkspaces), ["a"]);
   assert.deepEqual(ids(next.unreadWorkspaces), ["b"]);
   assert.deepEqual(ids(next.recentWorkspaces), []);
+  const normal = workspace("normal", false, "h", {});
+  normal.indicator = "running";
+  workspaces.push(normal);
+  const worker = { ...agent("worker", normal, {}), status: "running" };
+  agents.push(worker);
+  secrets.set("h", new Set(["a", "worker"]));
+  const blocked = read();
+  assert.deepEqual(ids(blocked.unreadWorkspaces).slice(0, 2).sort(), ["a", "normal"]);
+  assert.deepEqual(ids(blocked.standardRunningWorkspaces), []);
+  assert.equal(blocked.botRowContext.secretWorkspaceKeys?.has(normal.ref.key), true);
+  assert.deepEqual(ids(read(true, "h", "凭据待确认").unreadWorkspaces).sort(), ["a", "normal"]);
+  worker.status = "closed";
+  assert.deepEqual(ids(read().unreadWorkspaces), ["a", "b"]);
+  worker.status = "running";
+  secrets.clear();
+  assert.deepEqual(ids(read().standardRunningWorkspaces).sort(), ["a", "normal"]);
+  agents.pop();
+  workspaces.pop();
   agents.push(agent("ordinary", visible, {}));
   assert.equal(read().projection.totalVisibleWorkspaces, 1);
   agents.pop();
@@ -2257,6 +2305,38 @@ test("sidebar SDK projection follows background and visible chats, mixed workspa
   assert.equal(read().pendingSignals.get(ordinary.ref.key)?.kind, "factory");
   feeds.clear();
   assert.deepEqual(ids(read().factoryTaskWorkspaces), []);
+
+  // Colliding agent IDs across hosts, and multiple approvals within one Bot workspace.
+  const remoteRoot = agent("a", shared);
+  const own = { ...agent("own", shared), attentionReason: "permission" };
+  agents.push(remoteRoot, own);
+  children.set("child", { parentId: "a", waiting: true, updatedAt: "today" });
+  secrets.set("remote", new Set(["child", "ordinary", "sibling", "sleep"]));
+  const local = read(true, "h");
+  assert.deepEqual(ids(local.unreadWorkspaces), []);
+  assert.deepEqual(ids(local.standardRunningWorkspaces), ["a"]);
+  assert.equal(local.hiddenUnreadCount, 4);
+  assert.equal(local.botRowContext.secretWorkspaceKeys?.size, 0);
+  const remote = read(true, "remote");
+  assert.deepEqual(ids(remote.unreadWorkspaces).sort(), ["a", "ordinary", "own", "sibling"]);
+  assert.equal(remote.hiddenUnreadCount, 0);
+  assert.equal(read().hiddenUnreadCount, 0);
+  assert.deepEqual(ids(read(true, "remote", "凭据待确认").unreadWorkspaces).sort(), ["a", "ordinary", "sibling"]);
+  secrets.clear();
+  assert.equal(read(true, "h").hiddenUnreadCount, 2);
+  assert.deepEqual(ids(read(true, "remote", "子代理待确认").unreadWorkspaces), ["a"]);
+  remoteRoot.status = "closed";
+  own.status = "closed";
+  secrets.set("remote", new Set(["child", "a", "own", "sleep"]));
+  assert.equal(read(true, "h").hiddenUnreadCount, 0);
+  assert.deepEqual(ids(read(true, "remote").unreadWorkspaces), []);
+  remoteRoot.status = "running";
+  sessions.set("a", null);
+  assert.equal(read(true, "h").hiddenUnreadCount, 0);
+  sessions.clear();
+  assert.equal(read(true, "h").hiddenUnreadCount, 1);
+  hosts[1].status = "offline";
+  assert.equal(read(true, "h").hiddenUnreadCount, 0);
 });
 
 function factoryFrame(hostId: string, runs: Partial<import("../../shared/factory").FactoryRun>[]) {
@@ -2298,6 +2378,7 @@ function hostClient(rpc = async (_contract: unknown, _input: unknown) => ({ ok: 
   const streams: { push(value: unknown): void; close(): void; releases: number }[] = [];
   const client = {
     rpc,
+    paseo: { hosts: { list: async () => ({ self: { serverId: "h" } }) } },
     subscribe(_contract: unknown, _input: unknown, push: (value: unknown) => void, options: { onClosed(event: object): void }) {
       const stream = { push, close: () => options.onClosed({}), releases: 0 };
       streams.push(stream);
@@ -2306,6 +2387,74 @@ function hostClient(rpc = async (_contract: unknown, _input: unknown) => ({ ok: 
   } as unknown as import("@getpaseo/plugin/client").PluginClientContext;
   return { client, streams };
 }
+
+test("the sidebar lifecycle registers and releases its installation's secret watch", async () => {
+  const { client, streams } = hostClient();
+  const stop = pendingStore.connectSidebarPending(client);
+  try {
+    await Promise.resolve();
+    streams[1].push({ agents: [{ agentId: "active", count: 0, hasPending: true }] });
+    assert.deepEqual(secretStore.secretHosts.read().get("h"), new Set(["active"]));
+  } finally {
+    stop();
+  }
+  assert.equal(secretStore.secretHosts.read().size, 0);
+  assert.deepEqual(streams.map(stream => stream.releases), [1, 1]);
+});
+
+test("secret subscriptions use installation identity, clear on disconnect and ignore stale frames", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const hosts = ["h", "remote"].map(serverId => ({ serverId, status: "online" as const }));
+  const frame = (hasPending: boolean, count = 0) => ({ agents: [{ agentId: "same", count, hasPending }] });
+  const clients = hosts.map(({ serverId }) => {
+    const { client, streams } = hostClient();
+    const paseo = { hosts: { list: async () => ({ self: { serverId } }) } } as unknown as typeof client.paseo;
+    const stop = secretStore.connectSidebarSecrets({ subscribe: client.subscribe, paseo });
+    t.after(stop);
+    return { streams, stop };
+  });
+  await Promise.resolve();
+  const [a, b] = clients;
+  const read = (filter?: string[]) => secretStore.collectSecrets(secretStore.secretHosts.read(), hosts, filter);
+  a.streams[0].push(frame(true));
+  b.streams[0].push(frame(false, 1));
+  assert.deepEqual(read(), new Map([["h", new Set(["same"])]]));
+  assert.equal(read(["remote"]).size, 0);
+  b.streams[0].push(frame(true, 1));
+  a.streams[0].push({ agents: [] });
+  assert.deepEqual([...read().keys()], ["remote"]);
+  b.streams[0].close();
+  assert.equal(read().size, 0);
+  assert.equal(b.streams[0].releases, 1);
+  t.mock.timers.tick(501);
+  await Promise.resolve();
+  b.streams[1].push(frame(true));
+  b.streams[0].push(frame(false));
+  assert.deepEqual([...read().keys()], ["remote"]);
+  b.streams[1].push(frame(false, 1));
+  assert.equal(read().size, 0);
+  b.stop();
+  b.stop();
+  assert.equal(b.streams[1].releases, 1);
+  b.streams[1].push(frame(true));
+  assert.equal(read().size, 0);
+});
+
+test("secret requests on a running Bot or active descendant recover without changing the cached row", () => {
+  const groups = chatGroups("bot", 1, { status: "running" });
+  const child = { parentId: "bot", waiting: false, updatedAt: "today" };
+  const children = new Map([["child", child], ["leaf", { ...child, parentId: "child" }]]);
+  const hosts = new Map([["h", { upstream: new Map(), sessions: new Map(), children }]]);
+  const read = (id: string) => upstream.upstreamSections(upstream.mergeUpstreamConversations(
+    groups, hosts, undefined, new Map([["h", new Set([id])]])), null, []);
+  for (const id of ["bot", "child", "leaf"]) {
+    const row = read(id).unread[0];
+    assert.deepEqual([row.ref.id, row.indicator, row.statusLabel, row.running], ["bot", "needs_input", "凭据待确认", false]);
+  }
+  children.delete("child");
+  assert.equal(read("leaf").running[0].ref.id, "bot");
+  assert.equal(read("").unread.length, 0);
+});
 
 test("pending decisions route identical turns to the selected host and roll back isolated RPC errors", async t => {
   const hosts = ["h", "remote"].map(serverId => ({ serverId, status: "online" as const }));

@@ -10,6 +10,7 @@ const { registerBotHost, botHosts } = await import("./host-registry");
 const { buildBotHostIndexes, resolveWorkspaceBot, resolveBotProjectDisplayName, newBotDraft } = await import("./model");
 const { botRecordSchema, BOT_ID_METADATA_KEY } = await import("../../shared/bots");
 const { botWorkspaceThreadGroup, shouldHideBotWorkspace } = await import("../sidebar-view/model");
+const { upstreamSections } = await import("../sidebar-view/upstream");
 const { taskOwnerLookup } = await import("../../shared/bot-workspaces");
 const { compileTsx, createRenderer, collectText, findAll } = await import("../../test-support/tsx-renderer");
 
@@ -231,6 +232,14 @@ test("upstream feed reconciles pages, live updates and reconnects independently 
     tick();
     assert.ok(read().get("new"));
   }
+  const open = { ...chat, id: "new", status: "running", requiresAttention: false };
+  for (const pendingPermissions of [[], [{ id: "p" }], []]) {
+    push({ kind: "upsert", agent: { ...open, pendingPermissions } });
+    tick();
+    const row = read().get("new")!;
+    assert.deepEqual([row.indicator, row.unread, row.running], pendingPermissions.length
+      ? ["needs_input", true, false] : ["running", false, true]);
+  }
   observer.snapshot(page([chat]));
   tick();
   assert.equal(read().get("older"), null);
@@ -246,6 +255,64 @@ test("upstream feed reconciles pages, live updates and reconnects independently 
   assert.equal(botHosts.read().size, 0);
   assert.deepEqual([releases, stops, unlistens], [2, 2, 2]);
   assert.ok(calls.every(call => call.signal.aborted));
+});
+
+test("background child permissions bubble only through live, acyclic Bot parents", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { feed, streams } = fixture();
+  const root = { id: "root", workspaceId: "background", status: "running", updatedAt: "2026-01-05",
+    labels: { "paseo-bots.bot": "demo" }, title: "root" };
+  const child = { ...root, id: "child", background: true, parentAgentId: "root", labels: {} };
+  const leaf = { ...child, id: "leaf", parentAgentId: null, labels: { "paseo.parent-agent-id": "child" },
+    pendingPermissions: [{ id: "p" }] };
+  const page = (...agents: object[]) => ({ entries: agents.map(agent => ({ agent })), pageInfo: {} });
+  let push!: (event: object) => void;
+  let observer!: { snapshot(data: unknown): void };
+  const client = { rpc: async () => [], paseo: {
+    observeEvents: () => ({ ready: Promise.resolve(), subscribe: () => () => {}, release: async () => {} }),
+    agents: {
+      list: async () => ({ ...page(leaf, root, child), subscription: {
+        subscribe(value: typeof observer) { observer = value; return () => {}; }, release: async () => {},
+      } }),
+      subscribe(listener: typeof push) { push = listener; return () => {}; },
+    },
+  } } as unknown as PluginClientContext;
+  const unregister = registerBotHost(client, feed);
+  t.after(() => { unregister(); feed.dispose(); });
+  streams[0].push(snapshot);
+  await Promise.resolve();
+  const put = (agent: object) => push({ kind: "upsert", agent });
+  const check = (waiting: boolean) => {
+    t.mock.timers.tick(50);
+    const rows = upstreamSections([], null, [], botHosts.read());
+    assert.deepEqual(Object.values(rows).flat().map(row => row.ref.id), ["root"]);
+    assert.equal(rows.unread.length, Number(waiting));
+    assert.equal(rows.running.length, Number(!waiting));
+    const matches = upstreamSections([], null, [], botHosts.read(), ["子代理待确认"]).unread;
+    assert.equal(matches.length, Number(waiting));
+    if (waiting) assert.deepEqual([matches[0].running, matches[0].indicator], [false, "needs_input"]);
+  };
+  check(true);
+  put({ ...leaf, pendingPermissions: [] });
+  check(false);
+  put({ ...child, attentionReason: "permission" });
+  check(true);
+  put(child);
+  check(false);
+  for (const patch of [{ status: "closed" }, { archivedAt: "now" }, { parentAgentId: "leaf" },
+    { labels: { "paseo.parent-server-id": "other" } }]) {
+    put(leaf);
+    put({ ...child, ...patch });
+    check(false);
+    put(child);
+    check(true);
+  }
+  push({ kind: "remove", agentId: "leaf" });
+  check(false);
+  put(leaf);
+  check(true);
+  observer.snapshot(page(root, child));
+  check(false);
 });
 
 test("bot avatar key status and CompanionPicker isolate React Query keys per hostId", async () => {
