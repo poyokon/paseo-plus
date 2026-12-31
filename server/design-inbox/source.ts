@@ -2,7 +2,7 @@ import { lookup } from "node:dns/promises";
 import type { IncomingMessage } from "node:http";
 import { get } from "node:https";
 import { BlockList, isIP } from "node:net";
-import { sourceUrl } from "../../shared/design-inbox";
+import { defaultSources, sourceUrl } from "../../shared/design-inbox";
 import { withAbort } from "../next-prompt/predictor";
 import { DesignError } from "./completion";
 
@@ -17,6 +17,19 @@ for (const subnet of ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
 export function publicAddress(ip: string) {
   if (isIP(ip) === 4) return !reserved.check(ip);
   return isIP(ip) === 6 && /^[23]/.test(ip) && !reserved.check(ip, "ipv6");
+}
+
+const trustedPages = new Set(defaultSources.map(source => source.url));
+const fakeIP = new BlockList();
+fakeIP.addSubnet("198.18.0.0", 15);
+
+export function selectSourceAddress(url: URL, records: readonly { address: string }[]) {
+  if (records.length && records.every(({ address }) => publicAddress(address))) return records[0].address;
+  if (records.length && records.every(({ address }) => isIP(address) === 4 && fakeIP.check(address))) {
+    if (trustedPages.has(url.href)) return records[0].address;
+    throw new DesignError("自定义信源解析到 Fake-IP，已拦截。请为该域名配置真实公网解析");
+  }
+  throw new DesignError("域名解析到内网或保留地址，已拦截。请检查信源和 DNS 设置");
 }
 
 type Controller = { abort(): void; pause(): void; resume(): void; rawHeaders: string[] };
@@ -49,7 +62,7 @@ function pinnedDispatcher(url: URL, address: string, signal: AbortSignal) {
         else handler.onError(error);
       };
       const request = get({
-        hostname: address, port: url.port || 443, servername: url.hostname, agent: false, signal,
+        hostname: address, port: url.port || 443, servername: url.hostname, rejectUnauthorized: true, agent: false, signal,
         path: url.pathname + url.search, headers: { Host: url.host, "Accept-Encoding": "identity", "User-Agent": "Paseo-Design/2" },
       }, response => {
         body = response;
@@ -81,11 +94,9 @@ function pinnedDispatcher(url: URL, address: string, signal: AbortSignal) {
 export async function fetchText(input: string, signal: AbortSignal) {
   const url = new URL(sourceUrl.parse(input));
   const records = await withAbort(lookup(url.hostname, { all: true, order: "ipv4first" }), signal);
-  if (!records.length || !records.every(record => publicAddress(record.address))) {
-    throw new DesignError("域名解析到内网或保留地址，已拦截。请检查信源和 DNS 设置");
-  }
+  const address = selectSourceAddress(url, records);
   const options = { redirect: "error" as const, signal: signal as NonNullable<RequestInit["signal"]>,
-    dispatcher: pinnedDispatcher(url, records[0].address, signal) };
+    dispatcher: pinnedDispatcher(url, address, signal) };
   const response = await fetch(url.href, options as unknown as RequestInit);
   if (!response.ok || !response.body || !/^(text\/|application\/(?:xhtml\+xml|xml))/i.test(response.headers.get("content-type") ?? "text/plain")) {
     await response.body?.cancel();
