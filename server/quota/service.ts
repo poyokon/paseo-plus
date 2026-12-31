@@ -1,3 +1,4 @@
+import { backgroundPaseo } from "../background-paseo";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -225,11 +226,11 @@ export class QuotaService {
     this.now = now;
   }
 
-  async read(paseo: unknown, forceRefresh = false): Promise<QuotaSnapshot> {
+  async read(paseo: unknown, forceRefresh = false, background = paseo): Promise<QuotaSnapshot> {
     if (!this.closed) {
-      this.paseo = paseo;
+      this.paseo = background;
       this.lastPageAt = this.now();
-      if (forceRefresh || this.lastPageAt - this.lastAttemptAt >= FRESH_MS) this.startRefresh();
+      if (forceRefresh || this.lastPageAt - this.lastAttemptAt >= FRESH_MS) this.startRefresh(paseo);
       this.schedule();
       if (this.inFlight) await waitFor(this.inFlight, 4000);
     }
@@ -272,10 +273,10 @@ export class QuotaService {
     if (typeof timer !== "number") timer.unref?.();
   }
 
-  private startRefresh(): void {
+  private startRefresh(paseo = this.paseo): void {
     if (this.inFlight) return;
     this.lastAttemptAt = this.now();
-    this.inFlight = this.refresh(this.paseo).finally(() => { this.inFlight = undefined; });
+    this.inFlight = this.refresh(paseo).finally(() => { this.inFlight = undefined; });
   }
 
   private async refresh(paseo: unknown): Promise<void> {
@@ -426,6 +427,6 @@ export class QuotaService {
 
 export function registerQuota(server: PluginServerContext): () => Promise<void> {
   const service = new QuotaService();
-  server.handle(readQuotaRpc, ({ forceRefresh }, { paseo }) => service.read(paseo, forceRefresh));
+  server.handle(readQuotaRpc, ({ forceRefresh }, context) => service.read(context.paseo, forceRefresh, backgroundPaseo(server, context)));
   return () => service.close();
 }

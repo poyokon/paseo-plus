@@ -1,8 +1,16 @@
-import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const LIVE_SPEED_SCREEN_ID = "live-speed";
 export const LIVE_SPEED_BUCKET_MS = 10_000;
+export const LIVE_RATE_WINDOW_MS = 10_000;
+export const LIVE_RATE_SECONDARY_MS = 60_000;
+export const LIVE_HOST_STALE_MS = 15_000;
+
+export function liveRateFor(output10s: number): number {
+  return output10s / (LIVE_RATE_WINDOW_MS / 1_000);
+}
+
 export const LIVE_SPEED_WINDOWS = [30, 60] as const;
 
 export const LiveSpeedWindowSchema = z.union([z.literal(30), z.literal(60)]);
@@ -29,6 +37,8 @@ export const LiveSpeedBucketSchema = z.object({
 export type LiveSpeedBucket = z.infer<typeof LiveSpeedBucketSchema>;
 
 export const LiveSpeedAgentSchema = z.object({
+  output10s: nonNegInt.optional(),
+  output60s: nonNegInt.optional(),
   key: z.string().min(1),
   agentId: z.string().nullable(),
   sessionId: z.string().nullable(),
@@ -59,6 +69,8 @@ export const LiveSpeedAgentSchema = z.object({
 export type LiveSpeedAgent = z.infer<typeof LiveSpeedAgentSchema>;
 
 export const LiveSpeedProviderSummarySchema = z.object({
+  output10s: nonNegInt.optional(),
+  output60s: nonNegInt.optional(),
   provider: z.string().min(1),
   source: LiveSpeedSourceSchema,
   throughput60s: nonNegNumber,
@@ -79,6 +91,8 @@ export const LiveSpeedSnapshotSchema = z.object({
   startAt: nonNegInt,
   buckets: z.array(LiveSpeedBucketSchema),
   now: z.object({
+    output10s: nonNegInt.optional(),
+    output60s: nonNegInt.optional(),
     throughput60s: nonNegNumber,
     liveTokPerSec: nonNegNumber,
     inputPerMin: nonNegInt,
@@ -125,6 +139,26 @@ export const watchLiveSpeedSummary = defineSubscription({
   event: LiveSpeedSummarySchema,
 });
 
+export const LIVE_SPEED_VIEW_SETTINGS_ID = "live-speed-view";
+export const SidebarRateModeSchema = z.enum(["combined", "split"]);
+export type SidebarRateMode = z.infer<typeof SidebarRateModeSchema>;
+
+export const liveSpeedViewSettingsSchema = z.object({
+  sidebarRateMode: SidebarRateModeSchema.default("combined"),
+});
+export type LiveSpeedViewSettings = z.infer<typeof liveSpeedViewSettingsSchema>;
+
+export const DEFAULT_LIVE_SPEED_VIEW_SETTINGS: LiveSpeedViewSettings = {
+  sidebarRateMode: "combined",
+};
+
+export const liveSpeedViewSettings = defineSettings({
+  id: LIVE_SPEED_VIEW_SETTINGS_ID,
+  scope: "device",
+  version: 1,
+  schema: liveSpeedViewSettingsSchema,
+});
+
 export interface LiveSpeedHeadlineRate {
   rate: number;
   mode: "live" | "idle";
@@ -142,6 +176,10 @@ export function resolveAgentDisplayRate(
   agent: LiveSpeedAgent,
   now?: number,
 ): LiveSpeedAgentRate {
+  if (agent.output10s !== undefined) {
+    const rate = liveRateFor(agent.output10s);
+    return { rate, mode: rate > 0 ? "live" : "idle" };
+  }
   if (agent.status !== "running") {
     return { rate: 0, mode: "idle" };
   }
@@ -152,13 +190,14 @@ export function resolveAgentDisplayRate(
   if (agent.waiting === "tool" && now !== undefined && (outputAt === null || now - outputAt > TOOL_BRIDGE_MS)) {
     return { rate: 0, mode: "idle" };
   }
-  if (agent.waiting === null && agent.liveTokPerSec !== null && agent.liveTokPerSec > 0) {
+  if (agent.waiting === null && agent.liveTokPerSec !== null &&
+    agent.liveTokPerSec > 0 && Number.isFinite(agent.liveTokPerSec)) {
     if (now !== undefined && (outputAt === null || now - outputAt > DECODE_BRIDGE_MS)) {
       return { rate: 0, mode: "idle" };
     }
     return { rate: agent.liveTokPerSec, mode: "live" };
   }
-  if (agent.decodeTokPerSec !== null && agent.decodeTokPerSec > 0) {
+  if (agent.decodeTokPerSec !== null && agent.decodeTokPerSec > 0 && Number.isFinite(agent.decodeTokPerSec)) {
     if (now !== undefined && (outputAt === null || now - outputAt > DECODE_BRIDGE_MS)) {
       return { rate: 0, mode: "idle" };
     }
@@ -171,13 +210,17 @@ export function isAgentActivelyOutputting(
   agent: LiveSpeedAgent,
   now: number,
 ): boolean {
-  return resolveAgentDisplayRate(agent, now).rate > 0;
+  return agent.status === "running" && agent.waiting === null && resolveAgentDisplayRate(agent, now).rate > 0;
 }
 
 export function resolveHeadlineRate(
-  snapshot: Pick<LiveSpeedSnapshot, "agents" | "generatedAt"> & { now: Pick<LiveSpeedSnapshot["now"], "liveTokPerSec"> } | null | undefined,
+  snapshot: Pick<LiveSpeedSnapshot, "agents" | "generatedAt"> & { now: Pick<LiveSpeedSnapshot["now"], "liveTokPerSec" | "output10s"> } | null | undefined,
 ): LiveSpeedHeadlineRate {
   if (!snapshot) return { rate: 0, mode: "idle" };
+  if (snapshot.now.output10s !== undefined) {
+    const rate = liveRateFor(snapshot.now.output10s);
+    return { rate, mode: rate > 0 ? "live" : "idle" };
+  }
   let activeSum = 0;
   for (const agent of snapshot.agents) {
     const { rate } = resolveAgentDisplayRate(agent, snapshot.generatedAt);

@@ -24,6 +24,7 @@ export interface AgentSecretsStore {
   secrets: SecretMetadata[];
   toolsReady: boolean;
   creating: boolean;
+  request?: SecretListSnapshot["request"];
   pending: SecretApproval | null;
   deciding: boolean;
   decide(id: string, approve: boolean): Promise<boolean>;
@@ -34,7 +35,11 @@ export interface AgentSecretsStore {
   revokeAll(): Promise<number>;
 }
 
-export function useAgentSecrets(agentId: string): AgentSecretsStore {
+export function secretInputQueryKey(hostId: string, agentId: string) {
+  return ["paseo-plus", "secret-input", hostId, agentId] as const;
+}
+
+export function useAgentSecrets(agentId: string, hostId = ""): AgentSecretsStore {
   const queryClient = useQueryClient();
   const listRpc = useRpc(listSecretsRpc);
   const createRpc = useRpc(createSecretRpc);
@@ -43,7 +48,7 @@ export function useAgentSecrets(agentId: string): AgentSecretsStore {
   const revokeRpc = useRpc(revokeSecretRpc);
   const revokeAllRpc = useRpc(revokeAllSecretsRpc);
 
-  const queryKey = useMemo(() => ["paseo-plus", "secret-input", agentId] as const, [agentId]);
+  const queryKey = useMemo(() => secretInputQueryKey(hostId, agentId), [hostId, agentId]);
   const watchInput = useMemo(() => ({ agentId }), [agentId]);
 
   const query = useQuery<SecretListSnapshot>({
@@ -94,6 +99,7 @@ export function useAgentSecrets(agentId: string): AgentSecretsStore {
     secrets: query.data?.secrets ?? [],
     toolsReady: query.data?.toolsReady ?? false,
     creating,
+    request: query.data?.request,
     pending: query.data?.pending ?? null,
     deciding: decision.isPending,
     async decide(id, approve) {

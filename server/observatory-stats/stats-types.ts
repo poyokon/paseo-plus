@@ -2,11 +2,15 @@ import { statsTimeZoneSchema, type StatsMetrics, type StatsTool } from "../../sh
 
 export type StatsHour = StatsMetrics & { hour: string };
 
-export type StatsAttribution = StatsMetrics & { agentId: string; hour: string; lastActiveAt: string };
+export interface StatsIdentity { provider?: string; model?: string }
+
+export type StatsAttribution = StatsMetrics & StatsIdentity & { agentId: string; hour: string; lastActiveAt: string };
 
 export interface StatsToolHour { hour: string; tools: StatsTool[]; kinds?: StatsTool[] }
 export type StatsAgentMetadata = Partial<Pick<StatsDirectoryAgent, "provider" | "model" | "projectKey" | "projectName" | "title">>;
 export interface StatsAgentRecord extends StatsAgentMetadata {
+  activeIdentity?: StatsIdentity;
+  maxTurnIdentity?: StatsIdentity;
   agentId: string; lastKey: string | null; maxTurnMs: number; maxTurnAt: string | null; updatedAt: number;
 }
 export interface StatsDirectoryAgent {

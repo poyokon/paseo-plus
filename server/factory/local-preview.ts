@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import {
   FactoryPreviewEnvSchema,
   FactoryTestReportSchema,
+  type FactoryPreview,
   type FactoryRun,
   type FactoryPreviewEnv,
   type FactoryTestReport,
@@ -267,13 +268,42 @@ export class LocalReportServer {
   async writeEvidenceIndex(run: FactoryRun): Promise<string | null> {
     const base = await this.ensureStarted();
     if (!base) return null;
+    const summarizePreview = (preview: FactoryPreview | null | undefined) =>
+      preview
+        ? {
+            status: preview.status,
+            source: preview.source,
+            url: preview.url,
+            note: preview.note,
+            updatedAt: preview.updatedAt,
+          }
+        : null;
     const checks = run.checkRuns.map(({ id, repoId, command, exitCode, summary, logUrl }) => ({
       id, repoId, command, exitCode, summary,
       report: logUrl && /^chk_[a-f0-9-]+$/.test(id)
         ? base + "/reports/" + sanitizeSlug(run.id) + "/" + id + ".txt" : null,
     }));
-    return this.writeTextReport(run.id, "evidence-" + run.revision + "-" + randomUUID() + ".json",
-      JSON.stringify({ runId: run.id, revision: run.revision, checks, builderClaims: run.build?.proofs ?? [], gaps: run.review?.unverified ?? [] }));
+    const repoPreviews = run.repos
+      .filter((repo) => Boolean(repo.preview))
+      .map((repo) => ({
+        projectId: repo.projectId,
+        alias: repo.alias,
+        projectName: repo.projectName,
+        ...summarizePreview(repo.preview)!,
+      }));
+    return this.writeTextReport(
+      run.id,
+      "evidence-" + run.revision + "-" + randomUUID() + ".json",
+      JSON.stringify({
+        runId: run.id,
+        revision: run.revision,
+        checks,
+        preview: summarizePreview(run.preview),
+        ...(repoPreviews.length > 0 ? { repoPreviews } : {}),
+        builderClaims: run.build?.proofs ?? [],
+        gaps: run.review?.unverified ?? [],
+      }),
+    );
   }
 
   async writeTextReport(runId: string, filename: string, content: string): Promise<string | null> {

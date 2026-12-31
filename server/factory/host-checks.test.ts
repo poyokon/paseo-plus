@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { createServer as createNetServer } from "node:net";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { tmpdir } from "node:os";
@@ -22,6 +22,8 @@ const {
   HostChecksManager,
   buildSyncTarArgs,
   collectWorktreeDiff,
+  collectWorktreeFingerprint,
+  inferCheckKind,
   parseHostCheckOutput,
   resolveRemotePreviewFetch,
   runHostCheck,
@@ -95,6 +97,7 @@ test("validateHostCheckCommand allows standard verification/build/test commands 
     ["yarn lint", "check"],
     ["bun test src/a.test.ts", "test"],
     ["node --test server/factory/host-checks.test.ts", "test"],
+    ["node --check server/factory/host-checks.test.ts", "check"],
     ["npx tsc --noEmit", "check"],
     ["npx --no-install vitest run", "test"],
     ["npx jest --runInBand", "test"],
@@ -114,9 +117,25 @@ test("validateHostCheckCommand allows standard verification/build/test commands 
     ["cargo test --workspace", "test"],
     ["cargo clippy", "check"],
     ["git diff --check", "check"],
+    ["git diff --numstat server/factory/runner.test.ts", "check"],
+    ["git diff --stat build/output.js", "check"],
+    ["git status --short tests/test_exec.py", "check"],
+    ["eslint server/factory/runner.test.ts", "check"],
+    ["npx eslint src/foo.test.ts", "check"],
+    ["./node_modules/.bin/eslint src/foo.test.ts", "check"],
+    ["ruff check tests/test_exec.py", "check"],
+    ["uv run ruff check tests/", "check"],
+    ["python3 -m mypy tests/test_exec.py", "check"],
+    ["python3 -m unittest discover -s tests -v", "test"],
+    ["npm run test:factory-ui", "test"],
+    ["npm run check -- server/factory/runner.test.ts", "check"],
+    ["npm run build -- --outDir test-dist", "build"],
+    ["go vet ./tests/...", "check"],
+    ["cargo clippy --tests", "check"],
     ["git status --short", "check"],
     ["NODE_ENV=test npm run check", "check"],
     ["npx tsc --noEmit && node --test demo.test.ts", "test"],
+    ["npm run typecheck && git diff --numstat server/factory/runner.test.ts", "check"],
     ["./node_modules/.bin/tsc --noEmit", "check"],
   ] as const;
 
@@ -136,6 +155,28 @@ test("validateHostCheckCommand allows standard verification/build/test commands 
   if (customDeclared.ok) {
     assert.equal(customDeclared.matchedDeclared, true);
     assert.equal(customDeclared.kind, "test");
+  }
+});
+
+test("inferCheckKind classifies commands by executable and subcommand rather than path arguments", () => {
+  const cases = [
+    ["git diff --numstat origin/main...HEAD -- server/factory/runner.test.ts", "check"],
+    ["git diff --stat build/dist/app.js", "check"],
+    ["python3 -B -m unittest discover -s tests -v", "test"],
+    ["python3 -B -m mypy tests/test_exec.py", "check"],
+    ["uv run --extra dev pytest tests/test_exec.py", "test"],
+    ["uv run --no-sync ruff check tests/test_exec.py", "check"],
+    ["pnpm exec eslint server/factory/runner.test.ts", "check"],
+    ["pnpm exec vitest run server/factory/runner.test.ts", "test"],
+    ["bunx jest src/foo.test.ts", "test"],
+    ["make build", "build"],
+    ["make test", "test"],
+    ["make lint", "check"],
+    ["npm run check -- build/index.ts tests/foo.test.ts", "check"],
+  ] as const;
+
+  for (const [cmd, expected] of cases) {
+    assert.equal(inferCheckKind(cmd), expected, `unexpected inferCheckKind for ${cmd}`);
   }
 });
 
@@ -749,6 +790,52 @@ test("runHostCheck executes real commands, serves full logs, enforces timeout/ab
   }
 });
 
+test("close preserves remote previews for a new manager to restore and explicitly release by run", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "factory-preview-reload-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(join(cwd, "compose.yaml"), "services: {}\n");
+  await writeFile(join(cwd, ".paseo-factory.json"), JSON.stringify({
+    version: 1, target: "remote-docker", preview: { composeFile: "compose.yaml" },
+  }));
+  const settings = FactorySettingsSchema.parse({
+    dockerEnvironments: [{ id: "test", name: "Test", sshHost: "preview.test", previewDomain: "preview.test" }],
+  });
+  const calls: string[] = [];
+  const createManager = () => new HostChecksManager({
+    reportsRoot: join(cwd, "reports"),
+    execFile: async (file, args) => {
+      if (file === "ssh") calls.push(args.at(-1)!);
+      return { stdout: "", stderr: "" };
+    },
+  });
+  const original = createManager();
+  const first = await original.syncHybridPreview({ runId: "one", cwd, settings });
+  const other = await original.syncHybridPreview({ runId: "one--other", cwd, settings });
+  assert.equal(first.status, "ready");
+  assert.equal(other.status, "ready");
+  assert.ok(first.remoteLease && other.remoteLease);
+  const beforeClose = calls.length;
+  await original.close();
+  await original.close();
+  await assert.rejects(original.releaseRunPreview("one", ["one"]), /无法确认/);
+  assert.equal(calls.length, beforeClose);
+
+  const restored = createManager();
+  t.after(() => restored.close());
+  const env = settings.dockerEnvironments[0]!;
+  restored.restorePreviewLease("one", "one", JSON.parse(JSON.stringify(first)), env);
+  restored.restorePreviewLease("one--other", "one--other", other, env);
+  assert.equal(calls.length, beforeClose);
+  await restored.releaseRunPreview("one", ["one"]);
+  await restored.releaseRunPreview("one");
+  assert.equal(calls.length, beforeClose + 1);
+  assert.ok(calls.at(-1)!.includes("# factory-lease " + first.remoteLease.marker));
+  assert.match(calls.at(-1)!, /compose -p 'paseo-one' -f 'compose.yaml'.*down -v.*rm -rf/);
+  await restored.releaseRunPreview("one--other", ["one--other"]);
+  assert.equal(calls.length, beforeClose + 2);
+  assert.ok(calls.at(-1)!.includes("# factory-lease " + other.remoteLease.marker));
+});
+
 test("Hybrid preview manager handles unavailable, local-host ready/failed, and remote-docker on-demand/failure without throwing", async (t) => {
   if (!(await canBindLoopback())) {
     t.skip("loopback bind EPERM in sandbox");
@@ -1023,6 +1110,158 @@ test("collectWorktreeDiff gathers tracked, committed, renamed, binary, untracked
     assert.equal(fallback.baseSha, null);
     assert.equal(fallback.branch, "feat/demo-diff");
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("collectWorktreeDiff handles clean/unborn repos and fails closed when git queries fail", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-factory-diff-failclosed-"));
+  const repo = join(root, "repo");
+  const unborn = join(root, "unborn");
+  const nonGit = join(root, "not-a-git-repo");
+  await Promise.all([mkdir(repo), mkdir(unborn), mkdir(nonGit)]);
+
+  try {
+    const baseSha = await initGitRepo(repo);
+    const clean = await collectWorktreeDiff({ cwd: repo, baseSha });
+    assert.deepEqual(clean.files, []);
+    assert.equal(clean.patch, "");
+    assert.equal(clean.truncated, false);
+
+    await execFileAsync("git", ["init", "-b", "main"], { cwd: unborn });
+    const unbornClean = await collectWorktreeDiff({ cwd: unborn });
+    assert.deepEqual(unbornClean.files, []);
+    assert.equal(unbornClean.patch, "");
+
+    // Non-git directory and missing directory must throw instead of returning empty diff
+    await assert.rejects(() => collectWorktreeDiff({ cwd: nonGit }), /git /);
+    await assert.rejects(() => collectWorktreeDiff({ cwd: join(root, "missing-dir") }), /git /);
+
+    // strictBaseSha throws on unresolvable or malformed baseSha even when worktree is clean with new commits
+    await writeFile(join(repo, "committed.txt"), "new committed change\n", "utf8");
+    await execFileAsync("git", ["add", "committed.txt"], { cwd: repo });
+    await execFileAsync("git", ["commit", "-m", "feat: committed file"], { cwd: repo });
+    const nonStrictFallback = await collectWorktreeDiff({ cwd: repo, baseSha: "deadbeef0000" });
+    assert.equal(nonStrictFallback.baseSha, null);
+    assert.deepEqual(nonStrictFallback.files, []);
+    await assert.rejects(
+      () => collectWorktreeDiff({ cwd: repo, baseSha: "deadbeef0000", strictBaseSha: true }),
+      /无法解析指定基线提交 deadbeef0000/,
+    );
+    await assert.rejects(
+      () => collectWorktreeDiff({ cwd: repo, baseSha: "--bad-ref", strictBaseSha: true }),
+      /无法解析指定基线提交 --bad-ref/,
+    );
+    const strictValid = await collectWorktreeDiff({ cwd: repo, baseSha, strictBaseSha: true });
+    assert.equal(strictValid.baseSha, baseSha);
+    assert.equal(strictValid.files.some((item) => item.path === "committed.txt"), true);
+    const strictNoBase = await collectWorktreeDiff({ cwd: repo, baseSha: null, strictBaseSha: true });
+    assert.equal(strictNoBase.baseSha, null);
+    assert.deepEqual(strictNoBase.files, []);
+
+    // Triggering maxBuffer limit on diff/status queries must fail closed
+    await writeFile(join(repo, "README.md"), "# demo\nline 2 updated for overflow test\n", "utf8");
+    await assert.rejects(
+      () => collectWorktreeDiff({ cwd: repo, baseSha, maxBufferBytes: 12 }),
+      /git diff|git status|maxBuffer/i,
+    );
+
+    // Corrupted git index must fail closed
+    await writeFile(join(repo, ".git", "index"), "corrupt-index-bytes", "utf8");
+    await assert.rejects(() => collectWorktreeDiff({ cwd: repo, baseSha }), /git /);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("collectWorktreeFingerprint detects content, staged, binary, rename, symlink, untracked, commit, and fails closed", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-factory-fp-"));
+  const repo = join(root, "repo");
+  const unborn = join(root, "unborn");
+  const nonGit = join(root, "not-a-git-repo");
+  await Promise.all([mkdir(repo), mkdir(unborn), mkdir(nonGit)]);
+
+  const manager = new HostChecksManager();
+  try {
+    await initGitRepo(repo);
+    const initial = await manager.collectWorktreeFingerprint({ cwd: repo });
+    assert.match(initial, /^[a-f0-9]{64}$/);
+    assert.equal(await collectWorktreeFingerprint({ cwd: repo }), initial, "fingerprint must be deterministic");
+
+    // Same-line-count, same-byte-length in-place edit changes fingerprint; reverting restores exact fingerprint
+    await writeFile(join(repo, "README.md"), "# demo\nline X\n", "utf8");
+    const sameLineEdit = await collectWorktreeFingerprint({ cwd: repo });
+    assert.notEqual(sameLineEdit, initial);
+    await writeFile(join(repo, "README.md"), "# demo\nline 2\n", "utf8");
+    assert.equal(await collectWorktreeFingerprint({ cwd: repo }), initial);
+
+    // Staged-only change (working tree restored to HEAD while index holds modification) changes fingerprint
+    await writeFile(join(repo, "README.md"), "# demo\nline S\n", "utf8");
+    await execFileAsync("git", ["add", "README.md"], { cwd: repo });
+    const stagedAndWorktree = await collectWorktreeFingerprint({ cwd: repo });
+    await writeFile(join(repo, "README.md"), "# demo\nline 2\n", "utf8");
+    const stagedOnly = await collectWorktreeFingerprint({ cwd: repo });
+    assert.notEqual(stagedOnly, initial);
+    assert.notEqual(stagedOnly, stagedAndWorktree);
+    await execFileAsync("git", ["reset", "HEAD", "--", "README.md"], { cwd: repo });
+    assert.equal(await collectWorktreeFingerprint({ cwd: repo }), initial);
+
+    // Binary file same-size edit changes fingerprint
+    await writeFile(join(repo, "blob.bin"), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+    await execFileAsync("git", ["add", "blob.bin"], { cwd: repo });
+    await execFileAsync("git", ["commit", "-m", "chore: add binary"], { cwd: repo });
+    const afterCommit = await collectWorktreeFingerprint({ cwd: repo });
+    assert.notEqual(afterCommit, initial);
+    await writeFile(join(repo, "blob.bin"), Buffer.from([0x00, 0x01, 0x02, 0x04]));
+    const binaryMutated = await collectWorktreeFingerprint({ cwd: repo });
+    assert.notEqual(binaryMutated, afterCommit);
+
+    // Untracked file creation and in-place content change
+    await writeFile(join(repo, "extra.txt"), "aaa\n", "utf8");
+    const withUntrackedA = await collectWorktreeFingerprint({ cwd: repo });
+    assert.notEqual(withUntrackedA, binaryMutated);
+    await writeFile(join(repo, "extra.txt"), "bbb\n", "utf8");
+    const withUntrackedB = await collectWorktreeFingerprint({ cwd: repo });
+    assert.notEqual(withUntrackedB, withUntrackedA);
+
+    // Rename changes fingerprint
+    await execFileAsync("git", ["mv", "rename-me.txt", "moved.txt"], { cwd: repo });
+    const afterRename = await collectWorktreeFingerprint({ cwd: repo });
+    assert.notEqual(afterRename, withUntrackedB);
+
+    // Symlink target change changes fingerprint
+    await symlink("README.md", join(repo, "link.txt"));
+    const withLinkA = await collectWorktreeFingerprint({ cwd: repo });
+    assert.notEqual(withLinkA, afterRename);
+    await unlink(join(repo, "link.txt"));
+    await symlink("moved.txt", join(repo, "link.txt"));
+    const withLinkB = await collectWorktreeFingerprint({ cwd: repo });
+    assert.notEqual(withLinkB, withLinkA);
+
+    // Working-tree deletion changes fingerprint
+    await unlink(join(repo, "delete-me.txt"));
+    const afterDelete = await collectWorktreeFingerprint({ cwd: repo });
+    assert.notEqual(afterDelete, withLinkB);
+
+    // Unborn repo works and detects staged/untracked changes
+    await execFileAsync("git", ["init", "-b", "main"], { cwd: unborn });
+    const unbornEmpty = await collectWorktreeFingerprint({ cwd: unborn });
+    assert.match(unbornEmpty, /^[a-f0-9]{64}$/);
+    await writeFile(join(unborn, "first.txt"), "hello\n", "utf8");
+    const unbornUntracked = await collectWorktreeFingerprint({ cwd: unborn });
+    assert.notEqual(unbornUntracked, unbornEmpty);
+    await execFileAsync("git", ["add", "first.txt"], { cwd: unborn });
+    const unbornStaged = await collectWorktreeFingerprint({ cwd: unborn });
+    assert.notEqual(unbornStaged, unbornUntracked);
+
+    // Fails closed on non-git dir, missing dir, maxBuffer overflow, and corrupt git index
+    await assert.rejects(() => collectWorktreeFingerprint({ cwd: nonGit }), /git /);
+    await assert.rejects(() => collectWorktreeFingerprint({ cwd: join(root, "does-not-exist") }), /git /);
+    await assert.rejects(() => collectWorktreeFingerprint({ cwd: repo, maxBufferBytes: 8 }), /git /);
+    await writeFile(join(repo, ".git", "index"), "corrupt-index-bytes", "utf8");
+    await assert.rejects(() => collectWorktreeFingerprint({ cwd: repo }), /git /);
+  } finally {
+    await manager.close();
     await rm(root, { recursive: true, force: true });
   }
 });

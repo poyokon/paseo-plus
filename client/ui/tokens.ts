@@ -101,3 +101,8 @@ export function fieldStyle(theme: PluginTheme) {
 export function popoverSize(compact: boolean) {
   return { width: compact ? "100%" as const : 420, maxWidth: "100%" as const };
 }
+
+export const learningLayout = {
+  maxWidth: 1176, single: 660, wide: 900, display: 38, compactDisplay: 28,
+  hero: { background: "#183e36", foreground: "#f3fff7", muted: "#c3dcd4", accent: "#a9f0ce" },
+} as const;

@@ -25,6 +25,7 @@ const examples = await import("../client/observatory/preview");
 const { sampleFingerprint } = examples;
 const deviceQueue = await import("../client/sidebar-view/device-queue");
 const todoModel = await import("../client/todos/model");
+const todoHostRegistry = await import("../client/todos/host-registry");
 const todoContracts = await import("../shared/todos");
 const todoText = await import("../shared/todo-text");
 const bots = await import("../shared/bots");
@@ -134,7 +135,7 @@ function renderTodos(compact: boolean, night: boolean, device = todoDevice()) {
       assert.equal(settings, todoContracts.todoViewSettings);
       return device;
     },
-    useAgent: () => null, useAgents: () => [], useProjects: () => [{ key: "p", id: "p" }, { key: "q", id: "q" }],
+    useAgent: () => null, useAgents: () => [], useHosts: () => [], useProjects: () => [{ key: "p", id: "p" }, { key: "q", id: "q" }],
     useProject: ({ id }: { id: string }) => ({ displayName: id === "p" ? "项目甲" : "项目乙" }), useComposer: () => composer,
     useWorkspaces: () => active ? [{ id: "w" }] : [],
     useSubscription: (contract: unknown, _: unknown, set: (value: unknown) => void) => {
@@ -158,7 +159,7 @@ function renderTodos(compact: boolean, night: boolean, device = todoDevice()) {
         Object.assign(todo, patch.changes);
         const { projectId, assigneeBotId } = patch.changes;
         if (projectId !== undefined) todo.projectName = projectId && (projectId === "p" ? "项目甲" : "项目乙");
-        if (assigneeBotId !== undefined) todo.assigneeBotName = assigneeBotId && (assigneeBotId === "b" ? "助手甲" : "助手乙");
+        if (assigneeBotId !== undefined) todo.assigneeBotName = assigneeBotId && (assigneeBotId === "b" ? "助手甲" : assigneeBotId === "paseo-bots:b" ? "原版助手甲" : "助手乙");
         return todo;
       }
       if (contract === todoContracts.createTodo) return {};
@@ -175,8 +176,14 @@ function renderTodos(compact: boolean, night: boolean, device = todoDevice()) {
   Object.assign(modules, {
     "../../shared/bots": bots, "../../shared/todos": todoContracts, "../../shared/todo-text": todoText,
     "../observatory/preview": examples, "../ui/primitives": load("ui/primitives"), "./model": todoModel,
-    "../bots/store": { useBotList: () => ({ snapshot: { hostId: host.id, bots: [{ id: "b", name: "助手甲", runtime: {} }, { id: "c", name: "助手乙", runtime: {} }] } }) },
+    "../bots/use-upstream": { useUpstreamBots: () => ({ data: { bots: [{ id: "b", name: "助手甲" }] } }) },
+    "../bots/store": {
+      useBotList: () => ({ snapshot: { hostId: host.id, bots: [{ id: "b", name: "助手甲", runtime: {} }, { id: "c", name: "助手乙", runtime: {} }] } }),
+      useBotHosts: () => new Map(),
+    },
+    "./host-registry": { ...todoHostRegistry, useTodoHosts: () => new Map(), getTodoHost: () => undefined },
   });
+  modules["../insights/projects"] = { useVisibleProjects: (modules["@getpaseo/plugin/client"] as { useProjects: unknown }).useProjects };
   const dialogs = load("todos/dialogs");
   modules["./dialogs"] = dialogs;
   modules["../sidebar-view/device-queue"] = deviceQueue;
@@ -262,7 +269,8 @@ test("inline project and Bot choices replace and clear independently, preserving
   await choose("项目 · 项目甲", "项目乙", { projectId: "q" });
   await choose("负责 Bot · 助手甲", "助手乙", { assigneeBotId: "c" });
   await choose("项目 · 项目乙", "无项目", { projectId: null });
-  await choose("负责 Bot · 助手乙", "未分配", { assigneeBotId: null });
+  await choose("负责 Bot · 助手乙", "助手甲 · 原版", { assigneeBotId: "paseo-bots:b" });
+  await choose("负责 Bot · 原版助手甲", "未分配", { assigneeBotId: null });
   button("项目 · 无项目");
   button("负责 Bot · 未分配");
   assert.equal(todo.source.workspaceId, "w");
@@ -422,6 +430,7 @@ test("renders todos in " + (compact ? "compact" : "wide") + (night ? " dark" : "
   host.id = examples.PREVIEW_SERVER_ID;
   tree = renderer.rerender();
   if (!night) press("深色示例");
+  press("详情");
   const foreground = ui.readableSurfaceTheme(theme).colors.foreground;
   press("复制续接提示词");
   await Promise.resolve();
@@ -629,6 +638,12 @@ test("renders execution and Token panels in " + (compact ? "compact" : "wide") +
     assert.match(collectText(tree), /模型.*厂商.*Harness.*项目.*工具/);
     if (dimension === "tools") assert.match(collectText(tree), /shell/);
   }
+  const acp = buildStatsSnapshot({ now, range: "7d", utcOffsetMinutes: 0, running: new Map(),
+    directory: [{ ...directory[0], provider: "dsh", model: '["deepseek-official","deepseek-flash"]' }],
+    hours: [], attributions: [], toolHours: [], records: [], directoryTruncated: false, observedSince: stamp, contentSince: stamp });
+  const modelText = collectText(render(detail, { dimension: "models", stats: acp }));
+  assert.match(modelText, /DeepSeek-V4\.1-Flash/);
+  assert.doesNotMatch(modelText, /deepseek-official/);
   const duel = render(load("observatory/stats-compare").StatsCompare);
   assert.match(collectText(duel), /能力雷达.*产出.*效率.*质量.*投入/);
   (findPressables(duel, "交换左右")[0].props.onPress as () => void)();

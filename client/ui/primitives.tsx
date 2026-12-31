@@ -127,8 +127,8 @@ export function SegmentedControl<T extends string>({ theme, options, value, onCh
   </View>;
 }
 
-export function SearchField({ theme, value, onChangeText, ...props }: Themed &
-  ComponentProps<typeof TextInput> & { value: string; onChangeText(value: string): void }) {
+export function SearchField({ theme, value, onChangeText, minTargetSize, ...props }: Themed &
+  ComponentProps<typeof TextInput> & { value: string; onChangeText(value: string): void; minTargetSize?: number }) {
   const { color, fontSize, ...box } = fieldStyle(theme);
   return <View style={{ ...box, flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: 0 }}>
     <Icon name="Search" size={16} color={theme.colors.foregroundMuted} />
@@ -136,7 +136,10 @@ export function SearchField({ theme, value, onChangeText, ...props }: Themed &
       placeholderTextColor={theme.colors.foregroundMuted} value={value} onChangeText={onChangeText}
       style={{ color, fontSize, minWidth: 0, flex: 1, paddingVertical: space.sm }} {...props} />
     {value.length > 0 && <Pressable accessibilityLabel="清空搜索" accessibilityRole="button"
-      onPress={() => onChangeText("")} hitSlop={6} style={{ padding: space.sm }}>
+      onPress={() => onChangeText("")} hitSlop={6}
+      style={minTargetSize
+        ? { minWidth: minTargetSize, minHeight: minTargetSize, alignItems: "center", justifyContent: "center" }
+        : { padding: space.sm }}>
       <Icon name="X" size={16} color={theme.colors.foregroundMuted} />
     </Pressable>}
   </View>;

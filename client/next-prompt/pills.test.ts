@@ -23,17 +23,20 @@ const loader = registerHooks({
   },
 });
 
-const [{ createPrefillController }, storeModule, sharedModule, { createComposerInputs }] = await Promise.all([
+const [prefillModule, storeModule, sharedModule, { createComposerInputs }] = await Promise.all([
   import("./prefill"),
   import("./store"),
   import("../../shared/next-prompt"),
   import("../web"),
 ]).finally(() => loader.deregister());
+const { createPrefillController } = prefillModule;
 
 const {
   connectNextPromptStore,
   createEligiblePredictionController,
+  getAgentState,
   getAllStates,
+  getNextPromptStore,
   subscribeEligible,
   subscribeEligibleInvalidation,
   subscribeStore,
@@ -479,6 +482,164 @@ test("a concurrent desktop edit or rejected synchronization never advances the b
   }
 });
 
+interface MockPromptNode {
+  nodeType: number;
+  nodeValue?: string;
+  textContent?: string;
+  childNodes?: MockPromptNode[];
+  attrs?: Record<string, string>;
+  getAttribute?: (name: string) => string | null;
+}
+
+function makeParagraphs(text: string): MockPromptNode[] {
+  if (text === "") {
+    return [{ nodeType: 1, childNodes: [{ nodeType: 1 }] }];
+  }
+  return text.split(/\r\n?|\n/).map((line) => ({
+    nodeType: 1,
+    childNodes: line === "" ? [{ nodeType: 1 }] : [{ nodeType: 3, nodeValue: line }],
+  }));
+}
+
+function promptEditorFixture(initial = "") {
+  const inputs = createComposerInputs({ OS: "web" })!;
+  const focusCalls: Array<{ selection: { start: number; end: number } } | undefined> = [];
+  const attrs = new Map<string, string>([["contenteditable", "true"]]);
+  if (initial === "") attrs.set("data-empty", "");
+  const editor = {
+    isConnected: true,
+    isContentEditable: true,
+    children: makeParagraphs(initial),
+    getClientRects: () => [{}],
+    hasAttribute: (name: string) => attrs.has(name),
+    getAttribute: (name: string) => attrs.get(name) ?? null,
+    setText(text: string) {
+      if (text === "") attrs.set("data-empty", "");
+      else attrs.delete("data-empty");
+      editor.children = makeParagraphs(text);
+    },
+    closest: (selector: string) => selector === "[data-prompt-editor]" ? editor : null,
+  };
+  const editors = [editor];
+  const baseComposer = createMockComposer(initial);
+  const composer: MockComposer & {
+    insertText(text: string): void;
+    focus(options?: { selection: { start: number; end: number } }): Promise<void>;
+  } = {
+    prompt: baseComposer.prompt,
+    setPromptCalls: baseComposer.setPromptCalls,
+    setPrompt(text: string) {
+      composer.prompt = text;
+      composer.setPromptCalls.push(text);
+      editor.setText(text);
+    },
+    insertText(text: string) {
+      composer.prompt += text;
+      editor.setText(composer.prompt);
+    },
+    async focus(options?: { selection: { start: number; end: number } }) {
+      focusCalls.push(options);
+    },
+  };
+  type Listener = (event: { target: unknown }) => void;
+  const listeners = new Map<string, Listener>();
+  const release = inputs.bind(batch.agentId, {
+    closest: (selector: string) => selector === '[data-testid="message-input-root"]' ? {
+      querySelectorAll: (query: string) => query === "[data-prompt-editor]" ? editors : [],
+      addEventListener: (name: string, fn: Listener) => listeners.set(name, fn),
+      removeEventListener: (name: string) => listeners.delete(name),
+    } : null,
+  })!;
+  const controller = createPrefillController(() => composer, inputs.get);
+  return { inputs, controller, composer, editor, editors, attrs, focusCalls, release, listeners };
+}
+
+test("desktop prompt editor supports auto prefill, cycle, clear, select and multiline selection focus", () => {
+  const { controller, composer, editor, focusCalls, release } = promptEditorFixture("");
+  const multiBatch = makeState({
+    agentId: batch.agentId,
+    status: "ready",
+    updatedAt: "t-prosemirror",
+    suggestions: [
+      makeSuggestion("s1", "第一条", "第一行\n\n第三行"),
+      makeSuggestion("s2", "第二条", "补充回归测试"),
+    ],
+  });
+  controller.handleState(multiBatch, true);
+  assert.equal(composer.prompt, "第一行\n\n第三行");
+  assert.equal(editor.hasAttribute("data-empty"), false);
+  assert.equal(controller.get(batch.agentId)?.lastFilledPrompt, "第一行\n\n第三行");
+  assert.equal(focusCalls.length, 0);
+
+  assert.equal(controller.cycle(batch.agentId, multiBatch.suggestions), "cycled");
+  assert.equal(composer.prompt, "补充回归测试");
+  assert.deepEqual(focusCalls, [{ selection: { start: 6, end: 6 } }]);
+
+  assert.equal(controller.clearAndReset(batch.agentId), true);
+  assert.equal(composer.prompt, "");
+  assert.equal(editor.hasAttribute("data-empty"), true);
+
+  assert.equal(controller.select(batch.agentId, "手动填入"), true);
+  assert.equal(composer.prompt, "手动填入");
+  assert.deepEqual(focusCalls, [
+    { selection: { start: 6, end: 6 } },
+    { selection: { start: 4, end: 4 } },
+  ]);
+  release();
+});
+
+test("desktop prompt editor reads token pills by data-token-source and preserves user draft", () => {
+  const { controller, composer, editor, attrs } = promptEditorFixture("");
+  composer.prompt = "检查 @src/app.ts 报错";
+  attrs.delete("data-empty");
+  editor.children = [{
+    nodeType: 1,
+    childNodes: [
+      { nodeType: 3, nodeValue: "检查 " },
+      {
+        nodeType: 1,
+        getAttribute: (name: string) => name === "data-token-source" ? "@src/app.ts" : null,
+        childNodes: [{ nodeType: 3, nodeValue: "app.ts" }],
+      },
+      { nodeType: 3, nodeValue: " 报错" },
+    ],
+  }];
+  controller.handleState(batch, true);
+  assert.equal(composer.prompt, "检查 @src/app.ts 报错");
+  assert.equal(controller.get(batch.agentId)?.lastFilledPrompt, null);
+  assert.equal(controller.select(batch.agentId, " 补充测试"), true);
+  assert.equal(composer.prompt, "检查 @src/app.ts 报错 补充测试");
+});
+
+test("desktop prompt editor blocks IME composition from descendant nodes and guards read-only or stale writes", () => {
+  const { controller, composer, editor, attrs, listeners } = promptEditorFixture("");
+  const descendantTextNode = {
+    parentElement: {
+      closest: (selector: string) => selector === "[data-prompt-editor]" ? editor : null,
+    },
+  };
+  listeners.get("compositionstart")!({ target: descendantTextNode });
+  controller.handleState(batch, true);
+  assert.equal(composer.prompt, "");
+  listeners.get("compositionend")!({ target: descendantTextNode });
+
+  attrs.set("aria-readonly", "true");
+  controller.handleState(batch, true);
+  assert.equal(composer.prompt, "");
+  attrs.delete("aria-readonly");
+
+  editor.isContentEditable = false;
+  controller.handleState(batch, true);
+  assert.equal(composer.prompt, "");
+  editor.isContentEditable = true;
+
+  // If SDK setPrompt fails to update the visible ProseMirror DOM, prefill must fail without advancing state
+  composer.setPrompt = (text: string) => { composer.prompt = text; };
+  controller.handleState(batch, true);
+  assert.equal(controller.get(batch.agentId)?.lastFilledPrompt, null);
+  assert.equal(controller.get(batch.agentId)?.appliedUpdatedAt, null);
+});
+
 test("manual insertion verifies a changed snapshot before closing and never retries on focus failure", async () => {
   let draft = "已有草稿";
   let ignore = true;
@@ -637,9 +798,10 @@ test("eligible event triggers refreshNextPromptRpc with auto=true and turnId for
   const rpcCalls: RecordedRefreshCall[] = [];
   let storeNotifications = 0;
 
+  const sub = createMockSubscriptionClient();
   const unsubscribeStore = subscribeStore(() => {
     storeNotifications += 1;
-  });
+  }, sub.client);
 
   const eligibleController = createEligiblePredictionController(
     {
@@ -658,9 +820,8 @@ test("eligible event triggers refreshNextPromptRpc with auto=true and turnId for
     { pollIntervalMs: 60_000 },
   );
 
-  const unsubscribeEligible = subscribeEligible(eligibleController.handleEligible);
-  const unsubscribeInvalidation = subscribeEligibleInvalidation(eligibleController.clearPending);
-  const sub = createMockSubscriptionClient();
+  const unsubscribeEligible = subscribeEligible(eligibleController.handleEligible, sub.client);
+  const unsubscribeInvalidation = subscribeEligibleInvalidation(eligibleController.clearPending, sub.client);
   const stopStore = connectNextPromptStore(sub.client);
 
   try {
@@ -681,7 +842,7 @@ test("eligible event triggers refreshNextPromptRpc with auto=true and turnId for
       turnId: "turn-1",
     });
     // eligible must NOT write into suggestion state Map or notify store subscribers
-    assert.equal(getAllStates().length, 0);
+    assert.equal(getAllStates(sub.client).length, 0);
     assert.equal(storeNotifications, 0);
 
     // 2. Duplicate eligible for same agentId + turnId -> deduplicated (no extra RPC)
@@ -797,9 +958,9 @@ test("pending eligible triggers on workspaceLayout change and cross-workspace fo
     { pollIntervalMs: 15 },
   );
 
-  const unsubscribeEligible = subscribeEligible(eligibleController.handleEligible);
-  const unsubscribeInvalidation = subscribeEligibleInvalidation(eligibleController.clearPending);
   const sub = createMockSubscriptionClient();
+  const unsubscribeEligible = subscribeEligible(eligibleController.handleEligible, sub.client);
+  const unsubscribeInvalidation = subscribeEligibleInvalidation(eligibleController.clearPending, sub.client);
   const stopStore = connectNextPromptStore(sub.client);
 
   try {
@@ -899,9 +1060,9 @@ test("pending eligible is cleared on remove, upsert, or snapshot before focus re
     { pollIntervalMs: 60_000 },
   );
 
-  const unsubscribeEligible = subscribeEligible(eligibleController.handleEligible);
-  const unsubscribeInvalidation = subscribeEligibleInvalidation(eligibleController.clearPending);
   const sub = createMockSubscriptionClient();
+  const unsubscribeEligible = subscribeEligible(eligibleController.handleEligible, sub.client);
+  const unsubscribeInvalidation = subscribeEligibleInvalidation(eligibleController.clearPending, sub.client);
   const stopStore = connectNextPromptStore(sub.client);
 
   try {
@@ -1014,9 +1175,9 @@ test("expired pending eligible entry is dropped without triggering RPC on focus"
     },
   );
 
-  const unsubscribeEligible = subscribeEligible(eligibleController.handleEligible);
-  const unsubscribeInvalidation = subscribeEligibleInvalidation(eligibleController.clearPending);
   const sub = createMockSubscriptionClient();
+  const unsubscribeEligible = subscribeEligible(eligibleController.handleEligible, sub.client);
+  const unsubscribeInvalidation = subscribeEligibleInvalidation(eligibleController.clearPending, sub.client);
   const stopStore = connectNextPromptStore(sub.client);
 
   try {
@@ -1068,7 +1229,7 @@ test("connectNextPromptStore onEligible option forwards eligible events directly
     assert.deepEqual(received, [
       { agentId: "agent-x", workspaceId: null, turnId: "turn-9" },
     ]);
-    assert.equal(getAllStates().length, 0);
+    assert.equal(getAllStates(sub.client).length, 0);
   } finally {
     stopStore();
   }
@@ -1113,9 +1274,9 @@ test("client diagnostic trace logs stay sanitized and record subscription, eligi
     { pollIntervalMs: 60_000 },
   );
 
-  const unsubscribeEligible = subscribeEligible(eligibleController.handleEligible);
-  const unsubscribeInvalidation = subscribeEligibleInvalidation(eligibleController.clearPending);
   const sub = createMockSubscriptionClient();
+  const unsubscribeEligible = subscribeEligible(eligibleController.handleEligible, sub.client);
+  const unsubscribeInvalidation = subscribeEligibleInvalidation(eligibleController.clearPending, sub.client);
   const stopStore = connectNextPromptStore(sub.client);
 
   try {
@@ -1308,4 +1469,228 @@ test("focused automatic predictions respect drafts, focus changes and invalidati
   assert.equal(calls, 0);
   t.mock.timers.tick(1);
   assert.equal(calls, 1);
+});
+
+test("multi-host next-prompt stores isolate snapshots, removes, eligible events, and disconnects per client", () => {
+  const subA = createMockSubscriptionClient();
+  const subB = createMockSubscriptionClient();
+  const eligibleA: string[] = [];
+  const eligibleB: string[] = [];
+  let notificationsA = 0;
+  let notificationsB = 0;
+
+  const unsubStoreA = subscribeStore(() => { notificationsA++; }, subA.client);
+  const unsubStoreB = subscribeStore(() => { notificationsB++; }, subB.client);
+  const stopA = connectNextPromptStore(subA.client, {
+    onEligible: (event) => eligibleA.push(`${event.agentId}:${event.turnId}`),
+  });
+  const stopB = connectNextPromptStore(subB.client, {
+    onEligible: (event) => eligibleB.push(`${event.agentId}:${event.turnId}`),
+  });
+
+  try {
+    const stateA = makeState({
+      agentId: "shared-agent",
+      workspaceId: "ws-a",
+      status: "ready",
+      updatedAt: "2026-12-29T00:00:01Z",
+      suggestions: [makeSuggestion("a1", "主机A建议", "在主机 A 上执行检查")],
+    });
+    const stateB = makeState({
+      agentId: "shared-agent",
+      workspaceId: "ws-b",
+      status: "ready",
+      updatedAt: "2026-12-29T00:00:02Z",
+      suggestions: [makeSuggestion("b1", "主机B建议", "在主机 B 上执行部署")],
+    });
+
+    // 1. Host A snapshot populates only Host A
+    subA.emit({ kind: "snapshot", items: [stateA] });
+    assert.equal(getAgentState("shared-agent", subA.client)?.suggestions[0]?.prompt, "在主机 A 上执行检查");
+    assert.equal(getAgentState("shared-agent", subB.client), undefined);
+    assert.equal(notificationsA, 1);
+    assert.equal(notificationsB, 0);
+
+    // 2. Host B snapshot clears only Host B, never Host A
+    subB.emit({ kind: "snapshot", items: [stateB] });
+    assert.equal(getAgentState("shared-agent", subA.client)?.suggestions[0]?.prompt, "在主机 A 上执行检查");
+    assert.equal(getAgentState("shared-agent", subB.client)?.suggestions[0]?.prompt, "在主机 B 上执行部署");
+    assert.equal(notificationsA, 1);
+    assert.equal(notificationsB, 1);
+
+    // 3. Host B empty snapshot must NOT wipe Host A
+    subB.emit({ kind: "snapshot", items: [] });
+    assert.equal(getAllStates(subA.client).length, 1);
+    assert.equal(getAllStates(subB.client).length, 0);
+
+    // 4. Re-populate Host B, then eligible events stay isolated per host
+    subB.emit({ kind: "upsert", item: stateB });
+    subA.emit({ kind: "eligible", agentId: "shared-agent", workspaceId: "ws-a", turnId: "t-a" });
+    subB.emit({ kind: "eligible", agentId: "shared-agent", workspaceId: "ws-b", turnId: "t-b" });
+    assert.deepEqual(eligibleA, ["shared-agent:t-a"]);
+    assert.deepEqual(eligibleB, ["shared-agent:t-b"]);
+
+    // 5. Host A remove and disconnect do not affect Host B
+    subA.emit({ kind: "remove", agentId: "shared-agent" });
+    assert.equal(getAgentState("shared-agent", subA.client), undefined);
+    assert.equal(getAgentState("shared-agent", subB.client)?.suggestions[0]?.prompt, "在主机 B 上执行部署");
+
+    subA.emit({ kind: "upsert", item: stateA });
+    assert.equal(getAllStates(subA.client).length, 1);
+    stopA();
+    assert.equal(getAllStates(subA.client).length, 0);
+    assert.equal(getAgentState("shared-agent", subB.client)?.suggestions[0]?.prompt, "在主机 B 上执行部署");
+    assert.equal(getNextPromptStore(subB.client).getAllStates().length, 1);
+  } finally {
+    unsubStoreA();
+    unsubStoreB();
+    stopA();
+    stopB();
+  }
+});
+
+test("concurrent mountNextPromptPills instances isolate prefill, pills, and disconnect across two hosts", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { compileFunction } = await import("node:vm");
+  const ts = (await import("typescript")).default;
+  const React = await import("react");
+  const jsxRuntime = await import("react/jsx-runtime");
+  const { settingsRpc } = await import("@getpaseo/plugin");
+
+  const compile = (rel: string) => {
+    const { outputText } = ts.transpileModule(readFileSync(new URL(rel, import.meta.url), "utf8"), {
+      fileName: rel,
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+    });
+    return compileFunction(outputText, ["exports", "require"]) as (
+      exports: Record<string, unknown>,
+      require: (id: string) => unknown,
+    ) => unknown;
+  };
+
+  const compatExports: Record<string, unknown> = {};
+  compile("../ui/composer-pill-compat.ts")(compatExports, (id) => {
+    if (id === "@getpaseo/plugin/client/ui") return { copyText: async () => {} };
+    throw new Error(`Unexpected compat import: ${id}`);
+  });
+  const pillsExports: Record<string, unknown> = {};
+  compile("./pills.tsx")(pillsExports, (id) => {
+    if (id === "react") return React;
+    if (id === "react/jsx-runtime") return jsxRuntime;
+    if (id === "react-native") return {
+      ActivityIndicator: () => null,
+      Platform: { OS: "ios" },
+      Pressable: () => null,
+      Text: () => null,
+      View: () => null,
+    };
+    if (id === "@tanstack/react-query") return { useMutation: () => ({ mutate() {}, isPending: false }) };
+    if (id === "@getpaseo/plugin") return { settingsRpc };
+    if (id === "@getpaseo/plugin/client") return { useComposer: () => ({ context: "agent" }), useComposers: () => [] };
+    if (id === "@getpaseo/plugin/client/ui") return { copyText: async () => {}, Icon: () => null, ScrollView: () => null, useToast: () => ({ show() {}, error() {} }) };
+    if (id === "../../shared/next-prompt") return sharedModule;
+    if (id === "../ui/composer-pill-compat") return compatExports;
+    if (id === "../web") return { createComposerInputs: () => undefined };
+    if (id === "../ui/primitives") return { Badge: () => null, Button: () => null, Notice: () => null, SectionHeader: () => null, row: {} };
+    if (id === "../ui/tokens") return { font: {}, popoverSize: () => ({}), space: {} };
+    if (id === "./prefill") return prefillModule;
+    if (id === "./store") return storeModule;
+    throw new Error(`Unexpected pills import: ${id}`);
+  });
+
+  const { mountNextPromptPills } = pillsExports as {
+    mountNextPromptPills: (client: unknown) => () => void;
+  };
+
+  function makeHost(agentId: string) {
+    const sub = createMockSubscriptionClient();
+    const composer = createMockComposer("");
+    const pills = new Map<string, { label?: string }>();
+    const rpcCalls: unknown[] = [];
+    const client = {
+      subscribe: sub.client.subscribe,
+      composers(selector: { agentId?: string; focused?: true }) {
+        if ("focused" in selector) return [composer];
+        return selector.agentId === agentId ? [composer] : [];
+      },
+      async rpc(contract: unknown, input: unknown) {
+        if (contract === refreshNextPromptRpc) {
+          rpcCalls.push(input);
+          return { ok: true, error: null };
+        }
+        return {
+          status: "ready",
+          values: { ...sharedModule.DEFAULT_NEXT_PROMPT_SETTINGS, autoFillEmptyComposer: true },
+        };
+      },
+      addComposerPill(spec: { id: string; button: { label?: string } }) {
+        pills.set(spec.id, spec.button);
+        return {
+          update(patch: { label?: string }) { pills.set(spec.id, patch); },
+          remove() { pills.delete(spec.id); },
+        };
+      },
+      paseo: {
+        observeEvents: () => ({
+          ready: Promise.resolve(),
+          subscribe: () => () => {},
+          release: async () => {},
+        }),
+        agents: {
+          ref: () => ({ workspaceId: "ws-1", refresh: async () => null }),
+        },
+      },
+    };
+    return { sub, composer, pills, rpcCalls, client };
+  }
+
+  const hostA = makeHost("agent-shared");
+  const hostB = makeHost("agent-shared");
+  const unmountA = mountNextPromptPills(hostA.client);
+  const stopA = connectNextPromptStore(hostA.client);
+  const unmountB = mountNextPromptPills(hostB.client);
+  const stopB = connectNextPromptStore(hostB.client);
+
+  try {
+    await Promise.resolve();
+    hostA.sub.emit({
+      kind: "snapshot",
+      items: [makeState({
+        agentId: "agent-shared",
+        workspaceId: "ws-a",
+        status: "ready",
+        updatedAt: "t-a-1",
+        suggestions: [makeSuggestion("sa1", "A1", "来自主机 A 的预填")],
+      })],
+    });
+    assert.equal(hostA.composer.prompt, "来自主机 A 的预填");
+    assert.equal(hostB.composer.prompt, "");
+    assert.equal(hostA.pills.size > 0, true);
+    assert.equal(hostB.pills.size, 0);
+
+    hostB.sub.emit({
+      kind: "snapshot",
+      items: [makeState({
+        agentId: "agent-shared",
+        workspaceId: "ws-b",
+        status: "ready",
+        updatedAt: "t-b-1",
+        suggestions: [makeSuggestion("sb1", "B1", "来自主机 B 的预填")],
+      })],
+    });
+    assert.equal(hostA.composer.prompt, "来自主机 A 的预填");
+    assert.equal(hostB.composer.prompt, "来自主机 B 的预填");
+
+    // Host A disconnecting clears Host A prefill & pills, while Host B stays untouched
+    stopA();
+    assert.equal(hostA.composer.prompt, "");
+    assert.equal(hostA.pills.size, 0);
+    assert.equal(hostB.composer.prompt, "来自主机 B 的预填");
+    assert.equal(hostB.pills.size > 0, true);
+  } finally {
+    unmountA();
+    stopA();
+    unmountB();
+    stopB();
+  }
 });

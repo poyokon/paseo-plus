@@ -1,3 +1,6 @@
+import { backgroundPaseo } from "../background-paseo";
+import { upstreamOwnerId } from "../../shared/upstream-bots";
+import { UpstreamBots } from "./upstream";
 import { messageIds } from "../../shared/bot-messages";
 import { assertHome, assertNewHome, backgroundWorkspace, boundWorkspaceId, canRegisterHome, checkFactoryHome, isWorkspacePermitted, readWorkspace, verifyBoundHome, verifyHomeAgent } from "./background";
 import { AvatarGenerator, AvatarKeyStore } from "./avatar";
@@ -12,23 +15,34 @@ import {
   BOT_BACKGROUND_METADATA_KEY, BOT_TOPIC_WORKSPACE_METADATA_KEY,
   adoptBotAgentRpc, allowsBotProject, botBindingIssue, botChatRpc, botProviderModel, botRecordSchema, boundBotId,
   closeBotThreadRpc, commitBotDraftRpc, createBotRpc, createBotThreadRpc, deleteBotRpc, ensureBotAgentRpc,
-  findBotAgentRpc, getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, listBotsRpc, normalizeProviderId,
+  findBotAgentRpc, getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, listBotsRpc, normalizeProviderId, upstreamBotId, isUpstreamRoutine,
   pinBotThreadRpc, renameBotThreadRpc, selectBotThreadRpc,
   upsertBotScheduleRpc, deleteBotScheduleRpc, toggleBotScheduleRpc, runBotScheduleRpc,
   handoffBotThreadRpc, readBotHandoffRpc, updateBotRpc, watchBotsSubscription,
   botChatSubmission, botDraftSubmission, type BotDraft, type BotImage, type BotRecord, type BotThreadRef,
 } from "../../shared/bots";
-import { createBotAutonomy, type FactoryBotsBridge } from "./autonomy";
+import { createBotAutonomy, type CreateScheduledThreadOptions, type FactoryBotsBridge } from "./autonomy";
 import {
   handoffBotThread, isBusyBotThread, shouldAutoHandoff,
   type HandoffInput, type HandoffOptions, type HandoffWorkspaceContext, type WorkspaceScopeSnapshot,
 } from "./handoff";
 import { registerBotPrompt } from "./prompt";
-import { crossProviderRuntime, ensureProviderConfigured, isUnattendedBotMode, validateBotMode } from "./provider";
+import {
+  crossProviderRuntime,
+  ensureProviderConfigured,
+  isSafeScheduledAgentMode,
+  isSafeScheduledRuntime,
+  isUnattendedBotMode,
+  validateBotMode,
+  type ScheduledModeDescriptor,
+} from "./provider";
 import { BotStore, type DraftReceipt, type StoredBot } from "./store";
 import { BotMemory, registerBotMemory } from "./memory";
 import { BOT_SCHEDULE_MARKER, BotScheduler } from "./scheduler";
-import { classifyOperation, onceActions } from "../auto-review/policy";
+import { classifyOperation } from "../auto-review/policy";
+import {
+  registerPermissionBeforeHook, type PermissionBeforeDecision, type PermissionBeforeEvent,
+} from "../permission-hook";
 
 type Paseo = PluginHandlerContext["paseo"];
 const MAX_THREAD_ATTEMPTS = 32;
@@ -66,6 +80,13 @@ function stableId(...parts: string[]): string {
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
 }
 
+function assertUnusedDraft(bot: StoredBot, draftId: string, agentId: string) {
+  if (bot.draftReceipts?.[draftId] || bot.activeAgentId === agentId ||
+      bot.threads.some(thread => thread.agentId === agentId || thread.closedDraftId === draftId)) {
+    throw new Error("此草稿已提交，话题已结束或无法确认其 Bot 归属");
+  }
+}
+
 function stableWorkspaceId(...parts: string[]): string {
   const hash = createHash("sha256").update(JSON.stringify(parts)).digest("hex");
   return `wks_${hash.slice(0, 16)}`;
@@ -82,6 +103,7 @@ function isWorkspaceKeyConflict(error: unknown): boolean {
 class DraftPreflightError extends Error {}
 class ChatPreflightError extends Error {}
 class EndedChatError extends ChatPreflightError {}
+class ScheduledThreadAbortError extends Error {}
 
 const MAX_OPEN_THREADS_ERROR = "此 Bot 已达到 12 个同时进行的话题上限，请先结束部分话题。";
 
@@ -233,9 +255,11 @@ async function archiveTopicWorkspaceIfUnused(
 export { ensureProviderConfigured };
 
 interface BotServiceOptions extends HandoffOptions {
+  upstream?: UpstreamBots;
   readSettings?(): Promise<BotsSettingsValues>;
   claimFactoryRuns?(agentId: string, botId: string): Promise<void>;
   clearAutomatedTurn?(agentId: string): void;
+  deferApprovalNotification?: boolean;
 }
 
 export class BotService {
@@ -704,7 +728,139 @@ export class BotService {
     });
   }
 
-  private async reconcileDraftThreads(id: string, paseo: Paseo, activeDraftId?: string) {
+  createScheduledThread(
+    id: string,
+    title: string,
+    paseo: Paseo,
+    options?: CreateScheduledThreadOptions,
+  ) {
+    return this.withBotLock(id, async () => {
+      const checkAborted = () =>
+        Boolean(options?.signal?.aborted) ||
+        (options?.verifyLease !== undefined && !options.verifyLease());
+      if (checkAborted()) return undefined;
+      const bot = (await this.store.read()).find((entry) => entry.id === id);
+      if (!bot) return undefined;
+      const runtimeCheck = await isSafeScheduledRuntime(paseo, bot.runtime);
+      if (!runtimeCheck.safe || checkAborted()) return undefined;
+      try {
+        await this.reconcileDraftThreads(id, paseo, undefined, false);
+      } catch (error) {
+        if (error instanceof Error && error.message === "Bot 已不存在") return undefined;
+        throw error;
+      }
+      if (checkAborted()) return undefined;
+      const afterReconcile = (await this.store.read()).find((entry) => entry.id === id);
+      if (!afterReconcile) return undefined;
+      if (
+        afterReconcile.runtime.provider !== bot.runtime.provider ||
+        afterReconcile.runtime.modeId !== bot.runtime.modeId
+      ) {
+        return undefined;
+      }
+      try {
+        const created = await this.createThreadLocked(
+          { id, title },
+          paseo,
+          undefined,
+          false,
+          {
+            agentId: options?.agentId,
+            signal: options?.signal,
+            verifyLease: options?.verifyLease,
+            expectedRuntime: bot.runtime,
+            providerModes: runtimeCheck.modes,
+          },
+        );
+        if (checkAborted()) {
+          await this.rollbackScheduledThreadLocked(id, created.agentId, paseo);
+          return undefined;
+        }
+        return { bot: created.bot, agentId: created.agentId, workspaceId: created.workspaceId };
+      } catch (error) {
+        if (
+          error instanceof ScheduledThreadAbortError ||
+          (error instanceof Error && error.message === "Bot 已不存在")
+        ) {
+          return undefined;
+        }
+        throw error;
+      }
+    });
+  }
+
+  rollbackScheduledThread(id: string, agentId: string, paseo: Paseo): Promise<void> {
+    return this.withBotLock(id, () => this.rollbackScheduledThreadLocked(id, agentId, paseo));
+  }
+
+  private async rollbackScheduledThreadLocked(
+    id: string,
+    agentId: string,
+    paseo: Paseo,
+  ): Promise<void> {
+    const bot = (await this.store.read()).find((entry) => entry.id === id);
+    if (!bot || bot.activeAgentId === agentId) return;
+    const thread = bot.threads.find((entry) => entry.agentId === agentId && !entry.endedAt);
+    if (!thread) return;
+    const handle = paseo.agents.ref(agentId);
+    const agent = (await handle.refresh().catch(() => null))?.agent;
+    if (
+      !agent ||
+      agent.id !== agentId ||
+      agent.workspaceId !== thread.workspaceId ||
+      boundBotId(agent) !== id ||
+      agent.internal ||
+      isExcludedBotSession(agent) ||
+      isBusyBotThread(agent)
+    ) {
+      return;
+    }
+    if (typeof handle.timeline?.refetch !== "function") return;
+    let timelineEntries: readonly unknown[];
+    try {
+      const timeline = await handle.timeline.refetch();
+      if (!timeline || !Array.isArray(timeline.entries)) return;
+      timelineEntries = timeline.entries;
+    } catch {
+      return;
+    }
+    if (timelineEntries.length > 0) return;
+
+    if (typeof handle.queue?.list !== "function") return;
+    let queueItems: readonly unknown[];
+    try {
+      const queue = await handle.queue.list();
+      if (!queue || !Array.isArray(queue.items)) return;
+      queueItems = queue.items;
+    } catch {
+      return;
+    }
+    if (queueItems.length > 0) return;
+
+    if (!agent.archivedAt) {
+      if (typeof handle.archive !== "function") return;
+      try {
+        await handle.archive();
+      } catch {
+        return;
+      }
+    }
+    await this.store.transaction((bots) => {
+      const current = bots.find((entry) => entry.id === id);
+      if (!current || current.activeAgentId === agentId) return;
+      const idx = current.threads.findIndex((entry) => entry.agentId === agentId && !entry.endedAt);
+      if (idx < 0) return;
+      current.threads.splice(idx, 1);
+      current.updatedAt = now();
+    });
+  }
+
+  private async reconcileDraftThreads(
+    id: string,
+    paseo: Paseo,
+    activeDraftId?: string,
+    allowActivate = true,
+  ) {
     const bot = findBot(await this.store.read(), id);
     for (const [draftId, receipt] of Object.entries(bot.draftReceipts ?? {})) {
       const { agentId, workspaceId } = receipt;
@@ -721,7 +877,12 @@ export class BotService {
         const existing = current.threads.find(thread => thread.agentId === agentId);
         if (existing?.endedAt || (existing && existing.workspaceId !== workspaceId)) return;
         if (!existing && getOpenBotThreads(current).length >= BOT_MAX_OPEN_THREADS) return;
-        this.registerDraftThread(current, draftId, workspaceId, activeDraftId === draftId || !current.activeAgentId);
+        this.registerDraftThread(
+          current,
+          draftId,
+          workspaceId,
+          allowActivate && (activeDraftId === draftId || !current.activeAgentId),
+        );
       });
     }
   }
@@ -749,11 +910,30 @@ export class BotService {
     { id, title }: RpcInput<typeof createBotThreadRpc>,
     paseo: Paseo,
     draft?: { id: string; receipt: DraftReceipt },
+    activate = true,
+    scheduled?: CreateScheduledThreadOptions & {
+      expectedRuntime: BotRecord["runtime"];
+      providerModes?: readonly ScheduledModeDescriptor[];
+    },
   ) {
+    const assertScheduledValid = () => {
+      if (!scheduled) return;
+      if (scheduled.signal?.aborted || (scheduled.verifyLease && !scheduled.verifyLease())) {
+        throw new ScheduledThreadAbortError();
+      }
+    };
+    assertScheduledValid();
     const normalizedTitle = title?.trim() || undefined;
-    const agentId = draft?.receipt.agentId ?? randomUUID();
+    const agentId = scheduled?.agentId ?? draft?.receipt.agentId ?? randomUUID();
     const bot = await this.store.transaction((bots) => {
       const found = findBot(bots, id);
+      if (
+        scheduled &&
+        (found.runtime.provider !== scheduled.expectedRuntime.provider ||
+          found.runtime.modeId !== scheduled.expectedRuntime.modeId)
+      ) {
+        throw new ScheduledThreadAbortError();
+      }
       assertOpenThreadCapacity(found, agentId);
       return found;
     });
@@ -767,6 +947,7 @@ export class BotService {
           ? { id: workspace.id, snapshot: workspace }
           : { settings: await settings() }),
     ]);
+    assertScheduledValid();
     let createdThread: { agentId: string; workspaceId: string } | undefined;
     let cleanupWorkspace: (() => Promise<void>) | undefined;
     try {
@@ -785,6 +966,7 @@ export class BotService {
         placement = preflight;
       }
       const workspaceId = placement.id;
+      assertScheduledValid();
       if (draft) {
         const workspace = placement.snapshot ?? await readWorkspace(bot, workspaceId, paseo);
         await this.store.transaction((bots) => {
@@ -801,6 +983,9 @@ export class BotService {
           boundBotId(existing) !== id || isExcludedBotSession(existing))) {
         throw new Error("无法恢复 Bot 草稿会话");
       }
+      if (scheduled) {
+        createdThread = { agentId, workspaceId };
+      }
       const created = existing ?? await paseo.workspaces.ref(workspaceId).agents.create({
         agentId,
         idempotencyKey: `bot-thread:${agentId}`,
@@ -810,15 +995,40 @@ export class BotService {
       });
       if (created.id !== agentId) throw new Error("无法确认 Bot 草稿会话");
       createdThread = { agentId, workspaceId };
+      assertScheduledValid();
       const latest = findBot(await this.store.read(), id);
+      if (scheduled) {
+        if (
+          latest.runtime.provider !== scheduled.expectedRuntime.provider ||
+          latest.runtime.modeId !== scheduled.expectedRuntime.modeId
+        ) {
+          throw new ScheduledThreadAbortError();
+        }
+        const liveAgent = (await paseo.agents.ref(agentId).refresh())?.agent;
+        if (!liveAgent || !isSafeScheduledAgentMode(latest, liveAgent, scheduled.providerModes)) {
+          throw new ScheduledThreadAbortError();
+        }
+      }
       await verifyHomeAgent(latest, agentId, workspaceId, paseo);
       const workspaceSnapshot = await readWorkspace(latest, workspaceId, paseo);
+      assertScheduledValid();
       return await this.store.transaction((bots) => {
+        assertScheduledValid();
         const current = findBot(bots, id);
+        if (
+          scheduled &&
+          (current.runtime.provider !== scheduled.expectedRuntime.provider ||
+            current.runtime.modeId !== scheduled.expectedRuntime.modeId)
+        ) {
+          throw new ScheduledThreadAbortError();
+        }
         assertWorkspacePermitted(current, workspaceSnapshot);
         assertOpenThreadCapacity(current, created.id);
         assertNewHome(current, workspaceId);
-        if (draft) return this.registerDraftThread(current, draft.id, workspaceId, true);
+        if (draft) {
+          const registered = this.registerDraftThread(current, draft.id, workspaceId, true);
+          return { ...registered, bot: structuredClone(current) };
+        }
         const time = now();
         const thread: BotThreadRef = {
           agentId: created.id, workspaceId, provider: runtime.provider, model, modeId: runtime.modeId,
@@ -826,10 +1036,12 @@ export class BotService {
           createdAt: time, endedAt: null,
         };
         current.threads.push(thread);
-        current.activeAgentId = created.id;
-        current.activeWorkspaceId = workspaceId;
+        if (activate) {
+          current.activeAgentId = created.id;
+          current.activeWorkspaceId = workspaceId;
+        }
         current.updatedAt = time;
-        return { agentId: created.id, workspaceId, thread };
+        return { agentId: created.id, workspaceId, thread, bot: structuredClone(current) };
       });
     } catch (error) {
       if (!draft && createdThread) {
@@ -862,10 +1074,12 @@ export class BotService {
       await this.reconcileDraftThreads(id, paseo, checkOnly ? undefined : draftId);
       const bot = findBot(await this.store.read(), id);
       const previous = bot.draftReceipts?.[draftId];
+      const draftAgentId = stableId("bot-draft", hostId, id, draftId);
+      if (!previous) assertUnusedDraft(bot, draftId, draftAgentId);
       if (checkOnly && (!previous || previous.state === "creating")) {
-        return { agentId: previous?.agentId ?? stableId("bot-draft", hostId, id, draftId), status: "pending" as const };
+        return { agentId: previous?.agentId ?? draftAgentId, status: "pending" as const };
       }
-      const receipt = previous ?? await this.reserveDraft(bot, { hostId, draftId, forkedFromAgentId, provider, model, thinkingOptionId, modeId, options }, requested, identity, paseo);
+      const receipt = previous ?? await this.reserveDraft(bot, draftAgentId, { hostId, draftId, forkedFromAgentId, provider, model, thinkingOptionId, modeId, options }, requested, identity, paseo);
       const { agentId } = receipt;
       if (receipt.state === "creating") {
         if (previous && !receipt.workspaceId) await ensureProviderConfigured(paseo, receipt.runtime.provider, normalizeProviderId(receipt.runtime.provider) !== normalizeProviderId(bot.runtime.provider));
@@ -929,10 +1143,9 @@ export class BotService {
     });
   }
 
-  private async reserveDraft(bot: StoredBot,
+  private async reserveDraft(bot: StoredBot, agentId: string,
     { hostId, draftId, forkedFromAgentId, provider, model, thinkingOptionId, modeId, options }: Omit<RpcInput<typeof commitBotDraftRpc>, "id" | "submission">,
     requested: DraftReceipt["requested"], submission: string, paseo: Paseo) {
-    const agentId = stableId("bot-draft", hostId, bot.id, draftId);
     const cross = normalizeProviderId(bot.runtime.provider) !== normalizeProviderId(provider);
     let runtime: BotDraft["runtime"];
     try {
@@ -970,6 +1183,7 @@ export class BotService {
       if (forkedFromAgentId && !current.threads.some(t => t.agentId === forkedFromAgentId && !t.endedAt)) {
         throw new DraftPreflightError("原话题已结束，移除引用后可另开话题");
       }
+      assertUnusedDraft(current, draftId, agentId);
       const receipt: DraftReceipt = { hostId, agentId, runtime, requested, submission, state: "creating",
         ...(forkedFromAgentId ? { forkedFromAgentId } : {}),
         baseProvider: current.runtime.provider, baseModeId: current.runtime.modeId };
@@ -1368,14 +1582,17 @@ export class BotService {
 
 export function registerBots(server: PluginServerContext, store = new BotStore(), options: BotServiceOptions = {}) {
   const hostIdFor = (paseo: Paseo) => paseo.hosts.list().then(({ self }) => self.serverId, () => null);
+  const upstream = options.upstream ?? new UpstreamBots();
+  upstream.register(server);
   const autonomy = createBotAutonomy();
   const service = new BotService(store, {
     ...options,
     clearAutomatedTurn: (agentId) => autonomy.clearAutomatedTurn(agentId),
   });
   const removePrompt = registerBotPrompt(server, () => store.read(), (id, file) => store.readHandoff(id, file),
-    (id) => store.readMemory(id));
+    (id) => store.readMemory(id), id => upstream.policy(id), id => Boolean(autonomy.getAutomatedTurn(id)));
   const bridge: FactoryBotsBridge = {
+    resolveUpstream: id => upstream.policy(id),
     checkWorkspace: (bot, agentId, workspaceId, paseo) => checkFactoryHome(store, bot, agentId, workspaceId, paseo),
     resolveBotById: async (botId) => (await store.read()).find((bot) => bot.id === botId),
     resolveBotForAgent: async (agentId) => (await store.read()).find((bot) => isActiveBotAgent(bot, agentId)),
@@ -1403,13 +1620,17 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
       const latest = open[open.length - 1];
       return latest ? { bot, agentId: latest.agentId } : undefined;
     },
+    createScheduledThread: (botId, title, paseo, options) =>
+      service.createScheduledThread(botId, title, paseo, options),
+    rollbackScheduledThread: (botId, agentId, paseo) =>
+      service.rollbackScheduledThread(botId, agentId, paseo),
     autonomy,
   };
   const scheduler = new BotScheduler(store, bridge.autonomy, server.notifications);
   const isInspection = (agentId: string) => bridge.autonomy.getAutomatedTurn(agentId)?.kind === "schedule";
   const removeMemory = registerBotMemory(server, store, new BotMemory(store), isInspection);
-  const removeObserve = server.addHook("agent.open.before", async (_input, { paseo }) => {
-    scheduler.observe(paseo);
+  const removeObserve = server.addHook("agent.open.before", async (_input, context) => {
+    scheduler.observe(backgroundPaseo(server, context));
   });
 
   async function turnMessage(agentId: string, turnId: string, paseo: Paseo, limit = 1) {
@@ -1418,12 +1639,13 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     if (user?.type === "user_message") return user;
   }
   const removeBefore = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
-    const recovery = scheduler.observe(paseo);
+    const recovery = scheduler.observe(backgroundPaseo(server, { paseo }));
     const botId = isExcludedBotSession(agent) ? null : boundBotId(agent);
-    if (!turnId || (!botId && !bridge.autonomy.hasAutomatedTurn(agent.id))) return;
+    const original = !botId && !isExcludedBotSession(agent) && !isUpstreamRoutine(agent) && upstreamBotId(agent);
+    if (!turnId || (!botId && !original && !bridge.autonomy.hasAutomatedTurn(agent.id))) return;
     bridge.autonomy.beginTurn(agent.id, turnId);
     await recovery;
-    let shouldInspect = bridge.autonomy.hasAutomatedTurn(agent.id);
+    let shouldInspect = !!original || bridge.autonomy.hasAutomatedTurn(agent.id);
     if (!shouldInspect && botId) {
       const bots = await store.read().catch(() => null);
       shouldInspect = bots === null || bots.some(
@@ -1433,8 +1655,10 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     if (!shouldInspect) return;
     const user = await turnMessage(agent.id, turnId, paseo).catch(() => undefined);
     if (!user?.messageId) return;
-    const inspection = botId && user.text.startsWith(BOT_SCHEDULE_MARKER + "\n")
-      ? { botId, kind: "schedule" as const } : undefined;
+    const owner = original ? upstreamOwnerId(original) : botId;
+    const inspection = owner && (user.text.startsWith(BOT_SCHEDULE_MARKER + "\n") ||
+      user.text.startsWith(BOT_SCHEDULE_MARKER + " 【定时脚本 · "))
+      ? { botId: owner, kind: "schedule" as const } : undefined;
     bridge.autonomy.identifyTurn(agent.id, turnId, user.messageId, inspection);
   });
   async function notifyBackground(agentId: string, botId: string, key: string, body: string, paseo: Paseo) {
@@ -1447,23 +1671,34 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     await server.notifications.send({ title: latest.name, body, key: `bots:${agentId}:${key}`,
       open: { type: "screen", screenId: "bots", params: { hostId: home.hostId, botId, chatId: agentId } } });
   }
-  const removePermission = server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
+  async function notifyApproval(
+    agent: PermissionBeforeEvent["agent"],
+    requestId: string,
+    paseo: Paseo,
+  ): Promise<void> {
+    if (isInspection(agent.id)) return;
+    const botId = boundBotId(agent);
+    if (botId) {
+      await notifyBackground(agent.id, botId, "approval:" + requestId, "有待处理的审批", paseo).catch(() => {});
+    }
+  }
+  const removePermission = registerPermissionBeforeHook(server, async ({ agent, request }, { paseo }): Promise<PermissionBeforeDecision> => {
     if (!isInspection(agent.id)) {
-      const botId = boundBotId(agent);
-      if (botId) await notifyBackground(agent.id, botId, "approval:" + request.id, "有待处理的审批", paseo).catch(() => {});
-      return;
+      if (!options.deferApprovalNotification) {
+        await notifyApproval(agent, request.id, paseo);
+      }
+      return { type: "passthrough" };
     }
     const classified = classifyOperation(request, agent.cwd);
-    if ("operation" in classified && classified.operation.kind === "inspect" && !classified.operation.outsideSandbox) return;
-    const denyId = onceActions(request)?.deny ?? request.actions?.find((action) => action.behavior === "deny")?.id;
-    await paseo.agents.ref(agent.id).respondToPermission({
-      requestId: request.id,
-      response: { behavior: "deny", selectedActionId: denyId, message: "定时巡检仅允许只读检查。" },
-    }).catch(() => {});
+    if ("operation" in classified && classified.operation.kind === "inspect" && !classified.operation.outsideSandbox) {
+      return { type: "passthrough" };
+    }
+    return { type: "deny", message: "定时巡检仅允许只读检查。" };
   });
   const removeAfter = server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
     const mark = turnId ? bridge.autonomy.finishTurn(agent.id, turnId) : undefined;
-    await scheduler.observe(paseo);
+    const background = backgroundPaseo(server, { paseo });
+    await scheduler.observe(background);
     const botId = isExcludedBotSession(agent) ? null : boundBotId(agent);
     const user = turnId && !mark && bridge.autonomy.hasAutomatedTurn(agent.id)
       ? await turnMessage(agent.id, turnId, paseo, 4).catch(() => undefined) : undefined;
@@ -1476,7 +1711,7 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
       await notifyBackground(agent.id, botId, "turn:" + turnId,
         outcome.kind === "completed" ? "有新回复" : "会话执行失败", paseo).catch(() => {});
     }
-    void service.autoHandoff(agent.id, paseo).catch(() => console.warn("[bots] 自动续命失败"));
+    void service.autoHandoff(agent.id, background).catch(() => console.warn("[bots] 自动续命失败"));
   });
   const removeTurnCleanup = [
     server.addHook("agent.close.after", async ({ agent }) => bridge.autonomy.clearAutomatedTurn(agent.id)),
@@ -1500,7 +1735,7 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
 
   server.handle(listBotsRpc, async (_input, context) => {
     const { paseo } = context;
-    scheduler.observe(paseo);
+    scheduler.observe(backgroundPaseo(server, context));
     return { ...await service.list(), hostId: await hostIdFor(paseo) };
   });
   const avatarKeys = new AvatarKeyStore();
@@ -1587,21 +1822,23 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     return { content: await store.readHandoff(id, file) };
   });
   server.handle(upsertBotScheduleRpc, async ({ id, schedule }, context) => {
-    scheduler.observe(context.paseo);
+    scheduler.observe(backgroundPaseo(server, context));
     return scheduler.upsert(id, schedule);
   });
   server.handle(deleteBotScheduleRpc, async ({ id, scheduleId }) => {
     return scheduler.delete(id, scheduleId);
   });
   server.handle(toggleBotScheduleRpc, async ({ id, scheduleId, enabled }, context) => {
-    scheduler.observe(context.paseo);
+    scheduler.observe(backgroundPaseo(server, context));
     return scheduler.toggle(id, scheduleId, enabled);
   });
   server.handle(runBotScheduleRpc, async ({ id, scheduleId }, context) => {
-    return scheduler.runNow(id, scheduleId, context.paseo);
+    return scheduler.runNow(id, scheduleId, context.paseo, backgroundPaseo(server, context));
   });
   let disposed = false;
-  server.handle(watchBotsSubscription, (_input, { paseo, push, signal }): void => {
+  server.handle(watchBotsSubscription, (_input, context): void => {
+    const { push, signal } = context;
+    const paseo = backgroundPaseo(server, context);
     if (signal.aborted || disposed) return;
 
     scheduler.observe(paseo);
@@ -1645,7 +1882,7 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     for (const stop of subscriptions) stop();
     await store.close();
   };
-  return Object.assign(cleanup, { bridge, isInspection, subscribe: store.subscribe.bind(store),
+  return Object.assign(cleanup, { bridge, isInspection, notifyApproval, subscribe: store.subscribe.bind(store),
     closeTopic: async (id: string, agentId: string, paseo: Paseo) => {
       return service.closeThread({ id, agentId, archive: true }, paseo);
     },

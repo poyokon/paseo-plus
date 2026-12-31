@@ -134,6 +134,8 @@ export function registerPromptBookmarkPills(client: PluginClientContext): () => 
 function PromptBookmarkDeclarativePopover(props: ComposerPillPopoverProps) {
   return (
     <PromptBookmarkPopoverBody
+      key={props.host.id}
+      hostId={props.host.id}
       agentId={props.agentId ?? null}
       theme={props.theme}
       layout={props.layout}
@@ -145,6 +147,8 @@ function PromptBookmarkDeclarativePopover(props: ComposerPillPopoverProps) {
 function PromptBookmarkLegacyPopover(props: PluginButtonContentProps) {
   return (
     <PromptBookmarkPopoverBody
+      key={props.host.id}
+      hostId={props.host.id}
       agentId={props.context === "agent" ? props.agentId : null}
       theme={props.theme}
       layout={props.layout}
@@ -154,11 +158,13 @@ function PromptBookmarkLegacyPopover(props: PluginButtonContentProps) {
 }
 
 function PromptBookmarkPopoverBody({
+  hostId,
   agentId,
   theme,
   layout,
   close,
 }: {
+  hostId: string;
   agentId: string | null;
   theme: Theme;
   layout: PluginButtonContentProps["layout"];
@@ -169,7 +175,7 @@ function PromptBookmarkPopoverBody({
     [agentId],
   );
   const [composer] = useComposers(selector);
-  const store = usePromptBookmarks();
+  const store = usePromptBookmarks(hostId);
   const toast = useToast();
   const [query, setQuery] = useState("");
   const [editor, setEditor] = useState<EditorState | null>(null);
@@ -293,7 +299,7 @@ function PromptBookmarkPopoverBody({
         <Modal.Content>
           {editor ? (
             <ModalBookmarkEditor
-              key={editor.kind === "edit" ? editor.bookmark.id : `new:${editor.initialText.length}`}
+              key={editor.kind === "edit" ? `${hostId}:${editor.bookmark.id}` : `${hostId}:new:${editor.initialText.length}`}
               original={editor.kind === "edit" ? editor.bookmark : null}
               initialText={editor.kind === "new" ? editor.initialText : undefined}
               currentPrompt={currentPrompt}

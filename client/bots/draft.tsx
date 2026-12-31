@@ -11,7 +11,7 @@ import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type Co
 import { Platform, ScrollView, Text, View } from "react-native";
 import { BOT_ID_METADATA_KEY, BOT_MAX_OPEN_THREADS, getOpenBotThreads } from "../../shared/bots";
 import { Button, Notice, row } from "../ui/primitives";
-import { focusTopicComposer, hasImages, isDraftRoute, isDraftSendShortcut, readDraftRoute, resolveTopicComposer, subscribeDraftRoute, trackDraftRoute, waitForTopicComposer, type BotLauncher, type TopicDraft } from "./launch";
+import { focusTopicComposer, hasImages, isDraftRoute, isDraftSendShortcut, readDraftRoute, resolveTopicComposer, subscribeDraftRoute, waitForTopicComposer, type BotLauncher, type TopicDraft } from "./launch";
 import { formatBotRpcError, normalizeProviderId } from "./model";
 import type { Bots } from "./store";
 
@@ -57,7 +57,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
   const paseo = usePaseo();
   const view = useRef(Symbol());
   useSyncExternalStore(launcher.subscribe, launcher.snapshot);
-  const [, refreshInput] = useState(0);
+  useSyncExternalStore(draft.subscribeText, () => draft.text);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [copyStatus, setCopyStatus] = useState<{ message: string; failed: boolean }>();
   const editor = useRef<ComponentRef<typeof TextInput>>(null);
@@ -68,7 +68,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
   const inputElement = () => browser.document?.getElementById(inputId)?.querySelector("textarea");
   const focusedInput = useRef<DraftWebInput | null>(null);
   const saveSelection = (input: DraftWebInput | null | undefined) => {
-    if (!launcher.owns(draft, view.current) || draft.operation || draft.completed) return;
+    if (!launcher.owns(draft, view.current) || draft.operation) return;
     if (input?.value === draft.text && input.selectionStart != null && input.selectionEnd != null) {
       draft.selection = { start: input.selectionStart, end: input.selectionEnd };
     }
@@ -97,7 +97,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
   const activeView = isDraftRoute(route, draft.id) && launcher.owns(draft, view.current);
   const bot = !store.error && store.hostId === draft.hostId ? store.bots.find(item => item.id === draft.botId) : undefined;
   const capacity = bot && getOpenBotThreads(bot).length >= BOT_MAX_OPEN_THREADS;
-  const editable = activeView && !draft.operation && !draft.completed;
+  const editable = activeView && !draft.operation;
   useLayoutEffect(() => {
     if (!editable) return;
     if (Platform.OS !== "web") {
@@ -150,7 +150,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
       webDocument.removeEventListener("keydown", keydown, true);
     };
   }, [editable, route, revision, draft, inputId, launcher]);
-  const canAct = activeView && !!bot && !draft.busy && !draft.completed && (!capacity || !!draft.operation);
+  const canAct = activeView && !!bot && !draft.busy && (!capacity || !!draft.operation);
   const hasText = Boolean(draft.text.trim());
   const firstText = () => draft.fork ? forkMessage(draft.fork.quote, draft.text) : draft.text;
   const tooLong = firstText().length > 100_000;
@@ -159,13 +159,12 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
   const target = draft.result?.status !== "pending" ? draft.result?.agentId : undefined;
 
   async function submit(kind: "text" | "attachment", checkOnly = false) {
-    if (!owns() || !canAct || draft.busy || draft.completed || revision !== launcher.revision() || (draft.operation && draft.operation !== kind)) return;
+    if (!owns() || !canAct || draft.busy || revision !== launcher.revision() || (draft.operation && draft.operation !== kind)) return;
     if (firstText().length > 100_000 || draft.reading || (kind === "text" ? !canSend || !(draft.text.trim() || draft.images?.length) : hasImages(draft))) return;
     const submittedAt = launcher.revision();
-    const routeGuard = trackDraftRoute();
-    const current = () => routeGuard.current() && owns() && submittedAt === launcher.revision();
     draft.busy = checkOnly ? "check" : draft.operation ? "resume" : "submit";
     draft.operation = kind;
+    const { current, dispose } = launcher.trackSubmission(draft, view.current);
 
     setCopyStatus(undefined);
     launcher.publish();
@@ -186,20 +185,15 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
       draft.result = result;
       draft.error = undefined;
       draft.checkRequired = false;
-      launcher.publish();
       if (result.status === "sent") {
-        draft.error = undefined;
-        if (current()) {
-          try {
-            enter(result.agentId);
-          } catch (error) {
-            launcher.complete(draft, true);
-            throw error;
-          }
-          launcher.complete(draft, false);
-        } else launcher.complete(draft, true);
+        try {
+          if (current()) enter(result.agentId);
+        } finally {
+          launcher.complete(draft);
+        }
         return;
       }
+      launcher.publish();
       if (checkOnly || result.status !== "ready") return;
       if (!current() || kind !== "attachment") return;
       const { agentId } = result;
@@ -224,12 +218,13 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
         ? resolveTopicComposer(composers, agentId, botId)
         : undefined;
       await focusTopicComposer(firstText(), composer, resolveAfterNativeNavigation, undefined, waitForUpdate);
-      launcher.complete(draft, false);
+      launcher.complete(draft);
     } catch (error) {
+      if (draft.result?.status === "sent") return;
       draft.error = formatBotRpcError(error, "无法完成新话题操作");
-      if (!draft.completed && (kind === "text" || draft.result?.status !== "ready")) draft.checkRequired = true;
+      if (kind === "text" || draft.result?.status !== "ready") draft.checkRequired = true;
     } finally {
-      routeGuard.dispose();
+      dispose();
       draft.busy = undefined;
       launcher.publish();
     }
@@ -252,17 +247,16 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
   }
 
   const [compact, setCompact] = useState(false);
-  const showPending = draft.operation === "text" && !!draft.busy && !draft.completed;
+  const showPending = draft.operation === "text" && !!draft.busy;
   const resultStatus = draft.result?.status;
   const firstSubmit = draft.busy === "submit";
-  const showToolbar = !draft.completed && (!draft.operation || firstSubmit);
+  const showToolbar = !draft.operation || firstSubmit;
   const resuming = draft.busy === "resume";
   const needsCheck = !!draft.operation && (draft.busy === "check" ||
     (!draft.busy && (draft.checkRequired || !resultStatus || resultStatus === "uncertain")));
   const status = draft.busy ? (draft.busy === "check" ? "正在核对请求结果…"
     : draft.operation === "attachment" ? (resuming ? "正在继续原生接管…" : "正在准备原生会话…")
     : resuming ? "正在继续首发…" : "正在创建话题并发送首条消息…")
-    : draft.completed ? "首条消息已确认发送。"
     : resultStatus === "uncertain" ? "首条消息回执未确认。请核对回执，或打开原生会话查看消息和队列。"
     : resultStatus === "pending" ? "尚未查到已登记会话。继续恢复会沿用原请求。"
     : resultStatus === "ready" ? (draft.operation === "text" ? "话题已登记，可继续首发。" : "原生话题已创建，可继续接管。")
@@ -275,14 +269,14 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
     <ChatPane theme={theme} bot={bot} composer={{
       inputId, inputRef: editor,
       imageEditor: { queue: draft, publish: launcher.publish,
-        writable: () => editable && owns() && !draft.operation && !draft.completed && revision === launcher.revision() },
+        writable: () => editable && owns() && !draft.operation && revision === launcher.revision() },
       field: {
         accessibilityLabel: "首条消息", "aria-describedby": draft.error ? errorId : undefined,
         editable, value: showPending ? "" : draft.text, placeholder: "发送消息给 " + (bot?.name ?? "Bot"),
         onFocus: () => { if (owns()) focusedInput.current = inputElement() ?? null; },
         onBlur: () => saveFocusedSelection(true),
         onSelectionChange: event => {
-          if (!owns() || draft.operation || draft.completed) return;
+          if (!owns() || draft.operation) return;
           if (Platform.OS !== "web") draft.selection = event.nativeEvent.selection;
           else {
             const input = inputElement();
@@ -290,11 +284,11 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
           }
         },
         onChangeText: text => {
-          if (!owns() || draft.operation || draft.completed || revision !== launcher.revision()) return;
+          if (!owns() || draft.operation || revision !== launcher.revision()) return;
           draft.text = text;
           const input = inputElement();
           if (input && browser.document?.activeElement === input) saveSelection(input);
-          refreshInput(n => n + 1);
+          draft.publishText();
         },
       },
       onSubmit: () => void submit("text"),
@@ -330,7 +324,6 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
         <RoundButton theme={theme} busy={firstSubmit && draft.operation === "text"} disabled={!canSend} onPress={() => void submit("text")} />
         {firstSubmit && <Button theme={theme} variant="ghost" label="返回 Bot 管理台" onPress={() => leave()} />}
       </> : <>
-        {!draft.completed && <>
         {needsCheck ? <Button theme={theme} variant="primary" label="核对请求结果" icon="RefreshCw" showBusyIndicator busy={draft.busy === "check"} disabled={!canAct}
           onPress={() => draft.operation && void submit(draft.operation, true)} />
           : <>
@@ -339,13 +332,11 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
             {draft.operation === "attachment" && <Button theme={theme} icon="Plus" showBusyIndicator
               label="继续原生接管" busy={resuming} disabled={!canAct} onPress={() => void submit("attachment")} />}
           </>}
-        </>}
         {hasText && <Button theme={theme} variant="ghost" label="复制草稿" onPress={() => void copy()} />}
-        {target && draft.completed && <Button theme={theme} label="进入话题" onPress={() => { if (owns()) enter(target); }} />}
         {target && open && <Button theme={theme} label="打开原生会话" onPress={() => { if (owns()) open(target); }} />}
-        {draft.operation && !draft.completed && <Button theme={theme} variant="ghost" label="返回 Bot 管理台" onPress={() => leave()} />}
+        {draft.operation && <Button theme={theme} variant="ghost" label="返回 Bot 管理台" onPress={() => leave()} />}
         <Button theme={theme} variant="ghost" disabled={!!draft.busy}
-          label={draft.completed ? "关闭回执" : draft.operation ? "放弃草稿" : "取消草稿"}
+          label={draft.operation ? "放弃草稿" : "取消草稿"}
           onPress={() => draft.fork || draft.text || hasImages(draft) ? setConfirmCancel(true) : abandon()} />
       </>,
     }}>
@@ -353,7 +344,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
         style={{ flex: 1, justifyContent: "flex-end", paddingHorizontal: compact ? space.md : space.lg, paddingVertical: space.md }}>
         <UserBubble theme={theme} compact={compact} text={draft.text} imageCount={draft.images?.length}
           pending delivery={draft.busy === "check" ? "等待确认" : "发送中…"} numberOfLines={6} />
-      </View> : draft.fork && !draft.completed ? <View style={{ flex: 1, padding: 16 }}>
+      </View> : draft.fork ? <View style={{ flex: 1, padding: 16 }}>
         <View testID="bot-fork-preview" style={{ flex: 1, width: "100%", maxWidth: CONTENT_MAX_WIDTH, alignSelf: "center", gap: 10 }}>
           <Text style={{ color: colors.foreground, fontWeight: "600" }}>话题分叉 · 引用 {draft.fork.count} 条对话</Text>
           <Text style={muted}>默认沿用原话题模型和推理档，不继承权限、审批或任务。引用已自动遮盖常见密钥，发送前请核对内容和服务商。</Text>
@@ -364,7 +355,7 @@ export function BotTopicDraft({ draft, theme, store, launcher, composers, open, 
           </ScrollView>
           <View style={actions}>
             <Button theme={theme} label="移除引用" size="sm" disabled={!editable} onPress={() => {
-              if (!owns() || draft.operation || draft.completed || launcher.revision() !== revision) return;
+              if (!owns() || draft.operation || launcher.revision() !== revision) return;
               draft.fork = undefined;
               launcher.publish();
             }} />

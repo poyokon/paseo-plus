@@ -1,10 +1,11 @@
 import { useLayoutEffect, useSyncExternalStore } from "react";
 import type { BotLauncher } from "./launch";
 import type { PluginClientContext, PluginScreenProps } from "@getpaseo/plugin/client";
+import { useToast } from "@getpaseo/plugin/client/ui";
 import { View, useWindowDimensions } from "react-native";
 import { useBotsTitle } from "./panel-header";
 import { BotsPanel } from "./panel";
-import { Button, Notice, row } from "../ui/primitives";
+import { Button, Notice } from "../ui/primitives";
 import { useBots } from "./store";
 
 type BotsScreenProps = PluginScreenProps & { launcher: BotLauncher } &
@@ -32,6 +33,19 @@ function BotsSkeleton({ theme, layout }: Pick<BotsScreenProps, "theme" | "layout
 }
 
 export function BotsScreen(props: BotsScreenProps) {
+  const { launcher, navigation, params: { upstreamRequest } } = props;
+  const toast = useToast();
+  useLayoutEffect(() => {
+    if (!upstreamRequest) return;
+    const ref = launcher.takeUpstream(upstreamRequest);
+    if (!ref) return;
+    const { hostId: serverId, id: agentId } = ref;
+    async function open() {
+      if (!navigation) throw new Error("Navigation unavailable");
+      await navigation.openAgent({ serverId, agentId });
+    }
+    void open().catch(() => toast.error("无法打开会话，请检查主机连接后重试"));
+  }, [launcher, navigation, upstreamRequest, toast]);
   return <HostScreen key={props.host.id} {...props} />;
 }
 
@@ -64,14 +78,14 @@ function HostScreen({ host, params, layout, theme, navigation, launcher, openSet
   }
   const draft = params.botId && params.draftId ? launcher.getDraft(host.id, params.botId, params.draftId) : undefined;
   if (draft && waiting && !owner) return <Notice theme={theme} message="正在等待宿主同步新 Bot…" />;
-  if ((params.draftId && (!draft || !owner)) || (params.chatId && (!params.hostId || !owner))) {
+  if ((params.draftId && !owner) || (params.chatId && (!params.hostId || !owner))) {
     return <Notice theme={theme} message="草稿或话题链接已失效">
       <Button theme={theme} label="返回 Bots" onPress={() => launcher.openScreen({ screenId: "bots" })} />
     </Notice>;
   }
   const editor = ["create", "adopt", "edit"].includes(params.action ?? "") ? params.action : undefined;
   return <BotsPanel title={title} key={JSON.stringify([host.id, params.requestId, editor])}
-    launcher={launcher} theme={theme} store={store} initialId={params.botId} chatId={params.chatId} awaitingTopic={waiting && !!params.chatId} draft={draft}
+    launcher={launcher} theme={theme} store={store} initialId={params.botId} chatId={params.chatId} awaitingTopic={waiting && !!params.chatId} draft={draft} draftId={params.draftId}
     composers={composers} compactLayout={layout.compact} action={params.action} agentId={params.agentId} settings={() => openSettings("bots")}
     createTopic={bot => launcher.openDraft(host.id, bot.id, bot.runtime, "", true,
       bot.id === params.botId && observed ? params.chatId : undefined)}
@@ -79,14 +93,5 @@ function HostScreen({ host, params, layout, theme, navigation, launcher, openSet
     open={navigation && (agentId => {
       launcher.leave();
       navigation.openAgent({ agentId, serverId: host.id });
-    })}>
-    {launcher.recoveries(host.id).filter(entry => entry !== draft && store.bots.some(bot => bot.id === entry.botId)).map(entry => {
-      const name = store.bots.find(bot => bot.id === entry.botId)?.name ?? "Bot";
-      return <View key={entry.id} style={{ ...row, flexWrap: "wrap" }}>
-        <Button theme={theme} icon={entry.completed ? "Check" : "FileText"}
-          label={entry.completed ? `${name} · 查看首发回执` : entry.fork ? `${name} · 恢复分叉草稿` : `${name} · 恢复草稿`}
-          onPress={() => launcher.showDraft(entry)} />
-      </View>;
-    })}
-  </BotsPanel>;
+    })} />;
 }

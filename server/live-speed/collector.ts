@@ -1,7 +1,9 @@
+import { backgroundPaseo } from "../background-paseo";
 import { readFile } from "node:fs/promises";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
   LIVE_SPEED_BUCKET_MS,
+  LIVE_RATE_WINDOW_MS,
   resetLiveSpeedRpc,
   watchLiveSpeedSubscription,
   watchLiveSpeedSummary,
@@ -15,17 +17,22 @@ import { MAX_VALID_TURN_MS, MIN_VALID_CALL_MS, validStart } from "./buckets";
 import type { LiveTimingEntry } from "../token-stats/store";
 import { TOKEN_SOURCES, type TokenSource } from "../../shared/token-stats";
 import {
-  MAX_POINT_SPAN_TOKENS,
   NATIVE_LOG_PROVIDERS,
   UnifiedSpeedLedger,
+  usageSig,
   type LedgerOutputSpan,
   type LedgerUntimedOutput,
+  type PendingTurnUsage,
   type PersistedLiveSpeed,
 } from "./ledger";
 import { NativeLogTailer } from "./native-logs";
+import { nativeRunningUsage, nativeTurnUsage, nativeUsageVersion, type NativeTurnUsage } from "./antigravity-usage";
 import {
   AgentTurnTracker,
-  DEFAULT_MAX_TOK_PER_SEC,
+  boundedStepSpans,
+  MIN_STREAM_SPAN_MS,
+  HIDDEN_OUTPUT_RATIO,
+  MAX_POINT_SPAN_TOKENS,
   PER_TURN_USAGE_PROVIDERS,
   type LiveCharSpanSet,
   type StepRecord,
@@ -35,16 +42,15 @@ import {
 } from "./turn-speed-meter";
 
 const STATE_FILE_NAME = "live-speed.json";
-export const ACTIVE_TICK_MS = 3_000;
+export const ACTIVE_TICK_MS = 1_000;
 export const IDLE_TICK_MS = 60_000;
-export const ACTIVE_NATIVE_POLL_MS = 3_000;
+export const ACTIVE_NATIVE_POLL_MS = 1_000;
 export const IDLE_NATIVE_POLL_MS = 60_000;
 export const ACTIVE_GRACE_MS = 20_000;
-const NATIVE_RESCAN_EVERY = 3;
+const NATIVE_RESCAN_EVERY = 9;
 const PERSIST_DEBOUNCE_MS = 2_000;
 const MAX_CLOCK_SKEW_MS = 5_000;
-const MAX_LIVE_SPAN_TOK_PER_SEC = 300;
-const HIDDEN_OUTPUT_RATIO = 1.5;
+const NATIVE_RECOVERY_DELAYS_MS = [3_000, 17_000, 40_000, 120_000, 120_000, 300_000];
 const SUB_AGENT_TOOL_NAME = /^sub[-_. ]?agent$/i;
 
 type PollMode = "active" | "idle";
@@ -86,6 +92,12 @@ interface LiveObserver {
   listening: boolean;
   idleTimer: ReturnType<typeof setTimeout> | null;
   lastUsageSig: string | null;
+  lastNativeCheck?: number;
+  lastNativeVersion?: string;
+  lastNativeRead?: number;
+  settlingNative?: boolean;
+  deferRunningUsage: boolean;
+  unboundUsageSig: string | null;
   pendingWaits: Set<string>;
   openTools: Set<string>;
   openSubCalls: Set<string>;
@@ -113,24 +125,58 @@ function mapUsage(raw: unknown): UsageSnapshot | null {
   if (typeof u.cachedInputTokens === "number" && Number.isFinite(u.cachedInputTokens)) {
     mapped.cached = u.cachedInputTokens;
   }
-  if (typeof u.outputTokens === "number" && Number.isFinite(u.outputTokens)) mapped.output = u.outputTokens;
+  if (typeof u.outputTokens === "number" && Number.isSafeInteger(u.outputTokens) && u.outputTokens >= 0) mapped.output = u.outputTokens;
+  if (mapped.output == null && mapped.input == null && mapped.cached == null && mapped.cacheWrite == null) return null;
   if (typeof u.contextWindowMaxTokens === "number" && Number.isFinite(u.contextWindowMaxTokens)) {
     mapped.ctxMax = u.contextWindowMaxTokens;
   }
   if (typeof u.contextWindowUsedTokens === "number" && Number.isFinite(u.contextWindowUsedTokens)) {
     mapped.ctxUsed = u.contextWindowUsedTokens;
   }
-  return Object.keys(mapped).length > 0 ? mapped : null;
+  return mapped;
 }
 
-function usageSig(u: UsageSnapshot): string {
-  return [u.output, u.input, u.cached, u.cacheWrite]
-    .map((v) => (v === undefined || v === null ? "" : String(v)))
-    .join("|");
+function coversUsage(next: UsageSnapshot, recorded: UsageSnapshot): boolean {
+  if (next.output == null || recorded.output == null || next.output < recorded.output) return false;
+  const growing = next.output > recorded.output;
+  return (["input", "cached", "cacheWrite"] as const).every(key => {
+    const value = next[key];
+    const prior = recorded[key] ?? 0;
+    return value == null || (growing ? value >= prior : value === prior);
+  });
 }
 
 function isSubAgentCall(item: { name?: string; detail?: { type?: string } }): boolean {
   return item.detail?.type === "sub_agent" || (typeof item.name === "string" && SUB_AGENT_TOOL_NAME.test(item.name));
+}
+
+function toolInputLength(detail?: object): number {
+  if (!detail) return 0;
+  const d = detail as Record<string, unknown>;
+  const size = (value: unknown) => typeof value === "string" ? value.length : 0;
+  switch (d.type) {
+    case "shell": return size(d.command);
+    case "read": return size(d.filePath);
+    case "edit": return size(d.oldString) + size(d.newString) || size(d.unifiedDiff);
+    case "write": return size(d.content);
+    case "search": return size(d.query);
+    case "fetch": return size(d.url) + size(d.prompt);
+    case "unknown":
+      try {
+        return typeof d.input === "string" ? d.input.length : d.input ? JSON.stringify(d.input).length : 0;
+      } catch {
+        return 0;
+      }
+    default: return 0;
+  }
+}
+
+function reasoningBlockId(item: object): string | null {
+  for (const field of ["reasoningId", "messageId", "itemId", "id"]) {
+    const value = (item as Record<string, unknown>)[field];
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return null;
 }
 
 function sessionIdOf(agent: AgentSnapshot): string | null {
@@ -246,15 +292,13 @@ function allocateCallAttribution(options: {
 
   const single = spans.length === 1 ? spans[0]! : null;
   const callDurMs = callStart !== null && callAt > callStart ? callAt - callStart : 0;
-  const singleRatePlausible =
-    !sawUsage || (callDurMs >= MIN_VALID_CALL_MS && totalOutput / (callDurMs / 1000) <= MAX_LIVE_SPAN_TOK_PER_SEC);
   const singleMatchesCallRange =
     single !== null &&
     droppedChars === 0 &&
     !hasUntimedHistory &&
     !constrainToObserved &&
     !hasHiddenExcess &&
-    singleRatePlausible &&
+    (!sawUsage || callDurMs >= MIN_VALID_CALL_MS) &&
     callAt - single.end <= LIVE_SPEED_BUCKET_MS &&
     callStart !== null &&
     Math.abs(single.start - callStart) <= LIVE_SPEED_BUCKET_MS;
@@ -284,15 +328,7 @@ function allocateCallAttribution(options: {
       if (rawTokens <= 0) continue;
       const end = Math.min(callAt, Math.max(span.start, span.end));
       const start = validStart(Math.min(end, span.start), end, MAX_VALID_TURN_MS);
-      let keepTokens = rawTokens;
-      if (sawUsage) {
-        if (start === null) {
-          if (rawTokens > MAX_POINT_SPAN_TOKENS) keepTokens = 0;
-        } else {
-          const maxByRate = Math.max(1, Math.round(((end - start) / 1000) * MAX_LIVE_SPAN_TOK_PER_SEC));
-          keepTokens = Math.min(rawTokens, maxByRate);
-        }
-      }
+      const keepTokens = sawUsage && start === null && rawTokens > MAX_POINT_SPAN_TOKENS ? 0 : rawTokens;
       const excess = rawTokens - keepTokens;
       if (keepTokens > 0) {
         outSpans.push({ start, at: end, output: keepTokens });
@@ -361,6 +397,8 @@ export function registerLiveSpeed(
   const summarySubscribers = new Set<{ push(summary: LiveSpeedSummary): void; stop(): void }>();
   const previousLiveStreamSessions = new Map<string, number>();
   let lastSummary: LiveSpeedSummary | null = null;
+  let lastSummaryAt = -Infinity;
+  let hasWindowOutput = false;
 
   function liveCallSessionId(agentId: string): string {
     return ledger.sessionIdForAgent(agentId) ?? agentId;
@@ -373,6 +411,11 @@ export function registerLiveSpeed(
   let broadcastTimer: ReturnType<typeof setTimeout> | null = null;
   let broadcastMode: PollMode | null = null;
   let nativePollTimer: ReturnType<typeof setTimeout> | null = null;
+  let toolPollTimer: ReturnType<typeof setTimeout> | null = null;
+  const toolSessions = new Set<string>();
+  let recoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  const recoveryQueue = new Map<PendingTurnUsage, { at: number; attempt: number }>();
+  let nextRecoveryAt = Infinity;
   let nativePollMode: PollMode | null = null;
   let nativePollInFlight = false;
   let nativePollCount = NATIVE_RESCAN_EVERY - 1;
@@ -398,7 +441,12 @@ export function registerLiveSpeed(
     const previous = ledger.sessionIdForAgent(agent.id);
     if (previous !== sid) {
       rememberLiveStreamSession(agent.provider, previous);
-      if (sid && ledger.bindLiveStreamSessionId(agent.provider, agent.id, sid)) schedulePersist();
+      if (sid && ledger.bindLiveStreamSessionId(agent.provider, agent.id, sid)) {
+        schedulePersist();
+        for (const turn of ledger.pendingUsage()) {
+          if (turn.agentId === agent.id && turn.sessionId === sid) scheduleRecovery(turn);
+        }
+      }
       if (sid && !NATIVE_LOG_PROVIDERS.has(agent.provider) && ledger.removeDirectNativeCalls(agent.provider, sid)) {
         scheduleBroadcast();
       }
@@ -488,6 +536,7 @@ export function registerLiveSpeed(
   const loadReady = readPersistedState(stateFile).then((persisted) => {
     if (!disposed && persisted) {
       ledger.hydrateFromDisk(persisted, Date.now());
+      for (const turn of ledger.pendingUsage()) scheduleRecovery(turn);
     }
   });
 
@@ -556,15 +605,38 @@ export function registerLiveSpeed(
     sub.push(snapshot);
   }
 
+  function refreshRunningUsage(now: number): void {
+    for (const obs of observers.values()) {
+      const { state, provider } = obs.tracker;
+      if (provider !== "antigravity" || state.phase !== "running" ||
+          (obs.lastNativeCheck !== undefined && now - obs.lastNativeCheck < ACTIVE_NATIVE_POLL_MS)) continue;
+      const turn = turnRecord(obs, now);
+      if (!turn || turn.sessionId === turn.agentId) continue;
+      obs.lastNativeCheck = now;
+      const version = nativeUsageVersion(turn.sessionId);
+      if (!version || (version === obs.lastNativeVersion && now - (obs.lastNativeRead ?? 0) < LIVE_RATE_WINDOW_MS)) continue;
+      const usage = nativeRunningUsage(turn, now);
+      if (!usage) continue;
+      obs.lastNativeVersion = version;
+      obs.lastNativeRead = now;
+      if (!ledger.updateRunningTurn(turn, usage)) continue;
+      schedulePersist();
+      options.onActivity?.();
+    }
+  }
+
   function broadcastNow(force = false): void {
     if (disposed || (subscribers.size === 0 && summarySubscribers.size === 0)) return;
     const now = Date.now();
+    refreshRunningUsage(now);
     const trackers = liveTrackers();
     if (summarySubscribers.size > 0) {
       const summary = ledger.buildSummary(now, trackers);
-      if (!lastSummary || lastSummary.liveRate !== summary.liveRate ||
+      const heartbeat = (summary.runningCount > 0 || summary.liveRate > 0) && now - lastSummaryAt >= LIVE_RATE_WINDOW_MS;
+      if (!lastSummary || heartbeat || lastSummary.liveRate !== summary.liveRate ||
           lastSummary.runningCount !== summary.runningCount || lastSummary.waiting !== summary.waiting) {
         lastSummary = summary;
+        lastSummaryAt = now;
         for (const sub of summarySubscribers) sub.push(summary);
       }
     }
@@ -577,14 +649,17 @@ export function registerLiveSpeed(
         entry = { snapshot, signature: snapshotSignature(snapshot) };
         cache.set(sub.windowMinutes, entry);
       }
-      const alwaysPush = force || running || entry.snapshot.now.activeAgents > 0;
+      hasWindowOutput = (entry.snapshot.now.output60s ?? 0) > 0;
+      const alwaysPush = force || running || entry.snapshot.now.activeAgents > 0 || hasWindowOutput;
       pushIfChanged(sub, entry.snapshot, entry.signature, alwaysPush);
     }
   }
 
   function scheduleBroadcast(now = Date.now()): void {
-    if (disposed || (subscribers.size === 0 && (summarySubscribers.size === 0 || !isPollingActive(now)))) return;
-    const nextMode: PollMode = isPollingActive(now) ? "active" : "idle";
+    const active = isPollingActive(now) || (subscribers.size > 0 && hasWindowOutput) ||
+      (summarySubscribers.size > 0 && !!lastSummary?.liveRate);
+    if (disposed || (subscribers.size === 0 && (summarySubscribers.size === 0 || !active))) return;
+    const nextMode: PollMode = active ? "active" : "idle";
     if (broadcastTimer !== null) {
       if (broadcastMode === nextMode) return;
       if (broadcastMode === "active" && nextMode === "idle") return;
@@ -602,10 +677,28 @@ export function registerLiveSpeed(
     }, interval);
   }
 
+  function pollToolUsage(agentId: string): void {
+    const session = ledger.sessionIdForAgent(agentId);
+    if (session) toolSessions.add(session);
+    if (toolPollTimer !== null || disposed) return;
+    toolPollTimer = setTimeout(() => {
+      toolPollTimer = null;
+      if (disposed) return;
+      const sessions = new Set(toolSessions);
+      toolSessions.clear();
+      void nativeTailer.pollCodex(sessions).then(changed => {
+        if (changed && !disposed) broadcastNow();
+      }).catch(() => {});
+    }, 50);
+  }
+
   function runNativePoll(rescan: boolean): void {
     nativePollInFlight = true;
     void loadReady.then(() => {
-      if (!disposed) return nativeTailer.poll(rescan);
+      if (!disposed) {
+        refreshRunningUsage(Date.now());
+        return nativeTailer.poll(rescan);
+      }
     }).catch(() => {}).finally(() => {
       nativePollInFlight = false;
       syncNativePolling();
@@ -677,14 +770,18 @@ export function registerLiveSpeed(
     const turnTag = state.turnId ?? String(state.startedAt ?? step.endAt);
     const output = Math.round(step.outTokens);
     const start = validStart(step.startAt, step.endAt);
-    const { spans, untimed } = allocateCallAttribution({
-      spanSet: tracker.stepSpans(step.index),
+    const spanSet = tracker.stepSpans(step.index);
+    const single = spanSet.spans.length === 1 && !spanSet.droppedChars ? spanSet.spans[0] : undefined;
+    const bounded = single && (single.end - single.start < MIN_STREAM_SPAN_MS || step.decodeMs < step.endAt - step.startAt)
+      && step.decodeMs <= single.end - single.start + LIVE_RATE_WINDOW_MS ? boundedStepSpans(state, step) : undefined;
+    const { spans, untimed } = bounded ? { spans: bounded } : allocateCallAttribution({
+      spanSet,
       totalOutput: output,
       callAt: step.endAt,
       callStart: start,
       charsPerToken: ledger.charsPerTokenFor(tracker.model),
       sawUsage: true,
-      constrainToObserved: step.includesPreTextTime,
+      constrainToObserved: step.includesPreTextTime || step.decodeMs < step.endAt - step.startAt,
       unallocatedAt: step.endAt,
     });
     return ledger.upsertCall(
@@ -710,11 +807,6 @@ export function registerLiveSpeed(
   }
 
   function recordStepCall(tracker: AgentTurnTracker, step: StepRecord, state: TurnMeterState): void {
-    const prevStep = step.index > 0 ? state.steps[step.index - 1] : undefined;
-    if (prevStep) {
-      upsertStepLedgerCall(tracker, prevStep, state);
-    }
-    upsertStepLedgerCall(tracker, step, state);
     if (
       options.onLiveTiming &&
       TOKEN_SOURCE_SET.has(tracker.provider) &&
@@ -731,6 +823,17 @@ export function registerLiveSpeed(
         output: Math.round(step.outTokens),
       });
     }
+    if (tracker.provider === "antigravity" && state.turnId) {
+      const obs = observers.get(tracker.agentId);
+      if (obs?.settlingNative) return;
+      ledger.removeCall(`live:${tracker.agentId}:${state.turnId}:rem`);
+      if (obs) obs.lastNativeVersion = undefined;
+    }
+    const prevStep = step.index > 0 ? state.steps[step.index - 1] : undefined;
+    if (prevStep) {
+      upsertStepLedgerCall(tracker, prevStep, state);
+    }
+    upsertStepLedgerCall(tracker, step, state);
     schedulePersist();
     options.onActivity?.();
   }
@@ -743,6 +846,10 @@ export function registerLiveSpeed(
   ): void {
     const endedAt = state.endedAt ?? Date.now();
     const turnTag = state.turnId ?? String(state.startedAt ?? endedAt);
+    if (state.turnId && tracker.provider === "antigravity") {
+      if (observers.get(tracker.agentId)?.settlingNative ||
+          (!state.sawUsage && ledger.runningProgress(tracker.agentId, state.turnId))) return;
+    }
     const key = `live:${tracker.agentId}:${turnTag}:rem`;
     const stepSum = state.steps.reduce((sum, s) => sum + s.outTokens, 0);
     const remainder = Math.max(0, Math.round(summary.estTokens - stepSum));
@@ -798,18 +905,23 @@ export function registerLiveSpeed(
 
     const activeMs = Math.max(0, summary.wallMs - summary.waitMs);
     const hasUnattributedUsage = state.unattributedTokens > 0;
+    const single = remainderSpans.spans.length === 1 ? remainderSpans.spans[0] : undefined;
+    const unconfirmedBlock = !hasUnattributedUsage && !remainderSpans.droppedChars && single &&
+      single.end - single.start < MIN_STREAM_SPAN_MS;
     const start =
       !summary.partial && !hasUnattributedUsage && activeMs >= 250
         ? validStart(endedAt - activeMs, endedAt, MAX_VALID_TURN_MS)
         : null;
-    const { spans, untimed } = allocateCallAttribution({
+    const { spans, untimed } = unconfirmedBlock ? {
+      untimed: [{ at: single.end, output: remainder }],
+    } : allocateCallAttribution({
       spanSet: remainderSpans,
       totalOutput: remainder,
       callAt: endedAt,
       callStart: start,
       charsPerToken: ledger.charsPerTokenFor(tracker.model),
       sawUsage: state.sawUsage,
-      constrainToObserved: summary.partial || hasUnattributedUsage,
+      constrainToObserved: summary.partial || hasUnattributedUsage || summary.waitMs > 0,
       unallocatedAt: state.seededFrom !== null ? Math.min(endedAt, state.seededFrom) : endedAt,
     });
 
@@ -843,13 +955,239 @@ export function registerLiveSpeed(
     const sig = usageSig(mapped);
     if (sig === obs.lastUsageSig) return;
     obs.lastUsageSig = sig;
-    if (obs.tracker.dispatch({ t: "usage", at, usage: mapped, maxTokPerSec: DEFAULT_MAX_TOK_PER_SEC })) {
+    if (obs.tracker.dispatch({ t: "usage", at, usage: mapped })) {
       if (obs.tracker.state.phase === "running" || obs.tracker.state.provisional) {
         noteActivity(at);
       } else {
         scheduleBroadcast(at);
       }
     }
+  }
+
+  function scheduleRecovery(turn: PendingTurnUsage, attempt = 0): void {
+    const delay = NATIVE_RECOVERY_DELAYS_MS[attempt];
+    if (delay === undefined || disposed || turn.sessionId === turn.agentId || recoveryQueue.has(turn)) return;
+    const at = Date.now() + (turn.timingOnly && attempt === 0 ? 50 : delay);
+    recoveryQueue.set(turn, { at, attempt });
+    armRecovery(at);
+  }
+
+  function armRecovery(at: number): void {
+    if (at >= nextRecoveryAt || disposed) return;
+    if (recoveryTimer !== null) clearTimeout(recoveryTimer);
+    nextRecoveryAt = at;
+    recoveryTimer = setTimeout(recoverNativeTurn, Math.max(50, at - Date.now()));
+    (recoveryTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  function recoverNativeTurn(): void {
+    nextRecoveryAt = Infinity;
+    recoveryTimer = null;
+    if (disposed) return;
+    const now = Date.now();
+    let next = Infinity;
+    let checked = false;
+    for (const [turn, job] of recoveryQueue) {
+      if (!ledger.isPending(turn)) {
+        recoveryQueue.delete(turn);
+        continue;
+      }
+      if (checked || job.at > now) {
+        next = Math.min(next, job.at);
+        continue;
+      }
+      recoveryQueue.delete(turn);
+      checked = true;
+      const inFlight = !!ledger.runningProgress(turn.agentId, turn.turnId);
+      const timingOnly = turn.timingOnly || turn.awaitingReceipt;
+      const usage = nativeTurnUsage(turn, inFlight && !timingOnly ? undefined : ledger.turnUsage(turn));
+      if (!usage || (timingOnly && !ledger.applyNativeTiming(turn, usage))) {
+        scheduleRecovery(turn, job.attempt + 1);
+        continue;
+      }
+      if (timingOnly) {
+        if (turn.awaitingReceipt) {
+          turn.nativeBase = ledger.turnUsage(turn);
+          ledger.deferTurn(turn);
+        }
+        if (usage.ordered) scheduleRecovery(turn, job.attempt + 1);
+        schedulePersist();
+        broadcastNow();
+        continue;
+      }
+      const obs = observers.get(turn.agentId);
+      const awaitingReceipt = inFlight || !turn.provisionalIdle;
+      if (obs?.tracker.state.turnId === turn.turnId && obs.tracker.state.provisional) {
+        finishObservedTurn(obs, turn.endedAt, turn.turnId, "completed", usage, awaitingReceipt);
+      } else {
+        settleLateTurn(turn, usage, false, awaitingReceipt);
+      }
+    }
+    armRecovery(next);
+  }
+
+  function startObservedTurn(obs: LiveObserver, at: number, turnId: string | null, observedFrom?: number): boolean {
+    const { tracker, agentId } = obs;
+    const opening = tracker.state.phase === "idle";
+    if (!tracker.dispatch({ t: "turn_started", at, turnId, observedFrom })) return false;
+    if (PER_TURN_USAGE_PROVIDERS.has(tracker.provider)) {
+      obs.lastNativeCheck = undefined;
+      obs.lastNativeVersion = undefined;
+      const previous = ledger.pendingFor(agentId);
+      if (previous && previous.turnId !== turnId) {
+        previous.superseded = true;
+        schedulePersist();
+      }
+      obs.deferRunningUsage = opening || ledger.hasSupersededTurn(agentId);
+      obs.unboundUsageSig = null;
+    }
+    return true;
+  }
+
+  function turnRecord(obs: LiveObserver, runningAt?: number): PendingTurnUsage | null {
+    const { state, provider, model } = obs.tracker;
+    const end = state.phase === "completed" ? state.endedAt : runningAt;
+    if (!PER_TURN_USAGE_PROVIDERS.has(provider) || !state.turnId || state.startedAt === null || end == null) return null;
+    const sessionId = liveCallSessionId(obs.agentId);
+    const prior = ledger.runningProgress(obs.agentId, state.turnId);
+    const originalStart = prior?.sessionId === sessionId ? prior.nativeStartedAt : undefined;
+    const pending = ledger.pendingFor(obs.agentId, state.turnId);
+    return {
+      agentId: obs.agentId, sessionId, turnId: state.turnId,
+      startedAt: originalStart ?? state.startedAt, endedAt: end, model, stepCount: state.steps.length,
+      baseline: obs.lastUsageSig, superseded: false,
+      previousUsageSig: pending ? pending.previousUsageSig : obs.lastUsageSig ?? obs.unboundUsageSig,
+      nativeBase: pending?.nativeBase,
+    };
+  }
+
+  function reconcileUsage(
+    turn: PendingTurnUsage, usage: UsageSnapshot | NativeTurnUsage,
+    { provisionalIdle = false, awaitingReceipt = false, tail }: {
+      provisionalIdle?: boolean; awaitingReceipt?: boolean; tail?: LedgerOutputSpan[];
+    } = {},
+  ): void {
+    ledger.reconcileTurn(turn, usage, tail);
+    const timed = "spans" in usage && ledger.applyNativeTiming(turn, usage) && !usage.ordered;
+    const provisional = provisionalIdle || awaitingReceipt;
+    const needsTiming = !timed && (!!tail?.length || ledger.needsTiming(turn));
+    if (provisional || needsTiming) {
+      const pending = {
+        ...turn, provisionalIdle: provisional, awaitingReceipt, timingOnly: !provisional,
+        baseline: provisional ? usageSig(usage) : turn.baseline,
+        nativeBase: awaitingReceipt && "lastRequestAt" in usage ? ledger.turnUsage(turn) : turn.nativeBase,
+      };
+      ledger.deferTurn(pending);
+      if (!awaitingReceipt || needsTiming) scheduleRecovery(pending);
+    }
+  }
+
+  function settleLateTurn(
+    turn: PendingTurnUsage, usage: UsageSnapshot | NativeTurnUsage, provisionalIdle = false, awaitingReceipt = false,
+  ): void {
+    if (usage.output == null || ledger.pendingFor(turn.agentId, turn.turnId) !== turn) return;
+    if (turn.superseded && !awaitingReceipt && !provisionalIdle) {
+      const sig = usageSig(usage);
+      for (const next of ledger.pendingUsage()) {
+        if (next === turn || !next.unboundIdle || next.nativeBase || next.timingOnly ||
+            next.agentId !== turn.agentId || next.sessionId !== turn.sessionId ||
+            next.startedAt < turn.endedAt || next.baseline !== sig) continue;
+        ledger.removeCall(`live:${next.agentId}:${next.turnId}:rem`);
+        const pending = { ...next, unboundIdle: false, provisionalIdle: false };
+        ledger.deferTurn(pending);
+        scheduleRecovery(pending);
+      }
+    }
+    reconcileUsage(turn, usage, { provisionalIdle, awaitingReceipt });
+    const current = observers.get(turn.agentId);
+    if (current?.deferRunningUsage && current.tracker.state.phase === "running") current.lastUsageSig = usageSig(usage);
+    schedulePersist();
+    options.onActivity?.();
+    broadcastNow();
+  }
+
+  function settleIdleTurn(snapshot: AgentSnapshot, turnId?: string | null): void {
+    if (!PER_TURN_USAGE_PROVIDERS.has(snapshot.provider) || snapshot.status !== "idle") return;
+    const turn = ledger.pendingFor(snapshot.id, turnId);
+    if (!turn || turn.superseded) return;
+    const sid = sessionIdOf(snapshot);
+    if (sid && turn.sessionId !== snapshot.id && sid !== turn.sessionId) return;
+    const mapped = mapUsage(snapshot.lastUsage);
+    if (!mapped || ledger.hasSupersededTurn(snapshot.id, mapped)) return;
+    const baseline = turn.baseline?.split("|", 3).join("|");
+    const sig = usageSig(mapped);
+    if (sig === baseline) return;
+    if (!turn.nativeBase && ledger.runningProgress(turn.agentId, turn.turnId)) turn.nativeBase = ledger.turnUsage(turn);
+    if (turn.nativeBase && (sig === turn.previousUsageSig || !coversUsage(mapped, turn.nativeBase))) return;
+    settleLateTurn(turn, mapped, turn.baseline === null, !!turn.nativeBase);
+  }
+
+  function finishObservedTurn(
+    obs: LiveObserver, at: number, turnId: string | null, kind: "completed" | "canceled" | "failed",
+    usage?: UsageSnapshot | NativeTurnUsage, provisional?: boolean,
+  ): void {
+    const { tracker } = obs;
+    if (turnId && tracker.state.turnId !== turnId && PER_TURN_USAGE_PROVIDERS.has(tracker.provider)) {
+      const pending = ledger.pendingFor(obs.agentId, turnId);
+      if (pending && kind === "completed" && usage) settleLateTurn(pending, usage);
+      if (tracker.state.turnId || pending) return;
+    }
+    const perTurnCompletion = PER_TURN_USAGE_PROVIDERS.has(tracker.provider) && kind === "completed";
+    const alreadyObserved = tracker.state.provisional && tracker.state.sawUsage && !tracker.state.liveChars;
+    const current = perTurnCompletion ? turnRecord(obs, at) : null;
+    const progress = current && ledger.runningProgress(obs.agentId, current.turnId);
+    const recorded = current && progress?.sessionId === current.sessionId ? ledger.turnUsage(current) : null;
+    const nativeBase = current?.nativeBase ?? recorded;
+    const matches = !!nativeBase && !!usage && coversUsage(usage, nativeBase);
+    if (provisional && nativeBase && usage && !("lastRequestAt" in usage) &&
+        (!matches || usageSig(usage) === current?.previousUsageSig)) {
+      if (tracker.state.provisional) return;
+      usage = undefined;
+    }
+    const unboundIdle = provisional && current && usage && !("lastRequestAt" in usage) && !nativeBase &&
+      !tracker.state.sawUsage && !tracker.state.liveChars && ledger.hasSupersededTurn(obs.agentId);
+    const extra = (usage?.output ?? 0) - (recorded?.output ?? 0);
+    const tail = matches && extra > 0 && progress ? allocateCallAttribution({
+      spanSet: { spans: tracker.liveSpans().filter(s => s.start >= progress.at && s.end > s.start), droppedChars: 0 },
+      totalOutput: extra, callAt: at, callStart: null, charsPerToken: ledger.charsPerTokenFor(tracker.model),
+      sawUsage: true, constrainToObserved: true, unallocatedAt: at,
+    }).spans : undefined;
+    obs.settlingNative = !!recorded && (usage?.output == null || matches);
+    try {
+      if (!tracker.dispatch({
+        t: "turn_ended", at, kind, turnId, usage,
+        provisional: provisional ?? (perTurnCompletion && usage?.output == null),
+      })) return;
+    } finally {
+      obs.settlingNative = false;
+    }
+    const turn = turnRecord(obs);
+    if (turn) {
+      if (nativeBase) turn.nativeBase = nativeBase;
+      if (usage?.output != null) {
+        const firstIdle = obs.deferRunningUsage && turn.baseline === null && obs.unboundUsageSig === null;
+        const repeated = turn.sessionId !== turn.agentId && obs.unboundUsageSig === usageSig(usage);
+        if (unboundIdle) turn.unboundIdle = true;
+        reconcileUsage(turn, usage, {
+          provisionalIdle: tracker.state.provisional && (firstIdle || repeated || !!unboundIdle),
+          awaitingReceipt: tracker.state.provisional && (matches || "lastRequestAt" in usage),
+          tail,
+        });
+      } else if (tracker.state.provisional && !alreadyObserved) {
+        ledger.deferTurn(turn);
+        scheduleRecovery(turn);
+      }
+      schedulePersist();
+    }
+    if (usage) obs.lastUsageSig = usageSig(usage);
+    if (tracker.state.phase !== "running") {
+      obs.openTools.clear();
+      obs.openSubCalls.clear();
+      obs.pendingWaits.clear();
+    }
+    settleObserver(obs);
+    noteActivity(Date.now());
+    broadcastNow();
   }
 
   function syncWaitsFromSnapshot(obs: LiveObserver, snapshot: AgentSnapshot, at: number): void {
@@ -882,21 +1220,34 @@ export function registerLiveSpeed(
       title: snapshot.title ?? null,
       workspaceId: snapshot.workspaceId ?? null,
     });
-    observeUsage(obs, snapshot.lastUsage, now);
+    const { state, provider } = obs.tracker;
+    const perTurn = PER_TURN_USAGE_PROVIDERS.has(provider);
+    if (perTurn && snapshot.status === "running" && state.phase === "completed" &&
+        (!snapshot.activeTurn?.turnId || state.turnId === snapshot.activeTurn.turnId)) return;
+    if (perTurn && snapshot.status === "idle" && (state.phase === "running" || state.provisional)) {
+      const mapped = mapUsage(snapshot.lastUsage);
+      const usage = mapped && mapped.output != null && usageSig(mapped) !== obs.lastUsageSig &&
+        !ledger.hasSupersededTurn(obs.agentId, mapped) ? mapped : undefined;
+      if (state.phase === "running" || usage) finishObservedTurn(obs, now, state.turnId, "completed", usage, true);
+      return;
+    }
+    if (!perTurn || (snapshot.status === "running" && state.phase === "running" && !obs.deferRunningUsage &&
+        !(state.turnId && ledger.runningProgress(obs.agentId, state.turnId)))) {
+      observeUsage(obs, snapshot.lastUsage, now);
+    }
 
     if (snapshot.status === "running") {
       cancelObserverIdleTimer(obs);
       if (allowSeed && obs.tracker.state.phase !== "running") {
         const startedAt = parseTurnStart(snapshot.activeTurn?.startedAt, now);
-        obs.tracker.dispatch({
-          t: "turn_started",
-          at: startedAt,
-          turnId: snapshot.activeTurn?.turnId ?? null,
-          observedFrom: now,
-        });
+        startObservedTurn(obs, startedAt, snapshot.activeTurn?.turnId ?? null, now);
         if (obs.openTools.size > 0) obs.tracker.dispatch({ t: "tool_started", at: now });
         if (obs.openSubCalls.size > 0) obs.tracker.dispatch({ t: "delegated_started", at: now });
         if (obs.pendingWaits.size > 0) obs.tracker.dispatch({ t: "user_wait_started", at: now });
+      }
+      if (perTurn && obs.deferRunningUsage) {
+        const usage = mapUsage(snapshot.lastUsage);
+        if (usage?.output != null) obs.unboundUsageSig = usageSig(usage);
       }
       noteActivity(now);
       syncWaitsFromSnapshot(obs, snapshot, now);
@@ -1020,6 +1371,7 @@ export function registerLiveSpeed(
       },
       {
         charsPerToken: (model) => ledger.charsPerTokenFor(model),
+        nativeSettlement: isNativeLogProvider,
         learnedCharsPerToken: (model) => ledger.learnedCalibration(model),
         onCalibration: (model, nextValue) => {
           ledger.setCalibration(model, nextValue);
@@ -1049,6 +1401,7 @@ export function registerLiveSpeed(
     const pendingWaits = new Set<string>();
     const openTools = new Set<string>();
     const openSubCalls = new Set<string>();
+    let reasoningSegment = 0;
 
     let released = false;
     let obs!: LiveObserver;
@@ -1064,7 +1417,7 @@ export function registerLiveSpeed(
         case "turn_started": {
           const at = parseTurnStart(evTs, now);
           const turnId = "turnId" in ev && typeof ev.turnId === "string" ? ev.turnId : null;
-          if (tracker.dispatch({ t: "turn_started", at, turnId })) {
+          if (startObservedTurn(obs, at, turnId)) {
             cancelObserverIdleTimer(obs);
             openTools.clear();
             openSubCalls.clear();
@@ -1079,26 +1432,7 @@ export function registerLiveSpeed(
           const turnId = "turnId" in ev && typeof ev.turnId === "string" ? ev.turnId : null;
           const kind = ev.type === "turn_completed" ? "completed" : ev.type === "turn_failed" ? "failed" : "canceled";
           const usage = "usage" in ev ? mapUsage(ev.usage) ?? undefined : undefined;
-          if (
-            tracker.dispatch({
-              t: "turn_ended",
-              at: now,
-              kind,
-              turnId,
-              usage,
-              maxTokPerSec: DEFAULT_MAX_TOK_PER_SEC,
-            })
-          ) {
-            if (usage) obs.lastUsageSig = usageSig(usage);
-            if (tracker.state.phase !== "running") {
-              openTools.clear();
-              openSubCalls.clear();
-              pendingWaits.clear();
-            }
-            settleObserver(obs);
-            noteActivity(now);
-            broadcastNow();
-          }
+          finishObservedTurn(obs, now, turnId, kind, usage);
           break;
         }
         case "permission_requested": {
@@ -1120,12 +1454,14 @@ export function registerLiveSpeed(
         }
         case "timeline": {
           const item = ev.item;
+          if (ev.turnId && tracker.state.turnId && ev.turnId !== tracker.state.turnId) break;
+          if (item.type === "assistant_message" || item.type === "tool_call") reasoningSegment++;
           if (item.type === "assistant_message") {
             if (
               tracker.dispatch({
                 t: "text",
                 at: now,
-                key: item.messageId ?? "assistant",
+                key: `assistant:${item.messageId ?? ""}`,
                 text: item.text,
                 kind: "visible",
               })
@@ -1133,12 +1469,16 @@ export function registerLiveSpeed(
               noteActivity(now);
             }
           } else if (item.type === "reasoning") {
-            const turnId = "turnId" in ev && typeof ev.turnId === "string" ? ev.turnId : "current";
+            const blockId = reasoningBlockId(item);
+            const { steps, unattributedTokens } = tracker.state;
+            const key = blockId === null
+              ? `reasoning:segment:${steps.length}:${unattributedTokens}:${reasoningSegment}`
+              : `reasoning:id:${blockId}`;
             if (
               tracker.dispatch({
                 t: "text",
                 at: now,
-                key: `reasoning:${turnId}`,
+                key,
                 text: item.text,
                 kind: "reasoning",
               })
@@ -1146,6 +1486,10 @@ export function registerLiveSpeed(
               noteActivity(now);
             }
           } else if (item.type === "tool_call" && item.callId) {
+            if (tracker.provider === "codex" && item.status === "running") {
+              ledger.observeCodexTool(tracker, item.callId, toolInputLength(item.detail), now);
+              if (!openTools.has(item.callId) && !openSubCalls.has(item.callId)) pollToolUsage(obs.agentId);
+            }
             if (isSubAgentCall(item)) {
               if (item.status === "running") {
                 openSubCalls.add(item.callId);
@@ -1196,6 +1540,8 @@ export function registerLiveSpeed(
       listening: false,
       idleTimer: null,
       lastUsageSig: baseline?.signature ?? null,
+      deferRunningUsage: false,
+      unboundUsageSig: null,
       pendingWaits,
       openTools,
       openSubCalls,
@@ -1208,7 +1554,9 @@ export function registerLiveSpeed(
 
     const timelineSub: TimelineSub = handle.timeline.subscribe(handleTimeline);
     observers.set(identity.agentId, obs);
-    if (identity.initialUsage) observeUsage(obs, identity.initialUsage, Date.now());
+    if (identity.initialUsage && !PER_TURN_USAGE_PROVIDERS.has(identity.provider)) {
+      observeUsage(obs, identity.initialUsage, Date.now());
+    }
 
     const onReady = () => {
       if (disposed || released) return;
@@ -1252,6 +1600,7 @@ export function registerLiveSpeed(
       reconcileAgentSnapshot(obs, agent, obs.listening);
       if (agent.status !== "running") settleObserver(obs);
     } else {
+      settleIdleTurn(agent);
       rememberIdleUsage(agent);
     }
     if (agent.status === "running") noteActivity();
@@ -1272,16 +1621,27 @@ export function registerLiveSpeed(
           return;
         }
         agentFeedRelease = () => list.subscription.release().catch(() => {});
+        let staged: Map<string, AgentSnapshot | null> | null = new Map();
+        for (const entry of list.entries ?? []) {
+          if (entry.agent) staged.set(entry.agent.id, entry.agent);
+        }
         globalAgentUnsub = paseo.agents.subscribe((update) => {
           if (disposed) return;
           if (update.kind === "upsert") {
-            ingestAgentSnapshot(update.agent, paseo);
+            if (staged) staged.set(update.agent.id, update.agent);
+            else ingestAgentSnapshot(update.agent, paseo);
           } else if (update.kind === "remove") {
-            removeAgent(update.agentId);
+            if (staged) staged.set(update.agentId, null);
+            else removeAgent(update.agentId);
           }
         });
-        for (const entry of list.entries ?? []) {
-          if (entry.agent) ingestAgentSnapshot(entry.agent, paseo);
+        await loadReady;
+        if (disposed) return;
+        const initial = staged;
+        staged = null;
+        for (const [id, agent] of initial) {
+          if (agent) ingestAgentSnapshot(agent, paseo);
+          else removeAgent(id);
         }
       } catch {
         // Hooks still discover active agents if list subscription is unavailable.
@@ -1294,6 +1654,7 @@ export function registerLiveSpeed(
 
   const removeHooks = [
     server.addHook("agent.turn.before", async ({ agent, turnId }, context) => {
+      await loadReady;
       if (disposed) return;
       const now = Date.now();
       if (!NATIVE_LOG_PROVIDERS.has(agent.provider) && !observers.has(agent.id) &&
@@ -1302,10 +1663,14 @@ export function registerLiveSpeed(
         if (disposed) return;
         if (current?.agent && current.agent.provider === agent.provider &&
             !observers.has(agent.id) && usageBaselines.get(agent.id)?.provider !== agent.provider) {
-          rememberIdleUsage(current.agent);
+          if (!PER_TURN_USAGE_PROVIDERS.has(agent.provider) || current.agent.status !== "running") {
+            settleIdleTurn(current.agent);
+            rememberIdleUsage(current.agent);
+          }
         }
       }
-      void ensureAgentFeed(context.paseo);
+      const paseo = backgroundPaseo(server, context);
+      void ensureAgentFeed(paseo);
       if (NATIVE_LOG_PROVIDERS.has(agent.provider)) {
         ledger.updateDirectory({
           agentId: agent.id,
@@ -1324,10 +1689,10 @@ export function registerLiveSpeed(
           title: agent.title,
           workspaceId: agent.workspaceId,
         },
-        context.paseo,
+        paseo,
       );
       if (obs) {
-        if (obs.tracker.dispatch({ t: "turn_started", at: now, turnId })) {
+        if (startObservedTurn(obs, now, turnId)) {
           cancelObserverIdleTimer(obs);
           obs.openTools.clear();
           obs.openSubCalls.clear();
@@ -1337,6 +1702,7 @@ export function registerLiveSpeed(
       noteActivity(now);
     }),
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, context) => {
+      await loadReady;
       if (disposed) return;
       const endedAt = Date.now();
       noteActivity(endedAt);
@@ -1346,22 +1712,34 @@ export function registerLiveSpeed(
       }
       const obs = observers.get(agent.id);
       if (!obs) {
+        if (PER_TURN_USAGE_PROVIDERS.has(agent.provider) && turnId && outcome.kind === "completed" &&
+            ledger.pendingFor(agent.id, turnId)) {
+          const refreshed = await context.paseo.agents.ref(agent.id).refresh().catch(() => null);
+          if (!disposed && !observers.has(agent.id) && refreshed?.agent?.id === agent.id) {
+            settleIdleTurn(refreshed.agent, turnId);
+            rememberIdleUsage(refreshed.agent);
+          }
+        }
         if (isNativeLog) {
-          void context.paseo.agents
+          const paseo = backgroundPaseo(server, context);
+          void paseo.agents
             .ref(agent.id)
             .refresh()
             .then((r) => {
-              if (!disposed && r?.agent) ingestAgentSnapshot(r.agent, context.paseo);
+              if (!disposed && r?.agent) ingestAgentSnapshot(r.agent, paseo);
             })
             .catch(() => {});
           scheduleBroadcast(endedAt);
         }
         return;
       }
+      const perTurn = PER_TURN_USAGE_PROVIDERS.has(agent.provider);
+      if (perTurn && turnId && obs.tracker.state.turnId && turnId !== obs.tracker.state.turnId) return;
       let usage: UsageSnapshot | undefined;
       try {
         const refreshed = await context.paseo.agents.ref(agent.id).refresh();
         if (disposed || observers.get(agent.id) !== obs) return;
+        if (perTurn && turnId && obs.tracker.state.turnId && turnId !== obs.tracker.state.turnId) return;
         if (refreshed?.agent) {
           registerAgentSessionDirectory(refreshed.agent);
           obs.tracker.setIdentity({
@@ -1371,9 +1749,9 @@ export function registerLiveSpeed(
           });
           const currentActiveId = refreshed.agent.activeTurn?.turnId ?? null;
           const sameTurn = currentActiveId === null || turnId === null || currentActiveId === turnId;
-          if (sameTurn) {
+          if (sameTurn && (!perTurn || (refreshed.agent.status === "idle" && outcome.kind === "completed"))) {
             const mapped = mapUsage(refreshed.agent.lastUsage);
-            if (mapped) {
+            if (mapped && (!perTurn || !ledger.hasSupersededTurn(agent.id, mapped))) {
               const sig = usageSig(mapped);
               if (sig !== obs.lastUsageSig) {
                 usage = mapped;
@@ -1384,26 +1762,7 @@ export function registerLiveSpeed(
       } catch {
         // Proceed with already-observed usage/streamed characters.
       }
-      if (
-        obs.tracker.dispatch({
-          t: "turn_ended",
-          at: endedAt,
-          kind: outcome.kind,
-          turnId,
-          usage,
-          maxTokPerSec: DEFAULT_MAX_TOK_PER_SEC,
-        })
-      ) {
-        if (usage) obs.lastUsageSig = usageSig(usage);
-        if (obs.tracker.state.phase !== "running") {
-          obs.openTools.clear();
-          obs.openSubCalls.clear();
-          obs.pendingWaits.clear();
-        }
-        settleObserver(obs);
-        noteActivity(Date.now());
-        broadcastNow();
-      }
+      finishObservedTurn(obs, endedAt, turnId, outcome.kind, usage, perTurn && outcome.kind === "completed" ? true : undefined);
     }),
     server.addHook("agent.permission.before", async ({ agent, request }) => {
       if (disposed) return;
@@ -1437,12 +1796,15 @@ export function registerLiveSpeed(
   server.handle(resetLiveSpeedRpc, async () => {
     await loadReady;
     ledger.reset(Date.now());
+    recoveryQueue.clear();
     schedulePersist();
     broadcastNow(true);
     return { ok: true };
   });
 
-  server.handle(watchLiveSpeedSubscription, ({ windowMinutes }, { paseo, push, signal }) => {
+  server.handle(watchLiveSpeedSubscription, ({ windowMinutes }, context) => {
+    const { push, signal } = context;
+    const paseo = backgroundPaseo(server, context);
     if (disposed || signal.aborted) return;
     let stopped = false;
     let queue = Promise.resolve();
@@ -1479,7 +1841,9 @@ export function registerLiveSpeed(
         if (stopped || signal.aborted || disposed) return;
         subscribers.add(sub);
         const now = Date.now();
+        refreshRunningUsage(now);
         const initial = ledger.buildSnapshot(now, windowMinutes, liveTrackers());
+        hasWindowOutput = (initial.now.output60s ?? 0) > 0;
         pushIfChanged(sub, initial, snapshotSignature(initial), true);
         syncNativePolling(now);
         scheduleBroadcast(now);
@@ -1487,7 +1851,9 @@ export function registerLiveSpeed(
       .catch(() => {});
   });
 
-  server.handle(watchLiveSpeedSummary, (_, { paseo, push, signal }) => {
+  server.handle(watchLiveSpeedSummary, (_, context) => {
+    const { push, signal } = context;
+    const paseo = backgroundPaseo(server, context);
     if (disposed || signal.aborted) return;
     let stopped = false;
     let queue = Promise.resolve();
@@ -1518,6 +1884,9 @@ export function registerLiveSpeed(
 
   return async () => {
     disposed = true;
+    if (toolPollTimer !== null) clearTimeout(toolPollTimer);
+    if (recoveryTimer !== null) clearTimeout(recoveryTimer);
+    recoveryQueue.clear();
     if (broadcastTimer !== null) {
       clearTimeout(broadcastTimer);
       broadcastTimer = null;

@@ -40,10 +40,11 @@ test("merges adjacent assistant fragments within the latest turn only", () => {
     assistant("two", rest))), undefined);
 });
 
-function harness(file: string, options: { backfill?: boolean; hold?: Promise<void> } = {}) {
-  type Agent = { id: string; workspaceId: string; status: string; background: boolean; labels: Record<string, string>; metadata: Record<string, string>; parentAgentId: string | null };
+type Agent = { id: string; workspaceId: string; status: string; background: boolean; labels: Record<string, string>; metadata: Record<string, string>; parentAgentId: string | null; internal?: boolean };
+function harness(file: string, options: { backfill?: boolean; hold?: Promise<void>; chats?: Partial<Agent>[] } = {}) {
   const agent: Agent = { id: "agent-1", workspaceId: "workspace-1", status: "idle",
     background: false, labels: {}, metadata: {}, parentAgentId: null };
+  const chats = options.chats?.map(chat => ({ ...agent, ...chat }));
   const hooks = new Map<string, (input: unknown, context: unknown) => Promise<void>>();
   const handlers = new Map<string, (input: unknown, context: unknown) => unknown>();
   let timelineReads = 0;
@@ -53,13 +54,18 @@ function harness(file: string, options: { backfill?: boolean; hold?: Promise<voi
   const paseo = {
     hosts: { list: async () => ({ self: { serverId: "host" } }) },
     agents: {
-      list: async () => ({ entries: options.backfill ? [{ agent }] : [], pageInfo: {} }),
-      ref: () => ({
+      list: async ({ includeBackground, filter }: {
+        includeBackground?: boolean; filter: { includeBackground?: boolean; includeArchived?: boolean };
+      }) => ({
+        entries: chats && includeBackground && filter.includeBackground && filter.includeArchived === false
+          ? chats.map(agent => ({ agent })) : options.backfill ? [{ agent }] : [], pageInfo: {},
+      }),
+      ref: (id: string) => ({
         timeline: { refetch: async (request: { projection?: string }) => {
           projection = request.projection;
           timelineReads += 1;
           await options.hold;
-          return { agent, entries: [user(latest), assistant(latest)] };
+          return { agent: chats?.find(chat => chat.id === id) ?? agent, entries: [user(latest), assistant(latest)] };
         } },
       }),
     },
@@ -157,4 +163,32 @@ test("new turns invalidate an in-flight timeline read and background or delegate
   await service.hook("agent.turn.after");
   await until(() => service.frame()?.decisions[0]?.turnId === "two");
   assert.equal(service.readCount(), 2);
+});
+
+test("background workspace backfill isolates two upstream decisions and excludes helpers, children and factory agents", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "sidebar-pending-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const labels = { "paseo-bots.bot": "demo" };
+  const archived = { id: "archived", labels, archivedAt: "2026-01-01T00:00:00Z" };
+  const service = harness(join(dir, "pending.json"), { chats: [
+    { id: "agent-1", labels }, { id: "agent-2", labels: { ...labels, "paseo-bots.routine": "r" } },
+    { id: "closed", labels, status: "closed" }, archived,
+    { id: "background", labels, background: true }, { id: "internal", labels, internal: true },
+    { id: "child", labels, parentAgentId: "parent" },
+    ...["paseo-bots.helper", "paseo.parent-agent-id", "paseo-team-manager.role", "paseo-plus.factory-run", "paseo-plus.factory-v2-slot"]
+      .map(key => ({ id: key, labels: { ...labels, [key]: "hidden" } })),
+  ] });
+  t.after(() => service.stop());
+  await until(() => service.frame()?.decisions.length === 2);
+  assert.equal(service.readCount(), 2);
+  assert.deepEqual(service.frame()?.decisions.map(d => d.agentId).sort(), ["agent-1", "agent-2"]);
+  assert.deepEqual(await service.ignore("one"), { ok: true });
+  await until(() => service.frame()?.decisions.length === 1);
+  assert.equal(service.frame()?.decisions[0].agentId, "agent-2");
+  service.agent.labels = labels;
+  service.setTurn("two");
+  await service.hook("agent.turn.before");
+  await service.hook("agent.turn.after");
+  await until(() => service.frame()?.decisions.some(d => d.agentId === "agent-1" && d.turnId === "two") ?? false);
+  assert.equal(service.frame()?.decisions.length, 2);
 });

@@ -1,45 +1,63 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
   openExternalUrl,
+  useHosts,
   useWorkspaceLayout,
+  type PluginHostSummary,
   type PluginScreenProps,
   type PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Pressable, Text, View, type LayoutChangeEvent } from "react-native";
 import {
   FACTORY_SCREEN_ID,
   isFactoryPermissionWaiting,
   isFactoryWaitingRun,
-  type FactoryRunSafety,
   type FactoryRun,
+  type FactoryRunSafety,
 } from "../../shared/factory";
-import { Button, ConfirmBar, Notice, SearchField, StatusDot } from "../ui/primitives";
-import { alphaHex, createUiTokens, readableTextColor, readableSurfaceTheme, font, radius, space, stroke } from "../ui/tokens";
+import { Button, ConfirmBar, Notice, SearchField, StatusDot, row } from "../ui/primitives";
+import { createUiTokens, font, radius, readableSurfaceTheme, readableTextColor, space, stroke } from "../ui/tokens";
 import { FactoryArtifactBench } from "./artifact-bench";
 import { ConversationSample } from "./conversation-sample";
 import {
+  buildFactoryHostLabels,
+  collectFleetFactoryRuns,
+  isFactoryHostConnected,
+  isHostSummaryOnline,
+  type FactoryHost,
+} from "./host-registry";
+import {
   batchCleanupRows,
   batchSkipLabel,
-  buildKanbanColumns,
   buildRunSessions,
-  workbenchRunOverview,
+  buildScopedKanbanColumns,
   primaryConversationAgentId,
-  resolveWorkbenchSelection,
+  resolveScopedWorkbenchSelection,
   runTitle,
+  scopedFactoryRunKey,
   sessionSelectionId,
   summarizeSidebarIndicators,
-  type KanbanColumn,
+  workbenchRunOverview,
   type KanbanColumnKey,
   type RunSessionItem,
+  type ScopedFactoryRun,
+  type ScopedKanbanColumn,
 } from "./model";
-import {
-  FactorySessionDetailView,
-} from "./session-detail";
+import { FactorySessionDetailView } from "./session-detail";
 import { FactorySettingsScreen } from "./settings";
 import { FactoryStartModal } from "./start-modal";
-import { openFactoryPanel, useFactoryFeed, type FactoryFeed } from "./store";
+import {
+  disconnectedFactoryStore,
+  FactoryStoreProvider,
+  openFactoryPanel,
+  useFactoryFeed,
+  useFactoryHosts,
+  useFactoryStore,
+  type FactoryFeed,
+  type FactoryStore,
+} from "./store";
 
 const DUAL_PANE_MIN_WIDTH = 840;
 const KANBAN_BOARD_MIN_WIDTH = 920;
@@ -50,14 +68,72 @@ export function isDualPaneWorkbench(compact: boolean, width: number): boolean {
   return !compact && Number.isFinite(width) && width >= DUAL_PANE_MIN_WIDTH;
 }
 
+type ScreenFactoryRunEntry = ScopedFactoryRun<{
+  feed: FactoryFeed;
+  store: FactoryStore | null;
+  readOnly: boolean;
+}>;
+
+type ResolvedHostOption = {
+  id: string;
+  label: string;
+  status: PluginHostSummary["status"];
+  connected: boolean;
+  tone: "success" | "warning" | "danger" | "muted";
+  feed: FactoryFeed | null;
+  store: FactoryStore | null;
+};
+
+function MaybeFactoryStoreProvider({
+  store,
+  children,
+}: {
+  store: FactoryStore | null;
+  children: ReactNode;
+}) {
+  return <FactoryStoreProvider store={store ?? disconnectedFactoryStore}>{children}</FactoryStoreProvider>;
+}
+
+function HostTag({ theme, label }: { theme: PluginTheme; label: string }) {
+  const t = createUiTokens(theme);
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 3,
+        paddingHorizontal: 6,
+        paddingVertical: 1,
+        borderRadius: radius.small,
+        borderWidth: stroke.thin,
+        borderColor: t.border,
+        backgroundColor: t.surface1,
+        maxWidth: 160,
+      }}
+    >
+      <Icon name="Server" size={10} color={t.muted} />
+      <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>
+        {label}
+      </Text>
+    </View>
+  );
+}
+
 export function FactorySidebarItem({
   theme,
+  host,
   currentScreen,
   openScreen,
 }: PluginSidebarItemProps) {
   const feed = useFactoryFeed();
+  const hosts = useHosts();
+  const registeredHosts = useFactoryHosts();
   const t = createUiTokens(theme);
-  const summary = summarizeSidebarIndicators(feed.runs);
+  const runs = useMemo(
+    () => collectFleetFactoryRuns(registeredHosts, hosts, host?.id ?? null, feed),
+    [registeredHosts, hosts, host?.id, feed],
+  );
+  const summary = summarizeSidebarIndicators(runs);
   return (
     <SidebarRow
       icon="Factory"
@@ -114,49 +190,113 @@ function ViewModeToggle({
   value: "split" | "board";
   onChange(next: "split" | "board"): void;
 }) {
+  return (
+    <View style={{ ...row, gap: space.xs }}>
+      <Button
+        theme={theme}
+        label="工作台"
+        variant="ghost"
+        selected={value === "split"}
+        onPress={() => onChange("split")}
+      />
+      <Button
+        theme={theme}
+        label="看板"
+        variant="ghost"
+        selected={value === "board"}
+        onPress={() => onChange("board")}
+      />
+    </View>
+  );
+}
+
+function HostFilterBar({
+  theme,
+  options,
+  value,
+  onChange,
+}: {
+  theme: PluginTheme;
+  options: readonly ResolvedHostOption[];
+  value: string;
+  onChange(next: string): void;
+}) {
   const t = createUiTokens(theme);
-  const options: readonly (readonly ["split" | "board", string])[] = [
-    ["split", "工作台"],
-    ["board", "看板"],
-  ];
   return (
     <View
       style={{
         flexDirection: "row",
+        flexWrap: "wrap",
         alignItems: "center",
-        backgroundColor: t.surface1,
-        borderWidth: stroke.thin,
-        borderColor: t.border,
-        borderRadius: radius.medium,
-        padding: 2,
-        gap: 2,
+        gap: space.xs,
+        paddingHorizontal: space.lg,
+        paddingVertical: space.xs,
+        borderBottomWidth: stroke.thin,
+        borderBottomColor: t.border,
+        backgroundColor: t.surface0,
       }}
     >
-      {options.map(([id, label]) => {
-        const active = value === id;
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="筛选主机 · 全部主机"
+        accessibilityState={{ selected: value === "all" }}
+        onPress={() => onChange("all")}
+        style={({ pressed }) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          minHeight: 32,
+          paddingHorizontal: 10,
+          paddingVertical: 4,
+          borderRadius: radius.medium,
+          borderWidth: stroke.thin,
+          borderColor: value === "all" ? t.accent : t.border,
+          backgroundColor: value === "all" ? t.accentSoft : pressed ? t.surface2 : t.surface1,
+        })}
+      >
+        <Text
+          style={{
+            color: value === "all" ? t.foreground : t.muted,
+            fontSize: font.small,
+            fontWeight: value === "all" ? "600" : "500",
+          }}
+        >
+          全部主机
+        </Text>
+      </Pressable>
+      {options.map((item) => {
+        const active = value === item.id;
         return (
           <Pressable
-            key={id}
+            key={item.id}
             accessibilityRole="button"
+            accessibilityLabel={`筛选主机 · ${item.label}`}
             accessibilityState={{ selected: active }}
-            onPress={() => onChange(id)}
+            onPress={() => onChange(item.id)}
             style={({ pressed }) => ({
-              minHeight: 44,
-              justifyContent: "center",
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              minHeight: 32,
               paddingHorizontal: 10,
-              paddingVertical: 5,
-              borderRadius: radius.small,
-              backgroundColor: active ? t.surface2 : pressed ? t.surface2 : "transparent",
+              paddingVertical: 4,
+              borderRadius: radius.medium,
+              borderWidth: stroke.thin,
+              borderColor: active ? t.accent : t.border,
+              backgroundColor: active ? t.accentSoft : pressed ? t.surface2 : t.surface1,
+              opacity: item.status === "offline" ? 0.65 : 1,
             })}
           >
+            <StatusDot theme={theme} tone={item.tone} size={6} />
             <Text
+              numberOfLines={1}
               style={{
                 color: active ? t.foreground : t.muted,
                 fontSize: font.small,
                 fontWeight: active ? "600" : "500",
               }}
             >
-              {label}
+              {item.label}
             </Text>
           </Pressable>
         );
@@ -204,9 +344,16 @@ function MonoNewButton({
   );
 }
 
-function WorkbenchTaskRow({ theme, run, selected, onSelect }: {
+function WorkbenchTaskRow({
+  theme,
+  run,
+  hostLabel,
+  selected,
+  onSelect,
+}: {
   theme: PluginTheme;
   run: FactoryRun;
+  hostLabel?: string;
   selected: boolean;
   onSelect(): void;
 }) {
@@ -232,9 +379,12 @@ function WorkbenchTaskRow({ theme, run, selected, onSelect }: {
       <Text numberOfLines={2} style={{ color: t.foreground, fontSize: font.body, lineHeight: 20, fontWeight: "600" }}>
         {runTitle(run)}
       </Text>
-      <Text style={{ color: statusColor, fontSize: font.small, lineHeight: 18 }}>
-        {overview.status}
-      </Text>
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+        <Text style={{ color: statusColor, fontSize: font.small, lineHeight: 18 }}>
+          {overview.status}
+        </Text>
+        {hostLabel ? <HostTag theme={theme} label={hostLabel} /> : null}
+      </View>
     </Pressable>
   );
 }
@@ -242,6 +392,8 @@ function WorkbenchTaskRow({ theme, run, selected, onSelect }: {
 function KanbanTaskCard({
   theme,
   run,
+  hostLabel,
+  isCurrentHost,
   selected,
   first = false,
   onSelect,
@@ -250,6 +402,8 @@ function KanbanTaskCard({
 }: {
   theme: PluginTheme;
   run: FactoryRun;
+  hostLabel?: string;
+  isCurrentHost: boolean;
   selected: boolean;
   first?: boolean;
   onSelect(): void;
@@ -271,7 +425,7 @@ function KanbanTaskCard({
         borderTopColor: t.border,
       }}
     >
-      <WorkbenchTaskRow theme={theme} run={run} selected={selected} onSelect={onSelect} />
+      <WorkbenchTaskRow theme={theme} run={run} hostLabel={hostLabel} selected={selected} onSelect={onSelect} />
       {archiveAction || onOpenChat ? (
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, paddingHorizontal: space.md, paddingBottom: space.sm }}>
           {archiveAction ? (
@@ -309,9 +463,11 @@ function KanbanTaskCard({
               accessibilityLabel={isFactoryPermissionWaiting(run) ? "查看授权请求" : "进入对话处理"}
               onPress={(event) => {
                 event.stopPropagation?.();
-                try {
-                  openFactoryPanel(workspaceLayout, run.id);
-                } catch {
+                if (isCurrentHost) {
+                  try {
+                    openFactoryPanel(workspaceLayout, run.id);
+                  } catch {
+                  }
                 }
                 onOpenChat();
               }}
@@ -336,13 +492,15 @@ function KanbanTaskCard({
           ) : null}
         </View>
       ) : null}
-
     </View>
   );
 }
 
 function SelectedRunBenchPane({
   props,
+  runHostId,
+  hostLabel,
+  store,
   run,
   sessions,
   selectedAgentId,
@@ -351,6 +509,9 @@ function SelectedRunBenchPane({
   onSelectSession,
 }: {
   props: PluginScreenProps;
+  runHostId: string;
+  hostLabel?: string;
+  store: FactoryStore | null;
   run: FactoryRun;
   sessions: readonly RunSessionItem[];
   selectedAgentId: string | null;
@@ -360,15 +521,22 @@ function SelectedRunBenchPane({
 }) {
   const { theme, layout, host, navigation } = props;
   const toast = useToast();
+  const isCurrentHost = runHostId === host.id;
   const workspaceLayout = useWorkspaceLayout(run.workspaceId);
 
   function openAgent(agentId: string) {
-    try {
-      openFactoryPanel(workspaceLayout, run.id);
-    } catch {
+    if (isCurrentHost) {
+      try {
+        openFactoryPanel(workspaceLayout, run.id);
+      } catch {
+      }
     }
     if (navigation) {
-      navigation.openAgent({ agentId, serverId: host.id });
+      navigation.openAgent({ agentId, serverId: runHostId });
+      return;
+    }
+    if (!isCurrentHost) {
+      toast.error("无法打开其他主机的会话");
       return;
     }
     try {
@@ -400,63 +568,81 @@ function SelectedRunBenchPane({
 
   return (
     <ScrollView
-      key={selectedAgentId ? sessionSelectionId(run.id, selectedAgentId) : run.id}
+      key={
+        selectedAgentId
+          ? `${runHostId}:${sessionSelectionId(run.id, selectedAgentId)}`
+          : `${runHostId}:${run.id}`
+      }
       style={{ flex: 1 }}
       contentContainerStyle={{
         padding: layout.compact ? space.md : space.xl,
         maxWidth: 780,
         width: "100%",
         alignSelf: "flex-start",
+        gap: hostLabel ? space.sm : 0,
       }}
     >
-      {activeSession ? (
-        <FactorySessionDetailView
-          key={`${run.id}:${activeSession.agentId}`}
-          theme={theme}
-          run={run}
-          session={activeSession}
-          allSessions={sessions}
-          readOnly={readOnly}
-          onBackToRun={onSelectOverview}
-          onSelectSession={onSelectSession}
-          onOpenAgent={openAgent}
-        />
-      ) : (
-        <FactoryArtifactBench
-          key={run.id}
-          theme={theme}
-          run={run}
-          readOnly={readOnly}
-          showTitle
-          workbench
-          showConversationLink={Boolean(navigation || workspaceLayout)}
-          onOpenWorkspace={navigation ? () => {
-            navigation.openWorkspace({ workspaceId: run.workspaceId, serverId: host.id });
-          } : undefined}
-          sessions={sessions}
-          onSelectSession={onSelectSession}
-          onOpenAgent={openAgent}
-        />
-      )}
+      {hostLabel ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+          <HostTag theme={theme} label={hostLabel} />
+        </View>
+      ) : null}
+      <MaybeFactoryStoreProvider store={store}>
+        {activeSession ? (
+          <FactorySessionDetailView
+            key={`${runHostId}:${run.id}:${activeSession.agentId}`}
+            theme={theme}
+            run={run}
+            session={activeSession}
+            allSessions={sessions}
+            hostId={runHostId}
+            readOnly={readOnly}
+            onBackToRun={onSelectOverview}
+            onSelectSession={onSelectSession}
+            onOpenAgent={openAgent}
+          />
+        ) : (
+          <FactoryArtifactBench
+            key={`${runHostId}:${run.id}`}
+            theme={theme}
+            run={run}
+            hostId={runHostId}
+            readOnly={readOnly}
+            showTitle
+            workbench
+            showConversationLink={Boolean(navigation || (isCurrentHost && workspaceLayout))}
+            onOpenWorkspace={navigation ? () => {
+              navigation.openWorkspace({ workspaceId: run.workspaceId, serverId: runHostId });
+            } : undefined}
+            sessions={sessions}
+            onSelectSession={onSelectSession}
+            onOpenAgent={openAgent}
+          />
+        )}
+      </MaybeFactoryStoreProvider>
     </ScrollView>
   );
 }
 
 type BatchCleanupInspection = {
-  runs: readonly FactoryRun[];
-  safety?: FactoryRunSafety[];
+  entries: readonly ScreenFactoryRunEntry[];
+  safety?: ReadonlyMap<string, FactoryRunSafety>;
   error?: string;
 };
 
-function BatchCleanupDialog({ theme, feed, inspection, readOnly, onClose }: {
+function BatchCleanupDialog({
+  theme,
+  inspection,
+  showHostBadge,
+  onClose,
+}: {
   theme: PluginTheme;
-  feed: FactoryFeed;
   inspection: BatchCleanupInspection;
-  readOnly: boolean;
+  showHostBadge: boolean;
   onClose(): void;
 }) {
   const t = createUiTokens(theme);
-  const [skips, setSkips] = useState<FactoryRunSafety[]>([]);
+  const [skips, setSkips] = useState<Map<string, FactoryRunSafety>>(() => new Map());
   const [selected, setSelected] = useState<string[] | null>(null);
   const [finished, setFinished] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
@@ -465,37 +651,103 @@ function BatchCleanupDialog({ theme, feed, inspection, readOnly, onClose }: {
   const [error, setError] = useState("");
   const loading = !inspection.safety && !inspection.error;
   const errorMessage = error || inspection.error;
-  const rows = batchCleanupRows(inspection.runs, [...(inspection.safety ?? []), ...skips])
-    .filter((row) => !finished.includes(row.runId));
-  const blocked = readOnly || loading || busy;
-  const safeIds = rows.filter((row) => row.safe).map((row) => row.runId);
-  const ids = selected ? selected.filter((id) => safeIds.includes(id)) : safeIds.slice(0, 50);
+
+  const rows = useMemo(() => {
+    return inspection.entries
+      .filter((entry) => !finished.includes(entry.key))
+      .flatMap((entry) => {
+        const safetyItem = skips.get(entry.key) ?? inspection.safety?.get(entry.key);
+        const computed = batchCleanupRows([entry.run], safetyItem ? [safetyItem] : [])[0];
+        if (!computed) return [];
+        return [{
+          ...computed,
+          key: entry.key,
+          hostId: entry.hostId,
+          hostLabel: entry.hostLabel,
+          feed: entry.feed,
+          readOnly: entry.readOnly,
+        }];
+      });
+  }, [inspection.entries, inspection.safety, skips, finished]);
+
+  const anyWritable = rows.some((row) => !row.readOnly);
+  const blocked = !anyWritable || loading || busy;
+  const safeKeys = rows.filter((row) => row.safe && !row.readOnly).map((row) => row.key);
+  const keys = selected ? selected.filter((key) => safeKeys.includes(key)) : safeKeys.slice(0, 50);
 
   async function submit(permanent: boolean) {
-    if (blocked || ids.length === 0) return;
+    if (blocked || keys.length === 0) return;
     setBusy(true);
     setConfirmDelete(false);
     setError("");
     setReceipt([]);
     try {
-      const result = permanent
-        ? await feed.deleteRuns({ runIds: ids, protectPendingWorktrees: true })
-        : await feed.discardRuns({ runIds: ids });
-      const succeeded = "deletedIds" in result ? result.deletedIds : result.discardedIds;
-      setFinished((previous) => [...previous, ...succeeded]);
-      setSelected([]);
-      setSkips((previous) => [...previous, ...(result.skipped ?? []).map(({ runId, reason }) => ({
-        runId, worktreeStatus: "unknown" as const, skipReason: reason,
-      }))]);
-      setReceipt([
-        `${permanent ? "已永久删除记录" : "已放弃并归档"} ${succeeded.length} 项，跳过 ${result.skippedIds.length} 项`,
-        ...result.skippedIds.map((id) => {
-          const title = rows.find((row) => row.runId === id)?.title ?? id;
-          return `${title}：${batchSkipLabel(result.skipped?.find((item) => item.runId === id)?.reason)}`;
-        }),
-      ]);
-    } catch (cause) {
-      setError(String(cause));
+      const selectedRows = rows.filter((row) => keys.includes(row.key));
+      const grouped = new Map<string, { feed: FactoryFeed; hostLabel: string; rows: typeof selectedRows }>();
+      for (const row of selectedRows) {
+        const bucket = grouped.get(row.hostId) ?? { feed: row.feed, hostLabel: row.hostLabel, rows: [] };
+        bucket.rows.push(row);
+        grouped.set(row.hostId, bucket);
+      }
+
+      const succeededKeys: string[] = [];
+      const failedKeys: string[] = [];
+      const hostErrors: string[] = [];
+      const skippedEntries: { key: string; title: string; hostLabel: string; reason?: FactoryRunSafety["skipReason"] }[] = [];
+      const nextSkips = new Map(skips);
+
+      for (const [, group] of grouped) {
+        const runIds = group.rows.map((row) => row.runId);
+        try {
+          const result = permanent
+            ? await group.feed.deleteRuns({ runIds, protectPendingWorktrees: true })
+            : await group.feed.discardRuns({ runIds });
+          const succeededIds = "deletedIds" in result ? result.deletedIds : result.discardedIds;
+          for (const id of succeededIds) {
+            const match = group.rows.find((row) => row.runId === id);
+            if (match) succeededKeys.push(match.key);
+          }
+          for (const id of result.skippedIds) {
+            const match = group.rows.find((row) => row.runId === id);
+            const reason = result.skipped?.find((item) => item.runId === id)?.reason;
+            if (match) {
+              nextSkips.set(match.key, {
+                runId: match.runId,
+                worktreeStatus: "unknown",
+                skipReason: reason,
+              });
+              skippedEntries.push({
+                key: match.key,
+                title: match.title,
+                hostLabel: match.hostLabel,
+                reason,
+              });
+            }
+          }
+        } catch (cause) {
+          for (const row of group.rows) failedKeys.push(row.key);
+          hostErrors.push(showHostBadge ? `[${group.hostLabel}] ${String(cause)}` : String(cause));
+        }
+      }
+
+      if (succeededKeys.length > 0) {
+        setFinished((previous) => [...previous, ...succeededKeys]);
+      }
+      setSelected(failedKeys);
+      setSkips(nextSkips);
+      if (hostErrors.length > 0) {
+        setError(hostErrors.join("；"));
+      }
+      if (succeededKeys.length > 0 || skippedEntries.length > 0 || hostErrors.length === 0) {
+        const summarySuffix = failedKeys.length > 0 ? `，失败 ${failedKeys.length} 项` : "";
+        setReceipt([
+          `${permanent ? "已永久删除记录" : "已放弃并归档"} ${succeededKeys.length} 项，跳过 ${skippedEntries.length} 项${summarySuffix}`,
+          ...skippedEntries.map((item) => {
+            const prefix = showHostBadge ? `[${item.hostLabel}] ${item.title}` : item.title;
+            return `${prefix}：${batchSkipLabel(item.reason)}`;
+          }),
+        ]);
+      }
     } finally {
       setBusy(false);
     }
@@ -509,36 +761,59 @@ function BatchCleanupDialog({ theme, feed, inspection, readOnly, onClose }: {
           {errorMessage ? <Notice theme={theme} tone="danger" message={errorMessage} /> : null}
           {receipt.map((line, index) => <Notice key={index} theme={theme} message={line} />)}
           {rows.map((row) => {
-            const checked = ids.includes(row.runId);
-            const disabled = blocked || !row.safe || confirmDelete || (!checked && ids.length >= 50);
+            const checked = keys.includes(row.key);
+            const disabled = blocked || row.readOnly || !row.safe || confirmDelete || (!checked && keys.length >= 50);
             return (
-              <View key={row.runId} style={{ gap: space.xs, padding: space.sm, backgroundColor: t.surface1, borderRadius: radius.small }}>
-                <Pressable accessibilityRole="checkbox" accessibilityLabel={row.title}
-                  accessibilityState={{ checked, disabled }} disabled={disabled} onPress={() =>
-                    setSelected(checked ? ids.filter((id) => id !== row.runId) : [...ids, row.runId])
-                  }>
-                  <Text style={{ color: t.foreground }}>{checked ? "☑" : "☐"} {row.title}</Text>
+              <View key={row.key} style={{ gap: space.xs, padding: space.sm, backgroundColor: t.surface1, borderRadius: radius.small }}>
+                <Pressable
+                  accessibilityRole="checkbox"
+                  accessibilityLabel={row.title}
+                  accessibilityState={{ checked, disabled }}
+                  disabled={disabled}
+                  onPress={() =>
+                    setSelected(checked ? keys.filter((key) => key !== row.key) : [...keys, row.key])
+                  }
+                >
+                  <Text style={{ color: t.foreground }}>
+                    {checked ? "☑" : "☐"} {row.title}{showHostBadge ? ` · ${row.hostLabel}` : ""}
+                  </Text>
                   <Text style={{ color: row.safe ? t.muted : t.warning }}>
                     {row.status} · {row.worktreeLabel}{row.skipLabel ? ` · ${row.skipLabel}` : ""}
                   </Text>
                 </Pressable>
-                {row.prUrl ? <Pressable accessibilityRole="link" onPress={() => {
-                  if (row.prUrl) void openExternalUrl(row.prUrl).catch((cause) => setError(String(cause)));
-                }}><Text style={{ color: t.info }}>打开 PR</Text></Pressable> : null}
+                {row.prUrl ? (
+                  <Pressable
+                    accessibilityRole="link"
+                    onPress={() => {
+                      if (row.prUrl) void openExternalUrl(row.prUrl).catch((cause) => setError(String(cause)));
+                    }}
+                  >
+                    <Text style={{ color: t.info }}>打开 PR</Text>
+                  </Pressable>
+                ) : null}
               </View>
             );
           })}
-          <Text style={{ color: t.muted }}>已选 {ids.length} 项，每次最多 50 项</Text>
+          <Text style={{ color: t.muted }}>已选 {keys.length} 项，每次最多 50 项</Text>
           {confirmDelete ? (
-            <ConfirmBar theme={theme} message={`永久删除选中的 ${ids.length} 条任务记录，操作无法撤销。`}
-              label="确认永久删除" disabled={blocked || !ids.length} onConfirm={() => void submit(true)}
-              onCancel={() => setConfirmDelete(false)} />
+            <ConfirmBar
+              theme={theme}
+              message={`永久删除选中的 ${keys.length} 条任务记录，操作无法撤销。`}
+              label="确认永久删除"
+              disabled={blocked || !keys.length}
+              onConfirm={() => void submit(true)}
+              onCancel={() => setConfirmDelete(false)}
+            />
           ) : (
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
-              <Button theme={theme} variant="primary" label="放弃并归档（保留代码）"
-                disabled={blocked || !ids.length} onPress={() => void submit(false)} />
-              <Button theme={theme} variant="danger" label="永久删除记录（保留代码）"
-                disabled={blocked || !ids.length} onPress={() => setConfirmDelete(true)} />
+            <View style={{ ...row, justifyContent: "space-between" }}>
+              <View style={row}>
+                <Button theme={theme} variant="primary" label="放弃并归档（保留代码）" busy={busy} showBusyIndicator
+                  disabled={blocked || !keys.length} onPress={() => void submit(false)} />
+              </View>
+              <View style={row}>
+                <Button theme={theme} variant="danger" label="永久删除记录（保留代码）"
+                  disabled={blocked || !keys.length} onPress={() => setConfirmDelete(true)} />
+              </View>
             </View>
           )}
         </View>
@@ -550,6 +825,8 @@ function BatchCleanupDialog({ theme, feed, inspection, readOnly, onClose }: {
 function KanbanColumnView({
   theme,
   column,
+  currentHostId,
+  showHostBadge,
   onSelect,
   onOpenChat,
   onArchiveRun,
@@ -558,10 +835,12 @@ function KanbanColumnView({
   readOnly = false,
 }: {
   theme: PluginTheme;
-  column: KanbanColumn;
-  onSelect(id: string): void;
-  onOpenChat?(run: FactoryRun): void;
-  onArchiveRun?: (runId: string) => void;
+  column: ScopedKanbanColumn<ScreenFactoryRunEntry>;
+  currentHostId: string;
+  showHostBadge: boolean;
+  onSelect(entry: ScreenFactoryRunEntry): void;
+  onOpenChat?(entry: ScreenFactoryRunEntry): void;
+  onArchiveRun?: (entry: ScreenFactoryRunEntry) => void;
   onArchiveAll?: () => void;
   onBatchCleanup?: () => void;
   readOnly?: boolean;
@@ -623,33 +902,35 @@ function KanbanColumnView({
             </Pressable>
           ) : null}
           <Text style={{ color: t.muted, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-            {column.runs.length}
+            {column.entries.length}
           </Text>
         </View>
       </View>
 
-      {column.runs.length === 0 ? (
+      {column.entries.length === 0 ? (
         <View style={{ flex: 1, alignItems: "center", justifyContent: "center", paddingVertical: space.xxl }}>
           <Text style={{ color: t.muted, fontSize: font.small }}>暂无任务</Text>
         </View>
       ) : (
         <View>
-          {column.runs.map((run, idx) => (
+          {column.entries.map((entry, idx) => (
             <KanbanTaskCard
-              key={run.id}
+              key={entry.key}
               theme={theme}
-              run={run}
+              run={entry.run}
+              hostLabel={showHostBadge ? entry.hostLabel : undefined}
+              isCurrentHost={entry.hostId === currentHostId}
               selected={false}
               first={idx === 0}
-              onSelect={() => onSelect(run.id)}
-              onOpenChat={onOpenChat ? () => onOpenChat(run) : undefined}
+              onSelect={() => onSelect(entry)}
+              onOpenChat={onOpenChat ? () => onOpenChat(entry) : undefined}
               archiveAction={
-                column.key === "done" && onArchiveRun
+                column.key === "done" && onArchiveRun && !entry.readOnly
                   ? {
                       label: "归档",
                       icon: "Archive",
-                      disabled: readOnly,
-                      onPress: () => onArchiveRun(run.id),
+                      disabled: entry.readOnly,
+                      onPress: () => onArchiveRun(entry),
                     }
                   : undefined
               }
@@ -680,63 +961,224 @@ function WorkbenchGroupHeading({ theme, title, expanded, onToggle }: {
 }
 
 export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boolean }) {
+  return <FactoryWorkspace key={props.host.id} {...props} />;
+}
+
+function FactoryWorkspace(props: PluginScreenProps & { staticPreview?: boolean }) {
   const { layout, host, params, navigation } = props;
   const theme = readableSurfaceTheme(props.theme);
   const t = createUiTokens(theme);
-  const feed = useFactoryFeed();
+  const currentFeed = useFactoryFeed();
+  const currentStore = useFactoryStore();
+  const hosts = useHosts();
+  const registeredHosts = useFactoryHosts();
+
+  const isMultiHost = hosts.length > 1 && !props.staticPreview;
+  const hostLabels = useMemo(() => buildFactoryHostLabels(hosts, host), [hosts, host]);
 
   const toast = useToast();
   const [containerWidth, setContainerWidth] = useState(0);
   const [query, setQuery] = useState("");
   const [cleanupInspection, setCleanupInspection] = useState<BatchCleanupInspection | null>(null);
   const [lastParamRunId, setLastParamRunId] = useState<string | undefined>(params.runId);
+  const [lastParamHostId, setLastParamHostId] = useState<string | undefined>(params.hostId);
+  const [hostFilter, setHostFilter] = useState<string>(() => params.hostId ?? "all");
   const [selectedId, setSelectedId] = useState<string | null>(params.runId ?? null);
+  const [selectedHostId, setSelectedHostId] = useState<string | null>(params.hostId ?? (params.runId ? host.id : null));
   const [viewMode, setViewMode] = useState<"split" | "board">("split");
   const [narrowDetailOpen, setNarrowDetailOpen] = useState(Boolean(params.runId));
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [collapsedCols, setCollapsedCols] = useState<Partial<Record<KanbanColumnKey, boolean>>>({});
   const [startOpen, setStartOpen] = useState(false);
+  const [startHostPickerOpen, setStartHostPickerOpen] = useState(false);
+  const [startTargetHostId, setStartTargetHostId] = useState<string>(host.id);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [sampleOpen, setSampleOpen] = useState(false);
 
-  if (params.runId !== lastParamRunId) {
+  if (params.runId !== lastParamRunId || params.hostId !== lastParamHostId) {
     setLastParamRunId(params.runId);
+    setLastParamHostId(params.hostId);
+    if (params.hostId) {
+      setHostFilter(params.hostId);
+    } else if (params.runId && hostFilter !== "all" && hostFilter !== host.id) {
+      setHostFilter("all");
+    }
     if (params.runId) {
       setSelectedId(params.runId);
+      setSelectedHostId(params.hostId ?? host.id);
       setViewMode("split");
       setNarrowDetailOpen(true);
     }
   }
 
-  const readOnly = feed.connectionState !== "connected" || Boolean(feed.error);
+  const hostOptions = useMemo<ResolvedHostOption[]>(() => {
+    const map = new Map<string, ResolvedHostOption>();
+    function resolveEntry(hostId: string, summary?: PluginHostSummary): ResolvedHostOption {
+      const reg: FactoryHost | undefined = registeredHosts.get(hostId);
+      const isCurrent = hostId === host.id;
+      const entryFeed = reg?.feed ?? (isCurrent ? currentFeed : null);
+      const entryStore = reg?.store ?? (isCurrent ? currentStore : null);
+      const status = summary?.status ?? (entryFeed && isFactoryHostConnected(entryFeed) ? "online" : "offline");
+      const connected = Boolean(
+        entryFeed &&
+        isFactoryHostConnected(entryFeed) &&
+        status === "online",
+      );
+      const tone: ResolvedHostOption["tone"] =
+        status === "offline"
+          ? "muted"
+          : status === "error" || Boolean(entryFeed?.error)
+            ? "danger"
+            : connected
+              ? "success"
+              : "warning";
+      return {
+        id: hostId,
+        label: hostLabels.get(hostId) ?? summary?.label?.trim() ?? hostId,
+        status,
+        connected,
+        tone,
+        feed: entryFeed,
+        store: entryStore,
+      };
+    }
+
+    for (const summary of hosts) {
+      map.set(summary.serverId, resolveEntry(summary.serverId, summary));
+    }
+    for (const [hostId] of registeredHosts) {
+      if (!map.has(hostId)) {
+        map.set(hostId, resolveEntry(hostId));
+      }
+    }
+    if (!map.has(host.id)) {
+      map.set(host.id, resolveEntry(host.id));
+    }
+    return [...map.values()];
+  }, [hosts, registeredHosts, host.id, hostLabels, currentFeed, currentStore]);
+
+  const effectiveHostFilter = !isMultiHost
+    ? host.id
+    : hostFilter === "all" || hostOptions.some((option) => option.id === hostFilter)
+      ? hostFilter
+      : "all";
+  const showHostBadge = isMultiHost && effectiveHostFilter === "all";
+
+  const scopedEntries = useMemo<ScreenFactoryRunEntry[]>(() => {
+    const entries: ScreenFactoryRunEntry[] = [];
+    if (effectiveHostFilter === "all") {
+      const seenHosts = new Set<string>();
+      for (const [hostId, reg] of registeredHosts) {
+        if (!isFactoryHostConnected(reg) || !isHostSummaryOnline(hosts, hostId)) continue;
+        seenHosts.add(hostId);
+        const label = hostLabels.get(hostId) ?? hostId;
+        for (const run of reg.feed.runs) {
+          entries.push({
+            key: scopedFactoryRunKey(hostId, run.id),
+            hostId,
+            hostLabel: label,
+            run,
+            feed: reg.feed,
+            store: reg.store,
+            readOnly: false,
+          });
+        }
+      }
+      if (
+        !seenHosts.has(host.id) &&
+        isFactoryHostConnected(currentFeed) &&
+        isHostSummaryOnline(hosts, host.id)
+      ) {
+        const label = hostLabels.get(host.id) ?? host.id;
+        for (const run of currentFeed.runs) {
+          entries.push({
+            key: scopedFactoryRunKey(host.id, run.id),
+            hostId: host.id,
+            hostLabel: label,
+            run,
+            feed: currentFeed,
+            store: currentStore,
+            readOnly: false,
+          });
+        }
+      }
+      return entries;
+    }
+
+    const reg = registeredHosts.get(effectiveHostFilter);
+    const isCurrent = effectiveHostFilter === host.id;
+    const online = isHostSummaryOnline(hosts, effectiveHostFilter);
+    const targetFeed = reg && online ? reg.feed : isCurrent ? currentFeed : null;
+    const targetStore = reg && online ? reg.store : isCurrent ? currentStore : null;
+    if (!targetFeed) return entries;
+    const entryReadOnly = targetFeed.connectionState !== "connected" || Boolean(targetFeed.error) || !online;
+    const label = hostLabels.get(effectiveHostFilter) ?? effectiveHostFilter;
+    for (const run of targetFeed.runs) {
+      entries.push({
+        key: scopedFactoryRunKey(effectiveHostFilter, run.id),
+        hostId: effectiveHostFilter,
+        hostLabel: label,
+        run,
+        feed: targetFeed,
+        store: targetStore,
+        readOnly: entryReadOnly,
+      });
+    }
+    return entries;
+  }, [effectiveHostFilter, registeredHosts, hosts, hostLabels, host.id, currentFeed, currentStore]);
+
+  const writableHosts = useMemo(() => {
+    const list = hostOptions.filter((option) => option.connected && option.feed);
+    return list.sort((left, right) => {
+      if (left.id === host.id) return -1;
+      if (right.id === host.id) return 1;
+      return left.label.localeCompare(right.label);
+    });
+  }, [hostOptions, host.id]);
+
+  const selectedHostOption = effectiveHostFilter !== "all"
+    ? hostOptions.find((option) => option.id === effectiveHostFilter) ?? null
+    : null;
+  const activeSingleFeed = effectiveHostFilter === host.id
+    ? (registeredHosts.get(host.id)?.feed ?? currentFeed)
+    : (selectedHostOption?.feed ?? null);
+  const singleHostReadOnly = effectiveHostFilter !== "all"
+    ? (!activeSingleFeed || activeSingleFeed.connectionState !== "connected" || Boolean(activeSingleFeed.error) || !isHostSummaryOnline(hosts, effectiveHostFilter))
+    : writableHosts.length === 0;
+  const canStartNew = effectiveHostFilter === "all" ? writableHosts.length > 0 : !singleHostReadOnly;
+
   const board = useMemo(
-    () => buildKanbanColumns(feed.runs, query),
-    [feed.runs, query],
+    () => buildScopedKanbanColumns(scopedEntries, query),
+    [scopedEntries, query],
   );
   const fallbackQueue = useMemo(
     () => ({
-      needsYou: board.columns[1].runs,
-      active: board.columns[0].runs,
-      completed: query.trim() ? board.columns[2].runs.concat(board.archived) : board.columns[2].runs,
+      needsYou: board.columns[1].entries,
+      active: board.columns[0].entries,
+      completed: query.trim() ? board.columns[2].entries.concat(board.archived) : board.columns[2].entries,
     }),
     [board, query],
   );
   const searching = Boolean(query.trim());
-  const matchingRuns = useMemo(
-    () => board.columns.flatMap((column) => column.runs).concat(board.archived),
+  const matchingEntries = useMemo(
+    () => board.columns.flatMap((column) => column.entries).concat(board.archived),
     [board],
   );
-  const selection = resolveWorkbenchSelection(selectedId, searching ? matchingRuns : feed.runs, fallbackQueue);
-  const effectiveSelectedRunId =
-    selection?.kind === "run" || selection?.kind === "session" ? selection.runId : null;
+  const selection = resolveScopedWorkbenchSelection(
+    selectedId,
+    selectedHostId,
+    searching ? matchingEntries : scopedEntries,
+    fallbackQueue,
+  );
+  const selectedEntry = selection?.entry ?? null;
   const effectiveSelectedSessionAgentId =
     selection?.kind === "session" ? selection.agentId : null;
-  const selectedRun = effectiveSelectedRunId
-    ? feed.runs.find((item) => item.id === effectiveSelectedRunId) ?? null
-    : null;
   const selectedRunSessions = useMemo(
-    () => selectedRun ? buildRunSessions(selectedRun, feed.profiles, feed.slotBindings) : [],
-    [selectedRun, feed.profiles, feed.slotBindings],
+    () =>
+      selectedEntry
+        ? buildRunSessions(selectedEntry.run, selectedEntry.feed.profiles, selectedEntry.feed.slotBindings)
+        : [],
+    [selectedEntry],
   );
 
   const dualPane = isDualPaneWorkbench(layout.compact, containerWidth);
@@ -749,8 +1191,9 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
     }
   }
 
-  function handleSelect(id: string) {
+  function handleSelect(id: string, entryHostId: string) {
     setSelectedId(id);
+    setSelectedHostId(entryHostId);
     if (dualPane) {
       setViewMode("split");
     } else {
@@ -758,27 +1201,63 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
     }
   }
 
-  function handleSelectSession(runId: string, agentId: string) {
-    handleSelect(sessionSelectionId(runId, agentId));
+  function handleSelectSession(runId: string, agentId: string, entryHostId: string) {
+    handleSelect(sessionSelectionId(runId, agentId), entryHostId);
   }
 
-  function openRunChat(run: FactoryRun) {
-    const agentId = isFactoryPermissionWaiting(run) ? run.activeAgentId : primaryConversationAgentId(run);
+  function openRunChat(entry: ScreenFactoryRunEntry) {
+    const agentId = isFactoryPermissionWaiting(entry.run)
+      ? entry.run.activeAgentId
+      : primaryConversationAgentId(entry.run);
     if (agentId && navigation) {
-      navigation.openAgent({ agentId, serverId: host.id });
+      navigation.openAgent({ agentId, serverId: entry.hostId });
       return;
     }
-    navigation?.openWorkspace({ workspaceId: run.workspaceId, serverId: host.id });
+    navigation?.openWorkspace({ workspaceId: entry.run.workspaceId, serverId: entry.hostId });
   }
 
-  async function handleArchiveRuns(runIds: readonly string[], archived: boolean) {
-    if (readOnly || runIds.length === 0) return;
+  function openNewTaskFlow() {
+    if (!canStartNew) return;
+    if (effectiveHostFilter !== "all") {
+      setStartTargetHostId(effectiveHostFilter);
+      setStartOpen(true);
+      return;
+    }
+    if (writableHosts.length === 1) {
+      setStartTargetHostId(writableHosts[0].id);
+      setStartOpen(true);
+      return;
+    }
+    setStartHostPickerOpen(true);
+  }
+
+  async function handleArchiveEntries(entries: readonly ScreenFactoryRunEntry[], archived: boolean) {
+    const writable = entries.filter((entry) => !entry.readOnly);
+    if (writable.length === 0) return;
+    const grouped = new Map<string, { feed: FactoryFeed; runIds: string[] }>();
+    for (const entry of writable) {
+      const bucket = grouped.get(entry.hostId) ?? { feed: entry.feed, runIds: [] };
+      bucket.runIds.push(entry.run.id);
+      grouped.set(entry.hostId, bucket);
+    }
+    let anyMissed = false;
     try {
-      const result = await feed.archiveRuns({ runIds: [...runIds], archived });
-      if (archived && effectiveSelectedRunId && result.archivedIds.includes(effectiveSelectedRunId)) {
-        setSelectedId(null);
+      for (const [entryHostId, group] of grouped) {
+        const result = await group.feed.archiveRuns({ runIds: group.runIds, archived });
+        if (
+          archived &&
+          selectedEntry &&
+          selectedEntry.hostId === entryHostId &&
+          result.archivedIds.includes(selectedEntry.run.id)
+        ) {
+          setSelectedId(null);
+          setSelectedHostId(null);
+        }
+        if (group.runIds.some((id) => !result.archivedIds.includes(id))) {
+          anyMissed = true;
+        }
       }
-      if (runIds.some((id) => !result.archivedIds.includes(id))) {
+      if (anyMissed) {
         toast.error(archived ? "有任务未能归档，请刷新查看。" : "有任务未能恢复，请刷新查看。");
       }
     } catch {
@@ -786,53 +1265,121 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
     }
   }
 
-  const doneRunIds = board.columns[2].runs.map((item) => item.id);
-  const waitingRuns = board.columns[1].runs.filter(isFactoryWaitingRun);
+  const doneEntries = board.columns[2].entries.filter((entry) => !entry.readOnly);
+  const waitingEntries = board.columns[1].entries.filter(
+    (entry) => !entry.readOnly && isFactoryWaitingRun(entry.run),
+  );
+
   async function openBatchCleanup() {
-    if (readOnly || !waitingRuns.length) return;
-    const inspection = { runs: waitingRuns };
+    if (!waitingEntries.length) return;
+    const inspection: BatchCleanupInspection = { entries: waitingEntries };
     setCleanupInspection(inspection);
+    const grouped = new Map<string, { feed: FactoryFeed; entries: ScreenFactoryRunEntry[] }>();
+    for (const entry of waitingEntries) {
+      const bucket = grouped.get(entry.hostId) ?? { feed: entry.feed, entries: [] };
+      bucket.entries.push(entry);
+      grouped.set(entry.hostId, bucket);
+    }
     try {
-      const safety = await feed.inspectRunWorktrees(waitingRuns.map((run) => run.id));
-      setCleanupInspection((current) => current === inspection ? { ...inspection, safety } : current);
+      const safetyMap = new Map<string, FactoryRunSafety>();
+      const errors: string[] = [];
+      const results = await Promise.allSettled(
+        [...grouped.entries()].map(async ([entryHostId, group]) => {
+          const items = await group.feed.inspectRunWorktrees(group.entries.map((entry) => entry.run.id));
+          return { entryHostId, items };
+        }),
+      );
+      for (const result of results) {
+        if (result.status === "fulfilled") {
+          for (const item of result.value.items) {
+            safetyMap.set(scopedFactoryRunKey(result.value.entryHostId, item.runId), item);
+          }
+        } else {
+          errors.push(String(result.reason));
+        }
+      }
+      setCleanupInspection((current) =>
+        current === inspection
+          ? {
+              ...inspection,
+              safety: safetyMap,
+              error: errors.length > 0 ? `工作树检查失败：${errors.join("；")}` : undefined,
+            }
+          : current,
+      );
     } catch (cause) {
       const error = `工作树检查失败：${String(cause)}`;
       setCleanupInspection((current) => current === inspection ? { ...inspection, error } : current);
     }
   }
-  const archivedExpanded = archivedOpen || (query.trim().length > 0 && board.archived.length > 0);
 
+  const archivedExpanded = archivedOpen || (query.trim().length > 0 && board.archived.length > 0);
   const noMatches = searching && board.totalCount === 0 && board.archived.length === 0;
   const noMatchesMessage = <Text accessibilityLiveRegion="polite" style={{ color: t.foreground, padding: space.md }}>没有匹配的任务</Text>;
+
+  const disconnectedHostLabels = useMemo(() => {
+    if (!isMultiHost || effectiveHostFilter !== "all") return [];
+    return hostOptions
+      .filter((option) => !option.connected)
+      .map((option) => option.status === "offline" ? `${option.label}（离线）` : option.label);
+  }, [isMultiHost, effectiveHostFilter, hostOptions]);
+
+  const activeActionErrors = useMemo(() => {
+    if (effectiveHostFilter !== "all") {
+      if (!activeSingleFeed?.actionError) return [];
+      return [{
+        hostId: effectiveHostFilter,
+        label: hostLabels.get(effectiveHostFilter) ?? effectiveHostFilter,
+        message: activeSingleFeed.actionError,
+        clear: activeSingleFeed.clearActionError,
+      }];
+    }
+    const items: { hostId: string; label: string; message: string; clear(): void }[] = [];
+    for (const option of hostOptions) {
+      if (option.connected && option.feed?.actionError) {
+        items.push({
+          hostId: option.id,
+          label: option.label,
+          message: option.feed.actionError,
+          clear: option.feed.clearActionError,
+        });
+      }
+    }
+    return items;
+  }, [effectiveHostFilter, activeSingleFeed, hostLabels, hostOptions]);
 
   const railContent = (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: space.sm, gap: space.md }}>
       {noMatches ? noMatchesMessage : null}
       {[board.columns[1], board.columns[0], board.columns[2]].map((col) => {
-        if (col.runs.length === 0) return null;
-        const collapsed = !searching && (collapsedCols[col.key] ?? (col.key === "done" && (board.columns[0].runs.length > 0 || board.columns[1].runs.length > 0)));
+        if (col.entries.length === 0) return null;
+        const collapsed = !searching && (collapsedCols[col.key] ?? (col.key === "done" && (board.columns[0].entries.length > 0 || board.columns[1].entries.length > 0)));
+        const canArchiveAll = col.key === "done" && doneEntries.length > 0;
+        const canCleanup = col.key === "attention" && waitingEntries.length > 0;
         return (
           <View key={col.key} style={{ gap: space.xs }}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: space.xs }}>
-              <WorkbenchGroupHeading theme={theme} title={col.title} expanded={!collapsed}
-                onToggle={searching ? undefined : () => setCollapsedCols((prev) => ({ ...prev, [col.key]: !collapsed }))} />
+              <WorkbenchGroupHeading
+                theme={theme}
+                title={col.title}
+                expanded={!collapsed}
+                onToggle={searching ? undefined : () => setCollapsedCols((prev) => ({ ...prev, [col.key]: !collapsed }))}
+              />
               <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-                {!readOnly && ((col.key === "done" && doneRunIds.length > 0) || (col.key === "attention" && waitingRuns.length > 0)) ? (
+                {canArchiveAll || canCleanup ? (
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={col.key === "attention" ? "批量清理" : "全部归档已完成任务"}
-                    disabled={readOnly}
-                    onPress={col.key === "attention" ? openBatchCleanup : () => void handleArchiveRuns(doneRunIds, true)}
+                    onPress={col.key === "attention" ? () => void openBatchCleanup() : () => void handleArchiveEntries(doneEntries, true)}
                     style={({ pressed }) => ({
                       flexDirection: "row",
                       alignItems: "center",
                       gap: 3,
                       paddingHorizontal: 6,
                       minHeight: 44,
-                    paddingVertical: 2,
+                      paddingVertical: 2,
                       borderRadius: radius.small,
                       backgroundColor: pressed ? t.surface2 : "transparent",
-                      opacity: readOnly ? 0.45 : 1,
                     })}
                   >
                     <Icon name="Archive" size={11} color={t.muted} />
@@ -843,13 +1390,14 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
             </View>
             {!collapsed ? (
               <View style={{ gap: 2 }}>
-                {col.runs.map((run) => (
+                {col.entries.map((entry) => (
                   <WorkbenchTaskRow
-                    key={run.id}
+                    key={entry.key}
                     theme={theme}
-                    run={run}
-                    selected={effectiveSelectedRunId === run.id}
-                    onSelect={() => handleSelect(run.id)}
+                    run={entry.run}
+                    hostLabel={showHostBadge ? entry.hostLabel : undefined}
+                    selected={selectedEntry?.key === entry.key}
+                    onSelect={() => handleSelect(entry.run.id, entry.hostId)}
                   />
                 ))}
               </View>
@@ -860,56 +1408,81 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
 
       {board.archived.length > 0 ? (
         <View style={{ gap: space.xs }}>
-          <WorkbenchGroupHeading theme={theme} title="已归档" expanded={archivedExpanded}
-            onToggle={searching ? undefined : () => setArchivedOpen((open) => !open)} />
+          <WorkbenchGroupHeading
+            theme={theme}
+            title="已归档"
+            expanded={archivedExpanded}
+            onToggle={searching ? undefined : () => setArchivedOpen((open) => !open)}
+          />
           {archivedExpanded ? (
             <View style={{ gap: 2 }}>
-              {board.archived.map((run) => (
+              {board.archived.map((entry) => (
                 <WorkbenchTaskRow
-                  key={run.id}
+                  key={entry.key}
                   theme={theme}
-                  run={run}
-                  selected={effectiveSelectedRunId === run.id}
-                  onSelect={() => handleSelect(run.id)}
+                  run={entry.run}
+                  hostLabel={showHostBadge ? entry.hostLabel : undefined}
+                  selected={selectedEntry?.key === entry.key}
+                  onSelect={() => handleSelect(entry.run.id, entry.hostId)}
                 />
               ))}
             </View>
           ) : null}
         </View>
       ) : null}
-
     </ScrollView>
   );
 
-  const detailContent = noMatches ? null : selectedRun ? (
+  const detailContent = noMatches ? null : selectedEntry ? (
     <SelectedRunBenchPane
       props={{ ...props, theme }}
-      run={selectedRun}
+      runHostId={selectedEntry.hostId}
+      hostLabel={showHostBadge ? selectedEntry.hostLabel : undefined}
+      store={selectedEntry.store}
+      run={selectedEntry.run}
       sessions={selectedRunSessions}
       selectedAgentId={effectiveSelectedSessionAgentId}
-      readOnly={readOnly}
-      onSelectOverview={() => handleSelect(selectedRun.id)}
-      onSelectSession={(agentId) => handleSelectSession(selectedRun.id, agentId)}
+      readOnly={selectedEntry.readOnly}
+      onSelectOverview={() => handleSelect(selectedEntry.run.id, selectedEntry.hostId)}
+      onSelectSession={(agentId) => handleSelectSession(selectedEntry.run.id, agentId, selectedEntry.hostId)}
     />
   ) : (
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: space.xl, gap: space.md }}>
       <Text style={{ color: t.foreground, fontSize: font.title, fontWeight: "600" }}>还没有任务</Text>
-      {!readOnly ? <MonoNewButton theme={theme} label="新建任务" onPress={() => setStartOpen(true)} /> : null}
+      {canStartNew ? <MonoNewButton theme={theme} label="新建任务" onPress={openNewTaskFlow} /> : null}
     </View>
   );
 
-  const showSample = feed.snapshot?.conversationSample === true && !props.staticPreview;
+  const showSample = currentFeed.snapshot?.conversationSample === true && !props.staticPreview;
   if (showSample && sampleOpen) {
     return <ConversationSample theme={theme} onBack={() => setSampleOpen(false)} />;
   }
 
   const toolbarSummary = [
-    board.columns[0].runs.length > 0 ? `进行中 ${board.columns[0].runs.length}` : null,
-    board.columns[1].runs.length > 0 ? `待处理 ${board.columns[1].runs.length}` : null,
-    board.columns[2].runs.length > 0 ? `已结束 ${board.columns[2].runs.length}` : null,
+    board.columns[0].entries.length > 0 ? `进行中 ${board.columns[0].entries.length}` : null,
+    board.columns[1].entries.length > 0 ? `待处理 ${board.columns[1].entries.length}` : null,
+    board.columns[2].entries.length > 0 ? `已结束 ${board.columns[2].entries.length}` : null,
   ]
     .filter(Boolean)
     .join(" · ");
+
+  const resolvedStartHostId = startOpen
+    ? startTargetHostId
+    : writableHosts.some((option) => option.id === startTargetHostId)
+      ? startTargetHostId
+      : effectiveHostFilter !== "all"
+        ? effectiveHostFilter
+        : writableHosts[0]?.id ?? host.id;
+  const resolvedStartOption = hostOptions.find((option) => option.id === resolvedStartHostId) ?? null;
+  const resolvedStartStore = resolvedStartOption?.store ?? (resolvedStartHostId === host.id ? currentStore : null);
+  const resolvedStartReadOnly = resolvedStartOption
+    ? !resolvedStartOption.connected
+    : resolvedStartHostId === host.id
+      ? singleHostReadOnly
+      : true;
+  const resolvedStartHostLabel = isMultiHost
+    ? (resolvedStartOption?.label ?? hostLabels.get(resolvedStartHostId) ?? resolvedStartHostId)
+    : undefined;
 
   return (
     <View onLayout={handleLayout} style={{ flex: 1, backgroundColor: t.surface0 }}>
@@ -924,77 +1497,119 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
           alignItems: "center",
           justifyContent: "space-between",
           gap: space.md,
-          flexWrap: dualPane ? "nowrap" : "wrap",
+          flexWrap: "wrap",
         }}
       >
-        {canShowBoard || (!dualPane && narrowDetailOpen) ? <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, flexShrink: 0 }}>
-          {!dualPane && narrowDetailOpen ? (
-            <Button
-              theme={theme}
-              variant="ghost"
-              icon="ChevronLeft"
-              label="任务列表"
-              onPress={() => setNarrowDetailOpen(false)}
-            />
-          ) : null}
-          {canShowBoard ? (
-            <ViewModeToggle theme={theme} value={viewMode} onChange={setViewMode} />
-          ) : null}
-          {canShowBoard && viewMode === "board" && toolbarSummary ? (
-            <Text style={{ color: t.muted, fontSize: font.small, fontVariant: ["tabular-nums"] }}>
-              {toolbarSummary}
-            </Text>
-          ) : null}
-        </View> : null}
-
-        {dualPane || !narrowDetailOpen || !selectedRun ? <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: dualPane ? undefined : 1, flexShrink: 1, minWidth: 0 }}>
-          <View style={{ width: dualPane ? 200 : undefined, flex: dualPane ? undefined : 1, minWidth: 0 }}>
-            <SearchField
-              theme={theme}
-              value={query}
-              onChangeText={setQuery}
-              placeholder="搜索任务…"
-              accessibilityLabel="搜索任务"
-            />
+        {canShowBoard || (!dualPane && narrowDetailOpen) ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, flexShrink: 0 }}>
+            {!dualPane && narrowDetailOpen ? (
+              <Button
+                theme={theme}
+                variant="ghost"
+                icon="ChevronLeft"
+                label="任务列表"
+                onPress={() => setNarrowDetailOpen(false)}
+              />
+            ) : null}
+            {canShowBoard ? (
+              <ViewModeToggle theme={theme} value={viewMode} onChange={setViewMode} />
+            ) : null}
+            {canShowBoard && viewMode === "board" && toolbarSummary ? (
+              <Text style={{ color: t.muted, fontSize: font.small, fontVariant: ["tabular-nums"] }}>
+                {toolbarSummary}
+              </Text>
+            ) : null}
           </View>
-          {!readOnly ? <MonoNewButton
-            theme={theme}
-            label="新建任务"
-            disabled={readOnly}
-            onPress={() => setStartOpen(true)}
-          /> : null}
-          {!props.staticPreview ? <Button
-            theme={theme}
-            size="sm"
-            variant="ghost"
-            icon="Settings"
-            label=""
-            accessibilityLabel="设置"
-            onPress={() => setSettingsOpen(true)}
-          /> : null}
-        </View> : null}
+        ) : null}
+
+        {dualPane || !narrowDetailOpen || !selectedEntry ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: dualPane ? undefined : 1, flexShrink: 1, minWidth: 0 }}>
+            <View style={{ width: dualPane ? 200 : undefined, flex: dualPane ? undefined : 1, minWidth: 0 }}>
+              <SearchField
+                theme={theme}
+                value={query}
+                onChangeText={setQuery}
+                placeholder="搜索任务…"
+                accessibilityLabel="搜索任务"
+              />
+            </View>
+            {canStartNew ? (
+              <MonoNewButton
+                theme={theme}
+                label="新建任务"
+                disabled={!canStartNew}
+                onPress={openNewTaskFlow}
+              />
+            ) : null}
+            {!props.staticPreview ? (
+              <Button
+                theme={theme}
+                size="sm"
+                variant="ghost"
+                icon="Settings"
+                label=""
+                accessibilityLabel="设置"
+                onPress={() => setSettingsOpen(true)}
+              />
+            ) : null}
+          </View>
+        ) : null}
       </View>
+
+      {isMultiHost ? (
+        <HostFilterBar
+          theme={theme}
+          options={hostOptions}
+          value={effectiveHostFilter}
+          onChange={(next) => {
+            setHostFilter(next);
+            setSelectedId(null);
+            setSelectedHostId(next === "all" ? null : next);
+          }}
+        />
+      ) : null}
 
       {showSample ? (
         <View style={{ alignSelf: "center", paddingVertical: space.xs }}>
           <Button theme={theme} size="sm" icon="Layers" label="会话卡片示例" onPress={() => setSampleOpen(true)} />
         </View>
       ) : null}
-      {feed.error ? (
+
+      {effectiveHostFilter !== "all" && activeSingleFeed?.error ? (
         <View style={{ paddingHorizontal: space.lg, paddingTop: space.sm }}>
-          <Notice theme={theme} tone="warning" message={`连接异常：${feed.error}`}>
-            <Button theme={theme} size="sm" icon="RefreshCw" label="重试" onPress={() => void feed.refresh()} />
+          <Notice theme={theme} tone="warning" message={`连接异常：${activeSingleFeed.error}`}>
+            <Button theme={theme} size="sm" icon="RefreshCw" label="重试" onPress={() => void activeSingleFeed.refresh()} />
           </Notice>
+        </View>
+      ) : effectiveHostFilter !== "all" && !activeSingleFeed ? (
+        <View style={{ paddingHorizontal: space.lg, paddingTop: space.sm }}>
+          <Notice
+            theme={theme}
+            tone="warning"
+            message={`主机「${selectedHostOption?.label ?? effectiveHostFilter}」当前离线或未连接软件工厂`}
+          />
+        </View>
+      ) : disconnectedHostLabels.length > 0 ? (
+        <View style={{ paddingHorizontal: space.lg, paddingTop: space.sm }}>
+          <Notice
+            theme={theme}
+            tone="warning"
+            message={`部分主机未连接：${disconnectedHostLabels.join("、")}`}
+          />
         </View>
       ) : null}
 
-      {feed.actionError ? (
-        <View style={{ paddingHorizontal: space.lg, paddingTop: space.sm }}>
-          <Notice theme={theme} tone="danger" message={feed.actionError}>
-            <Button theme={theme} size="sm" variant="ghost" label="关闭" onPress={feed.clearActionError} />
+      {activeActionErrors.map((item) => (
+        <View key={item.hostId} style={{ paddingHorizontal: space.lg, paddingTop: space.sm }}>
+          <Notice
+            theme={theme}
+            tone="danger"
+            message={showHostBadge ? `[${item.label}] ${item.message}` : item.message}
+          >
+            <Button theme={theme} size="sm" variant="ghost" label="关闭" onPress={item.clear} />
           </Notice>
         </View>
-      ) : null}
+      ))}
 
       {canShowBoard && viewMode === "board" ? (
         <ScrollView
@@ -1016,8 +1631,8 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
               <MonoNewButton
                 theme={theme}
                 label="新建任务"
-                disabled={readOnly}
-                onPress={() => setStartOpen(true)}
+                disabled={!canStartNew}
+                onPress={openNewTaskFlow}
               />
             </View>
           ) : (
@@ -1027,12 +1642,14 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
                   key={col.key}
                   theme={theme}
                   column={col}
-                  readOnly={readOnly}
-                  onSelect={handleSelect}
+                  currentHostId={host.id}
+                  showHostBadge={showHostBadge}
+                  readOnly={effectiveHostFilter === "all" ? writableHosts.length === 0 : singleHostReadOnly}
+                  onSelect={(entry) => handleSelect(entry.run.id, entry.hostId)}
                   onOpenChat={navigation ? openRunChat : undefined}
-                  onArchiveRun={!readOnly && col.key === "done" ? (runId) => void handleArchiveRuns([runId], true) : undefined}
-                  onBatchCleanup={!readOnly && col.key === "attention" && waitingRuns.length > 0 ? openBatchCleanup : undefined}
-                  onArchiveAll={!readOnly && col.key === "done" && doneRunIds.length > 0 ? () => void handleArchiveRuns(doneRunIds, true) : undefined}
+                  onArchiveRun={col.key === "done" ? (entry) => void handleArchiveEntries([entry], true) : undefined}
+                  onBatchCleanup={col.key === "attention" && waitingEntries.length > 0 ? () => void openBatchCleanup() : undefined}
+                  onArchiveAll={col.key === "done" && doneEntries.length > 0 ? () => void handleArchiveEntries(doneEntries, true) : undefined}
                 />
               ))}
             </View>
@@ -1040,8 +1657,12 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
 
           {board.archived.length > 0 ? (
             <View style={{ gap: space.xs, paddingTop: space.sm }}>
-              <WorkbenchGroupHeading theme={theme} title={`已归档（${board.archived.length}）`} expanded={archivedExpanded}
-                onToggle={searching ? undefined : () => setArchivedOpen((open) => !open)} />
+              <WorkbenchGroupHeading
+                theme={theme}
+                title={`已归档（${board.archived.length}）`}
+                expanded={archivedExpanded}
+                onToggle={searching ? undefined : () => setArchivedOpen((open) => !open)}
+              />
               {archivedExpanded ? (
                 <View
                   style={{
@@ -1053,19 +1674,21 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
                     opacity: 0.9,
                   }}
                 >
-                  {board.archived.map((run, idx) => (
+                  {board.archived.map((entry, idx) => (
                     <KanbanTaskCard
-                      key={run.id}
+                      key={entry.key}
                       theme={theme}
-                      run={run}
+                      run={entry.run}
+                      hostLabel={showHostBadge ? entry.hostLabel : undefined}
+                      isCurrentHost={entry.hostId === host.id}
                       selected={false}
                       first={idx === 0}
-                      onSelect={() => handleSelect(run.id)}
+                      onSelect={() => handleSelect(entry.run.id, entry.hostId)}
                       archiveAction={{
                         label: "恢复",
                         icon: "RotateCcw",
-                        disabled: readOnly || feed.isRunBusy(run.id),
-                        onPress: () => void handleArchiveRuns([run.id], false),
+                        disabled: entry.readOnly || entry.feed.isRunBusy(entry.run.id),
+                        onPress: () => void handleArchiveEntries([entry], false),
                       }}
                     />
                   ))}
@@ -1073,7 +1696,6 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
               ) : null}
             </View>
           ) : null}
-
         </ScrollView>
       ) : dualPane ? (
         <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
@@ -1089,27 +1711,62 @@ export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boole
           </View>
           <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>{detailContent}</View>
         </View>
-      ) : narrowDetailOpen && selectedRun ? (
+      ) : narrowDetailOpen && selectedEntry ? (
         <View style={{ flex: 1, minHeight: 0 }}>{detailContent}</View>
       ) : (
         <View style={{ flex: 1, minHeight: 0 }}>{railContent}</View>
       )}
 
-      {cleanupInspection ? <BatchCleanupDialog theme={theme} feed={feed} inspection={cleanupInspection}
-        readOnly={readOnly} onClose={() => setCleanupInspection(null)} /> : null}
+      {cleanupInspection ? (
+        <BatchCleanupDialog
+          theme={theme}
+          inspection={cleanupInspection}
+          showHostBadge={showHostBadge}
+          onClose={() => setCleanupInspection(null)}
+        />
+      ) : null}
 
-      <FactoryStartModal
-        theme={theme}
-        hostId={host.id}
-        open={startOpen}
-        readOnly={readOnly}
-        onOpenChange={setStartOpen}
-        onStarted={(run) => {
-          setSelectedId(run.id);
-          setViewMode("split");
-          setNarrowDetailOpen(true);
-        }}
-      />
+      <Modal open={startHostPickerOpen} onOpenChange={setStartHostPickerOpen} title="选择启动主机">
+        <Modal.Content>
+          <View style={{ gap: space.sm }}>
+            <Text style={{ color: t.muted, fontSize: font.small }}>
+              选择要启动新软件工厂任务的在线主机：
+            </Text>
+            {writableHosts.map((option) => (
+              <Button
+                key={option.id}
+                theme={theme}
+                variant={option.id === host.id ? "primary" : "secondary"}
+                icon="Server"
+                label={option.id === host.id ? `${option.label}（当前主机）` : option.label}
+                accessibilityLabel={`在主机 ${option.label} 新建任务`}
+                onPress={() => {
+                  setStartTargetHostId(option.id);
+                  setStartHostPickerOpen(false);
+                  setStartOpen(true);
+                }}
+              />
+            ))}
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      <MaybeFactoryStoreProvider store={resolvedStartStore}>
+        <FactoryStartModal
+          theme={theme}
+          hostId={resolvedStartHostId}
+          hostLabel={resolvedStartHostLabel}
+          open={startOpen}
+          readOnly={resolvedStartReadOnly}
+          onOpenChange={setStartOpen}
+          onStarted={(run) => {
+            setSelectedId(run.id);
+            setSelectedHostId(resolvedStartHostId);
+            setViewMode("split");
+            setNarrowDetailOpen(true);
+          }}
+        />
+      </MaybeFactoryStoreProvider>
 
       <Modal open={settingsOpen} onOpenChange={setSettingsOpen} title="软件工厂设置">
         <Modal.Content scrollable={false}>

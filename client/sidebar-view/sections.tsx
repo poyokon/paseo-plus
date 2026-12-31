@@ -1,4 +1,6 @@
-import type { PluginSidebarViewProps, ProjectRef, WorkspaceRef } from "@getpaseo/plugin/client";
+import { UpstreamItemRow } from "./upstream-row";
+import type { ActivityRow } from "./upstream";
+import type { AgentRef, PluginSidebarViewProps, ProjectRef, WorkspaceRef } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import type { SidebarDecision, SidebarPendingSignal } from "../../shared/sidebar-pending";
@@ -17,6 +19,7 @@ import { sidebarStyles } from "./styles";
 import type { SidebarSectionDividers } from "./use-sidebar-data";
 
 export interface SidebarRowSharedProps {
+  readonly activeAgentKey: string | null;
   readonly activeWorkspaceKey: string | null;
   readonly effectivePinnedKeys: ReadonlySet<string>;
   readonly runningAgentWorkspaceKeys: ReadonlySet<string>;
@@ -29,8 +32,10 @@ export interface SidebarRowSharedProps {
   readonly onIgnorePendingDecision: (decision: SidebarDecision) => void;
   readonly onTogglePin: (ref: WorkspaceRef, currentPinned: boolean) => void;
   readonly onRequestArchive: (ref: WorkspaceRef, title: string) => void;
+  readonly onCaptureAgent: (target: { agentId: string; workspaceId: string; hostId: string; title: string }) => void;
   readonly onCapture: (ref: WorkspaceRef, title: string) => void;
   readonly navigation: PluginSidebarViewProps["navigation"];
+  readonly openUpstream: (ref: AgentRef) => void;
   readonly theme: PluginSidebarViewProps["theme"];
   readonly compact: boolean;
 }
@@ -47,7 +52,7 @@ export interface CollapsibleWorkspaceSectionProps {
   readonly collapsed: boolean;
   readonly isSearching: boolean;
   readonly onToggle: () => void;
-  readonly workspaces: readonly WorkspaceRef[];
+  readonly workspaces: readonly ActivityRow[];
   readonly showDivider: boolean;
   readonly showPendingStatus?: boolean;
   readonly shared: SidebarRowSharedProps;
@@ -116,6 +121,10 @@ export function CollapsibleWorkspaceSection({
 
         {!isCollapsed
           ? workspaces.map((workspaceRef) => {
+              if (workspaceRef.kind === "upstream") {
+                return <UpstreamItemRow key={workspaceRef.ref.key} agent={workspaceRef}
+                  active={shared.activeAgentKey === workspaceRef.ref.key} shared={shared} />;
+              }
               const signal = showPendingStatus
                 ? shared.pendingSignals.get(workspaceRef.key)
                 : undefined;
@@ -162,12 +171,12 @@ export function CollapsibleWorkspaceSection({
 
 export interface SidebarWorkspaceSectionsProps {
   readonly isSearching: boolean;
-  readonly unreadWorkspaces: readonly WorkspaceRef[];
-  readonly pendingWorkspaces: readonly WorkspaceRef[];
-  readonly standardRunningWorkspaces: readonly WorkspaceRef[];
-  readonly factoryTaskWorkspaces: readonly WorkspaceRef[];
+  readonly unreadWorkspaces: readonly ActivityRow[];
+  readonly pendingWorkspaces: readonly ActivityRow[];
+  readonly standardRunningWorkspaces: readonly ActivityRow[];
+  readonly factoryTaskWorkspaces: readonly ActivityRow[];
   readonly factoryRunningWorkspaces: readonly WorkspaceRef[];
-  readonly recentWorkspaces: readonly WorkspaceRef[];
+  readonly recentWorkspaces: readonly ActivityRow[];
   readonly unreadSectionCollapsed: boolean;
   readonly pendingSectionCollapsed: boolean;
   readonly runningSectionCollapsed: boolean;

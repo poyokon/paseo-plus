@@ -2,7 +2,7 @@ import { localTime } from "../observatory/local-time";
 import { useRef, useState } from "react";
 import { Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useRpc } from "@getpaseo/plugin/client";
+import { useRpc, type PluginClientContext } from "@getpaseo/plugin/client";
 import { TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { active, changeInsights, getDirectory, inRange, readInsights, settingsSchema, type Command, type Directory, type Engine, type Settings } from "../../shared/insights";
@@ -11,7 +11,7 @@ import { ChoiceList, InfoButton } from "../observatory/ui";
 import { example, sampleDirectory, simulate } from "./preview";
 import { Overview, Reports, row } from "./views";
 
-type Props = { theme: PluginTheme; preview:boolean; wide:boolean; host:string; openAgent:(id:string)=>void; top:()=>void };
+type Props = { theme: PluginTheme; preview:boolean; wide:boolean; host:string; rpc?: PluginClientContext["rpc"]; openAgent?:(id:string, serverId?:string)=>void; top:()=>void };
 type Dialog = { kind:"分析设置"|"新建分析" } | {kind:"交给 Agent"|"发给这个 Agent"; id:string; request:string};
 const kinds = { auto:"自动选择", profile:"你的 Profile", provider:"其他模型", grok:"本机 Grok CLI" };
 const options = <T extends string>(values: T[]) => values.map(value => ({value,label:value}));
@@ -42,8 +42,11 @@ const thresholds = [
 ] as const;
 const fields = (s: Settings) => ({minTurns:String(s.minTurns), minTools:String(s.minTools), cooldownHours:String(s.cooldownHours)});
 
-export function InsightsPanel({theme,preview,wide,host,openAgent,top}: Props) {
-  const read = useRpc(readInsights), list = useRpc(getDirectory), mutate = useRpc(changeInsights);
+export function InsightsPanel({theme,preview,wide,host,rpc,openAgent,top}: Props) {
+  const defaultRead = useRpc(readInsights), defaultList = useRpc(getDirectory), defaultMutate = useRpc(changeInsights);
+  const read = rpc ? (input: Parameters<typeof defaultRead>[0]) => rpc(readInsights, input) : defaultRead;
+  const list = rpc ? (input: Parameters<typeof defaultList>[0]) => rpc(getDirectory, input) : defaultList;
+  const mutate = rpc ? (input: Parameters<typeof defaultMutate>[0]) => rpc(changeInsights, input) : defaultMutate;
   const toast = useToast();
   const [sample,setSample] = useState(() => example("有建议"));
   const [mode,setMode] = useState<Parameters<typeof example>[0]>("有建议");
@@ -99,7 +102,7 @@ export function InsightsPanel({theme,preview,wide,host,openAgent,top}: Props) {
       } else {
         const result = await mutate(input);
         if (result.error) { toast.error(result.error); return; }
-        if (result.agent) openAgent(result.agent);
+        if (result.agent) openAgent?.(result.agent, host);
         await snapshot.refetch();
       }
       if (input.op === "start") select("");
@@ -107,7 +110,7 @@ export function InsightsPanel({theme,preview,wide,host,openAgent,top}: Props) {
     } catch { toast.error("操作未确认，请刷新后检查"); }
     finally { lock.current = false; setBusy(false); }
   }
-  const common = {theme,wide,reports,jobs,select,change,compose,start,open:preview ? () => toast.show("示例会话，无真实跳转") : openAgent};
+  const common = {theme,wide,reports,jobs,select,change,compose,start,open:preview ? () => toast.show("示例会话，无真实跳转") : (id: string) => openAgent?.(id, host)};
   const agent = directory.agents.find(a => a.id === target);
   const prior = data.reports.some(r => r.source === target);
   const valid = draft.engine.kind === "profile" ? !!draft.engine.id : draft.engine.kind !== "provider" || !!(draft.engine.model && draft.engine.provider);

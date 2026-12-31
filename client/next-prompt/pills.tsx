@@ -35,14 +35,11 @@ import {
 } from "./prefill";
 import {
   createEligiblePredictionController,
-  getAgentState,
-  getAllStates,
+  getNextPromptStore,
   logNextPromptClient,
   shortAgentId,
-  subscribeEligible,
-  subscribeEligibleInvalidation,
-  subscribeStore,
   useAgentSuggestions,
+  type NextPromptStore,
 } from "./store";
 
 const PRIMARY_PILL_ID = "next-prompt-primary";
@@ -61,6 +58,7 @@ type SelectSuggestion = (
 
 interface NextPromptPopoverBodyProps {
   client: PluginClientContext;
+  store: NextPromptStore;
   agentId: AgentId;
   workspaceId: WorkspaceId;
   theme: PluginButtonContentProps["theme"];
@@ -73,6 +71,7 @@ interface NextPromptPopoverBodyProps {
 
 function NextPromptPopoverBody({
   client,
+  store,
   agentId,
   workspaceId,
   theme,
@@ -82,7 +81,7 @@ function NextPromptPopoverBody({
   resetPrefillState,
   selectSuggestion,
 }: NextPromptPopoverBodyProps) {
-  const state = useAgentSuggestions(agentId);
+  const state = useAgentSuggestions(agentId, store);
   const toast = useToast();
   const [actionError, setActionError] = useState<NullableString>(null);
 
@@ -298,6 +297,7 @@ interface AgentPillEntry {
 
 function createPopoverComponent(
   client: PluginClientContext,
+  store: NextPromptStore,
   fallbackAgentId: AgentId,
   fallbackWorkspaceId: WorkspaceId,
   getPrefillState: (agentId: AgentId) => AgentPrefillState | undefined,
@@ -310,6 +310,7 @@ function createPopoverComponent(
     return (
       <NextPromptPopoverBody
         client={client}
+        store={store}
         agentId={resolvedAgentId}
         workspaceId={resolvedWorkspaceId}
         theme={props.theme}
@@ -344,6 +345,7 @@ function upsertPill(
 }
 
 export function mountNextPromptPills(client: PluginClientContext): () => void {
+  const store = getNextPromptStore(client);
   const declarative = getDeclarativeComposerPillApi(client);
   const entries = new Map<AgentId, AgentPillEntry>();
   const inputs = typeof client.addComposerItem === "function" ? createComposerInputs(Platform) : undefined;
@@ -465,7 +467,7 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
         return;
       }
       workspaceIdCache.set(agentId, workspaceId);
-      const latestState = getAgentState(agentId);
+      const latestState = store.getAgentState(agentId);
       if (latestState) {
         syncAgentState(latestState);
       }
@@ -508,6 +510,7 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
       more: null,
       PopoverContent: createPopoverComponent(
         client,
+        store,
         agentId,
         workspaceId,
         getActivePrefill,
@@ -521,7 +524,7 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
 
   const getActivePrefill = (agentId: AgentId) => {
     const prefill = prefillController.get(agentId);
-    const state = getAgentState(agentId);
+    const state = store.getAgentState(agentId);
     if (
       state?.status !== "ready" ||
       prefill?.appliedUpdatedAt !== state.updatedAt ||
@@ -539,7 +542,7 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
 
   const selectSuggestion: SelectSuggestion = async (state, suggestion, toast, close) => {
     const { agentId } = state;
-    if (getAgentState(agentId)?.updatedAt !== state.updatedAt) return;
+    if (store.getAgentState(agentId)?.updatedAt !== state.updatedAt) return;
     if (!prefillController.select(agentId, suggestion.prompt, close)) {
       toast?.error(WRITE_ERROR);
       return;
@@ -816,7 +819,7 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
       return;
     }
 
-    const states = getAllStates();
+    const states = store.getAllStates();
     const activeIds = new Set<AgentId>();
     for (const state of states) {
       activeIds.add(state.agentId);
@@ -850,6 +853,7 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
       return (
         <NextPromptPopoverBody
           client={client}
+          store={store}
           agentId={props.agentId}
           workspaceId={props.workspaceId}
           theme={props.theme}
@@ -863,7 +867,7 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
     }
 
     function NextPromptPillItem({ agentId, workspaceId, openPopover }: ComposerPillItemProps) {
-      const state = useAgentSuggestions(agentId ?? "");
+      const state = useAgentSuggestions(agentId ?? "", store);
       const version = useSyncExternalStore(
         subscribePrefill,
         getPrefillVersion,
@@ -989,7 +993,7 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
       let active = true;
       void Promise.resolve().then(() => {
         if (!active || disposed) return;
-        const state = getAgentState(agentId);
+        const state = store.getAgentState(agentId);
         if (state?.status !== "ready" || !state.suggestions.length ||
             prefillController.get(agentId)?.appliedUpdatedAt === state.updatedAt) return;
         syncAgentState(state);
@@ -1006,7 +1010,7 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
 
   function ComposerAnchor() {
     const composer = useComposer();
-    const states = useSyncExternalStore(subscribeStore, getAllStates, getAllStates);
+    const states = useSyncExternalStore(store.subscribeStore, store.getAllStates, store.getAllStates);
     if (composer.context !== "agent") return null;
     return <>{states.map(({ agentId }) => <AgentAnchor key={agentId} agentId={agentId} />)}</>;
   }
@@ -1015,9 +1019,9 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
     id: "next-prompt-input",
     Component: ComposerAnchor,
   });
-  const unsubscribe = subscribeStore(syncAll);
-  const unsubscribeEligible = subscribeEligible(eligibleController.handleEligible);
-  const unsubscribeEligibleInvalidation = subscribeEligibleInvalidation(
+  const unsubscribe = store.subscribeStore(syncAll);
+  const unsubscribeEligible = store.subscribeEligible(eligibleController.handleEligible);
+  const unsubscribeEligibleInvalidation = store.subscribeEligibleInvalidation(
     eligibleController.clearPending,
   );
   syncAll();

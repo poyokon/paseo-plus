@@ -1,8 +1,8 @@
-import { useComposer, useHosts, useNewWorkspace, type PluginHostProps } from "@getpaseo/plugin/client";
+import { useComposer, useHosts, useNewWorkspace, useSettings, type PluginHostProps } from "@getpaseo/plugin/client";
 import { Combobox, Modal, Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
-import { getOpenBotThreads } from "../../shared/bots";
+import { botsSettings, getOpenBotThreads } from "../../shared/bots";
 import { Button, row } from "../ui/primitives";
 import { fieldStyle, font, radius, space } from "../ui/tokens";
 import { BotAvatar } from "./identity";
@@ -15,13 +15,17 @@ type Props = PluginHostProps & { launcher: BotLauncher };
 
 export function BotShortcuts(props: Props) {
   const workspace = useNewWorkspace();
+  const settings = useSettings(botsSettings);
   useLayoutEffect(() => props.launcher.mountWorkspace(workspace.host.id), [props.launcher, workspace.host.id]);
+  if (settings.status === "ready" && settings.values.hideSidebarEntry) return null;
   if (workspace.host.id !== props.host.id) return null;
   return <BotActions key={props.host.id} {...props} />;
 }
 
 export function BotComposer(props: Props) {
   const composer = useComposer();
+  const settings = useSettings(botsSettings);
+  if (settings.status === "ready" && settings.values.hideSidebarEntry) return null;
   if (props.layout.compact || composer.context !== "new-workspace") return null;
   return <WorkspaceComposer {...props} composer={composer} />;
 }
@@ -117,7 +121,7 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
     const bot = bots.find(entry => entry.id === id);
     if (!bot) return;
     const existingDraft = () => launcher.getActive(host.id, id) ??
-      launcher.recoveries(host.id).find(item => item.botId === id && !item.completed);
+      launcher.recoveries(host.id).find(item => item.botId === id);
     let expired = false;
     const draftTopic = () => {
       const draft = existingDraft();

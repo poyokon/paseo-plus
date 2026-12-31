@@ -17,11 +17,18 @@ const loader = registerHooks({
   },
 });
 
-const [model, shared, factoryShared, botModel] = await Promise.all([
+const insights = await import("../../shared/insights");
+const [model, shared, factoryShared, botModel, upstream, bots, supervisor, renderer, pendingStore, factoryStore] = await Promise.all([
   import("./model"),
   import("../../shared/sidebar-view"),
   import("../../shared/factory"),
   import("../bots/model"),
+  import("./upstream"),
+  import("../../shared/bots"),
+  import("../../shared/supervisor-workspaces"),
+  import("../../test-support/tsx-renderer"),
+  import("./use-pending"),
+  import("../factory/store"),
 ]).finally(() => loader.deregister());
 
 const {
@@ -2010,4 +2017,445 @@ test("foreground unread and subagent archive eligibility are independent", () =>
     { ...slot, backgroundWork: { count: 1 } }, { ...child, background: true },
     { ...child, metadata: { "paseo-plus.bot-id": "bot" } }] as const)
     assert.equal(model.canArchiveFinishedSubagent(agent), false);
+});
+
+type ChatAgent = Parameters<typeof upstream.upstreamGroup>[0];
+function chatGroups(id: string, day: number, overrides: Partial<ChatAgent> = {}) {
+  const ref = { kind: "agent" as const, hostId: "h", key: JSON.stringify(["h", id]), id };
+  const date = new Date(2026, 1, day).toISOString();
+  const agent: ChatAgent = {
+    workspace: { kind: "workspace", id: "shared", hostId: "h", key: "h/shared" },
+    parentAgentId: null, parentAgent: null, provider: "codex", backgroundWork: { count: 0 },
+    requiresAttention: false, attentionReason: null, metadata: {}, cwd: "", currentModeId: null,
+    model: null, thinkingOptionId: null,
+    id, ref, hostId: "h", workspaceId: "shared", title: id, status: "idle", background: false,
+    createdAt: date, updatedAt: date, lastActivityAt: date, labels: { "paseo-bots.bot": "b" },
+    ...overrides,
+  };
+  return upstream.upstreamGroup(agent)
+    .map(group => ({ ...group, color: null, items: [ref] }));
+}
+
+test("upstream rows share activity order and recent cap with workspaces, independent of workspace visibility", () => {
+  const groups = [
+    ...chatGroups("read", 6, { status: "closed" }), ...chatGroups("older", 4),
+    ...chatGroups("alert", 2, { requiresAttention: true, status: "running" }),
+    ...chatGroups("decision", 1, { status: "running" }), ...chatGroups("busy", 5, { status: "initializing" }),
+  ];
+  const sections = upstream.upstreamSections(groups, "h", ["alert", "decision"].map(agentId =>
+    ({ agentId, workspaceId: "shared", turnId: "t", kind: "decision" })));
+  assert.deepEqual(sections.unread.map(row => row.title), ["alert"]);
+  assert.deepEqual(sections.pending.map(row => row.title), ["decision"]);
+  assert.deepEqual(sections.running.map(row => row.title), ["busy"]);
+  const ws = { ...sections.recent[0], lastPromptAt: new Date(2026, 1, 5).toISOString(), statusEnteredAt: null, createdAt: null };
+  const refs = Array.from({ length: 12 }, (_, i) => ({ kind: "workspace" as const, hostId: "h", id: String(i), key: String(i) }));
+  const key = upstream.activityGroup("recent", sections.recent, ws);
+  const mixed = upstream.mergeActivity("recent", sections.recent, [{ key, title: null, color: null, items: refs }]);
+  assert.deepEqual(mixed, [sections.recent[0], ...refs.slice(0, DEFAULT_RECENT_WORKSPACE_LIMIT - 1)]);
+});
+
+test("closed upstream sessions ignore stale attention, work and decisions until archived", () => {
+  const closed = { status: "closed", requiresAttention: true, attentionReason: "permission",
+    backgroundWork: { count: 1 }, archivedAt: null } as const;
+  const rows = upstream.upstreamSections(chatGroups("sleep", 1, closed), "h",
+    [{ kind: "decision", workspaceId: "shared", agentId: "sleep", turnId: "old" }]);
+  assert.deepEqual([...rows.unread, ...rows.running, ...rows.pending], []);
+  const { indicator, unread, running, statusLabel, decision } = rows.recent[0];
+  assert.deepEqual([indicator, unread, running, statusLabel, decision], ["done", false, false, "", undefined]);
+  assert.deepEqual(chatGroups("sleep", 1, { ...closed, archivedAt: "now" }), []);
+});
+
+test("upstream activity rejects hidden agents without suppressing routines", () => {
+  for (const override of [{ background: true }, { internal: true }, { archivedAt: "now" },
+    { parentAgent: { kind: "agent" as const, hostId: "h", key: "h/owner", id: "owner" } },
+    { parentAgentId: "owner" }, { labels: {} }, ...["paseo-bots.helper", "paseo.parent-agent-id", FACTORY_RUN_LABEL,
+      "paseo-team-manager.role", "paseo-plus.factory-v2-run"].map(key => ({ labels: { "paseo-bots.bot": "b", [key]: "x" } }))]) {
+    assert.deepEqual(chatGroups("hidden", 1, override), []);
+    assert.deepEqual(chatGroups("hidden", 1, { ...override, status: "closed" }), []);
+  }
+  assert.equal(chatGroups("routine", 1, { labels: { "paseo-bots.bot": "b", "paseo-bots.routine": "r" } }).length, 1);
+});
+
+test("upstream search combines bot, title, status and pending labels before the shared cap", () => {
+  const groups = [...chatGroups("first", 1, { status: "error", title: "  " }), ...chatGroups("second", 2)];
+  const hosts = new Map([["h", { upstream: new Map([["b", { name: "助手", id: "b" }]]) }]]);
+  const search = (term: string) => upstream.upstreamSections(groups, "h",
+    [{ kind: "decision", agentId: "first", workspaceId: "shared", turnId: "t" }], hosts, tokenizeSearchQuery(term));
+  assert.equal(search("助手 未命名 出错 待决策").pending[0].ref.id, "first");
+  assert.equal(search("待处理").recent.length, 0);
+  assert.equal(search("SECOND 助手").recent[0].ref.id, "second");
+});
+
+test("live upstream sessions reconcile by host and agent key before search, preserving fresh SDK refs", () => {
+  const cached = chatGroups("same", 3);
+  const ref = cached[0].items[0];
+  const chat = (day: number): import("./upstream").Conversation =>
+    JSON.parse(chatGroups("phone", day, { status: "closed" })[0].title);
+  const sessions = new Map<string, import("./upstream").Conversation | null>([["same", chat(2)]]);
+  const remote = new Map([["same", chat(1)]]);
+  const hosts = new Map([["h", { upstream: new Map(), sessions }], ["other", { upstream: new Map(), sessions: remote }]]);
+  const read = (terms: string[] = [], filter?: string[]) =>
+    upstream.upstreamSections(cached, "h", [], hosts, terms, filter).recent;
+  assert.deepEqual(read().map(r => r.title), ["same", "phone"]);
+  sessions.set("same", chat(3));
+  assert.equal(read()[0].ref, ref);
+  assert.equal(read()[0].title, "same");
+  sessions.set("same", chat(5));
+  assert.equal(read().length, 2);
+  assert.equal(read()[0].ref, ref);
+  assert.equal(read()[0].title, "phone");
+  assert.deepEqual(read(["same"]), []);
+  sessions.set("same", null);
+  assert.equal(read().length, 1);
+  assert.equal(read()[0].ref.hostId, "other");
+  assert.deepEqual(read([], ["h"]), []);
+});
+
+test("only marked upstream shells and their dedicated Bots project qualify for hiding", () => {
+  const shell = { ref: { key: "h/shared" }, metadata: { "paseo-bots.bot": "b" } };
+  assert.ok(model.isUpstreamShell(shell, new Set()));
+  assert.ok(!model.isUpstreamShell(shell, new Set(["h/shared"])));
+  assert.ok(!model.isUpstreamShell({ ...shell, metadata: { "paseo-bots.bot": "  " } }, new Set()));
+  assert.ok(!model.isUpstreamShell({ ...shell, metadata: { "paseo-plus.bot-id": "b" } }, new Set()));
+  const project = { ref: { key: "h/project" }, rootPath: "/code/Bots", displayName: "Bots" };
+  assert.ok(!model.isUpstreamProject(project, new Set()));
+  assert.ok(model.isUpstreamProject(project, new Set(["h/project"])));
+  assert.ok(model.isUpstreamProject({ ...project, rootPath: "/plugin-data/paseo-bots/shared/Bots/" }, new Set()));
+  assert.ok(!model.isUpstreamProject({ ...project, displayName: "code" }, new Set(["h/project"])));
+});
+
+test("pending signals stay with their upstream agent and host through ignore and unread transitions", () => {
+  const groups = [...chatGroups("one", 1), ...chatGroups("two", 2)];
+  const decisions = ["one", "two"].map(agentId => ({ kind: "decision" as const, agentId, workspaceId: "shared", turnId: agentId }));
+  const both = upstream.upstreamSections(groups, "h", decisions);
+  assert.deepEqual(both.pending.map(r => r.decision?.turnId), ["two", "one"]);
+  assert.equal(upstream.upstreamSections(groups, "other", decisions).pending.length, 0);
+  const after = upstream.upstreamSections(groups, "h", decisions.slice(1));
+  assert.deepEqual(after.pending.map(r => r.ref.id), ["two"]);
+  assert.deepEqual(after.recent.map(r => r.ref.id), ["one"]);
+  const alert = upstream.upstreamSections(chatGroups("one", 1, { requiresAttention: true }), "h", decisions);
+  assert.equal(alert.unread[0].decision?.turnId, "one");
+  assert.equal(alert.pending.length, 0);
+});
+
+test("project pickers exclude only the isolated root per host and retain caller filters", () => {
+  const rootPath = "/data/insights-workspace";
+  const hosts = new Map([["h",{insightsRoot:rootPath}],["remote",{insightsRoot:"D:\\data\\insights-workspace"}]]);
+  const projects = [
+    {hostId:"h",rootPath:rootPath+"/"}, {hostId:"remote",rootPath}, {hostId:"remote",rootPath:"D:/data/insights-workspace"},
+    {hostId:"loading",rootPath}, {hostId:"h",rootPath:"/repo/insights-workspace"}, {hostId:"h",rootPath:"/other"},
+  ];
+  const modules: Record<string, unknown> = {
+    "../../shared/insights": insights,
+    "../bots/store": { useBotHosts: () => hosts },
+    "@getpaseo/plugin/client": { useProjects: ({where}:{where:(p:typeof projects[number])=>boolean}) => projects.filter(where) },
+  };
+  const exports: Record<string, unknown> = {};
+  renderer.compileTsx(new URL("../insights/projects.ts", import.meta.url))(exports, id => modules[id]);
+  const visible = exports.useVisibleProjects as typeof import("../insights/projects").useVisibleProjects;
+  assert.deepEqual(visible({where: p => p.rootPath !== "/other"}), [projects[1],projects[4]]);
+});
+
+test("sidebar SDK projection follows background and visible chats, mixed workspaces and shell visibility", async () => {
+  const { createCollectionQuery } = await import(new URL("./query.js", import.meta.resolve("@getpaseo/plugin/client")).href);
+  const hostId = "h";
+  const ref = (kind: string, id: string, hostId = "h") => ({ kind, hostId, id, key: JSON.stringify([hostId, id]) });
+  const project = { hostId, ref: ref("project", "bots"), displayName: "Bots", rootPath: "/data/paseo-bots/shared/Bots" };
+  const workspace = (id: string, background: boolean, hostId = "h", metadata: Record<string, string> = { "paseo-bots.bot": "demo" }) => ({
+    ref: ref("workspace", id, hostId), hostId, project: ref("project", "bots", hostId), background, name: id, pinnedAt: null,
+    indicator: hostId === "h" ? "attention" : "done", metadata,
+  });
+  const visible = workspace("visible", false);
+  const hidden = workspace("background", true);
+  const agent = (id: string, workspace: typeof visible, labels: Record<string, string> = { "paseo-bots.bot": "demo" }) =>
+    ({ id, hostId: workspace.hostId, ref: ref("agent", id, workspace.hostId), workspace: workspace.ref, workspaceId: workspace.ref.id,
+      labels, status: "idle", requiresAttention: false, background: false, title: id, metadata: {} });
+  const hosts = [{ serverId: hostId, status: "online" }];
+  const rootPath = "/custom/data/insights-workspace";
+  const isolatedProject = { hostId, ref: ref("project", "insights"), displayName: "analysis", rootPath };
+  const projects = [project, isolatedProject];
+  const metadata = { "paseo-plus.insights": "1" };
+  const isolated = { ...workspace("analysis", true, hostId, metadata), project: isolatedProject.ref };
+  const workspaces = [visible, hidden, isolated];
+  const feeds = new Map<string, import("../factory/store").FactoryHostFeed>();
+  const agents = [agent("a", hidden), agent("b", visible), agent("c", visible),
+    { ...agent("analysis", isolated, {}), background: true, metadata, requiresAttention: true, status: "running" }];
+  const decisions = [{ hostId, kind: "decision", workspaceId: "visible", agentId: "c", turnId: "t" }];
+  const modules: Record<string, unknown> = {
+    react: { useMemo: (fn: () => unknown) => fn() },
+    "@getpaseo/plugin/client": {
+      useHosts: () => hosts, useSettings: () => ({ status: "loading" }),
+      useAgents: (query: unknown) => createCollectionQuery()(agents, query),
+      useWorkspaces: (query: unknown) => createCollectionQuery()(workspaces, query),
+      useProjects: (query: unknown) => createCollectionQuery()(projects, query),
+    },
+    "../../shared/insights": insights, "../../shared/bots": bots, "../../shared/supervisor-workspaces": supervisor,
+    "./model": model, "./upstream": upstream, "../bots/model": botModel,
+    "../bots/store": { useBotList: () => ({}), useBotHosts: () => new Map([[hostId, { bots: [], insightsRoot: rootPath }]]) },
+    "../factory/store": { useFactoryHosts: () => feeds, useFactoryFeed: () => ({ snapshot: null }) },
+    "../bots/use-task-owner": { useTaskOwner: () => () => null },
+    "./use-pending": { useSidebarPending: () => ({ hostId, decisions }) },
+  };
+  const exports: Record<string, unknown> = {};
+  renderer.compileTsx(new URL("./use-sidebar-data.ts", import.meta.url))(exports, id => modules[id]);
+  const useData = exports.useSidebarData as typeof import("./use-sidebar-data").useSidebarData;
+  const read = (hideBotThreads = true, selectedHostId: string | null = null) => useData({
+    groupingMode: "prefix", collapsedGroups: [], collapsedProjects: [], hideEmptyProjects: true,
+    emptySectionExpanded: true, hideBotThreads, query: "", selectedHostId, activeWorkspaceKey: null,
+    optimistic: { pinOverrides: new Map(), pendingArchives: new Map(), hitstopKeys: new Set() },
+  });
+  const ids = (rows: ReturnType<typeof read>["recentWorkspaces"]) =>
+    rows.map(row => row.kind === "upstream" ? row.ref.id : row.id);
+  const first = read();
+  assert.deepEqual(ids(first.recentWorkspaces), ["a", "b"]);
+  assert.deepEqual(ids(first.pendingWorkspaces), ["c"]);
+  assert.deepEqual(ids(first.unreadWorkspaces), []);
+  assert.equal(first.projection.emptyProjectCount, 0);
+  assert.equal(first.projection.mainGroups.length, 0);
+  assert.equal(read(false).projection.totalVisibleWorkspaces, 1);
+  assert.equal(read(false).projection.emptyProjectCount, 0);
+  assert.deepEqual(ids(first.standardRunningWorkspaces), []);
+  assert.deepEqual(chatGroups("analysis", 1, { background: true, metadata }), []);
+  projects.push({ ...isolatedProject, ref: ref("project", "other"), rootPath: "/repo/insights-workspace" });
+  assert.equal(read().projection.emptyProjectCount, 1);
+  projects.pop();
+  agents[0].status = "running";
+  agents[1].requiresAttention = true;
+  const next = read();
+  assert.deepEqual(ids(next.standardRunningWorkspaces), ["a"]);
+  assert.deepEqual(ids(next.unreadWorkspaces), ["b"]);
+  assert.deepEqual(ids(next.recentWorkspaces), []);
+  agents.push(agent("ordinary", visible, {}));
+  assert.equal(read().projection.totalVisibleWorkspaces, 1);
+  agents.pop();
+  agents.splice(1);
+  assert.equal(read().projection.emptyProjectCount, 0);
+  assert.deepEqual(ids(read().unreadWorkspaces), []);
+
+  hosts.push({ serverId: "remote", status: "online" });
+  const plus = workspace("plus", false, "remote", { [bots.BOT_ID_METADATA_KEY]: "demo" });
+  const ordinary = workspace("ordinary", false, "remote", {});
+  const shared = workspace("shared", false, "remote");
+  workspaces.push(plus, ordinary, shared, workspace("worker", false, "remote", {}));
+  agents.push(agent("source", plus, {}), agent("ordinary", ordinary, {}),
+    { ...agent("sleep", shared), status: "closed" }, agent("sibling", shared));
+  feeds.set("remote", factoryFrame("remote", [
+    { id: "plus", originWorkspaceId: "plus", originAgentId: "source" },
+    { id: "ordinary", originWorkspaceId: "ordinary", originAgentId: "ordinary", status: "needs_input" },
+    { id: "sleep", originAgentId: "sleep" },
+  ]));
+  const all = read();
+  assert.deepEqual(ids(all.factoryTaskWorkspaces).sort(), ["plus", "sleep"]);
+  assert.deepEqual(ids(all.pendingWorkspaces), ["ordinary"]);
+  assert.deepEqual(ids(all.factoryRunningWorkspaces), ["worker"]);
+  assert.deepEqual(ids(all.standardRunningWorkspaces), ["a"]);
+  assert.deepEqual(ids(all.recentWorkspaces), ["sibling"]);
+  assert.deepEqual(ids(read(true, "h").factoryTaskWorkspaces), []);
+  decisions.push({ hostId: "remote", kind: "decision", agentId: "ordinary", workspaceId: "ordinary", turnId: "t" });
+  assert.equal(read(true, "remote").pendingSignals.get(ordinary.ref.key)?.kind, "decision");
+  decisions.pop();
+  assert.equal(read().pendingSignals.get(ordinary.ref.key)?.kind, "factory");
+  feeds.clear();
+  assert.deepEqual(ids(read().factoryTaskWorkspaces), []);
+});
+
+function factoryFrame(hostId: string, runs: Partial<import("../../shared/factory").FactoryRun>[]) {
+  return {
+    connectionState: "connected" as const, error: null,
+    snapshot: factoryShared.FactorySnapshotSchema.parse({
+      hostId, profiles: [], settings: factoryShared.DEFAULT_FACTORY_SETTINGS,
+      slotBindings: { planner: null, builder: null, reviewer: null },
+      runs: runs.map(run => ({
+        ...verified, id: "run", phase: "build", status: "running", projectId: "p", projectName: "P",
+        workspaceId: "worker", workspaceName: "Worker", originWorkspaceId: "shared", originAgentId: "a",
+        cwd: "/fixture", title: "任务", requirement: "检查", createdAt: "", updatedAt: "", ...run,
+      })),
+    }),
+  };
+}
+
+test("factory sidebar combines online hosts and isolates failed, filtered and reconnecting feeds", () => {
+  const hosts = ["h", "remote"].map(serverId => ({ serverId, status: "online" as const }));
+  const local = factoryFrame("h", [{}]);
+  const remote = factoryFrame("remote", [{ status: "needs_input" }]);
+  const feeds = new Map<string, import("../factory/store").FactoryHostFeed>([["h", local], ["remote", remote]]);
+  const all = model.buildFactoryActivity(feeds, hosts);
+  assert.deepEqual([...all.taskKeys], ['["h","shared"]', '["remote","shared"]']);
+  assert.deepEqual([...all.runningKeys], ['["h","worker"]']);
+  assert.deepEqual([...all.pending], [['["remote","shared"]', { kind: "factory", label: "待确认" }]]);
+  assert.deepEqual([...all.agentPending.keys()], ['["remote","shared","a"]']);
+  const onlyRemote = model.buildFactoryActivity(feeds, hosts, ["remote"]);
+  assert.deepEqual([...onlyRemote.taskKeys], ['["remote","shared"]']);
+  assert.equal(onlyRemote.runningKeys.size, 0);
+  assert.deepEqual(model.buildFactoryActivity(feeds, [{ serverId: "h", status: "offline" }, hosts[1]]), onlyRemote);
+  for (const patch of [{ error: "stale" }, { connectionState: "reconnecting" as const }]) {
+    feeds.set("h", { ...local, ...patch });
+    assert.deepEqual(model.buildFactoryActivity(feeds, hosts), onlyRemote);
+  }
+});
+
+function hostClient(rpc = async (_contract: unknown, _input: unknown) => ({ ok: true })) {
+  const streams: { push(value: unknown): void; close(): void; releases: number }[] = [];
+  const client = {
+    rpc,
+    subscribe(_contract: unknown, _input: unknown, push: (value: unknown) => void, options: { onClosed(event: object): void }) {
+      const stream = { push, close: () => options.onClosed({}), releases: 0 };
+      streams.push(stream);
+      return { ready: Promise.resolve(), release: async () => { stream.releases++; } };
+    },
+  } as unknown as import("@getpaseo/plugin/client").PluginClientContext;
+  return { client, streams };
+}
+
+test("pending decisions route identical turns to the selected host and roll back isolated RPC errors", async t => {
+  const hosts = ["h", "remote"].map(serverId => ({ serverId, status: "online" as const }));
+  const calls: unknown[] = [];
+  const decision = { kind: "decision", agentId: "a", workspaceId: "shared", turnId: "t" };
+  for (const { serverId } of hosts) {
+    const { client, streams } = hostClient(async (_contract, input) => {
+      calls.push([serverId, input]);
+      if (serverId === "h") throw new Error("failed");
+      return { ok: true };
+    });
+    t.after(pendingStore.connectSidebarPending(client));
+    streams[0].push({ hostId: serverId, decisions: [decision] });
+  }
+  const read = (filter?: string[]) => pendingStore.collectDecisions(pendingStore.pendingHosts.read(), hosts, filter);
+  const [local, remote] = read();
+  assert.deepEqual(read(["remote"]), [remote]);
+  assert.deepEqual(read().map(d => d.hostId), ["h", "remote"]);
+  assert.equal(upstream.upstreamSections(chatGroups("a", 1), null, read()).pending[0].decision, local);
+  await Promise.all([pendingStore.ignorePending(remote), pendingStore.ignorePending(remote)]);
+  assert.deepEqual(read(), [local]);
+  const failed = pendingStore.ignorePending(local);
+  assert.deepEqual(read(), []);
+  await assert.rejects(failed, /failed/);
+  assert.deepEqual(read(), [local]);
+  assert.deepEqual(calls, ["remote", "h"].map(host => [host, { agentId: "a", turnId: "t" }]));
+});
+
+test("upstream factory badges and search match the exact host, workspace and agent, including closed chats", () => {
+  const hosts = ["h", "other"].map(serverId => ({ serverId, status: "online" as const }));
+  const groups = [...chatGroups("a", 1, { status: "closed" }), ...chatGroups("sibling", 2)];
+  const conversations = upstream.mergeUpstreamConversations(groups);
+  type Run = Partial<import("../../shared/factory").FactoryRun>;
+  const cases: [Run, string][] = [
+    [{ status: "needs_input" }, "待确认"],
+    [{ status: "ready", phase: "review" }, "待验收"],
+    [{ status: "interrupted" }, "待介入"],
+    [{ status: "ready", phase: "review", preview: failedPreview }, "预览失败"],
+    [{ status: "ready", phase: "review", prNumber: 42 }, "待核对交付"],
+    [{ events: [{ id: "p", phase: "build", slot: "builder", at: "2026-12-21", kind: "permission_waiting", detail: "" }] }, "需要授权"],
+  ];
+  for (const [run, label] of cases) {
+    const feeds = new Map([["h", factoryFrame("h", [run])]]);
+    const factory = model.buildFactoryActivity(feeds, hosts, undefined, undefined, conversations);
+    assert.equal(factory.taskKeys.size + factory.pending.size, 0);
+    const read = (terms: string[]) => upstream.upstreamSections(conversations, null, [], undefined, terms, undefined, factory);
+    assert.deepEqual(read([]).recent.map(r => r.ref.id), ["sibling"]);
+    const rows = read(["待处理", label]);
+    assert.deepEqual(rows.pending.map(r => r.ref.id), ["a"]);
+    assert.deepEqual(rows.pending[0].pending, { kind: "factory", label });
+    assert.equal(rows.pending[0].decision, undefined);
+  }
+  const mismatches: Run[] = [{ originWorkspaceId: "another" }, { originAgentId: null },
+    { archivedAt: "2026-12-29" }, { status: "done", phase: "done" }];
+  for (const mismatch of mismatches) {
+    const feeds = new Map([["h", factoryFrame("h", [{ status: "needs_input", ...mismatch }])],
+      ["other", factoryFrame("other", [{ status: "needs_input" }])]]);
+    const factory = model.buildFactoryActivity(feeds, hosts);
+    assert.equal(upstream.upstreamSections(groups, null, [], undefined, [], undefined, factory).recent.length, 2);
+  }
+});
+
+test("factory chats honor unread, running and decisions, then mix with ordinary task rows in activity order", () => {
+  const groups = [...chatGroups("sleep", 1, { status: "closed" }), ...chatGroups("idle", 3),
+    ...chatGroups("busy", 4, { status: "running" }), ...chatGroups("alert", 5, { requiresAttention: true }),
+    ...chatGroups("choice", 6)];
+  const conversations = upstream.mergeUpstreamConversations(groups);
+  const frame = factoryFrame("h", [
+    ...["sleep", "idle"].map(id => ({ id, originAgentId: id })),
+    ...["busy", "choice", "alert"].map(id => ({ id, originAgentId: id, status: "needs_input" as const })),
+    { id: "ordinary", originAgentId: "ordinary" },
+  ]);
+  const factory = model.buildFactoryActivity(new Map([["h", frame]]), [{ serverId: "h", status: "online" }],
+    undefined, undefined, conversations);
+  assert.deepEqual([...factory.taskKeys], ['["h","shared"]']);
+  assert.equal(factory.pending.size, 0);
+  const decisions = ["choice", "busy"].map(agentId => ({
+    hostId: "h", kind: "decision" as const, workspaceId: "shared", turnId: "t", agentId,
+  }));
+  const rows = upstream.upstreamSections(conversations, null, decisions, undefined, [], undefined, factory);
+  assert.deepEqual(rows.unread.map(r => r.ref.id), ["alert"]);
+  assert.deepEqual(rows.running.map(r => r.ref.id), ["busy"]);
+  assert.deepEqual(rows.pending.map(r => r.pending), [decisions[0]]);
+  assert.equal(rows.recent.length, 0);
+  assert.deepEqual(rows.factoryTask.map(r => r.ref.id), ["idle", "sleep"]);
+  const ws = { ...rows.factoryTask[0], lastPromptAt: new Date(2026, 1, 2).toISOString() };
+  const key = upstream.activityGroup("factoryTask", rows.factoryTask, ws);
+  const ref = { kind: "workspace" as const, key: '["h","shared"]', hostId: "h", id: "shared" };
+  assert.deepEqual(upstream.mergeActivity("factoryTask", rows.factoryTask, [{ key, title: null, color: null, items: [ref] }]),
+    [rows.factoryTask[0], ref, rows.factoryTask[1]]);
+});
+
+test("host registries release subscriptions and reject stale frames across reconnect and disposal", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const [connect, registry, frame] of [
+    [factoryStore.connectFactoryStore, factoryStore.factoryHosts, (id: string) => factoryFrame(id, [{}]).snapshot],
+    [pendingStore.connectSidebarPending, pendingStore.pendingHosts, (id: string) => ({ hostId: id, decisions: [] })],
+  ] as const) {
+    const a = hostClient(), b = hostClient();
+    const stopA = connect(a.client), stopB = connect(b.client);
+    t.after(stopA);
+    t.after(stopB);
+    a.streams[0].push(frame("a"));
+    b.streams[0].push(frame("b"));
+    assert.deepEqual([...registry.read().keys()], ["a", "b"]);
+    a.streams[0].close();
+    assert.deepEqual([...registry.read().keys()], ["b"]);
+    assert.equal(a.streams[0].releases, 1);
+    t.mock.timers.tick(501);
+    a.streams[1].push(frame("a"));
+    const fresh = registry.read();
+    a.streams[0].push(frame("stale"));
+    a.streams[0].close();
+    assert.equal(registry.read(), fresh);
+    assert.deepEqual([...fresh.keys()], ["a", "b"]);
+    stopA();
+    stopA();
+    assert.equal(a.streams[1].releases, 1);
+    a.streams[1].push(frame("a"));
+    assert.deepEqual([...registry.read().keys()], ["b"]);
+    b.streams[0].close();
+    stopB();
+    t.mock.timers.tick(60_000);
+    assert.equal(registry.read().size, 0);
+    assert.equal(b.streams[0].releases, 1);
+    assert.equal(b.streams.length, 1);
+    assert.equal(a.streams.length, 2);
+  }
+});
+
+test("replacing a factory host preserves the replacement and shares the local panel subscription", t => {
+  const original = hostClient(), replacement = hostClient();
+  const panel = factoryStore.installationStore(original.client);
+  const closePanel = panel.subscribe(() => {});
+  const stop = factoryStore.connectFactoryStore(original.client);
+  const remove = factoryStore.connectFactoryStore(replacement.client);
+  t.after(closePanel);
+  t.after(stop);
+  t.after(remove);
+  assert.equal(original.streams.length, 1);
+  const frame = factoryFrame("h", [{}]).snapshot;
+  original.streams[0].push(frame);
+  replacement.streams[0].push(factoryFrame("h", [{ status: "needs_input" }]).snapshot);
+  original.streams[0].push(frame);
+  stop();
+  assert.equal(factoryStore.factoryHosts.read().get("h")?.snapshot?.runs[0].status, "needs_input");
+  assert.equal(panel.read().runs[0].status, "running");
+  assert.equal(original.streams[0].releases, 0);
+  closePanel();
+  assert.equal(original.streams[0].releases, 1);
+  remove();
+  assert.equal(factoryStore.factoryHosts.read().size, 0);
 });

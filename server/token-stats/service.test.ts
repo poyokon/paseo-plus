@@ -369,7 +369,7 @@ test("service rolls up /swarm worker tokens into the coordinator session and pro
   service2 = null;
 });
 
-test("service triggers one-time clean rebuild from prior-schema ledger while preserving plausible timings", async (t) => {
+test("service rebuilds the prior ledger once and retains high speeds across restarts without inflating usage", async (t) => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "paseo-token-schema-rebuild-"));
   const filePath = join(root, "token-stats.json");
   const brain = join(root, "brain");
@@ -389,6 +389,7 @@ test("service triggers one-time clean rebuild from prior-schema ledger while pre
     timings: [
       { source: "antigravity", sessionId: "session-1", agentId: null, model: "gemini", at: now - 2_000, decodeMs: 1_000, output: 120 },
       { source: "antigravity", sessionId: "session-1", agentId: null, model: "gemini", at: now - 1_500, decodeMs: 1_635, output: 3_031 },
+      { source: "antigravity", sessionId: "session-1", agentId: null, model: "gemini", at: now - 1_000, decodeMs: 99, output: 500 },
     ],
     archivedCalls: [],
     archive: { counts: { calls: 0, input: 0, cacheWrite: 0, cacheRead: 0, output: 0, reasoning: 0, genMs: 0, genOutput: 0 }, earliestAt: null, latestAt: null },
@@ -416,7 +417,8 @@ test("service triggers one-time clean rebuild from prior-schema ledger while pre
   const snap = await service.read({ ...query, forceRefresh: true }, host());
   assert.equal(snap.totals.calls, 1);
   assert.equal(snap.totals.output, 120);
-  assert.equal(snap.records.fastest?.tps, 120);
+  assert.equal(snap.records.fastest?.tps, 1_853.8);
+  assert.equal(snap.speed.p50, 986.9);
   await service.close();
 
   const saved = JSON.parse(await readFile(filePath, "utf8")) as { version: number };
@@ -428,7 +430,8 @@ test("service triggers one-time clean rebuild from prior-schema ledger while pre
   service2 = createTokenStatsService({ filePath, store: new TokenStatsStore(), ingester: ingester2 });
   const snap2 = await service2.read({ ...query, forceRefresh: true }, host());
   assert.equal(snap2.totals.output, 120);
-  assert.equal(snap2.records.fastest?.tps, 120);
+  assert.deepEqual(snap2.records.fastest, snap.records.fastest);
+  assert.deepEqual(snap2.speed, snap.speed);
   assert.equal(scan2.mock.calls[0] !== undefined, true);
   await service2.close();
   service2 = null;

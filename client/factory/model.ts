@@ -27,11 +27,66 @@ import {
   type FactoryPlan,
   type FactoryProfileInfo,
   type FactoryQuestion,
+  type FactoryReviewShard,
   type FactoryRiskLevel,
   type FactoryRun,
   type FactorySettings,
   type FactorySlot,
 } from "../../shared/factory";
+
+export type ParallelReviewSummary = {
+  shards: FactoryReviewShard[];
+  total: number;
+  running: number;
+  queued: number;
+  completed: number;
+  approved: number;
+  rework: number;
+  failed: number;
+  canceled: number;
+  isActive: boolean;
+};
+
+export function formatShardItemScope(itemIds: readonly string[]): string {
+  if (itemIds.length === 0) return "";
+  if (itemIds.length <= 2) return itemIds.join(", ");
+  return `${itemIds[0]}–${itemIds[itemIds.length - 1]}`;
+}
+
+export function summarizeParallelReview(
+  run: Pick<FactoryRun, "reviewShards" | "status" | "activeSlot">,
+): ParallelReviewSummary | null {
+  const shards = run.reviewShards ?? [];
+  if (shards.length <= 1) return null;
+  let running = 0;
+  let queued = 0;
+  let approved = 0;
+  let rework = 0;
+  let failed = 0;
+  let canceled = 0;
+  for (const shard of shards) {
+    if (shard.status === "running") running += 1;
+    else if (shard.status === "queued") queued += 1;
+    else if (shard.status === "approved") approved += 1;
+    else if (shard.status === "rework") rework += 1;
+    else if (shard.status === "failed") failed += 1;
+    else if (shard.status === "canceled") canceled += 1;
+  }
+  const completed = approved + rework + failed;
+  const isActive = run.status === "running" && run.activeSlot === "reviewer" && (running > 0 || queued > 0);
+  return {
+    shards,
+    total: shards.length,
+    running,
+    queued,
+    completed,
+    approved,
+    rework,
+    failed,
+    canceled,
+    isActive,
+  };
+}
 
 export { isCheckUnsuccessful };
 
@@ -469,11 +524,15 @@ export function workbenchRunOverview(run: FactoryRun): {
       : { status: "已暂停" };
   }
   if (run.status === "running" || delivery?.active) {
+    const parallel = run.activeSlot === "reviewer" ? summarizeParallelReview(run) : null;
     const status = delivery?.label === "等待 CI" ? "正在等待合并检查"
       : delivery?.label === "合并中" ? "正在合并改动"
       : delivery?.label === "创建 PR 中" ? "正在创建合并请求"
       : run.remoteActivity ? "正在准备交付"
       : run.phase === "prepare" ? "正在整理方案"
+      : parallel ? (parallel.running > 0
+          ? `正在并行复核（${parallel.completed}/${parallel.total}，${parallel.running} 路进行中）`
+          : `正在并行复核（${parallel.completed}/${parallel.total}）`)
       : run.activeSlot === "reviewer" || run.phase === "review" ? "正在复核结果"
       : run.events.at(-1)?.kind === "preview_started" ? "正在准备预览"
       : ["check_started", "checks_started"].includes(run.events.at(-1)?.kind ?? "") ? "正在检查"
@@ -665,7 +724,11 @@ export function runStatusBadge(
   }
   if (run.phase === "build" && run.status === "running") {
     if (run.activeSlot === "reviewer") {
-      return { label: "正在复核", tone: "info" };
+      const parallel = summarizeParallelReview(run);
+      return {
+        label: parallel ? `并行复核 ${parallel.completed}/${parallel.total}` : "正在复核",
+        tone: "info",
+      };
     }
     if (run.reworkRound > 0) {
       return { label: `修改中 ${run.reworkRound}/${run.maxRework}`, tone: "warning" };
@@ -695,7 +758,11 @@ function tokenizeQuery(query: string): string[] {
   return trimmed.length > 0 ? trimmed.split(/\s+/) : [];
 }
 
-function runMatchesWords(run: FactoryRun, words: readonly string[]): boolean {
+function runMatchesWords(
+  run: FactoryRun,
+  words: readonly string[],
+  extraFields: readonly string[] = [],
+): boolean {
   if (words.length === 0) return true;
   const humanPhase =
     run.phase === "prepare" || run.phase === "build" || run.phase === "review"
@@ -720,6 +787,7 @@ function runMatchesWords(run: FactoryRun, words: readonly string[]): boolean {
     FACTORY_PHASE_LABELS[run.phase],
     FACTORY_STATUS_LABELS[run.status],
     ...repoFields,
+    ...extraFields,
   ].map((value) => value.toLowerCase());
   return words.every((word) => fields.some((field) => field.includes(word)));
 }
@@ -984,7 +1052,10 @@ export function buildPhaseStepper(run: FactoryRun): [PhaseStepItem, PhaseStepIte
     if (run.status === "running") {
       buildStatus = "current";
       if (run.activeSlot === "reviewer") {
-        buildSubLabel = `正在做复核${reworkSuffix}`;
+        const parallel = summarizeParallelReview(run);
+        buildSubLabel = parallel
+          ? `并行复核 ${parallel.completed}/${parallel.total}${reworkSuffix}`
+          : `正在做复核${reworkSuffix}`;
       } else if (run.activeSlot === "builder") {
         buildSubLabel = `正在写改动${reworkSuffix}`;
       } else {
@@ -1355,7 +1426,12 @@ export function summarizeWorkspaceBadge(
   }
   if (run.phase === "build") {
     if (run.activeSlot === "reviewer") {
-      return { label: "正在复核", tone: "info", icon: "GitPullRequest" };
+      const parallel = summarizeParallelReview(run);
+      return {
+        label: parallel ? `并行复核 ${parallel.completed}/${parallel.total}` : "正在复核",
+        tone: "info",
+        icon: "GitPullRequest",
+      };
     }
     if (run.reworkRound > 0) {
       return {
@@ -1732,7 +1808,15 @@ export function latestProgressLabel(run: FactoryRun): string {
     return run.plan ? "正在按你的意见调整方案…" : "正在看代码…";
   }
   if (run.phase === "build") {
-    if (run.activeSlot === "reviewer") return "正在做复核…";
+    if (run.activeSlot === "reviewer") {
+      const parallel = summarizeParallelReview(run);
+      if (parallel) {
+        return parallel.running > 0
+          ? `正在并行复核（已完成 ${parallel.completed}/${parallel.total}，${parallel.running} 路运行中）…`
+          : `正在并行复核（已完成 ${parallel.completed}/${parallel.total}）…`;
+      }
+      return "正在做复核…";
+    }
     if (run.activeSlot === "builder") {
       return run.reworkRound > 0 ? "正在按复核意见修改…" : "正在写改动…";
     }
@@ -2026,12 +2110,20 @@ export function buildArtifactStats(
     dotTone = "info";
     if (run.activeSlot === "planner") {
       roleLabel = "调研中";
+      stateLabel = fileCount > 0 ? `${fileCount} 文件` : "";
     } else if (run.activeSlot === "reviewer") {
-      roleLabel = "复核中";
+      const parallel = summarizeParallelReview(run);
+      if (parallel) {
+        roleLabel = `并行复核 ${parallel.completed}/${parallel.total}`;
+        stateLabel = parallel.running > 0 ? `${parallel.running} 路运行中` : fileCount > 0 ? `${fileCount} 文件` : "";
+      } else {
+        roleLabel = "复核中";
+        stateLabel = fileCount > 0 ? `${fileCount} 文件` : "";
+      }
     } else {
       roleLabel = run.reworkRound > 0 ? `修复 #${run.reworkRound}` : "编码中";
+      stateLabel = fileCount > 0 ? `${fileCount} 文件` : "";
     }
-    stateLabel = fileCount > 0 ? `${fileCount} 文件` : "";
   }
 
   const deliveryProgress = deliveryPresentation(run);
@@ -2168,7 +2260,15 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
     : run.phase;
   const planAgentId = run.slotAgentIds?.planner ?? (run.activeSlot === "planner" ? run.activeAgentId : null);
   const buildAgentId = run.slotAgentIds?.builder ?? (run.activeSlot === "builder" ? run.activeAgentId : null);
-  const reviewAgentId = run.slotAgentIds?.reviewer ?? (run.activeSlot === "reviewer" ? run.activeAgentId : null);
+  const shardReviewAgentId =
+    run.reviewShards?.find((shard) => shard.status === "running" && shard.agentId?.trim())?.agentId?.trim() ??
+    run.reviewShards?.find((shard) => shard.agentId?.trim())?.agentId?.trim() ??
+    null;
+  const reviewAgentId =
+    shardReviewAgentId ??
+    run.slotAgentIds?.reviewer ??
+    (run.activeSlot === "reviewer" ? run.activeAgentId : null);
+  const parallelReview = summarizeParallelReview(run);
 
   let planStatus: RunProgressStageStatus = "pending";
   let planDetail = "待开始";
@@ -2233,7 +2333,11 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
         reviewDetail = "已暂停";
       } else {
         reviewStatus = "active";
-        reviewDetail = run.evidenceOnly ? "补证复核中" : "复核中";
+        reviewDetail = parallelReview
+          ? (parallelReview.running > 0
+              ? `并行 ${parallelReview.completed}/${parallelReview.total} · ${parallelReview.running} 路中`
+              : `并行复核 ${parallelReview.completed}/${parallelReview.total}`)
+          : run.evidenceOnly ? "补证复核中" : "复核中";
       }
     } else {
       if (run.status === "failed") {
@@ -2373,7 +2477,11 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
     statusSummary = "规划调研中";
   } else if (run.activeSlot === "reviewer") {
     tone = "info";
-    statusSummary = "独立复核中";
+    statusSummary = parallelReview
+      ? (parallelReview.running > 0
+          ? `并行复核中 (${parallelReview.completed}/${parallelReview.total} · ${parallelReview.running} 路)`
+          : `并行复核中 (${parallelReview.completed}/${parallelReview.total})`)
+      : "独立复核中";
   } else {
     tone = "info";
     statusSummary = run.reworkRound > 0 ? `返工中 (${run.reworkRound}/${run.maxRework})` : "编码中";
@@ -2428,6 +2536,7 @@ export type RunSessionItem = {
   summary: string | null;
   updatedAt: string | null;
   eventCount: number;
+  shard?: FactoryReviewShard | null;
 };
 
 function latestSlotEvent(run: FactoryRun, slot: FactorySlot): { detail: string; at: string } | null {
@@ -2472,9 +2581,29 @@ export function buildRunSessions(
   }
 
   const seen = new Set<string>();
-  const orderedEntries: Array<{ agentId: string; slot: FactorySlot | null; fallbackRole: string }> = [];
+  const orderedEntries: Array<{
+    agentId: string;
+    slot: FactorySlot | null;
+    fallbackRole: string;
+    shard?: FactoryReviewShard | null;
+  }> = [];
 
   for (const slot of FACTORY_SLOTS) {
+    if (slot === "reviewer") {
+      const shards = run.reviewShards ?? [];
+      for (const shard of shards) {
+        const shardAgentId = shard.agentId?.trim() || "";
+        if (!shardAgentId || seen.has(shardAgentId)) continue;
+        seen.add(shardAgentId);
+        const scope = formatShardItemScope(shard.itemIds);
+        orderedEntries.push({
+          agentId: shardAgentId,
+          slot: "reviewer",
+          fallbackRole: scope ? `${FACTORY_SLOT_LABELS.reviewer} · ${scope}` : FACTORY_SLOT_LABELS.reviewer,
+          shard,
+        });
+      }
+    }
     const slotId =
       run.slotAgentIds?.[slot]?.trim() ||
       (run.activeSlot === slot ? run.activeAgentId?.trim() : "") ||
@@ -2522,9 +2651,11 @@ export function buildRunSessions(
     });
   }
 
-  return orderedEntries.map(({ agentId, slot, fallbackRole }) => {
+  return orderedEntries.map(({ agentId, slot, fallbackRole, shard = null }) => {
     const live = liveById.get(agentId) ?? null;
-    const isRunActive = run.activeAgentId === agentId && run.status === "running";
+    const isRunActive =
+      (run.status === "running" && shard?.status === "running") ||
+      (run.activeAgentId === agentId && run.status === "running");
     const liveRunning = live?.status === "running" || live?.status === "initializing";
     const liveError = live?.status === "error" || live?.attentionReason === "error";
     const liveNeedsPermission = Boolean(live?.requiresAttention && live?.attentionReason === "permission");
@@ -2539,12 +2670,38 @@ export function buildRunSessions(
       tone = "warning";
     } else if (isRunActive || liveRunning) {
       status = "running";
-      statusLabel = "运行中";
+      statusLabel = shard ? "复核中" : "运行中";
       tone = "info";
     } else if (liveError || (run.status === "failed" && run.activeAgentId === agentId)) {
       status = "error";
       statusLabel = "出错";
       tone = "danger";
+    } else if (shard) {
+      if (shard.status === "approved") {
+        status = "done";
+        statusLabel = "已通过";
+        tone = "success";
+      } else if (shard.status === "rework") {
+        status = "error";
+        statusLabel = `${shard.blockers.length || 1} 项阻塞`;
+        tone = "danger";
+      } else if (shard.status === "failed") {
+        status = "error";
+        statusLabel = "出错";
+        tone = "danger";
+      } else if (shard.status === "canceled") {
+        status = "idle";
+        statusLabel = "已取消";
+        tone = "muted";
+      } else if (run.status === "interrupted" && run.phase === "build") {
+        status = "waiting";
+        statusLabel = "已暂停";
+        tone = "warning";
+      } else if (shard.status === "queued") {
+        status = "waiting";
+        statusLabel = "排队中";
+        tone = "muted";
+      }
     } else if (slot === "planner") {
       if (run.phase === "prepare" && run.status === "needs_input") {
         status = "waiting";
@@ -2593,7 +2750,9 @@ export function buildRunSessions(
 
     const slotEvent = slot ? latestSlotEvent(run, slot) : null;
     let summary: string | null = null;
-    if (slot === "planner") {
+    if (shard) {
+      summary = shard.summary?.trim() || shard.error?.trim() || slotEvent?.detail || null;
+    } else if (slot === "planner") {
       summary = run.plan?.summary?.trim() || slotEvent?.detail || null;
     } else if (slot === "builder") {
       summary = run.build?.summary?.trim() || slotEvent?.detail || null;
@@ -2614,6 +2773,7 @@ export function buildRunSessions(
     const updatedAt =
       live?.lastActivityAt ||
       live?.updatedAt ||
+      (shard ? shard.finishedAt ?? shard.startedAt ?? null : null) ||
       (slot === "builder" ? run.build?.at ?? null : null) ||
       (slot === "reviewer" ? run.review?.at ?? null : null) ||
       slotEvent?.at ||
@@ -2634,6 +2794,7 @@ export function buildRunSessions(
       summary,
       updatedAt,
       eventCount,
+      shard,
     };
   });
 }
@@ -2715,4 +2876,115 @@ export function resolveWorkbenchSelection(
   const resolved = resolveSelectedRunId(selectedId, runs, queue);
   if (!resolved) return null;
   return { kind: "run", runId: resolved };
+}
+
+export type ScopedFactoryRun<Extra = {}> = {
+  key: string;
+  hostId: string;
+  hostLabel: string;
+  run: FactoryRun;
+} & Extra;
+
+export function scopedFactoryRunKey(hostId: string, runId: string): string {
+  return `${hostId}:${runId}`;
+}
+
+export type ScopedKanbanColumn<T extends ScopedFactoryRun> = {
+  key: KanbanColumnKey;
+  title: string;
+  tone: FactoryTone;
+  entries: T[];
+};
+
+export type ScopedKanbanBoard<T extends ScopedFactoryRun> = {
+  columns: [ScopedKanbanColumn<T>, ScopedKanbanColumn<T>, ScopedKanbanColumn<T>];
+  archived: T[];
+  totalCount: number;
+};
+
+export function buildScopedKanbanColumns<T extends ScopedFactoryRun>(
+  entries: readonly T[],
+  query = "",
+): ScopedKanbanBoard<T> {
+  const words = tokenizeQuery(query);
+  const exceptions: T[] = [];
+  const inProgress: T[] = [];
+  const completed: T[] = [];
+  const archived: T[] = [];
+
+  for (const entry of entries) {
+    const extraFields = entry.hostLabel ? [entry.hostLabel, entry.hostId] : [entry.hostId];
+    if (!runMatchesWords(entry.run, words, extraFields)) continue;
+    if (isArchivedRun(entry.run)) {
+      archived.push(entry);
+      continue;
+    }
+    if (isTerminalRun(entry.run)) {
+      completed.push(entry);
+      continue;
+    }
+    if (needsUserAttention(entry.run)) {
+      exceptions.push(entry);
+    } else {
+      inProgress.push(entry);
+    }
+  }
+
+  exceptions.sort(
+    (left, right) =>
+      inboxExceptionPriority(left.run) - inboxExceptionPriority(right.run) ||
+      newestRunsFirst(left.run, right.run),
+  );
+  inProgress.sort((left, right) => newestRunsFirst(left.run, right.run));
+  completed.sort((left, right) => newestRunsFirst(left.run, right.run));
+  archived.sort(
+    (left, right) =>
+      parseTimestamp(right.run.archivedAt ?? right.run.updatedAt) -
+        parseTimestamp(left.run.archivedAt ?? left.run.updatedAt) ||
+      newestRunsFirst(left.run, right.run),
+  );
+
+  return {
+    columns: [
+      { key: "active", title: "进行中", tone: "info", entries: inProgress },
+      { key: "attention", title: "待处理", tone: "warning", entries: exceptions },
+      { key: "done", title: "已结束", tone: "success", entries: completed },
+    ],
+    archived,
+    totalCount: inProgress.length + exceptions.length + completed.length,
+  };
+}
+
+export function resolveScopedWorkbenchSelection<T extends ScopedFactoryRun>(
+  selectedId: string | null,
+  selectedHostId: string | null,
+  entries: readonly T[],
+  queue: {
+    needsYou: readonly T[];
+    active: readonly T[];
+    completed: readonly T[];
+  },
+): { kind: "run"; entry: T } | { kind: "session"; entry: T; agentId: string } | null {
+  function findByRunId(runId: string): T | undefined {
+    if (selectedHostId) {
+      return entries.find((item) => item.hostId === selectedHostId && item.run.id === runId);
+    }
+    return entries.find((item) => item.run.id === runId);
+  }
+
+  const parsedSession = parseSessionSelectionId(selectedId);
+  if (parsedSession) {
+    const matching = findByRunId(parsedSession.runId);
+    if (matching) {
+      return { kind: "session", entry: matching, agentId: parsedSession.agentId };
+    }
+  }
+  if (selectedId && !parsedSession) {
+    const matching = findByRunId(selectedId);
+    if (matching) {
+      return { kind: "run", entry: matching };
+    }
+  }
+  const fallback = queue.needsYou[0] ?? queue.active[0] ?? queue.completed[0] ?? null;
+  return fallback ? { kind: "run", entry: fallback } : null;
 }

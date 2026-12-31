@@ -1,6 +1,18 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
+export const insightsFolder = "insights-workspace";
+export const getInsightsRoot = defineRpc({ name: "insights.root", input: z.object({}), output: z.string().min(1) });
+
+export function isInsightsProject(project: {hostId:string; rootPath:string},
+  hosts: ReadonlyMap<string, {insightsRoot?:string}>) {
+  const normalize = (path:string) => path.replaceAll("\\", "/").replace(/\/+$/, "");
+  const path = normalize(project.rootPath);
+  if (!path.endsWith("/" + insightsFolder)) return false;
+  const root = hosts.get(project.hostId)?.insightsRoot;
+  return !root || path === normalize(root);
+}
+
 const id = z.string().min(1).max(256);
 const brief = z.string().trim().min(1).max(240);
 const prose = z.string().trim().min(1).max(1600);

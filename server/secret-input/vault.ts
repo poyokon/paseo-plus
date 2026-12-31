@@ -210,7 +210,7 @@ export class SecretVault {
     secret.fields.clear();
   }
 
-  private emit(agentId: string): void {
+  emit(agentId: string): void {
     const pending = this.approvals.get(agentId);
     if (pending && [...pending.ids].some((id) => !this.secrets.has(id))) {
       pending.finish(false);

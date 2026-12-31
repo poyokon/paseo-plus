@@ -797,7 +797,7 @@ test("two mounted draft views share updates and back navigation preserves the la
   unsubscribeManagement();
 });
 
-test("old recovery and late send receipts retain identity when a new draft opens", () => {
+test("old recovery and late sends stay isolated when a new draft opens", () => {
   let id = "";
   const launcher = createBotLauncher(screen => { id = screen.params?.draftId ?? ""; });
   launcher.openDraft("host", "bot", { provider: "codex", model: "model" }, "original");
@@ -809,9 +809,9 @@ test("old recovery and late send receipts retain identity when a new draft opens
   assert.notEqual(replacement, original);
   assert.deepEqual(launcher.recoveries("host"), [original]);
   assert.deepEqual(launcher.recoveries("foreign"), []);
-  launcher.complete(original, true);
+  launcher.complete(original);
   assert.equal(launcher.getActive("host", "bot"), replacement);
-  assert.equal(original.completed, true);
+  assert.equal(launcher.getDraft("host", "bot", original.id), undefined);
   assert.equal(original.text, "");
 });
 
@@ -854,7 +854,7 @@ test("a new topic during submission can be edited without giving either old page
   assert.equal(launcher.owns(second, secondView), true);
   unmount();
   assert.equal(launcher.owns(first, firstView), true);
-  launcher.complete(first, true);
+  launcher.complete(first);
   assert.equal(launcher.getActive("host", "bot"), second);
 });
 

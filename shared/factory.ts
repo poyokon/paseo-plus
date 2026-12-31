@@ -9,6 +9,9 @@ export const FACTORY_TIMELINE_KIND = "software-factory-run";
 export const FACTORY_TIMELINE_VERSION = 1;
 export const FACTORY_RUN_LABEL = "paseo-plus.factory-run";
 export const FACTORY_SLOT_LABEL = "paseo-plus.factory-slot";
+export const FACTORY_SHARD_LABEL = "paseo-plus.factory-shard";
+export const FACTORY_DEFAULT_REVIEW_CONCURRENCY = 3;
+export const FACTORY_MAX_REVIEW_CONCURRENCY = 6;
 export const FACTORY_WORKSPACE_OWNER_KEY = "paseo-plus.factory.owner";
 export const FACTORY_WORKSPACE_TITLE_PREFIX = "工厂｜";
 export const DEFAULT_FACTORY_WORKSPACE_LABEL = "软件工厂";
@@ -238,6 +241,12 @@ export const FactorySettingsSchema = z.object({
   adaptiveRouting: z.boolean().default(true),
   criticalAdvisor: z.boolean().default(false),
   slotProfileIds: z.partialRecord(FactorySlotSchema, nullableString).default({}),
+  reviewConcurrency: z
+    .number()
+    .int()
+    .min(1)
+    .max(FACTORY_MAX_REVIEW_CONCURRENCY)
+    .default(FACTORY_DEFAULT_REVIEW_CONCURRENCY),
   autoOpenPanel: z.boolean().default(true),
   autoMergePr: z.boolean().default(true),
   prMergeMethod: FactoryPrMergeMethodSchema.default("squash"),
@@ -415,6 +424,7 @@ export function migrateFactorySettings(values: unknown, fromVersion: number): Fa
 
   return FactorySettingsSchema.parse({
     slotProfileIds,
+    reviewConcurrency: FactorySettingsSchema.shape.reviewConcurrency.safeParse(values.reviewConcurrency).data,
     adaptiveRouting: FactorySettingsSchema.shape.adaptiveRouting.safeParse(values.adaptiveRouting).data,
     criticalAdvisor: values.criticalAdvisor === true,
     autoOpenPanel: typeof values.autoOpenPanel === "boolean" ? values.autoOpenPanel : undefined,
@@ -477,6 +487,8 @@ export const FactoryDispatchSchema = z.object({
   advisory: z.boolean().optional(),
   readOnly: z.boolean().optional(),
   completionRecovered: z.boolean().optional(),
+  shardId: z.string().min(1).optional(),
+  itemIds: z.array(scopeText).optional(),
   executionId: z.string(),
   agentId: z.string(),
   slot: FactorySlotSchema,
@@ -519,12 +531,22 @@ export const FactoryCoverageSchema = z.object({
   }).strict()),
   outsideScope: z.array(scopeText),
 }).strict();
+export const FACTORY_PLAN_ITEM_STATES = [
+  "pending",
+  "ready",
+  "reviewing",
+  "verified",
+  "failed",
+] as const;
+export const FactoryPlanItemStateSchema = z.enum(FACTORY_PLAN_ITEM_STATES);
+export type FactoryPlanItemState = z.infer<typeof FactoryPlanItemStateSchema>;
+
 export const FactoryPlanSchema = z.object({
   ...FactoryScopeFields,
   items: z.array(z.object({
     id: scopeText,
     criterion: scopeText,
-    state: z.enum(["pending", "ready", "verified"]),
+    state: FactoryPlanItemStateSchema,
     detail: scopeText.optional(),
   })).optional(),
   nextItem: z.number().int().positive().optional(),
@@ -561,6 +583,7 @@ export const FactoryCheckRunSchema = z.object({
   source: FactoryExecutionSourceSchema,
   repoId: nullableString.optional(),
   repoName: nullableString.optional(),
+  worktreeFingerprint: nullableString.optional(),
 });
 export type FactoryCheckRun = z.infer<typeof FactoryCheckRunSchema>;
 
@@ -608,6 +631,7 @@ export const FactoryReviewScopeNotesSchema = z.array(z.object({
 export type FactoryReviewScopeNotes = z.infer<typeof FactoryReviewScopeNotesSchema>;
 
 export const FactoryReviewReportSchema = z.object({
+  proofs: FactoryProofsSchema.optional(),
   coverage: FactoryCoverageSchema.optional(),
   failureKind: FactoryFailureKindSchema.optional(),
   verdict: FactoryReviewVerdictSchema,
@@ -636,6 +660,42 @@ export const FactoryReviewReportSchema = z.object({
   }
 });
 export type FactoryReviewReport = z.infer<typeof FactoryReviewReportSchema>;
+
+export const FACTORY_REVIEW_SHARD_STATUSES = [
+  "queued",
+  "running",
+  "approved",
+  "rework",
+  "failed",
+  "canceled",
+] as const;
+export const FactoryReviewShardStatusSchema = z.enum(FACTORY_REVIEW_SHARD_STATUSES);
+export type FactoryReviewShardStatus = z.infer<typeof FactoryReviewShardStatusSchema>;
+
+export const FactoryReviewShardSchema = z.object({
+  id: z.string().min(1),
+  executionId: z.string().uuid(),
+  agentId: nullableString.default(null),
+  workspaceId: nullableString.default(null),
+  requirementRevision: z.number().int().positive(),
+  reworkRound: nonNegativeInt,
+  itemIds: z.array(scopeText).min(1),
+  status: FactoryReviewShardStatusSchema,
+  received: z.boolean().default(false),
+  verdict: FactoryReviewVerdictSchema.nullable().default(null),
+  summary: nullableString.default(null),
+  blockers: strings.default([]),
+  advisories: strings.default([]),
+  unverified: strings.default([]),
+  scopeNotes: FactoryReviewScopeNotesSchema.optional(),
+  failureKind: FactoryFailureKindSchema.optional(),
+  coverage: FactoryCoverageSchema.optional(),
+  commitSha: nullableString.default(null),
+  startedAt: nullableString.default(null),
+  finishedAt: nullableString.default(null),
+  error: nullableString.default(null),
+});
+export type FactoryReviewShard = z.infer<typeof FactoryReviewShardSchema>;
 
 export const FactoryCleanupReceiptSchema = z.object({
   workspaceId: z.string(),
@@ -798,8 +858,49 @@ const FactoryRemoteDeliveryIntentSchema = z.object({
 });
 export type FactoryRemoteDeliveryIntent = z.infer<typeof FactoryRemoteDeliveryIntentSchema>;
 
+const designBinding = z.object({
+  id: z.string(), version: z.int(), projectId: z.string(), alias: z.string(), itemId: z.string(),
+  component: z.string(), platform: z.string(), condition: z.string(), advice: z.string(), check: z.string(),
+});
+export type DesignBinding = z.infer<typeof designBinding>;
+export const designMeasurementHelp = "observed 需提供结构化实测对象 {method, readings:[{metric,value,unit}]}，source 每项附 line，computed-style 或 geometry 附 viewportWidth";
+const designMeasurement = z.strictObject({
+  method: z.enum(["source", "computed-style", "geometry"]),
+  viewportWidth: z.int().positive().max(65535).optional(),
+  readings: z.array(z.strictObject({
+    metric: z.string().min(1).max(48), value: z.number(), unit: z.enum(["px", "dp", "rem", "em", "%"]),
+    line: z.int().positive().optional(),
+  })).min(1).max(12),
+}, { error: designMeasurementHelp }).describe(designMeasurementHelp);
+export const designCheck = z.strictObject({
+  id: z.string().max(64), version: z.int(), itemId: z.string().max(100), check: z.string().max(300),
+  file: z.string().max(512), passed: z.boolean(),
+  observed: designMeasurement,
+});
+const storedDesignCheck = designCheck.extend({ observed: z.union([designMeasurement, z.string().max(400)]) });
+export type DesignCheck = z.infer<typeof storedDesignCheck>;
+const designSnapshot = z.object({
+  revision: z.int(), bindings: z.array(designBinding),
+  attempts: z.array(z.object({ slot: FactorySlotSchema, round: z.int(), executionId: z.string(),
+    agentId: z.string(), itemIds: strings, sent: z.boolean(), pending: z.array(storedDesignCheck).optional(),
+    checks: z.array(storedDesignCheck).optional(),
+    rejections: z.array(z.object({ id: z.string(), itemId: z.string(), reason: z.string() })).optional() })),
+});
+
 export const FactoryRunSchema = z.object({
+  design: z.array(designSnapshot).optional(),
+  pausedByUser: z.boolean().optional(),
   evidenceOnly: z.boolean().optional(),
+  botEvidence: z.object({
+    requirementRevision: nonNegativeInt,
+    reworkRound: nonNegativeInt,
+    fingerprints: z.record(z.string(), z.string()).optional(),
+    owner: z.object({
+      botId: z.string().min(1),
+      originAgentId: z.string().min(1),
+      originWorkspaceId: z.string().min(1),
+    }).optional(),
+  }).optional(),
   adaptiveRouting: z.boolean().optional(),
   criticalAdvisor: z.boolean().optional(),
   advisorReport: FactoryReviewReportSchema.optional(),
@@ -848,6 +949,9 @@ export const FactoryRunSchema = z.object({
   preview: FactoryPreviewSchema.nullable().default(null),
   stagingDeployment: FactoryPreviewSchema.nullable().default(null),
   review: FactoryReviewReportSchema.nullable().default(null),
+  reviewShards: z.array(FactoryReviewShardSchema).optional(),
+  reviewBaselineFingerprints: z.record(z.string(), z.string()).optional(),
+  permissionWaitingAgentIds: z.array(z.string().min(1)).optional(),
   reworkRound: nonNegativeInt.default(0),
   maxRework: z.number().int().min(0).max(5).default(FACTORY_MAX_REWORK),
   activeSlot: FactorySlotSchema.nullable().default(null),
@@ -877,7 +981,27 @@ export const FactoryRunSchema = z.object({
     requirementRevision: z.number().int().positive(),
     reworkRound: nonNegativeInt,
     received: z.boolean(),
+    rescueAttempts: nonNegativeInt.optional(),
   }).nullable().optional(),
+  autoResume: z.object({
+    requirementRevision: z.number().int().positive(),
+    reworkRound: nonNegativeInt,
+    attempts: nonNegativeInt,
+  }).optional(),
+  botRecovery: z.object({
+    state: z.enum(["waiting", "attempted", "held"]),
+    action: z.enum(["resume", "retry"]),
+    revision: nonNegativeInt,
+    requirementRevision: nonNegativeInt,
+    reworkRound: nonNegativeInt,
+    phase: FactoryPhaseSchema,
+    slot: FactorySlotSchema.nullable(),
+    botId: z.string().min(1),
+    originAgentId: z.string().min(1),
+    originWorkspaceId: z.string().min(1),
+    workers: strings,
+  }).optional(),
+  previewPending: z.boolean().optional(),
   recoveryPending: z.boolean().optional(),
   slotAgentIds: z.partialRecord(FactorySlotSchema, z.string()).optional(),
 });
@@ -1334,11 +1458,14 @@ export type FactoryWorktreeSafety = z.infer<typeof FactoryWorktreeSafetySchema>;
 export type FactoryRunSafety = z.infer<typeof FactoryRunSafetySchema>;
 
 export function isFactoryPermissionWaiting(
-  run: Pick<FactoryRun, "status" | "phase"> & Partial<Pick<FactoryRun, "events">>,
+  run: Pick<FactoryRun, "status" | "phase"> & Partial<Pick<FactoryRun, "events" | "permissionWaitingAgentIds">>,
 ): boolean {
+  if (run.status !== "running" || isFactoryTerminalPhase(run.phase)) return false;
+  if (run.permissionWaitingAgentIds !== undefined) {
+    return run.permissionWaitingAgentIds.length > 0;
+  }
   const latest = run.events?.at(-1);
-  return run.status === "running" && !isFactoryTerminalPhase(run.phase) &&
-    latest?.phase === run.phase && latest.kind === "permission_waiting";
+  return latest?.phase === run.phase && latest.kind === "permission_waiting";
 }
 
 export function isFactoryWaitingRun(run: Pick<FactoryRun, "archivedAt" | "phase" | "status">): boolean {

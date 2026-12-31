@@ -10,6 +10,7 @@ import type { SidebarDecision } from "../../shared/sidebar-pending";
 import type { SidebarGroupingMode, SidebarViewSettings } from "../../shared/sidebar-view";
 import { Button } from "../ui/primitives";
 import { CaptureDialog, type CaptureTarget } from "../todos/dialogs";
+import { botHosts } from "../bots/host-registry";
 import { SidebarFilterPanel } from "./filter-panel";
 import { setAllGroupsCollapsed, toggleCollapsedKey } from "./model";
 import {
@@ -168,7 +169,7 @@ function ArchiveUndoBanner({
   );
 }
 
-export function GroupedSidebarView(view: PluginSidebarViewProps) {
+export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<SidebarRowSharedProps, "openUpstream">) {
   const { theme, layout, active, navigation } = view;
   const { colors } = theme;
   const compact = layout.compact;
@@ -409,6 +410,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
   }, []);
 
   const sharedRowProps: SidebarRowSharedProps = {
+    activeAgentKey: active.agent?.key ?? null,
     activeWorkspaceKey: active.workspace?.key ?? null,
     effectivePinnedKeys: data.effectivePinnedKeys,
     runningAgentWorkspaceKeys: data.runningAgentWorkspaceKeys,
@@ -422,6 +424,11 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     onTogglePin: handleTogglePin,
     onRequestArchive: handleRequestArchive,
     onCapture,
+    onCaptureAgent: target => setCapture({ ...target, capture: botHosts.read().get(target.hostId)?.capture }),
+    openUpstream: ref => {
+      view.openUpstream(ref);
+      view.dismiss();
+    },
     navigation,
     theme,
     compact,

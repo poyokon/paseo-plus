@@ -1,8 +1,13 @@
+import { randomUUID } from "node:crypto";
 import {
   FACTORY_RUN_LABEL,
+  FACTORY_SHARD_LABEL,
   getRunRepos,
+  type FactoryCommitEvidence,
   type FactoryControlRunInput,
+  type FactoryDiffStats,
   type FactoryRepoTarget,
+  type FactoryReviewShard,
   type FactoryRun,
   type FactorySlot,
 } from "../../shared/factory";
@@ -11,13 +16,24 @@ import {
   reconcileInterruptedGitRun,
   type DeliveryCommandRunner,
 } from "./delivery";
+import { finishDesignShards } from "./design";
 import type { PaseoApi } from "./profiles";
+import { isHostCheckpoint, isPendingPreview, nextAutoResume, waitingForBotRecovery } from "./recovery-policy";
+import type { SlotToolCaller } from "./tools";
 import {
+  failRun,
+  finalizeParallelReview,
   isServiceInterruptedRun,
   reconcileInterruptedPr,
+  recordDiffStats,
   recordProgress,
   recordReconcileHold,
 } from "./state-machine";
+import {
+  applyFingerprintCheckEvidenceGate,
+  areWorktreeFingerprintsMatching,
+  invalidateStaleParallelReviewShards,
+} from "./runner-parallel-review";
 import type { FactoryStore } from "./store";
 import type { verifyFactoryWorkspace } from "./workspace-prep";
 import {
@@ -32,6 +48,7 @@ import type {
   AgentHandle,
   AgentSnapshot,
   RaceResult,
+  ShardSubmissionTracker,
   SubmissionTracker,
   TurnOutcome,
   WorktreeMeta,
@@ -40,14 +57,17 @@ import type {
 export interface RecoveryHost {
   readonly closed: boolean;
   readonly lastPaseo: PaseoApi | null;
+  readonly serverPaseo?: PaseoApi;
   readonly runs: Map<string, FactoryRun>;
   readonly store: FactoryStore;
   readonly worktreeMeta: Map<string, WorktreeMeta>;
   readonly agentBindings: Map<string, AgentBinding>;
   readonly invalidatedAgentIds: Set<string>;
   readonly pendingSubmissions: Map<string, SubmissionTracker>;
+  readonly reviewShardTrackers: Map<string, Map<string, ShardSubmissionTracker>>;
   readonly turnAborts: Map<string, AbortController>;
   readonly recoveredAgents: Map<string, AgentHandle>;
+  readonly recoveredShardAgents: Map<string, { turnToken: number; agents: Map<string, AgentHandle> }>;
   readonly shutdownAbort: AbortController;
   readonly reconcileTimeoutMs: number;
   readonly turnTimeoutMs: number;
@@ -56,6 +76,7 @@ export interface RecoveryHost {
   readonly verifyWorkspace: typeof verifyFactoryWorkspace;
   readonly reconcileInterruptedRunImpl: typeof reconcileInterruptedGitRun;
   assertOpen(): void;
+  withExecutionId(prompt: string, executionId: string): string;
   requireRun(runId: string): FactoryRun;
   enqueue<T>(runId: string, fn: () => Promise<T>): Promise<T>;
   commitRun(next: FactoryRun): Promise<FactoryRun>;
@@ -66,6 +87,12 @@ export interface RecoveryHost {
   invalidateRunAgents(run: FactoryRun): void;
   runAgentIds(run: FactoryRun): Set<string>;
   retireRunAgents(run: FactoryRun, candidateIds: Iterable<string> | null, paseo: PaseoApi): Promise<void>;
+  collectDiffStatsSafe(
+    run: FactoryRun,
+    observedFiles?: string[],
+  ): Promise<{ aggregate: FactoryDiffStats | null; byRepo?: Record<string, FactoryDiffStats | null> }>;
+  collectWorktreeFingerprints(run: FactoryRun): Promise<Record<string, string> | null>;
+  collectCommitEvidence(run: FactoryRun, submittedSha?: string | null): Promise<FactoryCommitEvidence>;
   raceWithAbort<T>(
     promise: Promise<T>,
     signal: AbortSignal,
@@ -77,6 +104,7 @@ export interface RecoveryHost {
     agent: AgentHandle,
     signal: AbortSignal,
     isCurrent: () => boolean,
+    shardId?: string,
   ): Promise<TurnOutcome | null>;
 }
 
@@ -138,16 +166,34 @@ async function listRecoveryAgents(paseo: PaseoApi) {
   return listedById;
 }
 
+export type InspectedRecoveryAgents = {
+  active: AgentHandle | null;
+  originalIdle: AgentHandle | null;
+  completed: AgentSnapshot | null;
+  activeShardHandles: Map<string, AgentHandle>;
+  originalIdleShardHandles: Map<string, AgentHandle>;
+  completedShards: Map<string, AgentSnapshot>;
+};
+
 export async function inspectRecoveryAgents(
   host: Pick<RecoveryHost, "runs">,
   run: FactoryRun,
   paseo: PaseoApi,
   repos: FactoryRepoTarget[],
   ownedExecution?: NonNullable<FactoryRun["slotExecution"]>,
-): Promise<{ active: AgentHandle | null; originalIdle: AgentHandle | null; completed: AgentSnapshot | null }> {
+  ownedShards?: readonly FactoryReviewShard[],
+  botRecovery = false,
+): Promise<InspectedRecoveryAgents> {
   const execution = run.slotExecution;
   const known = new Set(Object.values(run.slotAgentIds ?? {}).filter(Boolean));
   if (execution) known.add(execution.agentId);
+  for (const shard of run.reviewShards ?? []) {
+    if (shard.agentId) known.add(shard.agentId);
+  }
+  const shardByAgentId = new Map<string, FactoryReviewShard>();
+  for (const shard of ownedShards ?? []) {
+    if (shard.agentId) shardByAgentId.set(shard.agentId, shard);
+  }
   const workspaces = new Set(repos.map((repo) => repo.workspaceId));
   const isolatedDirectories = new Set(repos.filter((repo) => repo.worktreeIsolated === true).map((repo) => repo.cwd));
   const listedById = await recoveryInventory(paseo);
@@ -163,6 +209,9 @@ export async function inspectRecoveryAgents(
   let active: AgentHandle | null = null;
   let originalIdle: AgentHandle | null = null;
   let completed: AgentSnapshot | null = null;
+  const activeShardHandles = new Map<string, AgentHandle>();
+  const originalIdleShardHandles = new Map<string, AgentHandle>();
+  const completedShards = new Map<string, AgentSnapshot>();
   for (const id of known) {
     const handle = paseo.agents.ref(id);
     let snapshot: AgentSnapshot | undefined;
@@ -177,18 +226,33 @@ export async function inspectRecoveryAgents(
       }
     }
     if (!snapshot || snapshot.id !== id) throw new Error(`无法读取原会话 ${id}，请检查原会话`);
+    const ownedShard = shardByAgentId.get(id);
     const assertExecutionOwnership = (agent: AgentSnapshot) => {
+      const claimedByOtherRun = [...host.runs.values()].some(
+        (item) =>
+          item.id !== run.id &&
+          (item.slotExecution?.agentId === id ||
+            Object.values(item.slotAgentIds ?? {}).includes(id) ||
+            item.reviewShards?.some((shard) => shard.agentId === id)),
+      );
       if (
         id === execution?.agentId &&
         (!matchesSlot(agent, id, run, execution.slot, true) ||
           agent.cwd !== run.cwd ||
-          [...host.runs.values()].some(
-            (item) =>
-              item.id !== run.id &&
-              (item.slotExecution?.agentId === id || Object.values(item.slotAgentIds ?? {}).includes(id)),
-          ))
+          claimedByOtherRun)
       ) {
         throw new Error(`原会话 ${id} 的归属或岗位不匹配，请检查原会话`);
+      }
+      if (ownedShard) {
+        const shardLabel = agent.labels?.[FACTORY_SHARD_LABEL];
+        if (
+          !matchesSlot(agent, id, run, "reviewer", true) ||
+          agent.cwd !== run.cwd ||
+          (shardLabel && shardLabel !== ownedShard.id) ||
+          claimedByOtherRun
+        ) {
+          throw new Error(`原复核分片会话 ${id} 的归属或标签不匹配，请检查原会话`);
+        }
       }
     };
     assertExecutionOwnership(snapshot);
@@ -209,36 +273,75 @@ export async function inspectRecoveryAgents(
         throw new Error(`原会话 ${id} 仍有排队消息，请先处理队列`);
       }
     }
+    if (botRecovery && snapshot.pendingPermissions?.length) throw new Error("原岗位仍在等待权限，请先处理具体授权");
     if (isAgentBusy(snapshot)) {
       if (
-        active ||
-        !ownedExecution ||
-        ownedExecution.agentId !== id ||
-        !matchesSlot(snapshot, id, run, ownedExecution.slot)
+        ownedShard &&
+        (ownedShard.status === "running" || botRecovery) &&
+        matchesSlot(snapshot, id, run, "reviewer")
       ) {
+        activeShardHandles.set(ownedShard.id, handle);
+      } else if (
+        !active &&
+        ownedExecution &&
+        ownedExecution.agentId === id &&
+        matchesSlot(snapshot, id, run, ownedExecution.slot)
+      ) {
+        active = handle;
+      } else {
         throw new BusyPeerError(id);
       }
-      active = handle;
     } else if (!["idle", "closed", "error"].includes(snapshot.status)) {
       throw new Error(`原会话 ${id} 状态未知，请检查原会话`);
-    } else if (ownedExecution?.agentId === id) {
-      completed = snapshot;
-      if (snapshot.status === "idle" && !snapshot.archivedAt) originalIdle = handle;
+    } else {
+      if (ownedShard) {
+        completedShards.set(ownedShard.id, snapshot);
+        if (snapshot.status === "idle" && !snapshot.archivedAt) {
+          originalIdleShardHandles.set(ownedShard.id, handle);
+        }
+      }
+      if (ownedExecution?.agentId === id) {
+        completed = snapshot;
+        if (snapshot.status === "idle" && !snapshot.archivedAt) originalIdle = handle;
+      }
     }
   }
-  return { active, originalIdle, completed };
+  return {
+    active,
+    originalIdle,
+    completed,
+    activeShardHandles,
+    originalIdleShardHandles,
+    completedShards,
+  };
+}
+
+function isPlannerHandoff(run: FactoryRun): boolean {
+  if (run.executionKind !== "git-code" || run.worktreeIsolated || run.phase !== "build" ||
+      run.activeSlot !== "builder" || !run.plan || run.build || run.review || run.reworkRound !== 0 ||
+      run.slotAgentIds?.builder || run.slotAgentIds?.reviewer) return false;
+  const execution = run.slotExecution;
+  if (execution) return execution.slot === "planner" && execution.received;
+  return execution === null && run.events.some(event => event.kind === "plan_submitted" || event.kind === "plan_approved");
 }
 
 export async function inspectExecutionRecovery(
   host: Pick<RecoveryHost, "runs" | "verifyWorkspace" | "exec">,
   run: FactoryRun,
   paseo: PaseoApi,
+  botRecovery = false,
 ): Promise<{
   active: AgentHandle | null;
   originalIdle: AgentHandle | null;
   completed: AgentSnapshot | null;
+  activeShardHandles: Map<string, AgentHandle>;
+  originalIdleShardHandles: Map<string, AgentHandle>;
+  completedShards: Map<string, AgentSnapshot>;
+  ownedShards: FactoryReviewShard[];
   dirty: boolean;
-  advanced: boolean;
+  checkpoint: boolean;
+  unverifiedAdvance: boolean;
+  evidenceDrift: boolean;
   receipt: boolean;
 }> {
   const execution = run.slotExecution;
@@ -253,6 +356,17 @@ export async function inspectExecutionRecovery(
   if (execution && !ownsExecution) {
     throw new Error("原岗位执行记录与当前任务轮次不匹配，请核对原会话");
   }
+  const ownedShards = (run.reviewShards ?? []).filter(
+    (shard) =>
+      shard.requirementRevision === run.requirementRevision &&
+      shard.reworkRound === run.reworkRound,
+  );
+  if (ownedShards.some((shard) => shard.workspaceId && shard.workspaceId !== run.workspaceId)) {
+    throw new Error("原并行复核分片工作区与当前任务不匹配，请核对原会话");
+  }
+  if (ownedShards.some((shard) => shard.status === "running") && run.activeSlot !== "reviewer") {
+    throw new Error("原并行复核分片与当前活动岗位不匹配，请核对原会话");
+  }
   const repos = getRunRepos(run);
   if (
     !repos.some(
@@ -266,7 +380,8 @@ export async function inspectExecutionRecovery(
     throw new Error("主工作区和仓库记录不一致，请核对任务工作区");
   }
   let dirty = false;
-  let advanced = false;
+  let unverifiedAdvance = false;
+  let evidenceDrift = false;
   for (const repo of repos) {
     if (
       repo.workspaceId === run.originWorkspaceId ||
@@ -276,23 +391,80 @@ export async function inspectExecutionRecovery(
       throw new Error("无法确认原工作区归属，请核对任务、工作树和分支");
     }
   }
-  if (run.executionKind === "git-code" && repos.some((repo) => repo.isGitRepo && !repo.worktreeIsolated)) {
-    if (run.phase !== "prepare") throw new Error("原任务工作树尚未核实，请检查工作区后继续");
+  const plannerHandoff = isPlannerHandoff(run);
+  if (run.executionKind === "git-code" && run.phase !== "prepare" && !plannerHandoff &&
+      repos.some(repo => repo.isGitRepo && !repo.worktreeIsolated)) {
+    throw new Error("原任务工作树尚未核实，请检查工作区后继续");
   }
 
-  const { active, originalIdle, completed } = await inspectRecoveryAgents(
+  const {
+    active,
+    originalIdle,
+    completed,
+    activeShardHandles,
+    originalIdleShardHandles,
+    completedShards,
+  } = await inspectRecoveryAgents(
     host,
     run,
     paseo,
     repos,
     ownsExecution ? execution : undefined,
+    ownedShards,
+    botRecovery,
   );
-  for (const repo of repos.filter((item) => item.worktreeIsolated)) {
+  const checkpoint = isHostCheckpoint(run) && isServiceInterruptedRun(run);
+  const builder = checkpoint && run.phase === "build" && run.activeSlot === "builder";
+  const rework = builder && run.reworkRound > 0 && run.review?.verdict === "rework";
+  const revised = builder && run.requirementRevision > 1 && !run.build &&
+    run.events.some(event => event.kind === "requirement_changed" || event.kind === "changes_requested");
+  for (const repo of repos.filter(item => item.worktreeIsolated || (plannerHandoff && !execution && item.isGitRepo))) {
     const gitState = await inspectRecoveryWorktree(repo.cwd, repo.baseSha, host.exec);
+    if ((checkpoint || botRecovery) && run.phase !== "prepare") {
+      const buildEvidence = run.build?.commitEvidence?.[repo.projectId];
+      const evidence = run.phase === "review" || rework
+        ? run.review?.commitEvidence?.[repo.projectId] ?? buildEvidence
+        : buildEvidence;
+      if (evidence && (evidence.requirementRevision !== run.requirementRevision ||
+          evidence.headSha.toLowerCase() !== gitState.head.toLowerCase())) {
+        evidenceDrift = true;
+      }
+      unverifiedAdvance ||= gitState.advanced && !evidence && (botRecovery || (!revised && !rework));
+    } else {
+      unverifiedAdvance ||= gitState.advanced;
+    }
     dirty ||= gitState.dirty;
-    advanced ||= gitState.advanced;
   }
-  return { active, originalIdle, completed, dirty, advanced, receipt: Boolean(ownsExecution && execution.received) };
+  return {
+    active,
+    originalIdle,
+    completed,
+    activeShardHandles,
+    originalIdleShardHandles,
+    completedShards,
+    ownedShards,
+    dirty,
+    checkpoint,
+    unverifiedAdvance,
+    evidenceDrift,
+    receipt: Boolean(ownsExecution && execution.received),
+  };
+}
+
+export function matchesRecoveryReceipt(run: FactoryRun, agentId: string, caller: SlotToolCaller, slot: FactorySlot) {
+  if (!caller.executionId || caller.cwd !== run.cwd || caller.workspaceId !== run.workspaceId || slot !== run.activeSlot) {
+    return false;
+  }
+  const waiting = waitingForBotRecovery(run);
+  if (waiting && !waiting.workers.includes(agentId)) return false;
+  const execution = run.slotExecution;
+  if (execution && !execution.received && execution.agentId === agentId && execution.slot === slot &&
+      execution.requirementRevision === run.requirementRevision && execution.reworkRound === run.reworkRound &&
+      execution.workspaceId === caller.workspaceId && execution.id === caller.executionId) return true;
+  return slot === "reviewer" && run.reviewShards?.some(shard =>
+    (shard.status === "running" || waiting) && !shard.received && shard.agentId === agentId &&
+    shard.requirementRevision === run.requirementRevision && shard.reworkRound === run.reworkRound &&
+    shard.workspaceId === caller.workspaceId && shard.executionId === caller.executionId);
 }
 
 export function recoveredStatus(run: FactoryRun, receipt: boolean): FactoryRun["status"] {
@@ -308,9 +480,10 @@ export async function recoverExecution(
   control?: FactoryControlRunInput,
   incomingReceipt = false,
   onBusyPeer?: (agentId: string, revision: number) => void,
+  botInspection?: Awaited<ReturnType<typeof inspectExecutionRecovery>>,
 ): Promise<FactoryRun> {
   try {
-    const inspected = await host.raceWithAbort(
+    const inspected = botInspection ? { aborted: false as const, value: botInspection } : await host.raceWithAbort(
       inspectExecutionRecovery(host, run, paseo),
       host.shutdownAbort.signal,
       {
@@ -320,21 +493,256 @@ export async function recoverExecution(
     );
     host.assertOpen();
     if (inspected.aborted) return run;
-    const { active, originalIdle, dirty, advanced, receipt } = inspected.value;
+    const {
+      active,
+      originalIdle,
+      activeShardHandles,
+      originalIdleShardHandles,
+      completedShards,
+      ownedShards,
+      dirty,
+      checkpoint,
+      unverifiedAdvance,
+      receipt,
+    } = inspected.value;
+
+    if (ownedShards.length > 0 && run.phase === "build" && run.activeSlot === "reviewer") {
+      const reattached = new Map<string, AgentHandle>(activeShardHandles);
+      if (incomingReceipt) {
+        for (const [shardId, handle] of originalIdleShardHandles) {
+          const shard = ownedShards.find((entry) => entry.id === shardId);
+          if (shard && shard.status === "running" && !shard.received) {
+            reattached.set(shardId, handle);
+          }
+        }
+      }
+      if (reattached.size > 0) {
+        if (!isServiceInterruptedRun(run)) {
+          throw new Error("原并行复核分片仍在运行或等待权限，请确认停写后继续");
+        }
+        const next = recordProgress(
+          run,
+          "host",
+          "execution_reattached",
+          `已接续 ${reattached.size} 个并行复核分片会话，等待本轮回执`,
+          host.now(),
+        );
+        const deadAgentIds: string[] = [];
+        for (const shard of next.reviewShards ?? []) {
+          if (
+            shard.requirementRevision === next.requirementRevision &&
+            shard.reworkRound === next.reworkRound &&
+            shard.status === "running" &&
+            !shard.received &&
+            !reattached.has(shard.id)
+          ) {
+            if (shard.agentId) {
+              deadAgentIds.push(shard.agentId);
+              host.invalidatedAgentIds.add(shard.agentId);
+            }
+            finishDispatch(next, shard.executionId, completedShards.get(shard.id) ?? null, next.updatedAt, true);
+            shard.status = "queued";
+            shard.agentId = null;
+            shard.workspaceId = null;
+            shard.executionId = randomUUID();
+            shard.startedAt = null;
+            for (const item of next.plan?.items ?? []) {
+              if (shard.itemIds.includes(item.id) && item.state === "reviewing") {
+                item.state = "ready";
+              }
+            }
+          }
+        }
+        if (host.serverPaseo && host.serverPaseo !== paseo) {
+          for (const [id, handle] of reattached) reattached.set(id, host.serverPaseo.agents.ref(handle.id));
+        }
+        const firstHandle = [...reattached.values()][0]!;
+        next.status = "running";
+        next.activeAgentId = firstHandle.id;
+        next.recoveryPending = true;
+        next.lastError = null;
+        await host.commitRun(next);
+        if (deadAgentIds.length > 0) {
+          await host.retireRunAgents(next, deadAgentIds, paseo);
+        }
+        const turnToken = host.allocateTurnToken(run.id);
+        const trackers = new Map<string, ShardSubmissionTracker>();
+        for (const [shardId, handle] of reattached) {
+          const shard = next.reviewShards?.find((entry) => entry.id === shardId);
+          if (!shard) continue;
+          trackers.set(shardId, {
+            shardId,
+            executionId: shard.executionId,
+            agentId: handle.id,
+            turnToken,
+            received: shard.received,
+          });
+          host.invalidatedAgentIds.delete(handle.id);
+          host.agentBindings.set(handle.id, {
+            runId: run.id,
+            slot: "reviewer",
+            turnToken,
+            shardId,
+            executionId: shard.executionId,
+          });
+        }
+        host.reviewShardTrackers.set(run.id, trackers);
+        host.recoveredShardAgents.set(run.id, { turnToken, agents: reattached });
+        return next;
+      }
+
+      const completedOwned = ownedShards.filter(
+        (shard) => shard.received && (shard.status === "approved" || shard.status === "rework"),
+      );
+      const planItems = run.plan?.items ?? [];
+      const allCovered =
+        completedOwned.length === ownedShards.length &&
+        planItems.every((item) => completedOwned.some((shard) => shard.itemIds.includes(item.id)));
+
+      if (allCovered) {
+        const observedFiles: string[] = [];
+        const diff = await host.collectDiffStatsSafe(run, observedFiles);
+        const commitEvidence = await host.collectCommitEvidence(run);
+        const currentFingerprints = await host.collectWorktreeFingerprints(run);
+        host.assertOpen();
+        const allApproved = ownedShards.every((shard) => shard.verdict === "approved");
+        if (
+          allApproved &&
+          run.executionKind === "git-code" &&
+          (!diff.aggregate ||
+            (diff.byRepo && run.repos.some((repo) => repo.isGitRepo && !repo.merged && !diff.byRepo?.[repo.projectId])))
+        ) {
+          throw new Error("未能核对完整差异，禁止批准");
+        }
+        if (!areWorktreeFingerprintsMatching(run, run.reviewBaselineFingerprints, currentFingerprints)) {
+          const invalidated = invalidateStaleParallelReviewShards(run);
+          for (const shard of ownedShards) {
+            const snap = completedShards.get(shard.id) ?? null;
+            finishDispatch(invalidated, shard.executionId, snap, invalidated.updatedAt, true);
+          }
+          const held = holdForRecovery(
+            host,
+            invalidated,
+            "并行复核期间工作树文件或提交发生变更，已作废旧分片回执并阻断批准，请核对后重试",
+          );
+          host.invalidateRunAgents(run);
+          await host.persistRun(held);
+          await host.retireRunAgents(held, host.runAgentIds(run), paseo);
+          return host.publishRunChange(run, held);
+        }
+        const runningBase: FactoryRun = applyFingerprintCheckEvidenceGate(
+          { ...run, status: "running", activeSlot: "reviewer" },
+          currentFingerprints,
+          diff.byRepo,
+        );
+        let next = finalizeParallelReview(runningBase, host.now(), observedFiles, commitEvidence);
+        finishDesignShards(next, runningBase, observedFiles);
+        if (diff.aggregate) {
+          next = recordDiffStats(next, diff.aggregate, host.now(), diff.byRepo);
+        }
+        for (const shard of ownedShards) {
+          const snap = completedShards.get(shard.id) ?? null;
+          finishDispatch(next, shard.executionId, snap, next.updatedAt, true);
+        }
+        next.recoveryPending = false;
+        next.slotExecution = null;
+        host.invalidateRunAgents(run);
+        await host.persistRun(next);
+        await host.retireRunAgents(next, host.runAgentIds(run), paseo);
+        return host.publishRunChange(run, next);
+      }
+
+      if (!control) {
+        throw new Error(
+          `并行复核中断（已完成 ${completedOwned.length}/${ownedShards.length} 项），确认后可续跑剩余分片`,
+        );
+      }
+
+      const isRetry = control.action === "retry";
+      if (!isRetry && completedOwned.length > 0) {
+        const currentFingerprints = await host.collectWorktreeFingerprints(run);
+        host.assertOpen();
+        if (!areWorktreeFingerprintsMatching(run, run.reviewBaselineFingerprints, currentFingerprints)) {
+          const invalidated = invalidateStaleParallelReviewShards(run);
+          for (const shard of ownedShards) {
+            const snap = completedShards.get(shard.id) ?? null;
+            finishDispatch(invalidated, shard.executionId, snap, invalidated.updatedAt, true);
+          }
+          const failed = failRun(
+            invalidated,
+            "并行复核期间工作树文件或提交发生变更，已作废旧分片回执并阻断批准，请核对后重试",
+            host.now(),
+          );
+          failed.recoveryPending = false;
+          failed.slotExecution = null;
+          host.invalidateRunAgents(run);
+          await host.persistRun(failed);
+          await host.retireRunAgents(failed, host.runAgentIds(run), paseo);
+          return host.publishRunChange(run, failed);
+        }
+      }
+      const next = recordProgress(
+        run,
+        botInspection ? "host" : "user",
+        "execution_resumed",
+        isRetry ? "已核实原分片停写，重新执行并行复核" : "已核实原分片停写，续跑剩余复核分片",
+        host.now(),
+      );
+      for (const shard of ownedShards) {
+        const snap = completedShards.get(shard.id) ?? null;
+        finishDispatch(next, shard.executionId, snap, next.updatedAt, true);
+      }
+      if (isRetry) {
+        delete next.reviewShards;
+        delete next.reviewBaselineFingerprints;
+        for (const item of next.plan?.items ?? []) {
+          if (item.state === "reviewing" || item.state === "failed" || item.state === "verified") {
+            item.state = "ready";
+          }
+        }
+      } else {
+        next.reviewShards = completedOwned.map((shard) => structuredClone(shard));
+        const completedItemIds = new Set(completedOwned.flatMap((shard) => shard.itemIds));
+        for (const item of next.plan?.items ?? []) {
+          if (!completedItemIds.has(item.id) && item.state === "reviewing") {
+            item.state = "ready";
+          }
+        }
+      }
+      if (control.note?.trim()) (next.recoveryLimits ??= []).push(control.note.trim());
+      next.lastError = null;
+      next.status = "running";
+      next.activeSlot = "reviewer";
+      next.activeAgentId = null;
+      next.recoveryPending = false;
+      next.slotExecution = null;
+      host.invalidateRunAgents(run);
+      await host.persistRun(next);
+      await host.retireRunAgents(next, host.runAgentIds(run), paseo);
+      return host.publishRunChange(run, next);
+    }
+
     const execution = run.slotExecution;
-    const original = active ?? (incomingReceipt ? originalIdle : null);
+    const rescueReceipt = Boolean(
+      !control && !incomingReceipt && isServiceInterruptedRun(run) && execution && !receipt &&
+      !active && originalIdle && !inspected.value.completed?.lastError && !execution.rescueAttempts,
+    );
+    const original = active ?? (incomingReceipt || rescueReceipt ? originalIdle : null);
     if (
       original &&
       execution &&
-      (isServiceInterruptedRun(run) || (receipt && ["ready", "needs_input"].includes(run.status)))
+      (isServiceInterruptedRun(run) || (incomingReceipt && botInspection) ||
+        (receipt && ["ready", "needs_input"].includes(run.status)))
     ) {
       const next = recordProgress(
         run,
         "host",
         "execution_reattached",
-        "已接续原岗位会话，等待本轮回执",
+        rescueReceipt ? "原岗位已空闲，准备请求补交一次本轮回执" : "已接续原岗位会话，等待本轮回执",
         host.now(),
       );
+      const recovered = host.serverPaseo && host.serverPaseo !== paseo ? host.serverPaseo.agents.ref(original.id) : original;
+      if (rescueReceipt) next.slotExecution = { ...execution, rescueAttempts: 1 };
       next.status = recoveredStatus(run, receipt);
       next.activeAgentId = receipt ? null : original.id;
       next.lastError = null;
@@ -345,33 +753,44 @@ export async function recoverExecution(
         agentId: original.id,
         turnToken,
         expectedTool: expectedToolForSlot(execution.slot),
+        executionId: execution.id,
+        rescueReceipt,
         received: receipt,
       });
       host.invalidatedAgentIds.delete(original.id);
-      host.agentBindings.set(original.id, { runId: run.id, slot: execution.slot, turnToken });
-      host.recoveredAgents.set(run.id, original);
+      host.agentBindings.set(original.id, { runId: run.id, slot: execution.slot, turnToken, executionId: execution.id });
+      host.recoveredAgents.set(run.id, recovered);
       return next;
     }
-    if (active) throw new Error("原岗位仍在运行或等待权限，请确认停写后继续");
+    if (active || activeShardHandles.size) throw new Error("原岗位仍在运行或等待权限，请确认停写后继续");
+    if (inspected.value.evidenceDrift && (!control?.preserveChanges || run.phase === "review")) {
+      throw new Error("当前工作树与已记录的提交证据不符，请核对后继续");
+    }
+    const unconfirmedChanges = dirty || unverifiedAdvance;
+    if (!execution && !control && !checkpoint) throw new Error("无法确认可续跑的宿主阶段，请核对后继续");
     if (
       !receipt &&
-      (dirty || advanced || (run.phase === "build" && !run.worktreeIsolated)) &&
+      (unconfirmedChanges || (run.phase === "build" && !run.worktreeIsolated && !isPlannerHandoff(run))) &&
       !control?.preserveChanges
     ) {
       throw new Error("原工作树已有改动，请选择「保留改动继续」沿用原需求");
     }
-    if (!receipt && run.phase === "review") throw new Error("请先核对复核和交付回执");
+    if (!receipt && run.phase === "review" && (!isPendingPreview(run) || dirty || control?.preserveChanges)) throw new Error("请先核对复核和交付回执");
     if (!receipt && execution && !control) {
       throw new Error("原岗位已结束但未收到本轮回执，请确认现场后继续");
     }
 
     const next = recordProgress(
       run,
-      control ? "user" : "host",
+      control && !botInspection ? "user" : "host",
       control?.preserveChanges ? "execution_preserved" : "execution_resumed",
       control?.preserveChanges ? "保留原工作区改动并继续执行" : "已核实原岗位停写，继续当前阶段",
       host.now(),
     );
+    if (checkpoint && !control) {
+      next.autoResume = nextAutoResume(run);
+      if (!next.autoResume) throw new Error("本轮已达到自动续跑上限，请核对后手动继续");
+    }
     if (control?.note?.trim()) (next.recoveryLimits ??= []).push(control.note.trim());
     if (control?.preserveChanges) (next.recoveryLimits ??= []).push("核对并保留原工作区改动，仅完成剩余项，重跑受影响检查");
     next.lastError = null;
@@ -382,7 +801,7 @@ export async function recoverExecution(
       finishDispatch(next, execution.id, inspected.value.completed, next.updatedAt, true);
     }
     next.slotExecution = null;
-    if (!receipt && (dirty || advanced || control?.preserveChanges)) {
+    if (!receipt && (unconfirmedChanges || control?.preserveChanges)) {
       next.checkRuns = [];
       next.diffStats = null;
       next.preview = null;
@@ -409,8 +828,31 @@ export async function recoverExecution(
   } catch (error) {
     host.assertOpen();
     const held = await host.commitRun(holdForRecovery(host, run, formatError(error)));
-    if (error instanceof BusyPeerError && !control && !incomingReceipt && run.slotExecution &&
-        error.agentId !== run.slotExecution.agentId) onBusyPeer?.(error.agentId, held.revision);
+    if (error instanceof BusyPeerError && !control && !incomingReceipt) {
+      const hasCurrentRoundShards = Boolean(
+        run.reviewShards?.some(
+          (shard) =>
+            shard.requirementRevision === run.requirementRevision &&
+            shard.reworkRound === run.reworkRound,
+        ),
+      );
+      const isRunningOwnedShard = Boolean(
+        run.reviewShards?.some(
+          (shard) =>
+            shard.requirementRevision === run.requirementRevision &&
+            shard.reworkRound === run.reworkRound &&
+            shard.status === "running" &&
+            shard.agentId === error.agentId,
+        ),
+      );
+      if (
+        isHostCheckpoint(run) ||
+        (run.slotExecution && error.agentId !== run.slotExecution.agentId) ||
+        (hasCurrentRoundShards && !isRunningOwnedShard)
+      ) {
+        onBusyPeer?.(error.agentId, held.revision);
+      }
+    }
     return held;
   }
 }
@@ -431,6 +873,31 @@ export async function waitForRecoveredExecution(
   try {
     let result: TurnOutcome | null;
     try {
+      if (tracker.rescueReceipt && !tracker.received && tracker.executionId) {
+        const checked = await host.raceWithAbort(
+          inspectExecutionRecovery(host, run, host.lastPaseo!),
+          deadline,
+          { ms: host.reconcileTimeoutMs, message: "补交回执前核对原会话超时" },
+        );
+        if (!isCurrent() || controller.signal.aborted) return false;
+        if (!tracker.received) {
+          if (checked.aborted || checked.value.originalIdle?.id !== agent.id ||
+              checked.value.completed?.lastError || checked.value.active ||
+              host.requireRun(run.id).slotExecution?.id !== tracker.executionId) {
+            throw new Error("补交回执前原岗位状态已变化，请核对原会话");
+          }
+          const prompt = host.withExecutionId(
+            `服务重启后未收到本轮回执。请保留已写代码，不重复执行工作，仅调用 ${tracker.expectedTool} 补交本轮结果。`,
+            tracker.executionId,
+          );
+          const sent = await host.raceWithAbort(
+            agent.send(prompt, { activeTurnBehavior: "queue", messageId: randomUUID() }),
+            deadline,
+            { ms: host.reconcileTimeoutMs, message: "请求补交回执超时，请核对原会话" },
+          );
+          if (sent.aborted) throw new Error("请求补交回执已中止");
+        }
+      }
       const wait = await host.raceWithAbort(
         host.awaitAgentTurn(run, tracker.slot, agent, deadline, isCurrent),
         deadline,
@@ -490,7 +957,7 @@ export async function waitForRecoveredExecution(
 }
 
 export function isReconcileCandidate(run: FactoryRun): boolean {
-  if (run.recoveryPending || run.slotExecution !== undefined) return false;
+  if (run.recoveryPending || run.slotExecution !== undefined || run.reviewShards?.length) return false;
   if (run.requirementRevision > 1 || run.reworkRound > 0 || run.stopAt === "preview") return false;
   if (run.executionKind !== "git-code") return false;
   if (run.phase !== "build") return false;

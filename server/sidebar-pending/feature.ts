@@ -1,26 +1,18 @@
+import { backgroundPaseo } from "../background-paseo";
 import { readFile } from "node:fs/promises";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { isExcludedBotSession } from "../../shared/bots";
 import { parseChoicesBlock, segmentQuickChoicesMessage } from "../../shared/quick-choices";
 import {
-  ignoreSidebarDecision, readSidebarPending, sidebarDecisionSchema, watchSidebarPending,
+  isSidebarSession, ignoreSidebarDecision, readSidebarPending, sidebarDecisionSchema, watchSidebarPending,
 } from "../../shared/sidebar-pending";
 import { pluginDataFile, writeJsonAtomic } from "../data-dir";
 import { withAbort } from "../next-prompt/predictor";
 
 type Paseo = PluginHandlerContext["paseo"];
 type Timeline = Awaited<ReturnType<ReturnType<Paseo["agents"]["ref"]>["timeline"]["refetch"]>>;
-type Agent = NonNullable<Timeline["agent"]>;
 const storedDecision = sidebarDecisionSchema.extend({ ignored: z.boolean() });
 type StoredDecision = z.infer<typeof storedDecision>;
-
-function isEligible(agent: Agent) {
-  return Boolean(agent.workspaceId) && !agent.archivedAt && agent.status !== "closed" &&
-    !agent.internal && !isExcludedBotSession(agent) &&
-    !Object.hasOwn(agent.labels, "paseo-plus.factory-v2-run") &&
-    !Object.hasOwn(agent.labels, "paseo-plus.factory-v2-slot");
-}
 
 export function latestChoicesTurn(entries: Timeline["entries"], expectedTurnId?: string): string | undefined {
   const latestTurn = entries.findLast((entry) => entry.turnId)?.turnId;
@@ -101,7 +93,7 @@ export function registerSidebarPending(
       const busy = agent.status === "running" || agent.status === "initializing" || Boolean(agent.activeTurn);
       if (busy && (expectedTurnId === undefined || agent.activeTurn?.turnId !== expectedTurnId)) return;
       if (expectedTurnId !== undefined && page.entries.findLast((entry) => entry.turnId)?.turnId !== expectedTurnId) return;
-      const turnId = isEligible(agent) && !isInspection(agentId) ?
+      const turnId = isSidebarSession(agent) && !isInspection(agentId) ?
         latestChoicesTurn(page.entries, expectedTurnId) : undefined;
       await update(agentId, (old) => {
         if (!turnId || !agent.workspaceId) return undefined;
@@ -124,12 +116,14 @@ export function registerSidebarPending(
       let cursor: string | undefined;
       do {
         const { entries, pageInfo } = await withAbort(paseo.agents.list({
-          filter: { statuses: ["idle", "error"] }, page: { limit: 50, cursor }, signal,
+          includeBackground: true,
+          filter: { statuses: ["idle", "error"], includeBackground: true, includeArchived: false },
+          page: { limit: 50, cursor }, signal,
         }), signal);
         for (let index = 0; index < entries.length; index += 4) {
           if (signal.aborted) return;
           await Promise.all(entries.slice(index, index + 4).map(({ agent }) =>
-            isEligible(agent) && !touched.has(agent.id) ? scan(paseo, agent.id) : undefined));
+            isSidebarSession(agent) && !isInspection(agent.id) && !touched.has(agent.id) ? scan(paseo, agent.id) : undefined));
         }
         cursor = pageInfo.nextCursor ?? undefined;
       } while (cursor);
@@ -147,15 +141,17 @@ export function registerSidebarPending(
     };
   }
 
-  server.handle(readSidebarPending, async (_input, { paseo }) => {
-    void warm(paseo);
-    const [{ self }] = await Promise.all([paseo.hosts.list(), loaded]);
+  server.handle(readSidebarPending, async (_input, context) => {
+    void warm(backgroundPaseo(server, context));
+    const [{ self }] = await Promise.all([context.paseo.hosts.list(), loaded]);
     return snapshot(self.serverId);
   });
   server.handle(ignoreSidebarDecision, async ({ agentId, turnId }) => ({
     ok: await update(agentId, (old) => old?.turnId === turnId && !old.ignored ? { ...old, ignored: true } : old),
   }));
-  server.handle(watchSidebarPending, (_input, { paseo, push, signal }) => {
+  server.handle(watchSidebarPending, (_input, context) => {
+    const { push, signal } = context;
+    const paseo = backgroundPaseo(server, context);
     if (signal.aborted || lifetime.signal.aborted) return;
     observeWorkspaces?.(paseo);
     void warm(paseo);
@@ -197,17 +193,17 @@ export function registerSidebarPending(
   }
   const removeHooks = [
     server.addHook("agent.turn.before", async ({ agent, turnId }) => {
-      if (!isExcludedBotSession(agent)) activeTurns.set(agent.id, turnId);
+      if (isSidebarSession(agent)) activeTurns.set(agent.id, turnId);
       await invalidate(agent.id);
     }),
-    server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
+    server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, context) => {
       const activeTurn = activeTurns.get(agent.id);
       if (activeTurn && activeTurn !== turnId) return;
       activeTurns.delete(agent.id);
       backfill?.add(agent.id);
       scans.delete(agent.id);
-      if (turnId && outcome.kind === "completed" && !isExcludedBotSession(agent) && !isInspection(agent.id)) {
-        void scan(paseo, agent.id, turnId);
+      if (turnId && outcome.kind === "completed" && isSidebarSession(agent) && !isInspection(agent.id)) {
+        void scan(backgroundPaseo(server, context), agent.id, turnId);
       }
     }),
     server.addHook("agent.close.after", async ({ agent }) => close(agent.id)),

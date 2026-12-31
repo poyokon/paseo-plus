@@ -11,7 +11,7 @@ import type { BotHandle } from "./store";
 import { isDraftSendShortcut, type ImageQueue } from "./launch";
 import { BOT_IMAGE_BYTES, BOT_MAX_IMAGES, botImageMime, botImageSchema, type BotImage } from "../../shared/bots";
 
-type PasteEvent = {
+export type PasteEvent = {
   clipboardData?: {
     files?: ArrayLike<File>;
     items?: ArrayLike<{ kind: string; type: string; getAsFile(): File | null }>;
@@ -21,7 +21,7 @@ type PasteEvent = {
 
 type ImageEditor = { queue: ImageQueue; writable(): boolean; publish(): void };
 
-function readImage(file: File) {
+export function readImage(file: File) {
   return new Promise<BotImage>((resolve, reject) => {
     const reader = new FileReader();
     reader.onabort = reader.onerror = () => reject();
@@ -35,12 +35,16 @@ function readImage(file: File) {
   });
 }
 
+export function clipboardImages(clipboard: NonNullable<PasteEvent["clipboardData"]>) {
+  const items = Array.from(clipboard.items ?? []).filter(item => item.kind === "file" && item.type.startsWith("image/"));
+  return items.length ? items.map(item => item.getAsFile())
+    : Array.from(clipboard.files ?? []).filter(file => file.type.startsWith("image/"));
+}
+
 function pasteImages(event: PasteEvent, { queue, writable, publish }: ImageEditor) {
   const clipboard = event.clipboardData;
   if (!clipboard || !writable()) return;
-  const items = Array.from(clipboard.items ?? []).filter(item => item.kind === "file" && item.type.startsWith("image/"));
-  const files = items.length ? items.map(item => item.getAsFile())
-    : Array.from(clipboard.files ?? []).filter(file => file.type.startsWith("image/"));
+  const files = clipboardImages(clipboard);
   if (!files.length) return;
   event.preventDefault();
   const pending = queue.pendingImages ?? 0;

@@ -4,7 +4,7 @@ import { setTimeout, clearTimeout } from "node:timers";
 import type { PluginHandlerContext, PluginNotifications, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import { nextBotCron } from "../../shared/bot-cron";
 import { BOT_ID_METADATA_KEY, botBindingIssue, botScheduleSchema, botScheduleEditSchema, isExcludedBotSession, normalizeProviderId, safeBotMode, type BotRecord, type BotSchedule } from "../../shared/bots";
-import { isUnattendedBotMode } from "./provider";
+import { isSafeScheduledAgentMode, isUnattendedBotMode, resolveScheduledProviderModes } from "./provider";
 import type { createBotAutonomy } from "./autonomy";
 import { isBusyBotThread } from "./handoff";
 import type { BotStore } from "./store";
@@ -36,6 +36,187 @@ function permitsScheduledTurn(
   if (sameProvider && mode === bot.runtime.modeId) return true;
   if (isUnattendedBotMode(agent)) return false;
   return modes.some(item => item.id === mode && item.isUnattended === false) || safeBotMode([{ id: mode }]) === mode;
+}
+
+export interface DispatchAuthorizedBotMessageInput {
+  botId: string;
+  agentId: string;
+  prompt: string;
+  paseo: Paseo;
+  resolveBot: () => Promise<BotRecord | undefined>;
+  autonomy?: ReturnType<typeof createBotAutonomy>;
+  messageId?: string;
+  signal?: AbortSignal;
+  deadlineMs?: number;
+  now?: () => number;
+  verifyLease?: () => boolean;
+  onBeforeSend?: () => void;
+  requireNonUnattended?: boolean;
+  authorizeUpstream?: () => Promise<"thread_gone" | "unauthorized" | undefined>;
+}
+
+export type DispatchAuthorizedBotMessageResult =
+  | { status: "queued"; agentId: string; messageId: string }
+  | { status: "skipped_no_agent"; reason?: "thread_gone" | "unauthorized" }
+  | { status: "aborted" }
+  | { status: "failed" };
+
+export async function dispatchAuthorizedBotScheduledMessage(
+  input: DispatchAuthorizedBotMessageInput,
+): Promise<DispatchAuthorizedBotMessageResult> {
+  const {
+    botId,
+    agentId,
+    prompt,
+    paseo,
+    resolveBot,
+    autonomy,
+    signal,
+    deadlineMs,
+    verifyLease,
+    onBeforeSend,
+    requireNonUnattended,
+  } = input;
+  const clock = input.now ?? Date.now;
+  const messageId = input.messageId ?? randomUUID();
+  const isAborted = () =>
+    Boolean(signal?.aborted) ||
+    (deadlineMs !== undefined && clock() >= deadlineMs) ||
+    (verifyLease !== undefined && !verifyLease());
+
+  let marked = false;
+  const send = async (handle: ReturnType<Paseo["agents"]["ref"]>): Promise<DispatchAuthorizedBotMessageResult> => {
+    if (isAborted()) return { status: "aborted" };
+    onBeforeSend?.();
+    autonomy?.markAutomatedTurn(agentId, { botId, messageId, kind: "schedule" });
+    marked = true;
+    await handle.send(prompt, { activeTurnBehavior: "queue", messageId });
+    return { status: "queued", agentId, messageId };
+  };
+  try {
+    if (isAborted()) {
+      return { status: "aborted" };
+    }
+    if (input.authorizeUpstream) {
+      if (!requireNonUnattended || !autonomy) return { status: "skipped_no_agent", reason: "unauthorized" };
+      const reason = await input.authorizeUpstream();
+      if (reason) return { status: "skipped_no_agent", reason };
+      return await send(paseo.agents.ref(agentId));
+    }
+    const bot = await resolveBot();
+    if (isAborted()) {
+      return { status: "aborted" };
+    }
+    if (!bot || bot.id !== botId) {
+      return { status: "skipped_no_agent", reason: "unauthorized" };
+    }
+    const target = boundWorkspaceId(bot, agentId);
+    if (!target) {
+      return { status: "skipped_no_agent", reason: "thread_gone" };
+    }
+    const workspace = await readWorkspace(bot, target, paseo);
+    if (isAborted()) {
+      return { status: "aborted" };
+    }
+    if (!workspace) {
+      return { status: "skipped_no_agent", reason: "unauthorized" };
+    }
+    try {
+      assertHome(bot, workspace);
+    } catch {
+      return { status: "skipped_no_agent", reason: "unauthorized" };
+    }
+    const handle = paseo.agents.ref(agentId);
+    let fallbackModes: Awaited<ReturnType<typeof resolveScheduledProviderModes>>["modes"];
+    let prefetchedProvider: string | undefined;
+    if (requireNonUnattended && bot.runtime.provider) {
+      prefetchedProvider = normalizeProviderId(bot.runtime.provider);
+      fallbackModes = (await resolveScheduledProviderModes(paseo, prefetchedProvider)).modes;
+      if (isAborted()) {
+        return { status: "aborted" };
+      }
+    }
+    let latestWorkspace = await readWorkspace(bot, target, paseo);
+    if (isAborted()) {
+      return { status: "aborted" };
+    }
+    if (!latestWorkspace) {
+      return { status: "skipped_no_agent", reason: "unauthorized" };
+    }
+    let agent = (await handle.refresh())?.agent;
+    if (isAborted()) {
+      return { status: "aborted" };
+    }
+    if (
+      requireNonUnattended &&
+      agent?.provider &&
+      normalizeProviderId(agent.provider) !== prefetchedProvider
+    ) {
+      prefetchedProvider = normalizeProviderId(agent.provider);
+      fallbackModes = (await resolveScheduledProviderModes(paseo, prefetchedProvider)).modes;
+      if (isAborted()) {
+        return { status: "aborted" };
+      }
+      latestWorkspace = await readWorkspace(bot, target, paseo);
+      if (isAborted()) {
+        return { status: "aborted" };
+      }
+      if (!latestWorkspace) {
+        return { status: "skipped_no_agent", reason: "unauthorized" };
+      }
+      agent = (await handle.refresh())?.agent;
+      if (isAborted()) {
+        return { status: "aborted" };
+      }
+    }
+    const latestBot = await resolveBot();
+    if (isAborted()) {
+      return { status: "aborted" };
+    }
+    if (!latestBot || latestBot.id !== botId) {
+      return { status: "skipped_no_agent", reason: "unauthorized" };
+    }
+    const latestTarget = boundWorkspaceId(latestBot, agentId);
+    if (!latestTarget) {
+      return { status: "skipped_no_agent", reason: "thread_gone" };
+    }
+    try {
+      assertHome(latestBot, latestWorkspace);
+    } catch {
+      return { status: "skipped_no_agent", reason: "unauthorized" };
+    }
+    const activeMatch =
+      latestBot.activeAgentId === agentId ||
+      latestBot.threads.some((thread) => thread.agentId === agentId && !thread.endedAt);
+    if (
+      !activeMatch ||
+      !agent ||
+      agent.id !== agentId ||
+      agent.archivedAt ||
+      agent.status === "closed"
+    ) {
+      return { status: "skipped_no_agent", reason: "thread_gone" };
+    }
+    if (
+      latestTarget !== target ||
+      !isWorkspacePermitted(latestBot, latestWorkspace) ||
+      agent.workspaceId !== target ||
+      agent.internal ||
+      botBindingIssue(latestBot, agent) ||
+      isExcludedBotSession(agent) ||
+      !permitsScheduledTurn(latestBot, agent) ||
+      (requireNonUnattended && !isSafeScheduledAgentMode(latestBot, agent, fallbackModes)) ||
+      agent.metadata?.[BOT_ID_METADATA_KEY] !== botId
+    ) {
+      return { status: "skipped_no_agent", reason: "unauthorized" };
+    }
+    return await send(handle);
+  } catch {
+    if (marked) {
+      autonomy?.clearAutomatedTurn(agentId, messageId);
+    }
+    return { status: "failed" };
+  }
 }
 
 function nextTime(rule: Rule, now: number, anchor = now) {
@@ -207,8 +388,8 @@ export class BotScheduler {
     });
   }
 
-  async runNow(id: string, scheduleId: string, paseo: Paseo) {
-    this.observe(paseo);
+  async runNow(id: string, scheduleId: string, paseo: Paseo, background = paseo) {
+    this.observe(background);
     const result = await this.trigger(id, scheduleId, paseo);
     if (!result) throw new Error("巡检计划已停用或不存在");
     return result;

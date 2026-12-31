@@ -1,3 +1,13 @@
+import { registerCredentialFooter } from "./client/secret-input/footer";
+import { registerOutlineFooter } from "./client/outline/footer";
+import { OutlineSettings } from "./client/outline/settings";
+import { OutlineAgentPanel } from "./client/outline/panel";
+import { OUTLINE_ID } from "./shared/outline";
+import type { PluginAgentCommandContext, PluginAgentPanelProps } from "@getpaseo/plugin/client";
+import { providerGlyphs } from "./shared/providers";
+import { ProviderSettings } from "./client/provider-settings";
+import { Platform } from "react-native";
+import { installDeepSeekPickerIcon } from "./client/web";
 import { BOTS_SCREEN_ID, createBotLauncher } from "./client/bots/launch";
 import { BotProjectPickerFilter } from "./client/bots/project-picker-filter";
 import { BotComposer, BotShortcuts } from "./client/bots/quick-start";
@@ -27,7 +37,8 @@ import { FactoryWorkspaceBadge } from "./client/factory/workspace-badge";
 import { FingerprintAgentPanel } from "./client/fingerprint/panel";
 import { mountFingerprintPills } from "./client/fingerprint/pills";
 import { FingerprintSettingsScreen } from "./client/fingerprint/settings-screen";
-import { connectFingerprintStore } from "./client/fingerprint/store";
+import { connectFingerprintStore, withFingerprintStore } from "./client/fingerprint/store";
+import { connectLiveSpeedHost } from "./client/live-speed/host-registry";
 import { LiveSpeedScreen } from "./client/live-speed/screen";
 import { LiveSpeedSidebarItem } from "./client/live-speed/sidebar";
 import { mountNextPromptPills } from "./client/next-prompt/pills";
@@ -47,10 +58,16 @@ import { WorktreesScreen } from "./client/worktrees/screen";
 import { SupervisorSettingsScreen } from "./client/supervisor-settings";
 import { supervisorSettings } from "./shared/supervisor-workspaces";
 import { WORKTREES_SCREEN_ID } from "./shared/worktrees";
+import { connectSidebarPending } from "./client/sidebar-view/use-pending";
 import { GroupedSidebarView } from "./client/sidebar-view/view";
+import { connectTodoHost } from "./client/todos/host-registry";
 import { TodosScreen, TodosSidebarItem } from "./client/todos/screen";
 import { CaptureAnchor, type CaptureOpeners, type CaptureTarget } from "./client/todos/dialogs";
 import { TODOS_SCREEN_ID } from "./shared/todos";
+import { SchedulesScreen, SchedulesSidebarItem } from "./client/schedules/screen";
+import { SCHEDULES_SCREEN_ID } from "./shared/schedules";
+import { DesignInboxScreen, DesignInboxSidebarItem } from "./client/design-inbox/screen";
+import { DESIGN_INBOX_SCREEN_ID } from "./shared/design-inbox";
 import { autoReviewSettings } from "./shared/auto-review";
 import { AUTO_TITLE_SETTINGS_ID, renameAgentTitleRpc } from "./shared/auto-title";
 import {
@@ -119,25 +136,61 @@ function resolveFactorySlashOrigin(
   };
 }
 
-function registerFactoryHeaderButtons(client: PluginClientContext) {
-  const buttons = new Map<string, PluginButtonRegistration<PluginText>>();
+function openOutlineBeside(layout: PluginAgentCommandContext["workspaceLayout"], agentId: string) {
+  layout.open({ panelId: OUTLINE_ID, params: { agentId } }, { placement: { type: "beside" } });
+}
+
+function openWorkspaceOutline(client: PluginClientContext, workspaceId: string) {
+  const layout = client.workspaceLayout(workspaceId);
+  const { tabs, panes, focusedTabId } = layout.get();
+  const agents = new Map<string, string>();
+  for (const tab of tabs) {
+    if (tab.panelId !== "paseo/agent") continue;
+    const id = normalizeNonEmptyId(tab.params.agentId);
+    if (id) agents.set(tab.id, id);
+  }
+  const agentId = (focusedTabId && agents.get(focusedTabId))
+    || panes.map(pane => pane.activeTabId && agents.get(pane.activeTabId)).find(Boolean)
+    || agents.values().next().value;
+  if (agentId) openOutlineBeside(layout, agentId);
+  else console.info("[session-outline] 请先在当前工作区打开会话");
+}
+
+function registerWorkspaceHeaderButtons(client: PluginClientContext) {
+  type Button = PluginButtonRegistration<PluginText>;
+  const buttons = new Map<string, { factory: Button; outline?: Button }>();
   let disposed = false;
   let release: (() => void) | undefined;
 
   function add(workspaceId: string) {
-    if (disposed || buttons.has(workspaceId)) return;
-    buttons.set(workspaceId, client.addHeaderButton({
-      id: "open-software-factory",
+    if (disposed) return;
+    let pair = buttons.get(workspaceId);
+    if (!pair) {
+      const factory = client.addHeaderButton({
+        id: "open-software-factory",
+        workspaceId,
+        button: {
+          title: "打开软件工厂看板", icon: "Factory",
+          behavior: { kind: "action", onPress: () => openFactoryPanel(client.workspaceLayout(workspaceId)) },
+        },
+      });
+      pair = { factory };
+      buttons.set(workspaceId, pair);
+    }
+    pair.outline ??= client.addHeaderButton({
+      id: "open-session-outline",
       workspaceId,
       button: {
-        title: "打开软件工厂看板", icon: "Factory",
-        behavior: { kind: "action", onPress: () => openFactoryPanel(client.workspaceLayout(workspaceId)) },
+        title: "打开会话大纲", icon: "ListTree",
+        behavior: { kind: "action", onPress: () => openWorkspaceOutline(client, workspaceId) },
       },
-    }));
+    });
   }
 
   function remove(workspaceId: string) {
-    buttons.get(workspaceId)?.remove();
+    const pair = buttons.get(workspaceId);
+    pair?.factory.remove();
+    pair?.outline?.remove();
     buttons.delete(workspaceId);
   }
 
@@ -259,7 +312,7 @@ export default function contribute(client: PluginClientContext) {
       openFactoryPanel(workspaceLayout, run.id);
     },
   });
-  const removeFactoryHeaderButtons = registerFactoryHeaderButtons(client);
+  const removeWorkspaceHeaderButtons = registerWorkspaceHeaderButtons(client);
   const stopFactoryStore = connectFactoryStore(client);
   const removeConversationTimeline = registerConversationTimeline(
     client,
@@ -284,6 +337,9 @@ export default function contribute(client: PluginClientContext) {
     icon: "Sparkles",
     Component: NextPromptSettingsScreen,
   });
+  const removeProviderSettings = client.addSettingsScreen({
+    id: "acp-providers", title: "ACP 提供商", icon: "Plug", Component: ProviderSettings,
+  });
   const removeAutoTitleSettings = client.addSettingsScreen({
     id: AUTO_TITLE_SETTINGS_ID,
     title: "会话自动命名",
@@ -306,17 +362,17 @@ export default function contribute(client: PluginClientContext) {
     id: FINGERPRINT_PANEL_ID,
     title: "会话指纹",
     icon: "Fingerprint",
-    Component: FingerprintAgentPanel,
+    Component: withFingerprintStore(client, FingerprintAgentPanel),
   });
   const removeSecretInputPanel = client.addAgentPanel({
     id: SECRET_INPUT_PANEL_ID,
-    title: "临时加密输入",
+    title: "凭据",
     icon: "KeyRound",
     Component: SecretInputAgentPanel,
   });
   const removeSecretInputCommand = client.addCommandCenterItem({
     id: "open-secret-input",
-    title: "打开临时加密输入",
+    title: "打开凭据",
     icon: "KeyRound",
     context: "agent",
     onSelect({ agent, workspaceLayout }) {
@@ -338,6 +394,7 @@ export default function contribute(client: PluginClientContext) {
       );
     },
   });
+  const stopLiveSpeedHost = connectLiveSpeedHost(client);
   const removeLiveSpeedScreen = client.addScreen({
     id: LIVE_SPEED_SCREEN_ID,
     title: "Token 与速度",
@@ -368,6 +425,7 @@ export default function contribute(client: PluginClientContext) {
       openScreen({ screenId: WORKTREES_SCREEN_ID });
     },
   });
+  const stopTodoHost = connectTodoHost(client, { openDraft: launcher.openDraft });
   const captureOpeners: CaptureOpeners = new Map();
   let pendingCapture: CaptureTarget | undefined;
   let request = 0;
@@ -403,6 +461,44 @@ export default function contribute(client: PluginClientContext) {
       },
     }),
   ];
+  const removeSchedules = [
+    client.addSidebarHeaderItem({
+      id: SCHEDULES_SCREEN_ID,
+      title: "定时任务",
+      Component: SchedulesSidebarItem,
+    }),
+    client.addScreen({
+      id: SCHEDULES_SCREEN_ID,
+      title: "定时任务",
+      Component: SchedulesScreen,
+    }),
+    client.addCommandCenterItem({
+      id: "schedules-open",
+      title: "打开定时任务中心",
+      context: "global",
+      icon: "CalendarClock",
+      onSelect: ({ openScreen }) => openScreen({ screenId: SCHEDULES_SCREEN_ID }),
+    }),
+  ];
+  const removeDesignInbox = [
+    client.addSidebarHeaderItem({
+      id: DESIGN_INBOX_SCREEN_ID,
+      title: "设计学习",
+      Component: DesignInboxSidebarItem,
+    }),
+    client.addScreen({
+      id: DESIGN_INBOX_SCREEN_ID,
+      title: "设计学习",
+      Component: DesignInboxScreen,
+    }),
+    client.addCommandCenterItem({
+      id: "open-design-inbox",
+      title: "打开设计学习收件箱",
+      context: "global",
+      icon: "BookOpen",
+      onSelect: ({ openScreen }) => openScreen({ screenId: DESIGN_INBOX_SCREEN_ID }),
+    }),
+  ];
   const openBotsScreen = launcher.openScreen;
   const removeBotShortcuts = client.addNewWorkspaceItem({
     id: "bot-shortcuts", Component: props => <BotList><BotShortcuts {...props} launcher={launcher} /></BotList>,
@@ -421,6 +517,20 @@ export default function contribute(client: PluginClientContext) {
     Component: withFactoryStore(client, (props: Omit<Parameters<typeof BotsScreen>[0], "launcher" | "openScreen" | "openSettings" | "workspaceLayout" | "composers">) =>
       <BotList><BotsScreen {...props} composers={selector => client.composers(selector)} launcher={launcher} openScreen={openBotsScreen} openSettings={(id) => client.openSettings(id)}
         workspaceLayout={botWorkspaceLayout} /></BotList>) });
+  function openOutline({ agent, workspaceLayout }: PluginAgentCommandContext) {
+    openOutlineBeside(workspaceLayout, agent.id);
+  }
+  const removeOutline = [
+    registerOutlineFooter(client),
+    client.addSettingsScreen({ id: OUTLINE_ID, title: "会话大纲", icon: "ListTree", Component: OutlineSettings }),
+    client.addAgentPanel({ id: OUTLINE_ID, title: "会话大纲", icon: "ListTree",
+      locations: ["explorer", "workspace"], Component: withFactoryStore(client, (props: PluginAgentPanelProps) =>
+        <BotList><OutlineAgentPanel {...props} /></BotList>) }),
+    client.addCommandCenterItem({ id: "open-outline", title: "并排打开会话大纲", icon: "ListTree",
+      context: "agent", onSelect: openOutline }),
+    client.addSlashCommand({ name: "outline", description: "并排打开会话大纲", argumentHint: "",
+      context: "agent", onSubmit: openOutline }),
+  ];
   const removeBotProfile = client.addAgentPanel({
     id: "bots-profile", title: "Bot 档案", icon: "Bot",
     Component: withFactoryStore(client, (props: Omit<Parameters<typeof BotAgentPanel>[0], "openScreen" | "workspaceLayout" | "openDraft">) =>
@@ -438,12 +548,13 @@ export default function contribute(client: PluginClientContext) {
     id: "bots-manage", title: "管理 Bots", icon: "ListChecks", context: "global",
     onSelect: () => openBotsScreen({ screenId: BOTS_SCREEN_ID }),
   });
+  const stopSidebarPending = connectSidebarPending(client);
   const FactoryGroupedSidebarView = withFactoryStore(client, GroupedSidebarView);
   const removeGroupedSidebarView = client.addSidebarView({
     id: SIDEBAR_VIEW_ID,
     title: "分组折叠项目视图",
     description: "按名称前缀或目录路径多级递归分组折叠，提供未读、待处理、运行中、工厂任务、工厂执行中、最近与置顶分区，支持快捷归档与实时搜索。",
-    Component: props => <BotList><FactoryGroupedSidebarView {...props} /></BotList>,
+    Component: props => <BotList><FactoryGroupedSidebarView {...props} openUpstream={launcher.openUpstream} /></BotList>,
   });
   const removeLiveSpeedCommand = client.addCommandCenterItem({
     id: "open-live-speed",
@@ -470,6 +581,7 @@ export default function contribute(client: PluginClientContext) {
     },
   });
   const removeBookmarkPills = registerPromptBookmarkPills(client);
+  const removeCredentialFooter = registerCredentialFooter(client);
   const removeSecretInputPills = registerSecretInputPills(client);
   const unmountNextPromptPills = mountNextPromptPills(client);
   const stopNextPromptStore = connectNextPromptStore(client);
@@ -477,7 +589,7 @@ export default function contribute(client: PluginClientContext) {
   const stopFingerprintStore = connectFingerprintStore(client);
   const removeSecretSlashCommand = client.addSlashCommand({
     name: "secret",
-    description: "打开临时加密输入面板，安全暂存凭据并插入占位符",
+    description: "打开密码库和临时凭据",
     argumentHint: "",
     context: "agent",
     onSubmit({ agent, workspaceLayout }) {
@@ -582,9 +694,13 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
+  const removeDeepSeekIcon = installDeepSeekPickerIcon(Platform.OS, () => client.rpc(providerGlyphs, {}));
   return () => {
+    removeDeepSeekIcon?.();
     removeChoicesSlashCommand();
+    for (const remove of removeSchedules) remove();
     for (const remove of removeTodos) remove();
+    stopTodoHost();
     removeReplySlashCommand();
     removeRichReplySettings();
     removeQuickChoicesSettings();
@@ -595,8 +711,9 @@ export default function contribute(client: PluginClientContext) {
     removeConversationPill();
     removeConversationTimeline();
     stopFactoryStore();
-    removeFactoryHeaderButtons();
+    removeWorkspaceHeaderButtons();
     removeFactorySlashCommand();
+    for (const remove of removeDesignInbox) remove();
     removeFactoryOverviewCommand();
     removeFactoryWorkspaceCommand();
     removeFactorySettings();
@@ -610,6 +727,7 @@ export default function contribute(client: PluginClientContext) {
     removeManageBotsCommand();
     removeAdoptBotCommand();
     removeCreateBotCommand();
+    for (const remove of removeOutline) remove();
     removeBotProfile();
     removeBotComposer();
     removeBotProjectPickerFilter();
@@ -619,16 +737,19 @@ export default function contribute(client: PluginClientContext) {
     removeBotsSettings();
     disposeBotList();
     removeGroupedSidebarView();
+    stopSidebarPending();
     removeWorktreesCommand();
     removeWorktreesScreen();
     removeSupervisorSettings();
     removeLiveSpeedSidebar();
     removeLiveSpeedScreen();
+    stopLiveSpeedHost();
     removeNextSlashCommand();
     removeTitleSlashCommand();
     removeSecretSlashCommand();
     unmountFingerprintPills();
     stopFingerprintStore();
+    removeCredentialFooter();
     removeSecretInputPills();
     removeSecretInputCommand();
     removeSecretInputPanel();
@@ -639,6 +760,7 @@ export default function contribute(client: PluginClientContext) {
     stopNextPromptStore();
     removeBookmarkPills();
     removeNextPromptSettings();
+    removeProviderSettings();
     removeAutoTitleSettings();
     removeAutoReviewSettings();
     removeBookmarkSettings();

@@ -16,8 +16,15 @@ import type {
 
 const loader = registerLocalTs();
 const factoryEvidence = await import("../../shared/factory-evidence");
+const visual = await import("../../shared/design-visual");
+const bots = await import("../../shared/bots");
+const inbox = await import("../../shared/design-inbox");
+const columns = await import("../bots/columns");
 const sharedFactory = await import("../../shared/factory");
+const sharedOutline = await import("../../shared/outline");
 const factoryModel = await import("./model");
+const factoryHostRegistry = await import("./host-registry");
+const factoryStore = await import("./store");
 const botModel = await import("../bots/model");
 const uiTokens = await import("../ui/tokens");
 const componentRenderer = await import("../../test-support/component-renderer");
@@ -35,6 +42,17 @@ const loadPlanDisclosure = compileTsx("./plan-disclosure.tsx");
 const loadArtifactBench = compileTsx("./artifact-bench.tsx");
 const loadStartModal = compileTsx("./start-modal.tsx");
 const loadSettings = compileTsx("./settings.tsx");
+const loadVisual = compileTsx("../design-inbox/visual.tsx");
+const loadProjectEditor = compileTsx("../design-inbox/project-rule.tsx");
+const loadLearningLayout = compileTsx("../design-inbox/layout.tsx");
+const loadLibrary = compileTsx("../design-inbox/library.tsx");
+const loadCases = compileTsx("../design-inbox/cases.ts");
+const loadSample = compileTsx("../design-inbox/sample.tsx");
+const loadReading = compileTsx("../design-inbox/reading.tsx");
+const loadPreferences = compileTsx("../design-inbox/preferences.tsx");
+const loadDiscover = compileTsx("../design-inbox/discover.tsx");
+const loadInbox = compileTsx("../design-inbox/screen.tsx");
+const loadSurface = compileTsx("../bots/BotsSurface.tsx");
 const loadScreen = compileTsx("./screen.tsx");
 const loadConversationSample = compileTsx("./conversation-sample.tsx");
 const loadPanel = compileTsx("./panel.tsx");
@@ -217,6 +235,7 @@ function makeProject(project: MockProject): PluginProjectSnapshot & { id: string
 }
 
 type MockEnvOptions = {
+  visualRpc?: (name: string, input: unknown) => Promise<unknown>;
   conversationSample?: true;
   runs?: FactoryRun[];
   batchCleanup?: boolean;
@@ -487,7 +506,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     },
   };
 
-  const ModalContent = ({ children }: { children?: unknown }) => ({ type: "ModalContent", props: { children }, key: null });
+  const ModalContent = (props: Record<string, unknown>) => ({ type: "ModalContent", props, key: null });
   const ModalStub = Object.assign(
     ({ open, title, children }: { open: boolean; title?: string; children?: unknown }) => {
       const childList = Array.isArray(children) ? children : [children];
@@ -524,6 +543,8 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
   };
 
   const reactNative = {
+    Image: "Image",
+    Switch: "Switch",
     Platform: { select: (map: Record<string, unknown>) => map.default ?? map.ios ?? "monospace" },
     Pressable: (props: Record<string, unknown>) => ({ type: "Pressable", props, key: null }),
     Text: (props: Record<string, unknown>) => ({ type: "Text", props, key: null }),
@@ -544,6 +565,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       const id = typeof ref === "string" ? ref : ref?.id ?? "";
       return options.liveAgents?.[id] ?? null;
     },
+    useHosts: () => [],
     useWorkspace: () => ({ id: "ws-1", projectId: "proj-alpha", name: "ws-1" }),
     useWorkspaceLayout: () => ({
       open() {},
@@ -579,7 +601,11 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       calls.openPanel.push({ runId });
     },
     factoryPanelRunId: () => null,
+    disconnectedFactoryStore: factoryStore.disconnectedFactoryStore,
+    FactoryStoreProvider: ({ children }: { children: unknown }) => children,
     useFactoryFeed: () => feed,
+    useFactoryStore: () => null,
+    useFactoryHosts: () => new Map(),
     useWorkspaceFactoryRun: (workspaceId: string) =>
       factoryModel.pickWorkspaceRun(feedState.runs, workspaceId),
     useFactoryClock: () => currentClockMs,
@@ -605,9 +631,11 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     "../../shared/factory": sharedFactory,
     "../../shared/factory-evidence": factoryEvidence,
     "../bots/model": botModel,
+    "../insights/projects": { useVisibleProjects: pluginClient.useProjects },
     "../ui/tokens": uiTokens,
     "./tokens": uiTokens,
     "./model": factoryModel,
+    "./host-registry": factoryHostRegistry,
     "./store": storeStub,
   };
 
@@ -662,6 +690,47 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       },
     },
   });
+  const inboxFeed = {
+    state: { status: "live" } as { status: string; error?: Error },
+    push: (_snapshot: unknown) => {},
+    calls: [] as { name: string; input: unknown }[],
+  };
+  const editorMod = loadMod(loadProjectEditor, { "../../shared/design-visual": visual });
+  const visualMod = loadMod(loadVisual, {
+    "@getpaseo/plugin/client": {
+      ...pluginClient,
+      useRpc: ({ name }: { name: string }) => (input: unknown) => options.visualRpc?.(name, input),
+    },
+    "./project-rule": editorMod, "../../shared/design-visual": visual, "../../shared/bots": bots, "../bots/Composer": {},
+  });
+  const learningModules: Record<string, unknown> = {
+    "./cases": loadMod(loadCases), "./art": { hero: "hero", covers: Array.from({ length: 7 }, (_, i) => "cover-" + i) },
+    "./layout": loadMod(loadLearningLayout, { "../bots/columns": columns }),
+    "../../shared/design-visual": visual,
+    "@getpaseo/plugin/client": { ...pluginClient, useRpc: ({ name }: { name: string }) => async (input: unknown) =>
+      options.visualRpc?.(name, input) ?? (name === visual.favorites.name || name === visual.preferences.name ? [] : { projects: [], materials: [] }) },
+  };
+  learningModules["./sample"] = loadMod(loadSample, learningModules);
+  learningModules["./reading"] = loadMod(loadReading, learningModules);
+  learningModules["./preferences"] = loadMod(loadPreferences, learningModules);
+  learningModules["./discover"] = loadMod(loadDiscover, learningModules);
+  learningModules["./library"] = loadMod(loadLibrary, learningModules);
+  const inboxMod = loadMod(loadInbox, {
+    ...learningModules,
+    "./visual": visualMod,
+    "../../shared/design-inbox": inbox,
+    "../bots/columns": columns,
+    "../bots/BotsSurface": loadMod(loadSurface, { "./native": { nativeTokens: () => ({}) } }),
+    "@getpaseo/plugin/client": {
+      ...pluginClient,
+      useSubscription: (_contract: unknown, _params: unknown, push: typeof inboxFeed.push) => {
+        inboxFeed.push = push;
+        return inboxFeed.state;
+      },
+      useRpc: ({ name }: { name: string }) => async (input: unknown) => { inboxFeed.calls.push({ name, input }); },
+    },
+  });
+  baseModules["../design-inbox/screen"] = inboxMod;
   const screenMod = loadMod(loadScreen);
   const panelMod = loadMod(loadPanel);
   const badgeMod = loadMod(loadBadge);
@@ -689,6 +758,10 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       }
     },
     screenMod,
+    inboxMod,
+    visualMod,
+    editorMod,
+    inboxFeed,
     sessionDetailMod,
     startModalMod,
     artifactBenchMod,
@@ -1613,11 +1686,13 @@ test("3-slot Settings Screen distinguishes adaptive routing from fixed dual-mode
 
   let tree = renderSettings();
   const selects = findAll(tree, (vnode) => vnode.type === "SettingsSelect");
-  assert.equal(selects.length, 4);
+  assert.equal(selects.length, 5);
   assert.equal(selects[0]!.props.label, "规划 (planner)");
   assert.equal(selects[1]!.props.label, "编码 (builder)");
   assert.equal(selects[2]!.props.label, "独立复核 (reviewer)");
-  assert.equal(selects[3]!.props.label, "PR 合并方式");
+  assert.equal(selects[3]!.props.label, "独立复核并行上限");
+  assert.equal(selects[3]!.props.value, "3");
+  assert.equal(selects[4]!.props.label, "PR 合并方式");
 
   const initText = collectText(tree);
   assert.ok(initText.includes("自动交付与收尾"));
@@ -1675,9 +1750,22 @@ test("3-slot Settings Screen distinguishes adaptive routing from fixed dual-mode
     collectText(tree).includes("复核不能使用编码岗位"),
     `Expected an independent review warning after binding reviewer=builder, text=${collectText(tree)}`,
   );
+
+  const concurrencySelect = findAll(
+    tree,
+    (vnode) => vnode.type === "SettingsSelect" && vnode.props.label === "独立复核并行上限",
+  )[0]!;
+  (concurrencySelect.props.onValueChange as (v: string) => void)("1");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(h.calls.settingsSave.length, 4);
+  assert.equal(h.calls.settingsSave[3]!.values.reviewConcurrency, 1);
+
+  (concurrencySelect.props.onValueChange as (v: string) => void)("99");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(h.calls.settingsSave.length, 4);
 });
 
-test("Workbench surfaces the conversation action and /factory slash command starts investigation + opens sidecar panel", async () => {
+test("Workbench surfaces the conversation action and /factory slash command starts investigation + opens sidecar panel", async t => {
   const needsDecision = makeRun("run-inbox-1", {
     title: "等待决策的收件箱任务",
     phase: "prepare",
@@ -1736,8 +1824,13 @@ test("Workbench surfaces the conversation action and /factory slash command star
     return () => botEntries.delete(id);
   };
   const entryModules: Record<string, unknown> = {
+    "react-native": { Platform: { OS: "web" } },
+    "./client/web": { installDeepSeekPickerIcon: () => () => {} },
+    "./client/provider-settings": { ProviderSettings: () => null },
     "react/jsx-runtime": h.renderer.reactRuntime,
     "./shared/todos": { TODOS_SCREEN_ID: "todos" },
+    "./shared/design-inbox": { DESIGN_INBOX_SCREEN_ID: inbox.DESIGN_INBOX_SCREEN_ID },
+    "./client/design-inbox/screen": { DesignInboxScreen: () => null, DesignInboxSidebarItem: () => null },
     "./client/bots/panel-header": { BotsSidebarItem: () => null },
     "./client/bots/store": { createBotListScope: () => ({ Provider: "BotList", dispose() {} }) },
     "./client/bots/launch": { BOTS_SCREEN_ID: "bots", createBotLauncher: () => ({}) },
@@ -1761,30 +1854,56 @@ test("Workbench surfaces the conversation action and /factory slash command star
     "./client/fingerprint/panel": { FingerprintAgentPanel: () => null },
     "./client/fingerprint/pills": { mountFingerprintPills: () => () => {} },
     "./client/fingerprint/settings-screen": { FingerprintSettingsScreen: () => null },
-    "./client/fingerprint/store": { connectFingerprintStore: () => () => {} },
+    "./client/fingerprint/store": {
+      connectFingerprintStore: () => () => {},
+      withFingerprintStore: (_c: unknown, Comp: unknown) => Comp,
+    },
+    "./client/live-speed/host-registry": { connectLiveSpeedHost: () => () => {} },
     "./client/live-speed/screen": { LiveSpeedScreen: () => null },
     "./client/live-speed/sidebar": { LiveSpeedSidebarItem: () => null },
+    "./client/todos/host-registry": { connectTodoHost: () => () => {} },
     "./client/next-prompt/pills": { mountNextPromptPills: () => () => {} },
     "./client/next-prompt/settings-screen": { NextPromptSettingsScreen: () => null },
     "./client/next-prompt/store": { connectNextPromptStore: () => () => {} },
     "./client/prompt-bookmark-popover": { registerPromptBookmarkPills: () => () => {} },
     "./client/prompt-bookmark-settings": { PromptBookmarkSettings: () => null },
+    "./client/secret-input/footer": { registerCredentialFooter: () => () => {} },
     "./client/secret-input/popover": { registerSecretInputPills: () => () => {}, SecretInputAgentPanel: () => null },
+    "./client/sidebar-view/use-pending": { connectSidebarPending: () => () => lifecycle.push("stop pending") },
     "./client/sidebar-view/view": { GroupedSidebarView: () => null },
     "./client/supervisor-settings": { SupervisorSettingsScreen: () => null },
     "./shared/supervisor-workspaces": { supervisorSettings: { id: "supervisor-workspaces" } },
     "./shared/auto-review": { autoReviewSettings: { id: "auto-review" } },
     "./shared/factory": sharedFactory,
+    "./shared/outline": sharedOutline,
     "./shared/fingerprint": { FINGERPRINT_PANEL_ID: "fp-panel", FINGERPRINT_SETTINGS_ID: "fp-settings" },
     "./shared/live-speed": { LIVE_SPEED_SCREEN_ID: "live-speed" },
     "./shared/next-prompt": { SETTINGS_ID: "next-prompt", refreshNextPromptRpc: {} },
     "./shared/secret-input": { SECRET_INPUT_PANEL_ID: "secret-panel" },
     "./shared/sidebar-view": { SIDEBAR_VIEW_ID: "sidebar-view" },
   };
+  const footer: Record<string, unknown> = {};
+  compileTsx("../outline/footer.tsx")(footer, (id: string) => entryModules[id] ?? {});
+  entryModules["./client/outline/footer"] = footer;
   loadClientEntry(stubExports, (id: string) => entryModules[id] ?? {});
   const contribute = stubExports.default as (client: Record<string, unknown>) => () => void;
 
   const headerIds: string[] = [];
+  const designRoutes: unknown[] = [];
+  type Header = import("@getpaseo/plugin/client").PluginHeaderButtonContribution;
+  const headers: Header[] = [];
+  const removed: Header[] = [];
+  let workspaces!: {
+    snapshot(data: { entries: { id: string }[] }): void;
+    update(data: { type: "workspace_update"; payload: { kind: "upsert"; workspace: { id: string } } | { kind: "remove"; id: string } }): void;
+  };
+  const layout = {
+    focusedTabId: "focused",
+    panes: [{ activeTabId: "visible" }],
+    tabs: ["hidden", "visible", "focused"].map(id => ({ id, panelId: "paseo/agent", params: { agentId: "agent-" + id } })),
+  };
+  const panels: unknown[] = [];
+  let releases = 0;
   const dispose = contribute({
     addWorkspacePanel: noop,
     addScreen: ({ id, Component }: { id: string; Component: (props: unknown) => VNode }) => {
@@ -1794,10 +1913,17 @@ test("Workbench surfaces the conversation action and /factory slash command star
     addSidebarHeaderItem: ({ id }: { id: string }) => { headerIds.push(id); return () => {}; },
     addWorkspaceRowBadgeItem: noop,
     addSettingsScreen: ({ id, Component }: { id: string; Component: (props: unknown) => VNode }) => {
+      if (id === "acp-providers") assert.equal(Component, (entryModules["./client/provider-settings"] as { ProviderSettings: unknown }).ProviderSettings);
       if (id === "supervisor-workspaces") workspaceSettings = Component;
       return noop();
     },
-    addCommandCenterItem: noop,
+    addCommandCenterItem: ({ id, context, onSelect }: { id: string; context: string; onSelect(ctx: unknown): void }) => {
+      if (id === "open-design-inbox") {
+        assert.equal(context, "global");
+        onSelect({ openScreen: (route: unknown) => designRoutes.push(route) });
+      }
+      return noop();
+    },
     addNewWorkspaceItem: registerEntry,
     addComposerItem: (entry: { id: string; Component: (props: unknown) => VNode }) => {
       if (entry.id === "todo-capture") {
@@ -1811,16 +1937,22 @@ test("Workbench surfaces the conversation action and /factory slash command star
     addSidebarView: noop,
     addTimelineTransformer: noop,
     addTimelineRenderer: noop,
-    addHeaderButton: () => ({ remove() {} }),
-    workspaceLayout: () => ({ open() {} }),
+    addHeaderButton: (header: Header) => {
+      headers.push(header);
+      return { remove: () => removed.push(header) };
+    },
+    workspaceLayout: (id: string) => ({
+      get: () => layout,
+      open: (...args: unknown[]) => panels.push([id, ...args]),
+    }),
     rpc: async () => ({ enabled: false }),
     paseo: {
       workspaces: {
         list: async () => ({
           subscription: {
             ready: Promise.resolve(),
-            subscribe: () => () => {},
-            release: async () => {},
+            subscribe: (observer: typeof workspaces) => { workspaces = observer; return () => {}; },
+            release: async () => { releases++; },
           },
         }),
       },
@@ -1831,6 +1963,38 @@ test("Workbench surfaces the conversation action and /factory slash command star
     },
   });
 
+  assert.equal(designRoutes.length, 1);
+  const designRoute = designRoutes[0] as { screenId: string };
+  assert.equal(designRoute.screenId, inbox.DESIGN_INBOX_SCREEN_ID);
+  assert.ok(headerIds.includes(inbox.DESIGN_INBOX_SCREEN_ID));
+  await t.test("outline header resolves focused, visible, then other open agents at click time", async () => {
+    await yieldToEventLoop();
+    workspaces.snapshot({ entries: [{ id: "ws" }] });
+    workspaces.update({ type: "workspace_update", payload: { kind: "upsert", workspace: { id: "ws" } } });
+    const buttons = headers.filter(header => header.id === "open-session-outline");
+    assert.equal(buttons.length, 1);
+    const { button } = buttons[0];
+    assert.equal(button.title, "打开会话大纲");
+    assert.equal(button.icon, "ListTree");
+    assert.equal(button.behavior.kind, "action");
+    const { onPress } = button.behavior;
+    await onPress();
+    layout.tabs[2].panelId = "paseo/file";
+    await onPress();
+    layout.panes[0].activeTabId = "focused";
+    await onPress();
+    layout.tabs = layout.tabs.filter(tab => tab.panelId === "paseo/file");
+    await onPress();
+    layout.tabs = [];
+    await onPress();
+    assert.deepEqual(panels, ["focused", "visible", "hidden"].map(id => [
+      "ws", { panelId: sharedOutline.OUTLINE_ID, params: { agentId: "agent-" + id } }, { placement: { type: "beside" } },
+    ]));
+    workspaces.update({ type: "workspace_update", payload: { kind: "remove", id: "ws" } });
+    assert.deepEqual(removed, headers);
+    workspaces.update({ type: "workspace_update", payload: { kind: "upsert", workspace: { id: "new" } } });
+    assert.ok(headers.some(header => header.workspaceId === "new" && header.id === "open-session-outline"));
+  });
   assert.ok(workspaceSettings);
   assert.equal(workspaceSettings({}).type, "BotList");
   assert.deepEqual(headerIds.slice(headerIds.indexOf("live-speed"), headerIds.indexOf("live-speed") + 2), ["live-speed", "bots"]);
@@ -1905,8 +2069,10 @@ test("Workbench surfaces the conversation action and /factory slash command star
   assert.deepEqual(lifecycle, ["timeline", "pill"]);
   assert.deepEqual([...botEntries].sort(), ["bot-composer", "bot-project-filter", "bot-shortcuts"]);
   dispose();
+  assert.deepEqual(removed, headers);
+  assert.equal(releases, 1);
   assert.equal(botEntries.size, 0);
-  assert.deepEqual(lifecycle, ["timeline", "pill", "remove pill", "remove timeline", "stop store"]);
+  assert.deepEqual(lifecycle, ["timeline", "pill", "remove pill", "remove timeline", "stop store", "stop pending"]);
 });
 
 test("Workspace panel and badge reflect workspace-bound factory run cleanly", () => {
@@ -2951,6 +3117,16 @@ test("workbench batch cleanup preselects safe rows, reports actual skips and con
   press(checkbox("delete"));
   press(button(render(), "永久删除记录（保留代码）"));
   assert.deepEqual(h.calls.deleteRuns, []);
+  tree = render();
+  assert.equal(button(tree, "放弃并归档（保留代码）"), undefined);
+  assert.ok(button(tree, "取消"));
+  assert.ok(button(tree, "确认永久删除"));
+  press(button(tree, "取消"));
+  assert.deepEqual(h.calls.deleteRuns, []);
+  tree = render();
+  assert.ok(button(tree, "放弃并归档（保留代码）"));
+  assert.ok(button(tree, "永久删除记录（保留代码）"));
+  press(button(tree, "永久删除记录（保留代码）"));
   press(button(render(), "确认永久删除"));
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(h.calls.deleteRuns, [{ runIds: ["delete"], protectPendingWorktrees: true }]);
@@ -2971,6 +3147,7 @@ test("session detail channels reuse recent idle data and release evicted, expire
       case "@getpaseo/plugin": return { settingsRpc: () => ({}) };
       case "../../shared/factory": return sharedFactory;
       case "./model": return factoryModel;
+      case "./host-registry": return factoryHostRegistry;
       case "react": return {
         createContext: () => ({}),
         useContext: () => store,
@@ -3446,4 +3623,714 @@ test("workbench points to the current worker for authorization and keeps save lo
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(h.calls.acceptRun, [{ runId: ready.id, expectedRevision: ready.revision, mode: "keep-branch",
     cleanupWorktree: h.feedState.settings.cleanupWorktreeOnFinish }]);
+});
+
+test("design inbox handles standalone sidebar, subscription states, layout threshold, drafts and guarded writes", async () => {
+  const h = createWorkbenchHarness();
+  const theme = { colors: { ...baseTheme.colors, accent: baseTheme.colors.surface0 } };
+  const opened: unknown[] = [];
+  const renderSidebar = (active = false) => h.renderer.render({
+    type: h.inboxMod.DesignInboxSidebarItem as (props: Record<string, unknown>) => unknown,
+    key: "sidebar",
+    props: {
+      theme,
+      host: { id: "host-1" },
+      currentScreen: active ? { screenId: inbox.DESIGN_INBOX_SCREEN_ID } : null,
+      openScreen: (route: unknown) => opened.push(route),
+    },
+  });
+  const sidebarTree = renderSidebar();
+  const sidebarRow = findAll(sidebarTree, node => node.type === "SidebarRow")[0];
+  assert.equal(sidebarRow.props.label, "设计学习");
+  assert.equal(sidebarRow.props.icon, "BookOpen");
+  assert.equal(sidebarRow.props.trailing, null);
+  (sidebarRow.props.onPress as () => void)();
+  assert.deepEqual(opened, [{ screenId: inbox.DESIGN_INBOX_SCREEN_ID }]);
+  const settings = inbox.designSettings.parse({ enabled: true, intervalHours: 24, target: "~/anti-patterns.jsonl" });
+  const item = inbox.proposal.parse({
+    id: "ap-review", revision: 0, createdAt: new Date().toISOString(), fingerprint: "fingerprint",
+    status: "pending", source: { kind: "factory-rework", runId: "r1" }, diffSummary: "列表被裁切",
+    draft: { id: "ap-review", title: "处理溢出", category: "layout", platforms: ["web"], components: ["list"],
+      severity: "P1", dont: "固定宽度", do: "自适应", enforcement: "gate3_visual", graduation_hint: "检查窄屏" },
+  });
+  h.inboxFeed.push({ settings, items: [item], radar: {} });
+  assert.equal(collectText(findAll(renderSidebar(true), node => node.type === "SidebarRow")[0].props.trailing).trim(), "1");
+  h.inboxFeed.state = { status: "error", error: new Error("storage failed") };
+  assert.equal((findAll(renderSidebar(), node => node.type === "SidebarRow")[0].props.trailing as { props: { name: string } }).props.name, "AlertCircle");
+
+  h.inboxFeed.state = { status: "live" };
+  const render = () => h.renderer.render({ type: h.inboxMod.DesignInboxScreen as (props: Record<string, unknown>) => unknown, key: "screen",
+    props: h.screenProps({ theme }) });
+  const button = (label: string) => findPressableByText(render(), label === "抛弃" ? /^\s*抛弃\s*$/ : label);
+  const press = (label: string) => (button(label).props.onPress as () => void)();
+  const type = (label: string, text: string) =>
+    (findInputByLabel(render(), label).props.onChangeText as (value: string) => void)(text);
+  const resize = (width: number) => {
+    const view = findAll(render(), node => typeof node.props.onLayout === "function")[0];
+    (view.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width } } });
+  };
+  assert.ok(findAll(render(), node => node.props.accessibilityLabel === "正在加载设计提案").length);
+  h.inboxFeed.state = { status: "error", error: new Error("storage failed") };
+  assert.match(collectText(render()), /storage failed/);
+  press("重试");
+  h.inboxFeed.state = { status: "live" };
+  h.inboxFeed.push({ error: "无法读取设计收件箱" });
+  assert.match(collectText(render()), /无法读取设计收件箱/);
+  press("重试");
+  h.inboxFeed.push({ settings, items: [], radar: {} });
+  assert.doesNotMatch(collectText(render()), /无法读取设计收件箱/);
+  assert.match(collectText(render()), /今日精选/);
+  assert.doesNotMatch(collectText(render()), /立即扫描/);
+  assert.equal(findAll(render(), node => node.props.accessibilityRole === "tab").length, 6);
+  press("体验前后对比");
+  press("打开草稿");
+  assert.match(collectText(render()), /暂无话题.*正在编辑/s);
+  press("回到点击前");
+  assert.doesNotMatch(collectText(render()), /暂无话题/);
+  press("返回上一页");
+  press("视觉");
+  assert.match(collectText(render()), /字号相同/);
+  assert.doesNotMatch(collectText(render()), /日程再密/);
+  const libraryTab = () => findAll(render(), node => node.props.accessibilityLabel === "知识库")[0];
+  (libraryTab().props.onPress as () => void)();
+  const [tabText] = findAll(libraryTab(), node => node.type === "Text");
+  assert.equal((tabText.props.style as { color: string }).color, theme.colors.statusSuccess);
+  press("立即扫描");
+  assert.equal(button("立即扫描").props.disabled, true);
+  await yieldToEventLoop();
+  h.inboxFeed.push({ settings, items: [item], radar: {} });
+  resize(839);
+  assert.doesNotMatch(collectText(render()), /应用到规范库/);
+  press("处理溢出");
+  assert.doesNotMatch(collectText(render()), /应用到规范库/);
+  assert.match(collectText(render()), /先改进并提炼工单/);
+  const direction = () => (findAll(render(), node => node.props.testID === "design-comparison")[0].props.style as { flexDirection: string }).flexDirection;
+  assert.equal(direction(), "row");
+  resize(390);
+  assert.equal(direction(), "column");
+  assert.match(collectText(render()), /Avoid · DON'T/);
+  assert.match(collectText(render()), /Prefer · DO/);
+  press("提案列表");
+  resize(840);
+  assert.match(collectText(render()), /规则用于指导开发/);
+  press("待确认");
+  type("搜索提案", "列表");
+  press("处理溢出");
+  assert.equal(direction(), "row");
+  resize(1440);
+  assert.equal(direction(), "row");
+  press("改进");
+  type("改进反馈", "旧草稿");
+  press("提案列表");
+  assert.equal(findInputByLabel(render(), "搜索提案").props.value, "列表");
+  type("搜索提案", "溢出");
+  press("处理溢出");
+  press("改进");
+  assert.equal(findInputByLabel(render(), "改进反馈").props.value, "");
+  type("改进反馈", "请允许换行");
+  press("提交改进");
+  await yieldToEventLoop();
+  assert.deepEqual(h.inboxFeed.calls.at(-1)?.input, { id: item.id, revision: 0, feedback: "请允许换行" });
+  h.inboxFeed.push({ settings, items: [{ ...item, previousDraft: item.draft, revision: 1, refined: true }], radar: {} });
+  press("恢复上一版");
+  await yieldToEventLoop();
+  assert.deepEqual(h.inboxFeed.calls.at(-1)?.input, { id: item.id, revision: 1, restore: true });
+  press("抛弃");
+  assert.equal(h.inboxFeed.calls.length, 3);
+  press("取消");
+  press("抛弃");
+  press("确认抛弃");
+  await yieldToEventLoop();
+  assert.equal(h.inboxFeed.calls.at(-1)?.name, inbox.discardProposal.name);
+  press("提案列表");
+  press("已启用");
+  assert.doesNotMatch(collectText(render()), /处理溢出/);
+  press("待确认");
+  press("处理溢出");
+  h.inboxFeed.state = { status: "connecting" };
+  assert.equal(button("应用到规范库").props.disabled, true);
+  h.inboxFeed.state = { status: "live" };
+  const apply = button("应用到规范库").props.onPress as () => void;
+  apply();
+  apply();
+  await yieldToEventLoop();
+  assert.equal(h.inboxFeed.calls.filter(call => call.name === inbox.applyProposal.name).length, 1);
+  assert.deepEqual(h.inboxFeed.calls.at(-1)?.input, { id: item.id, revision: 1, target: settings.target });
+  press("信源与设置");
+  const modal = () => findAll(render(), node => node.type === "Modal");
+  assert.equal(modal().length, 1);
+  const content = findAll(modal(), node => node.type === "ModalContent")[0];
+  assert.equal(content.props.scrollable, false);
+  const list = findAll(content, node => node.type === "ScrollView")[0];
+  assert.match(collectText(list), /Apple HIG/);
+  assert.doesNotMatch(collectText(list), /保存设置|取消/);
+  assert.match(collectText(content), /保存设置/);
+  assert.equal(direction(), "row");
+  type("信源名称", "项目指南");
+  type("信源网址", "http://localhost");
+  assert.equal(button("添加").props.disabled, true);
+  type("信源网址", "https://design.example.org");
+  press("添加");
+  assert.match(collectText(modal()), /项目指南/);
+  const sourceSwitch = findAll(render(), node => node.props.accessibilityLabel === "监控 项目指南")[0];
+  (sourceSwitch.props.onValueChange as (value: boolean) => void)(false);
+  press("删除 Apple HIG");
+  assert.doesNotMatch(collectText(modal()), /Apple HIG/);
+  press("自动同步");
+  type("规范库路径", "invalid");
+  assert.equal(button("保存设置").props.disabled, true);
+  type("规范库路径", settings.target);
+  press("72h");
+  press("保存设置");
+  await yieldToEventLoop();
+  assert.equal(modal().length, 0);
+  const saved = inbox.designSettings.parse(h.inboxFeed.calls.at(-1)?.input);
+  assert.equal(saved.intervalHours, 72);
+  assert.equal(saved.sources[0].enabled, false);
+  assert.equal(saved.sources[0].name, "项目指南");
+  assert.deepEqual(saved.sources.slice(1), settings.sources.slice(1));
+});
+
+test("并行复核展示实时条目状态、多路执行中调度记录与分片会话切换", () => {
+  const exec1 = "11111111-1111-4111-8111-111111111111";
+  const exec2 = "22222222-2222-4222-8222-222222222222";
+  const exec3 = "33333333-3333-4333-8333-333333333333";
+  const plan = sharedFactory.FactoryPlanSchema.parse({
+    goal: "并行复核验收闭环",
+    summary: "多验收项并行核验",
+    steps: ["实现模块"],
+    acceptance: ["M1 通过", "M2 复核中", "M3 阻塞", "M4 待排队"],
+    items: [
+      { id: "M1", criterion: "登录鉴权校验", state: "verified" },
+      { id: "M2", criterion: "分页查询一致性", state: "reviewing", detail: "正在核对边界测试" },
+      { id: "M3", criterion: "导出权限隔离", state: "failed", detail: "缺少越权拒绝用例" },
+      { id: "M4", criterion: "审计日志落库", state: "ready" },
+    ],
+  });
+  const parallelRun = makeRun("parallel-1", {
+    phase: "build",
+    status: "running",
+    activeSlot: "reviewer",
+    activeAgentId: "rev-m2",
+    slotAgentIds: { planner: "plan-1", builder: "build-1" },
+    plan,
+    dispatches: [
+      {
+        executionId: exec1,
+        agentId: "rev-m1",
+        slot: "reviewer",
+        shardId: "shard-1",
+        itemIds: ["M1"],
+        requirementRevision: 1,
+        reworkRound: 0,
+        profileId: "prof-reviewer",
+        role: "独立复核",
+        provider: "google",
+        model: "gemini-2.5-pro",
+        modeId: null,
+        effort: "medium",
+        observedModel: "gemini-2.5-pro",
+        observedEffort: "medium",
+        reason: "并行复核 M1",
+        complexity: "complex",
+        quotaPct: 80,
+        startedAt: "2026-12-16T15:00:00.000Z",
+        finishedAt: "2026-12-16T15:00:30.000Z",
+      },
+      {
+        executionId: exec2,
+        agentId: "rev-m2",
+        slot: "reviewer",
+        shardId: "shard-2",
+        itemIds: ["M2"],
+        requirementRevision: 1,
+        reworkRound: 0,
+        profileId: "prof-reviewer",
+        role: "独立复核",
+        provider: "google",
+        model: "gemini-2.5-pro",
+        modeId: null,
+        effort: "medium",
+        observedModel: "gemini-2.5-pro",
+        observedEffort: "medium",
+        reason: "并行复核 M2",
+        complexity: "complex",
+        quotaPct: 79,
+        startedAt: "2026-12-16T15:00:05.000Z",
+      },
+      {
+        executionId: exec3,
+        agentId: "rev-m3",
+        slot: "reviewer",
+        shardId: "shard-3",
+        itemIds: ["M3"],
+        requirementRevision: 1,
+        reworkRound: 0,
+        profileId: "prof-reviewer",
+        role: "独立复核",
+        provider: "google",
+        model: "gemini-2.5-pro",
+        modeId: null,
+        effort: "medium",
+        observedModel: "gemini-2.5-pro",
+        observedEffort: "medium",
+        reason: "并行复核 M3",
+        complexity: "complex",
+        quotaPct: 78,
+        startedAt: "2026-12-16T15:00:06.000Z",
+      },
+    ],
+    reviewShards: [
+      {
+        id: "shard-1",
+        executionId: exec1,
+        agentId: "rev-m1",
+        workspaceId: "ws-parallel-1",
+        requirementRevision: 1,
+        reworkRound: 0,
+        itemIds: ["M1"],
+        status: "approved",
+        received: true,
+        verdict: "approved",
+        summary: "登录鉴权校验完整通过",
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: "abc1234",
+        startedAt: "2026-12-16T15:00:00.000Z",
+        finishedAt: "2026-12-16T15:00:30.000Z",
+        error: null,
+      },
+      {
+        id: "shard-2",
+        executionId: exec2,
+        agentId: "rev-m2",
+        workspaceId: "ws-parallel-1",
+        requirementRevision: 1,
+        reworkRound: 0,
+        itemIds: ["M2"],
+        status: "running",
+        received: false,
+        verdict: null,
+        summary: null,
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: null,
+        startedAt: "2026-12-16T15:00:05.000Z",
+        finishedAt: null,
+        error: null,
+      },
+      {
+        id: "shard-3",
+        executionId: exec3,
+        agentId: "rev-m3",
+        workspaceId: "ws-parallel-1",
+        requirementRevision: 1,
+        reworkRound: 0,
+        itemIds: ["M3"],
+        status: "running",
+        received: false,
+        verdict: null,
+        summary: null,
+        blockers: ["导出接口缺少租户权限断言"],
+        advisories: [],
+        unverified: [],
+        commitSha: null,
+        startedAt: "2026-12-16T15:00:06.000Z",
+        finishedAt: null,
+        error: null,
+      },
+      {
+        id: "shard-4",
+        executionId: "44444444-4444-4444-8444-444444444444",
+        agentId: null,
+        workspaceId: null,
+        requirementRevision: 1,
+        reworkRound: 0,
+        itemIds: ["M4"],
+        status: "queued",
+        received: false,
+        verdict: null,
+        summary: null,
+        blockers: [],
+        advisories: [],
+        unverified: [],
+        commitSha: null,
+        startedAt: null,
+        finishedAt: null,
+        error: null,
+      },
+    ],
+  });
+
+  const h = createWorkbenchHarness({ runs: [parallelRun] });
+  const selectedSessions: string[] = [];
+  const tree = h.renderer.render({
+    type: h.artifactBenchMod.FactoryArtifactBench,
+    key: parallelRun.id,
+    props: {
+      theme: baseTheme,
+      run: parallelRun,
+      readOnly: true,
+      workbench: true,
+      onSelectSession: (id: string) => selectedSessions.push(id),
+      onOpenAgent() {},
+    },
+  });
+
+  const topText = collectText(tree);
+  assert.match(topText, /正在并行复核（1\/4，2 路进行中）/);
+  assert.match(topText, /已核验 1\/4 · 复核中 1 · 未通过 1 · 待复核 1 项/);
+  assert.match(topText, /M1 · 已验收/);
+  assert.match(topText, /M2 · 复核中/);
+  assert.match(topText, /正在核对边界测试/);
+  assert.match(topText, /M3 · 未通过/);
+  assert.match(topText, /缺少越权拒绝用例/);
+  assert.match(topText, /M4 · 待复核/);
+
+  (findPressableByText(tree, "技术详情").props.onPress as () => void)();
+  const expanded = h.renderer.rerender();
+  const detailText = collectText(expanded);
+  assert.match(detailText, /并行 2 路/);
+  assert.match(detailText, /独立复核 · M1/);
+  assert.match(detailText, /独立复核 · M2/);
+  assert.match(detailText, /独立复核 · M3/);
+  assert.match(detailText, /阶段 2\/3 · 并行独立复核 \(1\/4\)/);
+
+  (findPressableByText(expanded, "调度记录").props.onPress as () => void)();
+  const dispatchExpanded = collectText(h.renderer.rerender());
+  assert.match(dispatchExpanded, /独立复核 \[M2\]/);
+  assert.match(dispatchExpanded, /独立复核 \[M3\]/);
+  assert.equal(dispatchExpanded.match(/执行中/g)?.length ?? 0, 2);
+  assert.doesNotMatch(dispatchExpanded, /耗时未知/);
+
+  const sessions = factoryModel.buildRunSessions(parallelRun, makeProfiles(), {
+    planner: "prof-planner",
+    builder: "prof-builder",
+    reviewer: "prof-reviewer",
+  });
+  const shard1Session = sessions.find((s) => s.agentId === "rev-m1")!;
+  const shard2Session = sessions.find((s) => s.agentId === "rev-m2")!;
+  const switchedTo: string[] = [];
+  const sessionTree1 = h.renderer.render({
+    type: h.sessionDetailMod.FactorySessionDetailView,
+    key: shard1Session.agentId,
+    props: {
+      theme: baseTheme,
+      run: parallelRun,
+      session: shard1Session,
+      allSessions: sessions,
+      readOnly: true,
+      onBackToRun() {},
+      onSelectSession: (id: string) => switchedTo.push(id),
+      onOpenAgent() {},
+    },
+  });
+  const s1Text = collectText(sessionTree1);
+  assert.match(s1Text, /独立复核分片 · M1/);
+  assert.match(s1Text, /登录鉴权校验完整通过/);
+  (findPressableByText(sessionTree1, "独立复核 · M2").props.onPress as () => void)();
+  assert.deepEqual(switchedTo, ["rev-m2"]);
+
+  const sessionTree2 = h.renderer.render({
+    type: h.sessionDetailMod.FactorySessionDetailView,
+    key: shard2Session.agentId,
+    props: {
+      theme: baseTheme,
+      run: parallelRun,
+      session: shard2Session,
+      allSessions: sessions,
+      readOnly: true,
+      onBackToRun() {},
+      onSelectSession: (id: string) => switchedTo.push(id),
+      onOpenAgent() {},
+    },
+  });
+  const s2Text = collectText(sessionTree2);
+  assert.match(s2Text, /独立复核分片 · M2/);
+  assert.match(s2Text, /正在只读核验负责验收项与共享检查证据/);
+});
+
+test("quality report shows the source, rework evidence and recovered verdict on refresh", async () => {
+  const id = "a".repeat(64);
+  const draft = { problem: "侧栏留白过小", condition: "显示侧边栏时", advice: "顶部留白八像素", check: "测量首行距顶至少八像素" };
+  const item = { id, note: "侧栏视觉层级", created: "2026-01-01T00:00:00Z", width: 320, height: 200,
+    observation: { ...draft, region: "左侧", evidence: "深灰色侧栏有五条浅灰色横条" },
+    rule: { id, version: 1, draft, projectId: "proj-1", platform: "插件", component: "侧栏" } };
+  const base = { task: "task-sidebar", revision: 2, version: 1, itemId: "M1", check: draft.check, file: "src/m1.ts" };
+  let recovered = false;
+  const h = createWorkbenchHarness({ visualRpc: async (name, input) => {
+    if (name === visual.visualList.name) return { materials: [item], projects: [], target: "" };
+    assert.deepEqual(input, { id });
+    if (name === visual.readImage.name) return { data: "fixture" };
+    assert.equal(name, visual.visualQuality.name);
+    return visual.visualQuality.output.parse([
+      { ...base, round: 0, state: "未通过", observed: "实测侧栏首行间距仅 3px", reviewerId: "reviewer-a" },
+      { ...base, round: 1, ...(recovered ? { state: "已验证", observed: "复查侧栏首行间距为 12px",
+        reviewerId: "reviewer-b" } : { state: "待验证", reason: "实测指标数量与规则不符" }) },
+    ]);
+  } });
+  const render = () => h.renderer.render({ type: h.visualMod.VisualLearning, key: "visual", props: { theme: baseTheme } });
+  const press = async (label: string) => {
+    (findPressableByText(render(), label).props.onPress as () => void)();
+    await yieldToEventLoop();
+    return collectText(render());
+  };
+  render();
+  await yieldToEventLoop();
+  assert.match(await press("查看素材"), /深灰色侧栏有五条浅灰色横条/);
+  const pending = await press("查看质量报告");
+  assert.match(pending, /未通过.*规则 v\s*1.*M1.*task-sidebar.*需求 v\s*2.*reviewer-a.*src\/m1.ts.*3px/s);
+  assert.match(pending, /待验证.*实测指标数量与规则不符/s);
+  recovered = true;
+  const refreshed = await press("刷新质量报告");
+  assert.match(refreshed, /未通过.*3px.*已验证.*返工\s*1.*reviewer-b.*12px/s);
+  assert.doesNotMatch(refreshed, /实测指标数量与规则不符/);
+  assert.doesNotMatch(await press("提交新截图"), /task-sidebar/);
+});
+
+test("visual draft edits stay local until project and exact content are confirmed", () => {
+  const h = createWorkbenchHarness();
+  const writes: unknown[] = [];
+  const item = { id: "c".repeat(64), observation: { problem: "侧栏留白过小", condition: "显示侧边栏时",
+    advice: "首行需要留白", check: "检查首行边距" } };
+  const render = () => h.renderer.render({ type: h.editorMod.ProjectEditor as (props: Record<string, unknown>) => unknown,
+    key: "rule", props: { theme: baseTheme, item, projects: [{ id: "p1", name: "Design" }], busy: false,
+      change: (value: unknown) => writes.push(value) } });
+  const press = (label: string) => (findPressableByText(render(), label).props.onPress as () => void)();
+  const preview = () => {
+    press("修改与采纳");
+    assert.equal(findPressableByText(render(), "预览应用").props.disabled, true);
+    press("Design");
+    (findInputByLabel(render(), "建议").props.onChangeText as (s: string) => void)("顶部留白八像素");
+    press("预览应用");
+    assert.match(collectText(render()), /顶部留白八像素/);
+    assert.match(collectText(render()), /Design.*p1/);
+  };
+  preview();
+  press("取消");
+  assert.equal(writes.length, 0);
+  preview();
+  press("确认采纳");
+  assert.deepEqual(writes, [{ action: "confirm", id: item.id, projectId: "p1", component: "侧栏", platform: "插件",
+    draft: { ...item.observation, advice: "顶部留白八像素" } }]);
+});
+
+test("design preferences keep draft local and confirm only the explicitly chosen scope", async () => {
+  const writes: unknown[] = [];
+  const h = createWorkbenchHarness({ visualRpc: async (name, input) => {
+    if (name === visual.visualList.name) return { projects: [{ id: "p1", name: "项目甲" }], materials: [] };
+    const { change } = input as { change?: Record<string, unknown> };
+    if (name !== visual.preferences.name || !change) return [];
+    writes.push(change);
+    return [{ ...change, revision: writes.length }];
+  } });
+  const render = () => h.renderer.render({ type: h.inboxMod.DesignInboxScreen, key: "learning", props: h.screenProps() });
+  const press = (label: string) => (findPressableByText(render(), label).props.onPress as () => void)();
+  press("我的审美");
+  render();
+  await yieldToEventLoop();
+  press("紧凑列表");
+  assert.match(collectText(render()), /尚未确认/);
+  press("仅推荐");
+  press("项目甲");
+  assert.equal(findPressableByText(render(), "确认偏好").props.disabled, true);
+  press("宽松列表");
+  assert.deepEqual(writes, []);
+  press("确认偏好");
+  await yieldToEventLoop();
+  assert.deepEqual(writes, [{ projectId: "p1", density: "宽松", paused: false, revision: 0 }]);
+  press("暂停此偏好");
+  await yieldToEventLoop();
+  press("恢复此偏好");
+  await yieldToEventLoop();
+  assert.equal(writes.length, 3);
+  assert.match(collectText(render()), /宽松\s*的列表/);
+});
+
+function learningLibrary(visualRpc?: (name: string, input: unknown) => Promise<unknown>) {
+  const h = createWorkbenchHarness({ visualRpc });
+  const render = () => h.renderer.render({ type: h.inboxMod.DesignInboxScreen, key: "library", props: h.screenProps() });
+  const button = (label: string) => {
+    const match = findAll(render(), node => node.type === "Pressable" &&
+      (node.props.accessibilityLabel === label || collectText(node).trim() === label))[0];
+    assert.ok(match, "找不到控件 " + label);
+    return match;
+  };
+  const press = async (label: string) => {
+    const control = button(label);
+    assert.ok(!control.props.disabled, label);
+    (control.props.onPress as () => void)();
+    render();
+    await yieldToEventLoop();
+    return collectText(render());
+  };
+  const query = () => findInputByLabel(render(), "搜索提案").props;
+  const search = (value: string) => {
+    (query().onChangeText as (value: string) => void)(value);
+    return collectText(render());
+  };
+  const selected = (label: string) => assert.equal((button(label).props.accessibilityState as { selected: boolean }).selected, true);
+  const settings = inbox.designSettings.parse({ enabled: false, intervalHours: 24, target: "~/anti-patterns.jsonl" });
+  const push = (items: unknown[], error?: string) => h.inboxFeed.push({ items, settings, radar: { error } });
+  const resize = (width: number) => {
+    const view = findAll(render(), node => typeof node.props.onLayout === "function")[0];
+    (view.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width } } });
+  };
+  resize(320);
+  push([]);
+  return { render, button, press, selected, query, search, push, resize, calls: h.inboxFeed.calls };
+}
+
+function libraryProposal(index: number, discarded = false) {
+  const id = "ap-library-" + index;
+  return inbox.proposal.parse({
+    id, revision: 2, createdAt: "2026-12-30T00:00:00Z", fingerprint: id,
+    status: discarded ? "discarded" : "pending",
+    source: { kind: "external-radar", name: "界面指南", sourceUrl: "https://example.org" },
+    diffSummary: "标题过长时挤占操作空间",
+    draft: { id, title: "可换行标题第" + index + "条", category: "layout", platforms: ["web"], components: ["toolbar"],
+      severity: "P1", dont: "固定宽度", do: "允许标题换行", enforcement: "gate3_visual", graduation_hint: "检查窄屏" },
+  });
+}
+
+test("design library bounds wrapped controls and long scan failures, paginates and restores ignored proposals", async () => {
+  const ui = learningLibrary();
+  const warning = "信源不可用" + "很长的信源名称".repeat(40);
+  const ignored = libraryProposal(1, true);
+  const others = Array.from({ length: 41 }, (_, i) => libraryProposal(i + 2));
+  ui.push([ignored, ...others], warning);
+  await ui.press("知识库");
+  for (const width of [320, 390]) {
+    ui.resize(width);
+    for (const label of ["已忽略", "立即扫描", warning]) {
+      const bounded = findAll(ui.render(), node => node.type === "View" &&
+        (node.props.style as { maxWidth?: string })?.maxWidth === "100%" && collectText(node).includes(label));
+      assert.ok(bounded.length, width + " " + label);
+    }
+  }
+  assert.doesNotMatch(await ui.press("规则"), /日程再密|可换行标题第41条/);
+  assert.match(await ui.press("加载更多"), /可换行标题第42条/);
+  assert.match(await ui.press("已忽略"), /可换行标题第1条/);
+  await ui.press(ignored.draft.title);
+  await ui.press("恢复待确认");
+  assert.deepEqual(ui.calls.at(-1), { name: inbox.recoverProposal.name, input: { id: ignored.id, revision: 2 } });
+  ui.push([{ ...ignored, status: "pending", revision: 3 }, ...others]);
+  assert.match(await ui.press("提案列表"), /没有匹配的内容/);
+  ui.selected("已忽略");
+  assert.match(await ui.press("待确认"), /可换行标题第1条/);
+  assert.match(await ui.press("案例"), /日程再密/);
+  assert.doesNotMatch(ui.search("日程"), /可换行标题/);
+  assert.match(await ui.press("日程再密，也能一眼找到今天"), /自己试一试/);
+  await ui.press("返回上一页");
+  ui.selected("案例");
+  assert.equal(ui.query().value, "日程");
+  assert.match(ui.search("无此案例"), /没有匹配的内容/);
+  assert.match(await ui.press("查看全部"), /可换行标题第1条/);
+  ui.selected("全部");
+  assert.equal(ui.query().value, "");
+});
+
+test("design library reloads failed visual reads and refreshes each project decision in the original filter", async () => {
+  const id = "d".repeat(64);
+  const problem = "标题过长会挤占操作区";
+  const entry = visual.material.parse({
+    id, created: "2026-12-30T00:00:00Z", note: "测试素材", width: 320, height: 200,
+    observation: { problem, advice: "为操作留出空间", condition: "标题超出一行时",
+      check: "检查主操作完整可见", region: "中上", evidence: "标题与操作文字在右侧重叠" },
+  });
+  const actions: string[] = [];
+  let fail = true;
+  const ui = learningLibrary(async (name, input) => {
+    if (name === visual.preferences.name || name === visual.favorites.name) return [];
+    if (name === visual.visualList.name) {
+      if (fail) { fail = false; throw new Error("offline"); }
+      return { materials: [structuredClone(entry)], projects: [{ id: "p1", name: "示例项目甲" }], target: "" };
+    }
+    if (name === visual.readImage.name) {
+      assert.deepEqual(input, { id });
+      return { data: "fixture" };
+    }
+    assert.equal(name, visual.changeVisual.name);
+    const change = visual.changeVisual.input.parse(input);
+    assert.equal(change.id, id);
+    actions.push(change.action);
+    if (change.action === "confirm") {
+      assert.equal(change.projectId, "p1");
+      assert.equal(change.component, "工具栏");
+      const { action, ...rule } = change;
+      entry.rule = { ...rule, version: 1, paused: false, adopted: entry.created };
+    } else if (change.action === "ignore" || change.action === "restore") entry.ignored = change.action === "ignore";
+    else entry.rule!.paused = change.action === "pause";
+    return true;
+  });
+  assert.match(await ui.press("知识库"), /项目规则读取失败/);
+  assert.match(await ui.press("重读项目规则"), /标题过长会挤占操作区/);
+  assert.doesNotMatch(await ui.press("案例"), /截图学习/);
+  assert.match(await ui.press("规则"), /截图学习/);
+  await ui.press("待确认");
+  ui.search("截图学习");
+  async function decide(action: string, filter: string) {
+    assert.match(await ui.press(problem), /标题与操作文字在右侧重叠/);
+    await ui.press(action);
+    assert.match(await ui.press("返回"), /没有匹配的内容/);
+    ui.selected(filter);
+  }
+  await decide("忽略候选", "待确认");
+  await ui.press("已忽略");
+  await decide("恢复候选", "已忽略");
+  await ui.press("待确认");
+  await ui.press(problem);
+  await ui.press("修改与采纳");
+  await ui.press("示例项目甲");
+  await ui.press("工具栏");
+  await ui.press("预览应用");
+  await ui.press("确认采纳");
+  assert.match(await ui.press("返回"), /没有匹配的内容/);
+  ui.selected("待确认");
+  assert.equal(ui.query().value, "截图学习");
+  assert.match(await ui.press("已启用"), /示例项目甲.*工具栏/);
+  assert.match(ui.search("示例项目甲"), /标题过长会挤占操作区/);
+  assert.match(ui.search("工具栏"), /标题过长会挤占操作区/);
+  await decide("暂停后续任务选用", "已启用");
+  await ui.press("已暂停");
+  await decide("恢复后续任务选用", "已暂停");
+  assert.equal(ui.query().value, "工具栏");
+  assert.match(await ui.press("已启用"), /标题过长会挤占操作区/);
+  assert.deepEqual(actions, ["ignore", "restore", "confirm", "pause", "resume"]);
+});
+
+test("design preferences enabled confirmation keeps AA text after accent substitution in both themes", async () => {
+  const luminance = (hex: string) => {
+    const [r, g, b] = [1, 3, 5].map(i => {
+      const v = Number.parseInt(hex.slice(i, i + 2), 16) / 255;
+      return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  for (const [overrides, expected] of [
+    [{}, "#10B981"],
+    [{ statusSuccess: "#14161B" }, "#ffffff"],
+    [{ surface0: "#ffffff", surface1: "#fafafa", surface2: "#eeeeee", accent: "#116644" }, "#116644"],
+  ] as const) {
+    const h = createWorkbenchHarness();
+    const theme = { colors: { ...baseTheme.colors, ...overrides } };
+    const render = () => h.renderer.render({ type: h.inboxMod.DesignInboxScreen, key: "contrast", props: h.screenProps({ theme }) });
+    const press = (label: string) => (findPressableByText(render(), label).props.onPress as () => void)();
+    press("我的审美");
+    render();
+    await yieldToEventLoop();
+    press("宽松列表");
+    const button = findPressableByText(render(), "确认偏好");
+    assert.equal(button.props.disabled, false);
+    const style = button.props.style as (state: { pressed: boolean }) => { backgroundColor: string };
+    const { backgroundColor } = style({ pressed: false });
+    const label = findAll(button, node => node.type === "Text")[0];
+    const { color } = label.props.style as { color: string };
+    assert.equal(backgroundColor, expected);
+    const [dark, light] = [luminance(color), luminance(backgroundColor)].sort((a, b) => a - b);
+    const ratio = (light + 0.05) / (dark + 0.05);
+    assert.ok(ratio >= 4.5, color + " on " + backgroundColor + " contrast " + ratio.toFixed(2));
+  }
 });

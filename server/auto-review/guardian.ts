@@ -262,6 +262,15 @@ export function guardianBackend(binary?: string, model: Reviewer = reviewWithCod
       record.backend = "model";
       return model(evidence, settings, signal);
     }
+    if (!("command" in evidence.operation)) {
+      if (!settings.fallback) {
+        record.backend = "guardian";
+        record.reason = "incompatible";
+        return null;
+      }
+      record.backend = "fallback";
+      return model(evidence, settings, signal);
+    }
     record.backend = "guardian";
     let slot: ThreadSlot | undefined;
     const onAbort = () => {
@@ -269,7 +278,6 @@ export function guardianBackend(binary?: string, model: Reviewer = reviewWithCod
     };
     signal.addEventListener("abort", onAbort, { once: true });
     try {
-      if (!("command" in evidence.operation)) throw new Unsupported();
       const command = evidence.operation.command;
       const outsideSandbox = evidence.operation.outsideSandbox;
       const workdir = "cwd" in evidence.operation && evidence.operation.cwd ? evidence.operation.cwd : evidence.cwd;

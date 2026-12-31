@@ -14,6 +14,7 @@ import {
 } from "../../shared/next-prompt";
 import type { AgentSuggestionState, NextPromptEvent } from "../../shared/next-prompt";
 import { type GitRemote, hasActiveChildAgent, PredictionError, predictNextPrompts, readRecentConversation, redactSecrets, withAbort } from "./predictor";
+import { backgroundPaseo } from "../background-paseo";
 import { SuggestionStore } from "./store";
 
 type RefreshResult = RpcOutput<typeof refreshNextPromptRpc>;
@@ -46,6 +47,16 @@ function trace(fields: Record<string, string | number | boolean | null | undefin
 
 function shortId(id: string | null | undefined): string | null {
   return id?.slice(0, 8) ?? null;
+}
+
+function failureSummary(failure: unknown, apiKey = ""): string {
+  const message = failure instanceof Error ? failure.message
+    : typeof failure === "string" ? failure : "Unknown prediction failure";
+  const safe = redactSecrets(apiKey ? message.replaceAll(apiKey, "[REDACTED]") : message);
+  return safe.split(/[\r\n]/, 1)[0]
+    .replace(/\b(?:authorization|cookie)["']?\s*[:=].*$/i, "[REDACTED]")
+    .replace(/https?:\/\/\S+/gi, "[URL]").trim().slice(0, 300)
+    || "Unknown prediction failure";
 }
 
 function modelForLog(model: string, apiKey: string): string {
@@ -96,11 +107,12 @@ async function probeGitRemote(
 
 export function registerNextPrompt(
   server: PluginServerContext,
-  options?: { onSettingsReader?: (read: () => Promise<NextPromptSettingsValues>) => void },
+  options?: { onSettingsReader?: (read: (strict?: boolean) => Promise<NextPromptSettingsValues>) => void },
 ) {
   const settings = server.registerSettings(nextPromptSettings);
-  options?.onSettingsReader?.(async () => {
+  options?.onSettingsReader?.(async (strict) => {
     const state = await settings.read();
+    if (strict && state.status !== "ready") throw new PredictionError("Next Prompt settings unavailable");
     return state.status === "ready" ? state.values : DEFAULT_NEXT_PROMPT_SETTINGS;
   });
   const pending = new Map<string, {
@@ -154,9 +166,10 @@ export function registerNextPrompt(
   });
 
   async function run(
-    { agentId, workspaceId, automatic }: PredictionTarget, { paseo }: PluginHandlerContext, signal: AbortSignal,
+    { agentId, workspaceId, automatic }: PredictionTarget, paseo: PluginHandlerContext["paseo"], signal: AbortSignal,
   ): Promise<RefreshResult> {
     let eligible = !automatic;
+    let apiKey = "";
     const agent = shortId(agentId);
     const source = automatic?.source ?? "manual";
     const skip = (reason: SkipReason) => {
@@ -175,6 +188,7 @@ export function registerNextPrompt(
         if (automatic) return skip("settings-invalid");
         throw new PredictionError("Next Prompt settings are invalid.");
       }
+      apiKey = state.values.apiKey.trim();
       if (automatic && (!state.values.enabled || !state.values.autoPredictOnTurnEnd)) return skip("settings-disabled");
 
       if (automatic && coolingDown(agentId)) return skip("low-adoption");
@@ -241,14 +255,14 @@ export function registerNextPrompt(
     } catch (failure) {
       if (signal.aborted) return skip("canceled");
       const error = failure instanceof PredictionError ? failure.message : "Could not generate next prompt suggestions.";
-      console.warn("[Next Prompt] Prediction failed", JSON.stringify({ agent, error }));
+      console.warn("[Next Prompt] Prediction failed", JSON.stringify({ agent, error: failureSummary(failure, apiKey) }));
       if (!eligible) return skip("preflight-error");
       publish("error", [], error);
       return { ok: false, error };
     }
   }
 
-  function refresh(target: PredictionTarget, context: PluginHandlerContext): Promise<RefreshResult> {
+  function refresh(target: PredictionTarget, paseo: PluginHandlerContext["paseo"]): Promise<RefreshResult> {
     if (disposed) return Promise.resolve(CANCELED);
     if (!target.automatic) {
       predictionHistory.delete(target.agentId);
@@ -262,15 +276,15 @@ export function registerNextPrompt(
         if (existing.automatic?.source === "rpc" && existing.automatic.turnId === target.automatic.turnId) {
           return existing.result;
         }
-        return existing.result.then(() => existing.controller.signal.aborted ? CANCELED : refresh(target, context));
+        return existing.result.then(() => existing.controller.signal.aborted ? CANCELED : refresh(target, paseo));
       }
       return existing.result.then((result) => result === CANCELED && !existing.controller.signal.aborted
-        ? refresh(target, context)
+        ? refresh(target, paseo)
         : result);
     }
 
     const controller = new AbortController();
-    const result = Promise.resolve().then(() => run(target, context, controller.signal)).finally(() => {
+    const result = Promise.resolve().then(() => run(target, paseo, controller.signal)).finally(() => {
       if (pending.get(target.agentId)?.controller === controller) pending.delete(target.agentId);
     });
     pending.set(target.agentId, { automatic: target.automatic, controller, result });
@@ -307,15 +321,15 @@ export function registerNextPrompt(
       const ticket = tickets.get(agentId);
       if (disposed || !ticket || ticket.turnId !== (turnId ?? null) || ticket.expiresAt <= Date.now()) return CANCELED;
       tickets.delete(agentId);
-      void refresh({ agentId, workspaceId, automatic: { source: "rpc", turnId: turnId ?? null } }, context)
-        .catch(() => trace({ event: "queue.failed", agent: shortId(agentId) }));
+      void refresh({ agentId, workspaceId, automatic: { source: "rpc", turnId: turnId ?? null } }, backgroundPaseo(server, context))
+        .catch(failure => trace({ event: "queue.failed", agent: shortId(agentId), error: failureSummary(failure) }));
       return { ok: true, error: null };
     }
     return refresh({
       agentId,
       workspaceId,
       automatic: auto === true ? { source: "rpc", turnId: turnId ?? null } : undefined,
-    }, context);
+    }, context.paseo);
   });
   server.handle(dismissNextPromptRpc, ({ agentId }) => {
     store.remove(agentId);
@@ -342,11 +356,12 @@ export function registerNextPrompt(
       if (skipped) return;
       tickets.delete(agent.id);
       cancelAutomaticTimer(agent.id);
+      const paseo = backgroundPaseo(server, context);
       automaticTimers.set(agent.id, setTimeout(() => {
         automaticTimers.delete(agent.id);
         void refresh({
           agentId: agent.id, workspaceId: agent.workspaceId, automatic: { source: "hook", turnId },
-        }, context).catch(() => {});
+        }, paseo).catch(failure => trace({ event: "queue.failed", agent: shortId(agent.id), error: failureSummary(failure) }));
       }, AUTO_DEBOUNCE_MS));
     }),
     server.addHook("agent.archive.after", async ({ agent }) => { predictionHistory.delete(agent.id); store.remove(agent.id); }),

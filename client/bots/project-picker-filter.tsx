@@ -1,3 +1,4 @@
+import { isInsightsProject } from "../../shared/insights";
 import {
   useNewWorkspace,
   useProjects,
@@ -14,7 +15,7 @@ import {
   isDedicatedBotProject,
   normalizeBotProjectPath,
 } from "./model";
-import { useBotList } from "./store";
+import { useBotHosts, useBotList } from "./store";
 
 export function BotProjectPickerFilter(props: PluginHostProps) {
   const workspace = useNewWorkspace();
@@ -24,6 +25,7 @@ export function BotProjectPickerFilter(props: PluginHostProps) {
 
 function BotProjectPickerFilterEffect({ hostId }: { hostId: string }) {
   const anchorRef = useRef<ComponentRef<typeof View>>(null);
+  const hosts = useBotHosts();
   const { snapshot } = useBotList();
   const botSettings = useSettings(botsSettings);
   const botWorkspaceRoot = botSettings.status === "ready" ? botSettings.values.workspaceRoot : null;
@@ -37,6 +39,7 @@ function BotProjectPickerFilterEffect({ hostId }: { hostId: string }) {
   const hiddenProjectGroups = useProjects({
     hosts: [hostId],
     where: (project) =>
+      isInsightsProject(project, hosts) ||
       isDedicatedBotProject(
         { id: project.ref.id, hostId: project.hostId, displayName: project.displayName, rootPath: project.rootPath },
         botProjectIndex,

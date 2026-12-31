@@ -1,7 +1,7 @@
+import { useVisibleProjects } from "../insights/projects";
 import type { PluginProjectSnapshot, PluginTheme } from "@getpaseo/plugin";
 import {
   useProject,
-  useProjects,
   useRpc,
   useSettings,
   type PluginSurfaceProps,
@@ -22,10 +22,12 @@ import { Pressable, Text, View } from "react-native";
 import {
   DEFAULT_FACTORY_SETTINGS,
   DEFAULT_FACTORY_WORKSPACE_LABEL,
+  FACTORY_DEFAULT_REVIEW_CONCURRENCY,
   FACTORY_DOCKER_MODES,
   FACTORY_DOCKER_MODE_LABELS,
   FACTORY_DOCKER_ROLES,
   FACTORY_DOCKER_ROLE_LABELS,
+  FACTORY_MAX_REVIEW_CONCURRENCY,
   FACTORY_PR_MERGE_METHODS,
   FACTORY_PR_MERGE_METHOD_LABELS,
   FACTORY_REPO_ROLES,
@@ -85,6 +87,20 @@ const PREVIEW_TTL_OPTIONS = [
   { value: "240", label: "4 小时" },
   { value: "480", label: "8 小时" },
 ];
+
+const REVIEW_CONCURRENCY_OPTIONS = Array.from(
+  { length: FACTORY_MAX_REVIEW_CONCURRENCY },
+  (_, index) => {
+    const count = index + 1;
+    const label =
+      count === 1
+        ? "1（串行复核）"
+        : count === FACTORY_DEFAULT_REVIEW_CONCURRENCY
+          ? `${count} 路并行（推荐）`
+          : `${count} 路并行`;
+    return { value: String(count), label };
+  },
+);
 
 function formatProfileOptionLabel(profile: FactoryProfileInfo): string {
   const modelPart = [profile.provider, profile.model].filter(Boolean).join("/");
@@ -1016,7 +1032,7 @@ function ProjectGroupEditor({
     }),
     [hostId, projectSearch],
   );
-  const filteredProjectRefs = useProjects(filteredProjectsQuery);
+  const filteredProjectRefs = useVisibleProjects(filteredProjectsQuery);
 
   const previewEnvs = dockerEnvs.filter((env) => env.role === "preview");
   const stagingEnvs = dockerEnvs.filter((env) => env.role === "staging");
@@ -2004,7 +2020,7 @@ export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProp
     }),
     [hostId],
   );
-  const projectRefs = useProjects(allProjectsQuery);
+  const projectRefs = useVisibleProjects(allProjectsQuery);
 
   const values: FactorySettings =
     settings.status === "ready"
@@ -2191,6 +2207,17 @@ export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProp
                   />
                 );
               })}
+              <SettingsSelect
+                label="独立复核并行上限"
+                hint="多验收项代码任务按项拆分独立复核分片并行核验，设为 1 时退回串行复核。"
+                value={String(values.reviewConcurrency ?? FACTORY_DEFAULT_REVIEW_CONCURRENCY)}
+                options={REVIEW_CONCURRENCY_OPTIONS}
+                disabled={readOnly}
+                onValueChange={(nextValue) => {
+                  const parsed = FactorySettingsSchema.shape.reviewConcurrency.safeParse(Number(nextValue));
+                  if (parsed.success) update({ reviewConcurrency: parsed.data });
+                }}
+              />
             </SettingsCard>
           </SettingsSection>
 

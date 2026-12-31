@@ -1,3 +1,4 @@
+import { backgroundPaseo } from "../background-paseo";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { getStats } from "../../shared/observatory-stats";
 import { withAbort } from "../next-prompt/predictor";
@@ -13,11 +14,12 @@ export function registerObservatoryStats(server: PluginServerContext) {
     server.addHook("agent.turn.before", async ({ agent, turnId }) => {
       store.record({ type: "turn_started", agentId: agent.id, turnId, metadata: statsAgentMetadata(agent) });
     }),
-    server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
+    server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, context) => {
       const at = Date.now();
       const agentId = agent.id;
       const accepted = store.record({ type: "turn_ended", agentId, turnId, outcome: outcome.kind, metadata: statsAgentMetadata(agent) }, at);
       if (!turnId || pending.size >= 64) return;
+      const paseo = backgroundPaseo(server, context);
       const task = Promise.resolve(accepted).then(async recorded => {
         if (!recorded || lifetime.signal.aborted) return;
         const page = await withAbort(paseo.agents.ref(agentId).timeline.refetch({
@@ -25,7 +27,7 @@ export function registerObservatoryStats(server: PluginServerContext) {
         }), AbortSignal.any([lifetime.signal, AbortSignal.timeout(10_000)]));
         if (page.error || lifetime.signal.aborted) return;
         store.recordContent(agentId, at, page.entries.filter(entry => entry.turnId === turnId).map(entry => entry.item),
-          page.agent ? statsAgentMetadata(page.agent) : undefined);
+          page.agent ? statsAgentMetadata(page.agent) : undefined, recorded);
       }).catch(() => {}).finally(() => pending.delete(task));
       pending.add(task);
     }),

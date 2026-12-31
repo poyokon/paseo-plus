@@ -1,5 +1,13 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { useSyncExternalStore } from "react";
+import {
+  createContext,
+  createElement,
+  useContext,
+  useSyncExternalStore,
+  type ComponentType,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 import {
   nextPromptSubscription,
   PENDING_ELIGIBLE_TTL_MS,
@@ -16,6 +24,21 @@ export type StoreSubscriptionClient = Pick<PluginClientContext, "subscribe">;
 
 export interface ConnectNextPromptStoreOptions {
   onEligible?: EligibleNextPromptListener;
+}
+
+export interface NextPromptStore {
+  getAgentState(agentId: string): AgentSuggestionState | undefined;
+  getAllStates(): readonly AgentSuggestionState[];
+  subscribeStore(listener: () => void): () => void;
+  subscribeEligible(listener: EligibleNextPromptListener): () => void;
+  subscribeEligibleInvalidation(listener: EligibleInvalidationListener): () => void;
+  applyEvent(event: NextPromptEvent): void;
+  clear(): void;
+}
+
+interface InternalNextPromptStore extends NextPromptStore {
+  beginConnection(): number;
+  isCurrentConnection(token: number): boolean;
 }
 
 type AgentId = string;
@@ -80,111 +103,223 @@ export function logNextPromptClient(payload: Record<string, unknown>): void {
   }
 }
 
-const agentStates = new Map<string, AgentSuggestionState>();
-const listeners = new Set<() => void>();
-const eligibleListeners = new Set<EligibleNextPromptListener>();
-const eligibleInvalidationListeners = new Set<EligibleInvalidationListener>();
-let allStatesSnapshot: readonly AgentSuggestionState[] = [];
-
-function notify(): void {
-  allStatesSnapshot = Array.from(agentStates.values());
-  for (const listener of listeners) {
-    listener();
-  }
+export function createNextPromptStore(): NextPromptStore {
+  return createInternalNextPromptStore();
 }
 
-function notifyEligible(event: EligibleNextPromptEvent): void {
-  for (const listener of eligibleListeners) {
-    listener(event);
-  }
-}
+function createInternalNextPromptStore(): InternalNextPromptStore {
+  const agentStates = new Map<string, AgentSuggestionState>();
+  const listeners = new Set<() => void>();
+  const eligibleListeners = new Set<EligibleNextPromptListener>();
+  const eligibleInvalidationListeners = new Set<EligibleInvalidationListener>();
+  let allStatesSnapshot: readonly AgentSuggestionState[] = [];
+  let connectionSeq = 0;
 
-function notifyEligibleInvalidated(agentId: string): void {
-  for (const listener of eligibleInvalidationListeners) {
-    listener(agentId);
-  }
-}
-
-function applyEvent(event: NextPromptEvent): void {
-  switch (event.kind) {
-    case "snapshot": {
-      logNextPromptClient({
-        event: "sub.event",
-        kind: event.kind,
-        agent: null,
-        status: null,
-        count: event.items.length,
-      });
-      agentStates.clear();
-      for (const item of event.items) {
-        agentStates.set(item.agentId, item);
-      }
-      for (const item of event.items) {
-        notifyEligibleInvalidated(item.agentId);
-      }
-      notify();
-      return;
+  function notify(): void {
+    allStatesSnapshot = Array.from(agentStates.values());
+    for (const listener of listeners) {
+      listener();
     }
-    case "upsert": {
-      logNextPromptClient({
-        event: "sub.event",
-        kind: event.kind,
-        agent: shortAgentId(event.item.agentId),
-        status: event.item.status,
-        count: event.item.suggestions.length,
-      });
-      agentStates.set(event.item.agentId, event.item);
-      notifyEligibleInvalidated(event.item.agentId);
-      notify();
-      return;
+  }
+
+  function notifyEligible(event: EligibleNextPromptEvent): void {
+    for (const listener of eligibleListeners) {
+      listener(event);
     }
-    case "remove": {
-      logNextPromptClient({
-        event: "sub.event",
-        kind: event.kind,
-        agent: shortAgentId(event.agentId),
-        status: null,
-        count: 0,
-      });
-      notifyEligibleInvalidated(event.agentId);
-      if (agentStates.delete(event.agentId)) {
+  }
+
+  function notifyEligibleInvalidated(agentId: string): void {
+    for (const listener of eligibleInvalidationListeners) {
+      listener(agentId);
+    }
+  }
+
+  function applyEvent(event: NextPromptEvent): void {
+    switch (event.kind) {
+      case "snapshot": {
+        logNextPromptClient({
+          event: "sub.event",
+          kind: event.kind,
+          agent: null,
+          status: null,
+          count: event.items.length,
+        });
+        agentStates.clear();
+        for (const item of event.items) {
+          agentStates.set(item.agentId, item);
+        }
+        for (const item of event.items) {
+          notifyEligibleInvalidated(item.agentId);
+        }
         notify();
+        return;
       }
-      return;
-    }
-    case "eligible": {
-      logNextPromptClient({
-        event: "sub.event",
-        kind: event.kind,
-        agent: shortAgentId(event.agentId),
-        status: null,
-        count: 0,
-      });
-      notifyEligible(event);
-      return;
+      case "upsert": {
+        logNextPromptClient({
+          event: "sub.event",
+          kind: event.kind,
+          agent: shortAgentId(event.item.agentId),
+          status: event.item.status,
+          count: event.item.suggestions.length,
+        });
+        agentStates.set(event.item.agentId, event.item);
+        notifyEligibleInvalidated(event.item.agentId);
+        notify();
+        return;
+      }
+      case "remove": {
+        logNextPromptClient({
+          event: "sub.event",
+          kind: event.kind,
+          agent: shortAgentId(event.agentId),
+          status: null,
+          count: 0,
+        });
+        notifyEligibleInvalidated(event.agentId);
+        if (agentStates.delete(event.agentId)) {
+          notify();
+        }
+        return;
+      }
+      case "eligible": {
+        logNextPromptClient({
+          event: "sub.event",
+          kind: event.kind,
+          agent: shortAgentId(event.agentId),
+          status: null,
+          count: 0,
+        });
+        notifyEligible(event);
+        return;
+      }
     }
   }
-}
 
-export function subscribeStore(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
+  function clear(): void {
+    if (agentStates.size > 0) {
+      agentStates.clear();
+      notify();
+    }
+  }
+
+  return {
+    getAgentState(agentId: string) {
+      return agentStates.get(agentId);
+    },
+    getAllStates() {
+      return allStatesSnapshot;
+    },
+    subscribeStore(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    subscribeEligible(listener: EligibleNextPromptListener) {
+      eligibleListeners.add(listener);
+      return () => {
+        eligibleListeners.delete(listener);
+      };
+    },
+    subscribeEligibleInvalidation(listener: EligibleInvalidationListener) {
+      eligibleInvalidationListeners.add(listener);
+      return () => {
+        eligibleInvalidationListeners.delete(listener);
+      };
+    },
+    applyEvent,
+    clear,
+    beginConnection() {
+      connectionSeq += 1;
+      return connectionSeq;
+    },
+    isCurrentConnection(token: number) {
+      return connectionSeq === token;
+    },
   };
 }
 
-export function subscribeEligible(listener: EligibleNextPromptListener): () => void {
-  eligibleListeners.add(listener);
-  return () => {
-    eligibleListeners.delete(listener);
+const EMPTY_STATES: readonly AgentSuggestionState[] = [];
+const noopUnsub = () => {};
+const emptyStore: NextPromptStore = {
+  getAgentState: () => undefined,
+  getAllStates: () => EMPTY_STATES,
+  subscribeStore: () => noopUnsub,
+  subscribeEligible: () => noopUnsub,
+  subscribeEligibleInvalidation: () => noopUnsub,
+  applyEvent() {},
+  clear() {},
+};
+
+const clientStores = new WeakMap<StoreSubscriptionClient, InternalNextPromptStore>();
+const NextPromptStoreContext = createContext<NextPromptStore | null>(null);
+
+function getInternalStore(client: StoreSubscriptionClient): InternalNextPromptStore {
+  let store = clientStores.get(client);
+  if (!store) {
+    store = createInternalNextPromptStore();
+    clientStores.set(client, store);
+  }
+  return store;
+}
+
+export function getNextPromptStore(client: StoreSubscriptionClient): NextPromptStore {
+  return getInternalStore(client);
+}
+
+function isNextPromptStore(
+  value: StoreSubscriptionClient | NextPromptStore,
+): value is NextPromptStore {
+  return typeof (value as NextPromptStore).applyEvent === "function";
+}
+
+function resolveStore(clientOrStore: StoreSubscriptionClient | NextPromptStore): NextPromptStore {
+  return isNextPromptStore(clientOrStore) ? clientOrStore : getNextPromptStore(clientOrStore);
+}
+
+export function NextPromptStoreProvider({
+  store,
+  children,
+}: {
+  store: NextPromptStore;
+  children: ReactNode;
+}): ReactElement {
+  return createElement(NextPromptStoreContext.Provider, { value: store }, children);
+}
+
+export function withNextPromptStore<Props extends object>(
+  client: StoreSubscriptionClient,
+  Component: ComponentType<Props>,
+): ComponentType<Props> {
+  const store = getNextPromptStore(client);
+  return function NextPromptSurface(props: Props) {
+    return createElement(
+      NextPromptStoreContext.Provider,
+      { value: store },
+      createElement(Component, props),
+    );
   };
 }
 
-export function subscribeEligibleInvalidation(listener: EligibleInvalidationListener): () => void {
-  eligibleInvalidationListeners.add(listener);
-  return () => {
-    eligibleInvalidationListeners.delete(listener);
-  };
+export function subscribeStore(
+  listener: () => void,
+  clientOrStore: StoreSubscriptionClient | NextPromptStore,
+): () => void {
+  return resolveStore(clientOrStore).subscribeStore(listener);
+}
+
+export function subscribeEligible(
+  listener: EligibleNextPromptListener,
+  clientOrStore: StoreSubscriptionClient | NextPromptStore,
+): () => void {
+  return resolveStore(clientOrStore).subscribeEligible(listener);
+}
+
+export function subscribeEligibleInvalidation(
+  listener: EligibleInvalidationListener,
+  clientOrStore: StoreSubscriptionClient | NextPromptStore,
+): () => void {
+  return resolveStore(clientOrStore).subscribeEligibleInvalidation(listener);
 }
 
 interface AgentFocusInspection {
@@ -589,19 +724,29 @@ export function createEligiblePredictionController(
   };
 }
 
-export function getAgentState(agentId: string): AgentSuggestionState | undefined {
-  return agentStates.get(agentId);
+export function getAgentState(
+  agentId: string,
+  clientOrStore: StoreSubscriptionClient | NextPromptStore,
+): AgentSuggestionState | undefined {
+  return resolveStore(clientOrStore).getAgentState(agentId);
 }
 
-export function getAllStates(): readonly AgentSuggestionState[] {
-  return allStatesSnapshot;
+export function getAllStates(
+  clientOrStore: StoreSubscriptionClient | NextPromptStore,
+): readonly AgentSuggestionState[] {
+  return resolveStore(clientOrStore).getAllStates();
 }
 
-export function useAgentSuggestions(agentId: string): AgentSuggestionState | undefined {
+export function useAgentSuggestions(
+  agentId: string,
+  clientOrStore?: StoreSubscriptionClient | NextPromptStore,
+): AgentSuggestionState | undefined {
+  const contextStore = useContext(NextPromptStoreContext);
+  const resolved = clientOrStore ? resolveStore(clientOrStore) : (contextStore ?? emptyStore);
   return useSyncExternalStore(
-    subscribeStore,
-    () => getAgentState(agentId),
-    () => getAgentState(agentId),
+    resolved.subscribeStore,
+    () => resolved.getAgentState(agentId),
+    () => resolved.getAgentState(agentId),
   );
 }
 
@@ -609,15 +754,21 @@ export function connectNextPromptStore(
   client: StoreSubscriptionClient,
   options?: ConnectNextPromptStoreOptions,
 ): () => void {
+  const store = getInternalStore(client);
+  const connectionToken = store.beginConnection();
   const unsubscribeEligible = options?.onEligible
-    ? subscribeEligible(options.onEligible)
+    ? store.subscribeEligible(options.onEligible)
     : null;
+  let stopped = false;
 
   const handle = client.subscribe(
     nextPromptSubscription,
     {},
     (event) => {
-      applyEvent(event);
+      if (stopped || !store.isCurrentConnection(connectionToken)) {
+        return;
+      }
+      store.applyEvent(event);
     },
     {
       onClosed(closed) {
@@ -642,11 +793,14 @@ export function connectNextPromptStore(
   );
 
   return () => {
+    if (stopped) {
+      return;
+    }
+    stopped = true;
     unsubscribeEligible?.();
     handle();
-    if (agentStates.size > 0) {
-      agentStates.clear();
-      notify();
+    if (store.isCurrentConnection(connectionToken)) {
+      store.clear();
     }
   };
 }

@@ -844,11 +844,19 @@ export class RemoteDockerRuntime {
       })()
       : `docker compose -p '${project}' down -v --remove-orphans`;
     if (run.previewMarker && !/^[0-9a-f-]{36}$/.test(run.previewMarker)) throw new Error("无效的预览标记");
-    const guard = run.previewMarker
-      ? `if [ ! -e '${remoteDir}' ]; then ids=$(docker ps -aq --filter 'label=com.docker.compose.project=${project}') && [ -z "$ids" ] && exit 0; exit 1; fi; [ ! -L '${remoteDir}' ] && [ ! -L '${remoteDir}/compose.paseo.override.yml' ] && [ "$(head -n 1 '${remoteDir}/compose.paseo.override.yml')" = '# factory-lease ${run.previewMarker}' ] || exit 1; `
-      : "";
-    await this.execImpl("ssh", sshArgs(target,
-      guard + `if [ -d '${remoteDir}' ]; then cd '${remoteDir}' && ${downCommand} && cd / && rm -rf '${remoteDir}'; else docker compose -p '${project}' down -v --remove-orphans; fi`), {
+    const cleanup = `cd '${remoteDir}' && ${downCommand} && cd / && rm -rf '${remoteDir}'`;
+    const command = run.previewMarker
+      ? [
+          `if [ ! -e '${remoteDir}' ]; then`,
+          `ids=$(docker ps -aq --filter 'label=com.docker.compose.project=${project}') || exit 1;`,
+          `[ -z "$ids" ] && exit 0; echo 'Preview 目录缺失但容器仍存在，无法确认归属' >&2; exit 1; fi;`,
+          `[ ! -L '${remoteDir}' ] && [ ! -L '${remoteDir}/compose.paseo.override.yml' ] &&`,
+          `[ "$(head -n 1 '${remoteDir}/compose.paseo.override.yml')" = '# factory-lease ${run.previewMarker}' ] ||`,
+          `{ echo 'Preview 租约标记缺失或不匹配，已跳过清理' >&2; exit 1; };`,
+          cleanup,
+        ].join(" ")
+      : `if [ -d '${remoteDir}' ]; then ${cleanup}; else docker compose -p '${project}' down -v --remove-orphans; fi`;
+    await this.execImpl("ssh", sshArgs(target, command), {
       timeout: 45_000,
     });
     this.depHashes.delete(slug);

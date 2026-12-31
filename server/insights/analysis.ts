@@ -60,7 +60,7 @@ export async function reportFor(paseo: PaseoApi, job: Job, engine: Engine, previ
   const context = previous && { summary: previous.summary, issues: previous.issues.map(i => [i.category, i.state]) };
   const prompt = sandbox + "复盘执行质量，给出亮点、下一步、局限和问题。category 从错误与失败、重复与循环、执行效率、任务协作、交付质量中选择。confidence 为 0 到 100。每条 evidence 必须填本次轨迹的 seq 数字。\n" +
     JSON.stringify({ context, records: sample.map(({ seq, role, text }) => ({ seq, role, text })) });
-  const { value, ...meta } = await analyze(paseo, engine, agent.workspaceId, prompt, analysisSchema, signal);
+  const { value, ...meta } = await analyze(paseo, engine, prompt, analysisSchema, signal);
   return { ...value, ...meta, id: job.id, at: Date.now(), coverage:{...totals,limited}, source: agent.id, title, cursor, incremental: !!previous,
     project: mask(project?.projectName || basename(agent.cwd) || "未命名").slice(0, 160),
     limits: (limited ? "轨迹已抽样。 " + value.limits : value.limits).slice(0, 1600),
@@ -77,12 +77,11 @@ export async function suggest(paseo: PaseoApi, job: Job, state: Insights, signal
   const days = job.days!;
   const reports = state.reports.filter(inRange(days, Date.now()));
   if (reports.length < 2) throw new InsightError("至少需要 2 份报告才能写建议");
-  const workspace = state.settings.engine.kind === "grok" ? null : (await withAbort(paseo.agents.ref(reports[0].source).refresh(), signal))?.agent.workspaceId;
   const rows = reports.map((r, index) => ({ index, project: r.project, agent: reports.findIndex(a => a.source === r.source), summary: r.summary.slice(0, 300),
     health: r.health, findings: r.issues.filter(i => i.state !== "误判").map(i => [i.category.slice(0,40), i.priority, i.state, i.fix.slice(0,70)]).slice(0,6) }));
   await generate(job.title);
   const prompt = sandbox + "汇总跨 Agent 报告（从新到旧），识别新增、反复与改善趋势，benefit 用高收益、中收益或小收益，cost 用小改动、中等投入或大工程，type 用写进说明、调整流程、改 Profile、项目配置、改代码或补工具。给出行动和可写入 AGENTS.md 的规则。每条建议提供 why 原因、steps 步骤、projects 项目、instruction 规则、task 可交付任务。用 themes 列出反复问题及 detail，wins 和 watch 分别列亮点和注意事项。refs 仅使用报告 index。\n";
-  const { value, ...meta } = await analyze(paseo, state.settings.engine, workspace, prompt + JSON.stringify(rows), synthesisSchema, signal);
+  const { value, ...meta } = await analyze(paseo, state.settings.engine, prompt + JSON.stringify(rows), synthesisSchema, signal);
   return { ...value, ...meta, id: job.id, days, reportCount: reports.length, at: Date.now(), items: value.items.map(item => ({
     ...item, refs: [...new Set(item.refs)].map(index => {
       if (!reports[index]) throw new InsightError("无效的报告引用");

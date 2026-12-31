@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,9 +11,10 @@ import { registerLocalTs } from "../../test-support/local-ts.mjs";
 const loader = registerLocalTs();
 const { InsightStore } = await import("./store");
 const { InsightService, registerInsights } = await import("./service");
+const { reportFor } = await import("./analysis");
 const { grok, marker, readMode, isolatedEnv } = await import("./engine");
 const { mask, clean } = await import("./privacy");
-const { active, settingsSchema, defaults, inRange } = await import("../../shared/insights");
+const { active, settingsSchema, defaults, inRange, getDirectory, getInsightsRoot } = await import("../../shared/insights");
 loader.deregister();
 
 test("preserve titles and prose around explicit credential assignments", () => {
@@ -61,20 +62,30 @@ test("isolated Grok removes temporary prompts and session data on success and fa
 
 async function fixture(t: import("node:test").TestContext) {
   const dir = await mkdtemp(join(tmpdir(),"insights-test-"));
+  const previous = process.env.PASEO_PLUS_DATA_DIR;
+  process.env.PASEO_PLUS_DATA_DIR = dir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+    else process.env.PASEO_PLUS_DATA_DIR = previous;
+  });
   const service = new InsightService(new InsightStore(dir));
+  const path = join(await realpath(dir), "insights-workspace");
+  const workspaces = new Map<string, {id:string; background:boolean; metadata:Record<string,string>;
+    projectRootPath:string; workspaceDirectory:string; archivingAt?:string}>();
   t.after(async () => { await service.close(); await rm(dir,{recursive:true,force:true}); });
-  const calls = { isolated:true, marked:true, provider:"", final:"", pending:false,
+  const calls = { misplaced:false, shells:0, loseWorkspace:false, failList:false, createdIn:[] as string[], isolated:true, marked:true, provider:"", final:"", pending:false,
     unsafeRuntime:false, changed:false, subscriptions:0,
     modes:[{id:"plan"}] as {id:string;isUnattended?:boolean}[], mode:"plan", archived:0, prompts:[] as string[], busy:false, sends:0, reads:0, wait:false, release:()=>{} };
   const profile = { id:"p", provider:"codex", name:"主管", model:"example", modeId:"auto" };
-  const agent = () => ({currentModeId:calls.mode,provider:calls.provider || profile.provider,
+  const agent = (workspaceId:string) => ({workspaceId:calls.misplaced ? "bot-a" : workspaceId,currentModeId:calls.mode,provider:calls.provider || profile.provider,
     availableModes:calls.unsafeRuntime?[{id:calls.mode,isUnattended:true}]:[],
     metadata:calls.marked ? {[marker]:"1"} : {},background:calls.isolated,pendingPermissions:calls.pending ? [{}] : []});
   const fake = {
+    hosts:{ list:async () => ({self:{serverId:"host"}}) },
     config:{ get:async () => ({config:{agentProfiles:[profile]}}) },
     providers:{listModes:async () => ({modes:calls.modes})},
     agents:{ref:(id:string) => ({
-      refresh:async () => ({agent:{id,title:"sample",cwd:"sample",workspaceId:"demo",status:"idle",
+      refresh:async () => ({project:{projectName:"original-"+id},agent:{id,title:"sample",cwd:"sample",workspaceId:"bot-"+id,status:"idle",
         pendingPermissions:calls.busy ? [{id:"x"}] : []}}),
       send:async (_:string,options:{activeTurnBehavior:string}) => {assert.equal(options.activeTurnBehavior,"queue");calls.sends++;},
       timeline:{refetch:async () => {
@@ -84,27 +95,49 @@ async function fixture(t: import("node:test").TestContext) {
             {type:"user_message",text:"password=sample_hidden"}}))};
       }},
     })},
-    workspaces:{ref:() => ({agents:{create:async (input:{config:{modeId:string;toolPolicy:unknown;mcpServers:unknown;systemPrompt:string};prompt?:string}) => {
+    workspaces:{
+      list:async ({filter,page}:{filter?:{includeBackground?:boolean};page?:{cursor?:string}}={}) => {
+        if (calls.failList) throw new Error("unavailable");
+        if (!filter?.includeBackground) return {entries:[]};
+        if (!page?.cursor) return {entries:[],pageInfo:{hasMore:true,nextCursor:"next"}};
+        return {entries:[...workspaces.values()],pageInfo:{hasMore:false}};
+      },
+      create:async (input: {source:unknown; background:boolean; metadata:Record<string,string>}) => {
+        assert.deepEqual(input.source,{kind:"directory",path});
+        assert.equal(input.background,true);
+        assert.deepEqual(input.metadata,{[marker]:"1"});
+        const id = "isolated-"+calls.shells++;
+        await delay(5);
+        workspaces.set(id,{id,background:input.background,metadata:input.metadata,projectRootPath:path,workspaceDirectory:path});
+        return {id};
+      },
+      ref:(workspaceId:string) => ({refresh:async () => workspaces.get(workspaceId) ?? null,agents:{create:async (input:{config:{modeId:string;toolPolicy:unknown;mcpServers:unknown;systemPrompt:string};prompt?:string}) => {
+      if (calls.loseWorkspace) {
+        calls.loseWorkspace = false;
+        workspaces.delete(workspaceId);
+        throw new Error("archived");
+      }
+      calls.createdIn.push(workspaceId);
       assert.equal(input.config.modeId,readMode(calls.modes,profile.provider));
       assert.deepEqual(input.config.toolPolicy,{preapproved:[]});
       assert.deepEqual(input.config.mcpServers,{});
       assert.match(input.config.systemPrompt,/只读.*不使用任何工具/);
       assert.equal(input.prompt,undefined);
       let update: ((event:unknown)=>void) | undefined;
-      return {id:"child",subscribe:(listener:(event:unknown)=>void)=>{
+      return {id:calls.createdIn.length === 1 ? "child" : randomUUID(),subscribe:(listener:(event:unknown)=>void)=>{
           calls.subscriptions++;
           update=listener;
           return ()=>{calls.subscriptions--;update=undefined;};
         },archive:async () => {calls.archived++;},
-        refresh:async () => ({agent:agent()}),
+        refresh:async () => ({agent:agent(workspaceId)}),
         run:async (prompt:string) => {
           calls.prompts.push(prompt);
-          if (calls.changed) update?.({kind:"upsert",agent:{...agent(),currentModeId:"full-access"}});
+          if (calls.changed) update?.({kind:"upsert",agent:{...agent(workspaceId),currentModeId:"full-access"}});
           if (calls.wait) await new Promise<void>(resolve => {calls.release=resolve;});
           const answer = prompt.includes("汇总跨 Agent") ? {summary:"共性",themes:[{theme:"遗漏",detail:"缺少验证"}],wins:["准确"],watch:["时效"],items:[{why:"风险",steps:["验证"],instruction:"规则",task:"测试任务",projects:["sample"],theme:"测试",trend:"反复",benefit:"稳定",cost:"低",type:"规范",action:"复测",rule:"覆盖失败路径",refs:[0,1]}]} :
             {summary:"token=sample_hidden",health:"受阻",confidence:80,highlights:[],next:["复测"],limits:"抽样",
               issues:[{priority:"高",category:"测试",detail:"失败",fix:"复测",evidence:1}]};
-          return {status:"idle",lastMessage:JSON.stringify(answer),final:{...agent(),currentModeId:calls.final || calls.mode}};
+          return {status:"idle",lastMessage:JSON.stringify(answer),final:{...agent(workspaceId),currentModeId:calls.final || calls.mode}};
         }};
     }}})},
   } as unknown as PaseoApi;
@@ -117,7 +150,7 @@ async function fixture(t: import("node:test").TestContext) {
     }
     throw new Error("queue stalled");
   }
-  return {service,dir,calls,start,fake,finish,profile};
+  return {service,dir,calls,start,fake,finish,profile,workspaces};
 }
 
 test("serialize jobs, persist feedback and cite only source records and real reports", async t => {
@@ -126,6 +159,7 @@ test("serialize jobs, persist feedback and cite only source records and real rep
   await Promise.all([start(),start("b")]);
   const state = await finish();
   assert.equal(state.reports.length,2,JSON.stringify(state.jobs));
+  assert.deepEqual(state.reports.map(r => [r.source,r.project]).sort(),[["a","original-a"],["b","original-b"]]);
   assert.deepEqual(state.reports[0].coverage,{rows:6,tools:5,turns:3,limited:false});
   assert.equal(calls.archived,2);
   const {id,issues} = state.reports[0];
@@ -135,6 +169,12 @@ test("serialize jobs, persist feedback and cite only source records and real rep
   await service.change(fake,{op:"feedback",id,index:0,state:"已解决"});
   await service.change(fake,{op:"suggest",days:7});
   const [advice] = (await finish()).advice;
+  assert.equal(calls.archived,3);
+  assert.equal(calls.subscriptions,0);
+  assert.equal(calls.createdIn.filter(id => id === "bot-a" || id === "bot-b").length,0);
+  assert.equal(calls.createdIn.length,3);
+  assert.deepEqual(calls.createdIn,Array(3).fill("isolated-0"));
+  assert.equal(calls.shells,1);
   assert.ok(calls.prompts.every(p => /默认沙箱.*EPERM.*放行重试.*不得判定为低效试错或缺陷/.test(p)));
   assert.deepEqual(advice.items[0].refs,state.reports.map(r=>r.id));
   await service.change(fake,{op:"decide",id:advice.id,index:0,state:"已采纳"});
@@ -152,6 +192,94 @@ test("serialize jobs, persist feedback and cite only source records and real rep
   calls.busy=false;
   await service.change(fake,send);
   assert.equal(calls.sends,1);
+});
+
+test("concurrent analyses reuse one verified workspace across API handles and recover after archive", async t => {
+  const {fake,calls,workspaces} = await fixture(t);
+  const run = (source:string) => reportFor({...fake}, {source,id:randomUUID(),at:Date.now(),stage:"排队",title:"test"},
+    {kind:"auto"}, undefined, new AbortController().signal, async () => {});
+  const batch = () => Promise.all(["a","b","c"].map(run));
+  await batch();
+  assert.equal(calls.shells,1);
+  assert.deepEqual(calls.createdIn,Array(3).fill("isolated-0"));
+  workspaces.get("isolated-0")!.archivingAt = new Date().toISOString();
+  await batch();
+  assert.equal(calls.shells,2);
+  assert.deepEqual(calls.createdIn.slice(3),Array(3).fill("isolated-1"));
+  workspaces.get("isolated-1")!.workspaceDirectory = "other";
+  await run("d");
+  assert.equal(calls.createdIn.at(-1),"isolated-2");
+  calls.loseWorkspace = true;
+  await run("e");
+  assert.equal(calls.createdIn.at(-1),"isolated-3");
+  assert.equal(calls.archived,8);
+  assert.equal(calls.prompts.length,8);
+});
+
+test("workspace discovery fails closed and releases a failed lookup for retry", async t => {
+  const {calls,start,finish} = await fixture(t);
+  calls.failList = true;
+  await start();
+  assert.equal((await finish()).jobs[0].stage,"失败");
+  assert.equal(calls.shells,0);
+  assert.deepEqual(calls.createdIn,[]);
+  calls.failList = false;
+  await start();
+  assert.equal((await finish()).reports.length,1);
+  assert.equal(calls.shells,1);
+});
+
+test("a misplaced child is archived before receiving any trace", async t => {
+  const {calls,start,finish} = await fixture(t);
+  calls.misplaced = true;
+  await start();
+  const state = await finish();
+  assert.equal(state.jobs[0].stage,"失败");
+  assert.equal(state.reports.length,0);
+  assert.equal(calls.prompts.length,0);
+  assert.equal(calls.archived,1);
+  assert.equal(calls.subscriptions,0);
+});
+
+test("insights directory excludes archived analysis children and isolated workspace even with partial flags", async t => {
+  const {dir, fake, start, finish, workspaces} = await fixture(t);
+  await start();
+  await finish();
+  const handlers = new Map<unknown,(input:unknown,context:unknown)=>Promise<unknown>>();
+  const stop = registerInsights({
+    handle(contract:unknown, handler:(input:unknown,context:unknown)=>Promise<unknown>) { handlers.set(contract,handler); },
+    addHook:() => () => {},
+  } as unknown as Parameters<typeof registerInsights>[0]);
+  t.after(stop);
+  const isolated = workspaces.get("isolated-0")!;
+  const paseo = {
+    ...fake,
+    agents:{list:async () => ({entries:[
+      {agent:{id:"source",cwd:"project"}},
+      {agent:{id:"child",cwd:isolated.workspaceDirectory,metadata:{[marker]:"1"},archivedAt:"archived"}},
+    ],pageInfo:{hasMore:false}})},
+    workspaces:{list:async () => ({entries:[
+      {id:"visible",name:"Visible"}, isolated, {...isolated,background:false}, {id:"other",background:true},
+    ]})},
+  };
+  const root = await handlers.get(getInsightsRoot)!({}, {paseo});
+  assert.equal(root,join(await realpath(dir),"insights-workspace"));
+  assert.equal(root,isolated.projectRootPath);
+  const result = getDirectory.output.parse(await handlers.get(getDirectory)!({}, {paseo}));
+  assert.deepEqual(result.agents.map(agent => agent.id),["source"]);
+  assert.deepEqual(result.workspaces,[{id:"visible",name:"Visible"}]);
+});
+
+test("a workspace claimed by either bot plugin is never reused", async t => {
+  const {calls,workspaces,start,finish} = await fixture(t);
+  await start();
+  await finish();
+  for (const key of ["paseo-bots.bot","paseo-plus.bot-id"]) {
+    workspaces.get(calls.createdIn.at(-1)!)!.metadata[key] = "owner";
+    await start();
+    await finish();
+  }
+  assert.deepEqual(calls.createdIn,["isolated-0","isolated-1","isolated-2"]);
 });
 
 test("reject mode fallback before sending, auto is opt-in with cooldown", async t => {

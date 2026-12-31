@@ -16,6 +16,7 @@ const { mockBotHost } = await import("./bot-host");
 const { BotService, registerBots } = await import("../server/bots/service");
 const { BotStore } = await import("../server/bots/store");
 const shared = await import("../shared/bots");
+const upstreamContracts = await import("../shared/upstream-bots");
 const botMessages = await import("../shared/bot-messages");
 const factory = await import("../shared/factory");
 const cards = await import("../shared/factory-card");
@@ -60,7 +61,7 @@ async function until<T>(read: () => T | undefined): Promise<T> {
   throw new Error("UI fixture did not reach the expected state");
 }
 
-async function setup(t: TestContext, theme = light, width = 375, nativeChat = true) {
+async function setup(t: TestContext, theme = light, width = 375, nativeChat = true, web = true) {
   const root = await mkdtemp(join(tmpdir(), "bot-draft-ui-"));
   let disposeUi: (() => Promise<void>) | undefined;
   t.after(async () => {
@@ -259,7 +260,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   const scope = { globalThis: { localStorage: {
     getItem: (key: string) => storage.get(key) ?? null,
     setItem: (key: string, value: string) => storage.set(key, value),
-  }, document: webDocument, location, navigation: route,
+  }, document: web ? webDocument : undefined, location, navigation: route,
     addEventListener(name: string, callback: (event: { clientX: number }) => void) { pointers.set(name, callback); },
     removeEventListener(name: string, callback: (event: { clientX: number }) => void) {
       if (pointers.get(name) === callback) pointers.delete(name);
@@ -331,7 +332,11 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
     }
     return handles.get(id);
   }
+  const bindings = new Map<string, import("../shared/upstream-bots").UpstreamBinding>();
+  let avatarKeySource: "saved" | "environment" | "none" = "saved";
+  const avatarKeyCalls: Array<string | null> = [];
   const mods: Record<string, unknown> = {
+    "../../shared/upstream-bots": upstreamContracts,
     react: { ...renderer.react, memo: <T,>(component: T) => component }, "react/jsx-runtime": renderer.reactRuntime,
     "react-native": { ...widgets(["Modal", "Image", "ScrollView", "Text", "View", "Pressable", "ActivityIndicator", "KeyboardAvoidingView", "Switch"]),
       StyleSheet: { hairlineWidth: 1 }, TextInput: widget("TextInput"),
@@ -341,7 +346,7 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       useWindowDimensions: () => ({ width, height: 812 }) },
     "@getpaseo/plugin/client/ui": {
       ...(nativeChat ? widgets(["AgentChat"]) : {}),
-      ...widgets(["Combobox", "Icon", "ProviderIcon", "TextInput", "ScrollView", "SettingsCard", "SettingsSelect", "SettingsSection", "SettingsInput"]),
+      ...widgets(["Combobox", "Icon", "ProviderIcon", "TextInput", "ScrollView", "SettingsCard", "SettingsSelect", "SettingsSection", "SettingsInput", "SettingsSwitch"]),
       SidebarRow: ({ id, icon, label, onPress, active, trailing }: VNode["props"]) => ({
         type: "SidebarRow", key: null, props: { id, icon, label, active, children: [
           { type: "Pressable", key: null, props: { onPress, accessibilityLabel: label, children: label } }, trailing,
@@ -362,10 +367,24 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
         }).filter(a => query.where(a));
         return matches.map(agent => query.groupBy(agent));
       },
-      useRpc: (contract: { name: string }) => async () => {
+      useRpc: (contract: { name: string }) => async (input: unknown) => {
+        if (contract.name === "bots.upstream.list") return { bots: [{ id: "original", name: "原版助手", provider: "codex" }], bindings: [...bindings.values()] };
+        if (contract.name === "bots.upstream.save") {
+          const binding = upstreamContracts.upstreamBindingSchema.parse(input);
+          bindings.set(binding.botId, binding);
+          return binding;
+        }
+        if (contract.name === "bots.upstream.delete") return bindings.delete((input as { botId: string }).botId);
         if (contract.name === "bots.avatar.generate") return { id: "b".repeat(32) };
         if (contract.name === "bots.avatar.preview") return { state: "ready", image: "fixture" };
         if (contract.name === "bots.avatar.apply") return { id: "b".repeat(32) };
+        if (contract.name === shared.avatarKeyStatusRpc.name) return { source: avatarKeySource };
+        if (contract.name === shared.saveAvatarKeyRpc.name) {
+          const next = (input as { key: string | null }).key;
+          avatarKeyCalls.push(next);
+          avatarKeySource = next ? "saved" : "none";
+          return { source: avatarKeySource };
+        }
         throw new Error("Unexpected RPC");
       },
       useComposer: () => composer, useComposers: () => composerSnapshot, useNewWorkspace: () => ({ host }),
@@ -396,11 +415,21 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
         } },
       }),
     },
-    "@tanstack/react-query": { useQuery, useQueryClient: () => ({ setQueryData() {} }) },
+    "@tanstack/react-query": {
+      useQuery,
+      useQueryClient: () => ({
+        async cancelQueries() {},
+        setQueryData(queryKey: unknown, data: unknown) {
+          const cached = queries.get(JSON.stringify(queryKey));
+          if (cached) cached.data = data;
+        },
+      }),
+    },
     "../../shared/factory": factory, "../../shared/factory-card": cards,
     "../../shared/quick-choices": choices, "../../shared/rich-reply": rich, "../quick-choices/model": choiceModel,
     "../rich-reply/card": { RichReplyCardContent: widget("RichCard") },
     "../factory/conversation-card": { ConversationCard: widget("FactoryCard") },
+    "../insights/projects": { useVisibleProjects: () => [] },
     "../factory/store": { useFactoryFeed: () => ({ runs: [] }) },
     "./management-tabs": { BotMemoryTab: widget("Memory"), BotSchedulesTab: widget("Schedules") },
     "../../shared/bot-messages": botMessages, "../../shared/bots": shared, "./tokens": tokens, "../ui/tokens": tokens,
@@ -452,14 +481,21 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
   load("./DispatchProgress", "../client/bots/DispatchProgress.tsx");
   load("./chat-pane", "../client/bots/chat-pane.tsx");
   for (const name of ["BotPanel", "BotSidebar", "BotsSurface"]) load("./" + name, "../client/bots/" + name + ".tsx");
+  mods["../outline/panel"] = { OutlinePanel: widget("OutlinePanel") };
   load("./panel", "../client/bots/panel.tsx");
+  load("./use-upstream", "../client/bots/use-upstream.ts");
+  load("./upstream-settings", "../client/bots/upstream-settings.tsx");
   const { BotsSettingsScreen } = load("./settings-screen", "../client/bots/settings-screen.tsx");
   const { BotsScreen } = load("./screen", "../client/bots/screen.tsx");
   load("../web", "../client/web.ts");
   load("./topic-picker", "../client/bots/topic-picker.tsx");
   const { BotComposer, BotShortcuts } = load("./quick-start", "../client/bots/quick-start.tsx");
-  const openScreen = (next: { params?: Record<string, string> }) => navigate(next.params, "screen",
-    webDocument.activeElement === managementButton ? managementButton : body);
+  let deferDraftRoute = false;
+  const openScreen = (next: { params?: Record<string, string> }) => {
+    const open = () => navigate(next.params, "screen", webDocument.activeElement === managementButton ? managementButton : body);
+    if (deferDraftRoute && next.params?.draftId) queueMicrotask(open);
+    else open();
+  };
   const launcher = launch.createBotLauncher(openScreen as Parameters<typeof launch.createBotLauncher>[0]);
   const screenProps = { host, theme, layout: { compact: width <= 375, platform: "web" }, launcher, openScreen: launcher.openScreen, openSettings() {},
       composers: ({ agentId }: { agentId: string }) => native && native.agent.id === agentId ? composerSnapshot : [],
@@ -509,16 +545,17 @@ async function setup(t: TestContext, theme = light, width = 375, nativeChat = tr
       emit({ held: false, items });
     },
     pointers, watchedStarts: () => watchedStarts, withMessages() { richMessages = true; }, withFailure() { failedTool = true; },
-    prefs, displayPrefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
+    bindings, avatarKeyCalls, prefs, displayPrefs, errors, reloads, settings() { settingsPage = true; }, getParams: () => params,
     showSidebar() { sidebar = true; },
     submitEditor: (value: typeof bot) => submitEditor(value),
     delayTopics() { delayTopics = true; },
+    delayDraftRoute() { deferDraftRoute = true; },
     setMissingHandle(value: boolean) { missingHandle = value; },
     anchor, failures, gate, attach, navigate, render, button, press, input, change, select, draft,
     openDraft() {
       webDocument.activeElement = otherButton;
       const active = launcher.getActive(host.id, bot.id);
-      press(active?.text && !active.fork && !active.operation ? bot.name + " · 继续草稿" : "新话题 " + bot.name);
+      press(active?.text && !active.fork && !active.operation ? bot.name + " · 草稿 · " + active.text : "新话题 " + bot.name);
       render();
     },
     pause(hook?: () => Promise<void>) { beforeRequest = hook; },
@@ -616,6 +653,21 @@ function style(node: VNode) {
   return node.props.style as Record<string, unknown>;
 }
 
+test("an uncached upstream sidebar click uses host navigation exactly once, including across hosts", async t => {
+  const h = await setup(t);
+  const ref = { kind: "agent" as const, hostId: "remote", id: "phone", key: '["remote","phone"]' };
+  h.launcher.openUpstream(ref);
+  const route = h.getParams();
+  assert.deepEqual(Object.keys(route), ["upstreamRequest"]);
+  h.render();
+  assert.deepEqual(h.opened, [{ serverId: ref.hostId, agentId: ref.id }]);
+  h.render();
+  h.navigate(route);
+  h.render();
+  assert.equal(h.opened.length, 1);
+  assert.deepEqual(h.errors, []);
+});
+
 test("panel avatar preview only updates the avatar after explicit confirmation", async t => {
   const h = await setup(t, light, 1000);
   const before = h.bot.avatar;
@@ -699,7 +751,7 @@ test("compact Bot editor uses a tall sheet, clear placeholders and explicit conf
   h.press("取消");
 });
 
-test("Bots settings omit sidebar controls and preserve legacy values when saving", async t => {
+test("Bots settings omit legacy sidebar controls and preserve legacy values when saving", async t => {
   const h = await setup(t);
   h.settings();
   const legacy = { companionLimit: 4, companionOrder: [h.bot.id], companionsCollapsed: true };
@@ -1140,15 +1192,14 @@ test("light 320px recovery renders stable check and continue controls through pe
   h.press("核对请求结果");
   h.press("返回 Bot 管理台");
   late.release();
-  await until(() => h.button(`${h.bot.name} · 查看首发回执`));
+  await until(() => !saved.busy || undefined);
   assert.equal(h.opened.length, 0);
   assert.equal(h.provider.sent.length, 1);
   assert.equal(h.provider.sent[0].text, "recover original");
-  assert.equal(saved.completed, true);
+  assert.equal(h.launcher.getDraft(h.host.id, h.bot.id, saved.id), undefined);
   assert.equal(saved.images, undefined);
   assert.ok(h.requests.every(request => request.submission.images?.[0].data === screenshot.data));
-  h.press(`${h.bot.name} · 查看首发回执`);
-  assert.match(collectText(h.render()), /首条消息已确认发送/);
+  assert.doesNotMatch(collectText(h.render()), /查看首发回执|关闭回执|首条消息已确认发送/);
 });
 
 test("light attachment views show progress and recover ready after a lost create reply without overwriting native input", async t => {
@@ -1312,6 +1363,86 @@ test("desktop chat keeps drafts on search, isolates topics and returns to A with
   assert.deepEqual(h.opened, [{ agentId: a.agentId, serverId: h.host.id }]);
 });
 
+test("unfinished drafts appear once inside their host's Bot group and follow search and collapse", async t => {
+  const h = await setup(t, light, 1120);
+  const other = await h.service.create({ ...h.bot, name: "Other" });
+  h.allBots.push(other);
+  const add = (hostId = h.host.id) => {
+    h.launcher.openDraft(hostId, h.bot.id, h.bot.runtime, "saved", true);
+    return h.launcher.getActive(hostId, h.bot.id)!;
+  };
+  add("foreign");
+  const fork = add();
+  fork.fork = { quote: "quoted", count: 1, shortened: false };
+  fork.text = "";
+  Object.assign(add(), { operation: "text", busy: "submit" });
+  Object.assign(add(), { operation: "text", busy: "check" });
+  const uncertain = Object.assign(add(), { operation: "text", checkRequired: true });
+  Object.assign(add(), { operation: "text", result: { status: "pending" } });
+  Object.assign(add(), { operation: "attachment", busy: "submit" });
+  Object.assign(add(), { operation: "attachment", result: { status: "ready", agentId: "native" } });
+  add();
+  h.navigate();
+  const labels = ["分叉草稿", ...["发送中", "核对中", "待核对", "继续首发", "准备接管中", "继续原生接管", "草稿"].map(label => label + " · saved")];
+  const entries = (node: VNode) => findAll(node, n => n.type === "Pressable" && String(n.props.accessibilityLabel).startsWith(h.bot.name + " · "))
+    .map(n => collectText(n).trim());
+  const group = (id: string) => findAll(h.render(), n => n.props.testID === "bot-group-" + id)[0];
+  assert.deepEqual(entries(group(h.bot.id)), labels);
+  assert.deepEqual(entries(group(other.id)), []);
+  const search = (value: string) => {
+    const field = findAll(h.render(), n => n.props.accessibilityLabel === "搜索 Bot" && n.type === "TextInput")[0];
+    (field.props.onChangeText as Action)(value);
+  };
+  const list = () => findAll(h.render(), n => n.props.testID === "bots-chat-list")[0];
+  assert.deepEqual(entries(list()), labels);
+  h.press("收起 " + h.bot.name + " 的话题");
+  assert.deepEqual(entries(list()), []);
+  search(other.name);
+  assert.deepEqual(entries(list()), []);
+  search(h.bot.name);
+  assert.deepEqual(entries(list()), labels);
+  h.press(h.bot.name + " · 待核对 · saved");
+  assert.equal(h.draft(), uncertain);
+  assert.ok(h.button("核对请求结果"));
+  assert.deepEqual(entries(group(h.bot.id)), labels);
+  assert.deepEqual(h.button("待核对 · saved").props.accessibilityState, { selected: true });
+});
+
+test("editing keeps distinct single-line draft summaries in place and selects only the open draft", async t => {
+  const h = await setup(t, dark, 1120);
+  const group = () => findAll(h.render(), n => n.props.testID === "bot-group-" + h.bot.id)[0];
+  const rows = () => findAll(group(), n => n.type === "Pressable" && String(n.props.accessibilityLabel).startsWith(h.bot.name + " · "));
+  const titles = () => rows().map(n => collectText(n).trim());
+  h.openDraft();
+  assert.deepEqual(titles(), []);
+  const first = h.draft();
+  const edits: string[] = [];
+  const unsubscribe = first.subscribeText(() => edits.push(first.text));
+  h.change("  First\t  topic   \r\nhidden line");
+  assert.deepEqual(edits, [first.text]);
+  assert.deepEqual(titles(), ["草稿 · First topic"]);
+  assert.doesNotMatch(collectText(group()), /暂无话题|hidden line/);
+  assert.deepEqual(rows()[0].props.accessibilityState, { selected: true });
+  assert.equal(findAll(rows()[0], n => n.type === "Text")[0].props.numberOfLines, 1);
+  h.press("新话题 " + h.bot.name);
+  assert.deepEqual(titles(), ["草稿 · First topic"]);
+  h.change("Second topic");
+  const labels = ["草稿 · First topic", "草稿 · Second topic"];
+  assert.deepEqual(titles(), labels);
+  assert.deepEqual(rows().map(n => n.props.accessibilityState), [{ selected: false }, { selected: true }]);
+  h.press(h.bot.name + " · " + labels[0]);
+  assert.equal(h.draft(), first);
+  assert.equal(h.input().props.value, first.text);
+  assert.deepEqual(titles(), labels);
+  assert.deepEqual(rows().map(n => n.props.accessibilityState), [{ selected: true }, { selected: false }]);
+  h.change("Edited");
+  assert.deepEqual(titles(), ["草稿 · Edited", labels[1]]);
+  h.change("");
+  assert.deepEqual(titles(), [labels[1]]);
+  assert.deepEqual(edits.slice(1), ["Edited", ""]);
+  unsubscribe();
+});
+
 test("new topic stays beside the list and a late first receipt cannot replace a different Bot", async t => {
   const h = await setup(t, light, 1120);
   const other = await h.service.create({ ...h.bot, name: "Other" });
@@ -1323,22 +1454,237 @@ test("new topic stays beside the list and a late first receipt cannot replace a 
   h.change("original");
   h.press("新话题 " + h.bot.name);
   assert.equal(h.input().props.value, "");
-  h.press(h.bot.name + " · 恢复草稿");
+  h.press(h.bot.name + " · 草稿 · original");
   assert.equal(h.input().props.value, "original");
+  for (let i = 0; i < 2; i++) {
+    if (i) {
+      h.openDraft();
+      h.change("original");
+    }
+    const saved = h.draft();
+    const late = h.gate();
+    h.afterRequest(() => late.promise);
+    h.press("发送");
+    assert.deepEqual(h.button("发送中 · original").props.accessibilityState, { selected: true });
+    assert.match(collectText(h.render()), /original/);
+    await until(() => h.provider.sent[i]);
+    const otherRow = findAll(h.render(), n => n.type === "Pressable" && String(n.props.accessibilityLabel).startsWith("继续 Other，"))[0];
+    (otherRow.props.onPress as Action)();
+    await until(() => h.getParams().chatId === target.agentId || undefined);
+    h.render();
+    late.release();
+    await until(() => !saved.busy || undefined);
+    assert.equal(h.getParams().chatId, target.agentId);
+    assert.equal(h.launcher.getDraft(h.host.id, h.bot.id, saved.id), undefined);
+    assert.deepEqual(h.launcher.recoveries(h.host.id), []);
+    assert.doesNotMatch(collectText(h.render()), /查看首发回执|关闭回执/);
+    assert.deepEqual(h.opened, []);
+    assert.equal(h.provider.sent.length, i + 1);
+  }
+});
+
+for (const entry of ["发送中", "核对中", "打开已有草稿"]) {
+  test(`reopening an in-flight draft via ${entry} enters the confirmed topic exactly once`, async t => {
+    const h = await setup(t, light, 1120);
+    h.delayTopics();
+    h.openDraft();
+    h.change("send once");
+    const draft = h.draft();
+    const late = h.gate();
+    if (entry === "核对中") {
+      h.afterRequest(async () => { throw new Error("lost reply"); });
+      h.press("发送");
+      await until(() => h.button("核对请求结果"));
+    }
+    h.afterRequest(() => late.promise);
+    h.press(entry === "核对中" ? "核对请求结果" : "发送");
+    if (entry === "打开已有草稿") {
+      h.setSource("keep source");
+      h.navigate({}, "shortcut");
+      const picker = findAll(h.render(), node => node.type === "Combobox")[0];
+      (picker.props.onSelect as Action)({ item: { id: h.bot.id, label: h.bot.name } });
+      h.press(`仅发送文字给 ${h.bot.name}`);
+      h.press(entry);
+      assert.equal(h.source(), "keep source");
+    } else {
+      h.press("返回 Bot 管理台");
+      h.press(h.bot.name + " · " + entry + " · send once");
+    }
+    assert.equal(h.input().props.editable, false);
+    assert.strictEqual(h.draft(), draft);
+    const revision = h.launcher.revision();
+    late.release();
+    await until(() => !draft.busy || undefined);
+    assert.equal(h.provider.calls.create, 1);
+    assert.equal(h.provider.sent.length, 1);
+    assert.deepEqual(h.requests.map(req => req.checkOnly), entry === "核对中" ? [false, true] : [false]);
+    assert.ok(h.requests.every(req => req.draftId === draft.id));
+    assert.equal(h.launcher.getDraft(h.host.id, h.bot.id, draft.id), undefined);
+    assert.deepEqual(h.launcher.recoveries(h.host.id), []);
+    assert.doesNotMatch(collectText(h.render()), /链接已失效|查看首发回执|关闭回执/);
+    assert.equal(h.getParams().chatId, h.provider.sent[0].agentId);
+    assert.equal(h.launcher.revision(), revision + 1);
+    assert.match(collectText(h.render()), /等待宿主同步/);
+  });
+}
+
+test("a first receipt after the deferred draft route reopens but before its view mounts still opens the topic", async t => {
+  const h = await setup(t, light, 1120);
+  h.openDraft();
+  h.change("send once");
+  const draft = h.draft();
   const late = h.gate();
   h.afterRequest(() => late.promise);
   h.press("发送");
-  assert.match(collectText(h.render()), /original/);
   await until(() => h.provider.sent[0]);
-  const otherRow = findAll(h.render(), n => n.type === "Pressable" && String(n.props.accessibilityLabel).startsWith("继续 Other，"))[0];
-  (otherRow.props.onPress as Action)();
-  await tick(0);
-  h.render();
+  h.press("返回 Bot 管理台");
+  h.delayDraftRoute();
+  h.press(h.bot.name + " · 发送中 · send once");
+  await Promise.resolve();
+  // The URL has changed, but React has not committed the new draft view yet.
+  assert.equal(h.getParams().draftId, draft.id);
   late.release();
-  await until(() => h.button(h.bot.name + " · 查看首发回执"));
-  assert.equal(h.getParams().chatId, target.agentId);
-  assert.deepEqual(h.opened, []);
+  await until(() => !draft.busy || undefined);
+  assert.doesNotMatch(collectText(h.render()), /链接已失效|查看首发回执|关闭回执/);
+  assert.equal(h.getParams().chatId, h.provider.sent[0].agentId);
   assert.equal(h.provider.sent.length, 1);
+  assert.deepEqual(h.launcher.recoveries(h.host.id), []);
+});
+
+for (const mounted of [false, true]) {
+  test(`leaving a reopened draft ${mounted ? "after" : "before"} mount suppresses the late navigation`, async t => {
+    const h = await setup(t, light, 1120);
+    h.openDraft();
+    h.change("leaving again");
+    const draft = h.draft();
+    const late = h.gate();
+    h.afterRequest(() => late.promise);
+    h.press("发送");
+    h.press("返回 Bot 管理台");
+    h.press(h.bot.name + " · 发送中 · leaving again");
+    if (mounted) h.render();
+    const revision = h.launcher.revision();
+    h.navigate({}, "shortcut");
+    late.release();
+    await until(() => !draft.busy || undefined);
+    assert.equal(h.launcher.revision(), revision);
+    assert.deepEqual(h.getParams(), {});
+    assert.deepEqual(h.launcher.recoveries(h.host.id), []);
+    assert.equal(h.provider.sent.length, 1);
+  });
+}
+
+test("last same-Bot selection wins while the first send holds the Bot lock, even across draft disposal", t =>
+  selectDuringFirstSend(t, false));
+
+test("selecting an old topic from a reopened in-flight draft supersedes its late receipt", t =>
+  selectDuringFirstSend(t, true));
+
+async function selectDuringFirstSend(t: TestContext, reopen: boolean) {
+  const h = await inlineFixture(t);
+  const b = await h.service.createThread({ id: h.bot.id }, h.provider.paseo);
+  Object.assign(h.bot, (await h.service.list()).bots[0]);
+  for (const [topic, title] of [[h.a, "Old A"], [b, "Old B"]] as const) {
+    h.liveAgents.push({ id: topic.agentId, hostId: h.host.id, title, workspaceId: topic.workspaceId, status: "idle" });
+  }
+  const send = h.gate();
+  const select = h.gate();
+  let sends = 0;
+  h.provider.onSend(() => { sends++; return send.promise; });
+  // Both RPCs must share the same BotService lock.
+  h.store.commitDraft = input => h.service.commitDraft(input, h.provider.paseo);
+  const selections: string[] = [];
+  h.store.selectThread = async ({ agentId }) => {
+    selections.push(agentId);
+    const result = await h.service.selectThread({ id: h.bot.id, agentId }, h.provider.paseo);
+    await select.promise;
+    return result;
+  };
+  h.openDraft();
+  const draft = h.draft();
+  h.change("send once");
+  h.press("发送");
+  await until(() => sends || undefined);
+  if (reopen) {
+    h.press("返回 Bot 管理台");
+    h.press(h.bot.name + " · 发送中 · send once");
+    h.render();
+  }
+  const before = h.launcher.revision();
+  h.press("进入会话 Old A");
+  assert.ok(h.launcher.revision() > before);
+  h.press("进入会话 Old B");
+  send.release();
+  await until(() => !draft.busy || undefined);
+  assert.equal(h.launcher.getDraft(h.host.id, h.bot.id, draft.id), undefined);
+  assert.equal(h.getParams().chatId, undefined);
+  assert.match(collectText(h.render()), /正在切换话题/);
+  assert.doesNotMatch(collectText(h.render()), /暂无可用话题/);
+  select.release();
+  await until(() => h.getParams().chatId);
+  assert.equal(h.getParams().chatId, b.agentId);
+  assert.equal((await h.service.list()).bots[0].activeAgentId, b.agentId);
+  assert.deepEqual(selections, [h.a.agentId, b.agentId]);
+  assert.deepEqual(h.button("进入会话 Old B").props.accessibilityState, { selected: true });
+  assert.equal(sends, 1);
+  assert.equal(h.provider.sent.length, 1);
+}
+
+test("clicking the open in-flight draft row on non-web preserves topic entry directly and when canceling a switch", async t => {
+  for (const cancelSwitch of [false, true]) {
+    const h = await setup(t, light, 1120, true, false);
+    const old = await h.service.createThread({ id: h.bot.id }, h.provider.paseo);
+    Object.assign(h.bot, (await h.service.list()).bots[0]);
+    h.liveAgents.push({ id: old.agentId, hostId: h.host.id, title: "Old topic", workspaceId: old.workspaceId, status: "idle" });
+    const select = h.gate();
+    h.store.selectThread = async ({ agentId }) => {
+      await select.promise;
+      return { agentId };
+    };
+    const late = h.gate();
+    h.afterRequest(() => late.promise);
+    h.openDraft();
+    const draft = h.draft();
+    h.change("non-web send");
+    h.press("发送");
+    const revisionBefore = h.launcher.revision();
+    if (cancelSwitch) {
+      h.press("进入会话 Old topic");
+      assert.ok(h.launcher.revision() > revisionBefore);
+    }
+    const revisionAfterClick = h.launcher.revision();
+    h.press(h.bot.name + " · 发送中 · non-web send");
+    if (cancelSwitch) assert.ok(h.launcher.revision() > revisionAfterClick);
+    else assert.equal(h.launcher.revision(), revisionBefore);
+    late.release();
+    await until(() => !draft.busy || undefined);
+    select.release();
+    assert.equal(h.getParams().chatId, h.provider.sent[0].agentId);
+    assert.equal(h.launcher.getDraft(h.host.id, h.bot.id, draft.id), undefined);
+    assert.doesNotMatch(collectText(h.render()), /链接已失效/);
+  }
+});
+
+test("clicking the open attachment draft row during preparation does not abort native takeover", async t => {
+  const h = await setup(t, light, 1120);
+  h.openDraft();
+  const draft = h.draft();
+  h.change("交给附件输入框");
+  const create = h.gate();
+  h.afterRequest(() => create.promise);
+  h.press("添加附件");
+  const revision = h.launcher.revision();
+  h.press(h.bot.name + " · 准备接管中 · 交给附件输入框");
+  assert.equal(h.launcher.revision(), revision);
+  create.release();
+  const agentId = await until(() => draft.result?.agentId);
+  const nativeComposer = makeNative(agentId, h.bot.id);
+  h.attach(nativeComposer);
+  await until(() => !draft.busy || undefined);
+  assert.deepEqual(nativeComposer.writes, ["交给附件输入框"]);
+  assert.equal(h.launcher.getDraft(h.host.id, h.bot.id, draft.id), undefined);
+  assert.equal(h.provider.calls.create, 1);
+  assert.equal(h.provider.sent.length, 0);
 });
 
 test("chat unmounts on loss of access, ignores foreign routes and disables sending during approvals", async t => {
@@ -2263,7 +2609,8 @@ test("draft paste leaves text to the browser, validates images, previews and res
   assert.equal(h.button("添加附件").props.disabled, true);
   h.backToManagement();
   await tick();
-  h.press(h.bot.name + " · 继续草稿");
+  assert.equal(collectText(h.button(h.bot.name + " · 草稿 · 含 1 张图片")).trim(), "草稿 · 含 1 张图片");
+  h.press(h.bot.name + " · 草稿 · 含 1 张图片");
   assert.equal(h.draft(), draft);
   await until(() => h.input()?.props.editable ? true : undefined);
   assert.equal(h.button("发送").props.disabled, false);
@@ -2870,12 +3217,12 @@ test("fork uses the live model, isolates permission and options, and restores se
   h.press("返回原话题");
   await h.ready();
   assert.equal(h.getParams().chatId, h.a.agentId);
-  assert.ok(h.button(h.bot.name + " · 恢复分叉草稿"));
+  assert.ok(h.button(h.bot.name + " · 分叉草稿 · keep this"));
   h.openDraft();
   assert.notEqual(h.draft().id, fork.id);
   assert.equal(h.draft().fork, undefined);
   assert.equal(h.input().props.value, "");
-  h.press(h.bot.name + " · 恢复分叉草稿");
+  h.press(h.bot.name + " · 分叉草稿 · keep this");
   assert.equal(h.draft().id, fork.id);
   assert.equal(h.input().props.value, "keep this");
   assert.equal(h.provider.sent.length, 2);
@@ -2937,4 +3284,96 @@ test("native display can fork across providers, send the masked history and retu
   assert.equal(h.provider.sent[0].text, text);
   assert.equal(h.provider.sent.length, 2);
   assert.equal(findAll(h.render(), n => n.type === "AgentChat").length, 1);
+});
+
+test("hide toggle describes both Plus entry points and upstream settings save and remove a private binding", async t => {
+  const h = await setup(t);
+  h.settings();
+  h.showSidebar();
+  const switchOn = (label: string) => {
+    const toggle = findAll(h.render(), node => node.type === "SettingsSwitch" && node.props.label === label)[0];
+    assert.equal(toggle.props.value, false);
+    (toggle.props.onValueChange as Action)(true);
+  };
+  assert.ok(h.button("Bots"));
+  const label = "隐藏旧 Plus Bots 入口";
+  const toggle = findAll(h.render(), n => n.type === "SettingsSwitch" && n.props.label === label)[0];
+  assert.match(String(toggle.props.hint), /左侧栏.*旧 Bots 入口.*新建工作区页.*旧 Plus Bot 快捷入口/);
+  switchOn(label);
+  h.press("保存 Bot 设置");
+  await tick(0);
+  assert.equal(h.prefs.values.hideSidebarEntry, true);
+  assert.equal(h.button("Bots"), undefined);
+  h.press("原版助手 · codex");
+  switchOn("启用外挂适配");
+  h.press("所有项目");
+  h.press("自定义");
+  h.press("重试工厂任务");
+  h.press("保存绑定");
+  await tick(0);
+  const binding = h.bindings.get("original")!;
+  assert.equal(binding.enabled, true);
+  assert.equal(binding.scope.mode, "all_projects");
+  assert.equal(binding.autonomy.mode, "custom");
+  assert.ok(!binding.autonomy.allowedActions.includes("factory_control_retry"));
+  h.press("移除绑定");
+  assert.equal(h.button("保存绑定"), undefined);
+  assert.ok(h.button("取消"));
+  assert.ok(h.button("确认移除绑定"));
+  assert.ok(findAll(h.render(), node => node.type === "Text" && String(node.props.children).includes("原版 Bot 本身不会被删除")).length > 0);
+  h.press("取消");
+  assert.ok(h.button("保存绑定"));
+  assert.ok(h.button("移除绑定"));
+  assert.equal(h.bindings.size, 1);
+  h.press("移除绑定");
+  h.press("确认移除绑定");
+  await tick(0);
+  assert.equal(h.bindings.size, 0);
+});
+
+test("avatar key settings isolates clear confirmation with ConfirmBar before deleting saved key", async t => {
+  const h = await setup(t);
+  h.settings();
+  h.render();
+  await tick(0);
+  assert.ok(h.button("保存头像密钥"));
+  assert.ok(h.button("清除密钥"));
+  h.press("清除密钥");
+  assert.equal(h.button("保存头像密钥"), undefined);
+  assert.ok(h.button("取消"));
+  assert.ok(h.button("确认清除密钥"));
+  assert.ok(findAll(h.render(), node => node.type === "Text" && String(node.props.children).includes("清除本机保存的 AI 头像密钥")).length > 0);
+  assert.deepEqual(h.avatarKeyCalls, []);
+  h.press("取消");
+  assert.ok(h.button("保存头像密钥"));
+  assert.ok(h.button("清除密钥"));
+  assert.deepEqual(h.avatarKeyCalls, []);
+  h.press("清除密钥");
+  h.press("确认清除密钥");
+  await tick(0);
+  assert.deepEqual(h.avatarKeyCalls, [null]);
+  assert.equal(h.button("清除密钥"), undefined);
+});
+
+test("outline tab follows the current Bot topic and collapses without changing chat", async t => {
+  const h = await inlineFixture(t);
+  h.navigate(h.params);
+  await h.ready();
+  const panel = () => findAll(h.render(), node => node.type === "OutlinePanel")[0]?.props;
+  h.press("Bot 档案与配置");
+  assert.equal(panel(), undefined);
+  h.press("会话大纲");
+  assert.equal(panel()?.agentId, h.a.agentId);
+  assert.equal(panel()?.hostId, h.host.id);
+  const second = await h.service.createThread({ id: h.bot.id }, h.provider.paseo);
+  Object.assign(h.bot, (await h.service.list()).bots[0]);
+  h.navigate({ ...h.params, chatId: second.agentId });
+  await h.ready();
+  assert.equal(panel()?.agentId, second.agentId);
+  h.press("Bot 档案");
+  assert.equal(panel(), undefined);
+  h.press("会话大纲");
+  h.press("收起会话大纲");
+  assert.equal(panel(), undefined);
+  assert.equal(h.getParams().chatId, second.agentId);
 });

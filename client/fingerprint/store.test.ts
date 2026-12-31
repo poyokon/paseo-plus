@@ -19,13 +19,24 @@ const loader = registerHooks({
     return next(specifier, context);
   },
 });
-const [storeModule, sharedModule, uptimeModule, timeModule] = await Promise.all([
+const [storeModule, sharedModule, uptimeModule, timeModule, tsxRenderer, uiTokens, statsText, statsView, observatoryStats] = await Promise.all([
   import("./store"),
   import("../../shared/fingerprint"),
   import("./uptime"),
   import("../observatory/local-time"),
+  import("../../test-support/tsx-renderer"),
+  import("../ui/tokens"),
+  import("../../shared/stats-text"),
+  import("../../shared/stats-view"),
+  import("../../shared/observatory-stats"),
 ]).finally(() => loader.deregister());
-const { connectFingerprintStore, getFingerprintOverview } = storeModule;
+const {
+  connectFingerprintStore,
+  fingerprintHosts,
+  getFingerprintClientStore,
+  getFingerprintOverview,
+  withFingerprintStore,
+} = storeModule;
 
 function compileTsx(relativePath: string) {
   const { outputText } = ts.transpileModule(readFileSync(new URL(relativePath, import.meta.url), "utf8"), {
@@ -151,13 +162,6 @@ test("legacy mountFingerprintPills requests page limit 200, keeps stable Popover
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { mountFingerprintPills } = createPillsModule(false);
   let emitOverview: ((value: FingerprintOverview) => void) | undefined;
-  const stopStore = connectFingerprintStore({
-    subscribe(_contract: unknown, _input: unknown, onEvent: (value: FingerprintOverview) => void) {
-      emitOverview = onEvent;
-      return { ready: Promise.resolve(), release: async () => {} };
-    },
-  } as Pick<PluginClientContext, "subscribe">);
-  t.after(stopStore);
 
   let rpcCalls = 0;
   let listArgs: unknown;
@@ -166,6 +170,10 @@ test("legacy mountFingerprintPills requests page limit 200, keeps stable Popover
   let initialContent: unknown;
   const agent = { id: "ag-1", provider: "codex", workspaceId: "ws-1", model: "big", thinkingOptionId: "low" };
   const client = {
+    subscribe(_contract: unknown, _input: unknown, onEvent: (value: FingerprintOverview) => void) {
+      emitOverview = onEvent;
+      return { ready: Promise.resolve(), release: async () => {} };
+    },
     async rpc() {
       rpcCalls++;
       if (rpcCalls === 1) throw new Error("transient");
@@ -204,6 +212,9 @@ test("legacy mountFingerprintPills requests page limit 200, keeps stable Popover
       },
     },
   } as unknown as PluginClientContext;
+
+  const stopStore = connectFingerprintStore(client);
+  t.after(stopStore);
 
   emitOverview?.({
     items: [{
@@ -384,4 +395,396 @@ test("fingerprint defaults disable unattended polling and v1 migration preserves
   assert.equal(migrated.targets.length, 1);
   assert.equal(migrated.targets[0]?.model, "gemini-4-carbon");
   assert.equal(migrated.pillMode, "always");
+});
+
+function makeTargetItem(
+  model: string,
+  status: FingerprintTargetSummary["status"] = "normal",
+  baselineCount = 5,
+): FingerprintTargetSummary {
+  return {
+    target: sharedModule.targetSchema.parse({ backend: "codex-cli", model, effort: "low" }),
+    status,
+    baselineCount,
+    threshold: baselineCount > 0 ? 0.05 : null,
+    history: baselineCount > 0
+      ? [{ status: status === "drift" ? "drift" : "normal", at: 1_700_000_000_000, distance: 0.01, closestTarget: null, error: null }]
+      : [],
+  };
+}
+
+function createHostClient(hostId: string, label: string, options?: { failFirstHostList?: boolean }) {
+  let emitOverview: ((value: FingerprintOverview) => void) | undefined;
+  let released = false;
+  let hostListCalls = 0;
+  const rpcCalls: unknown[] = [];
+  const client = {
+    subscribe(_contract: unknown, _input: unknown, onEvent: (value: FingerprintOverview) => void) {
+      emitOverview = onEvent;
+      return {
+        ready: Promise.resolve(),
+        release: async () => { released = true; },
+      };
+    },
+    async rpc(contract: unknown, input: unknown) {
+      if (contract === sharedModule.runFingerprintRpc) {
+        rpcCalls.push(input);
+        return { started: 1 };
+      }
+      return { status: "ready", values: { ...sharedModule.DEFAULT_FINGERPRINT_SETTINGS, pillMode: "always" } };
+    },
+    paseo: {
+      hosts: {
+        async list() {
+          hostListCalls++;
+          if (options?.failFirstHostList && hostListCalls === 1) {
+            throw new Error("transient host list failure");
+          }
+          return { self: { serverId: hostId, label }, hosts: [] };
+        },
+      },
+      observeEvents() {
+        return {
+          ready: Promise.resolve(),
+          subscribe: () => () => {},
+          release: async () => {},
+        };
+      },
+    },
+  } as unknown as PluginClientContext;
+  return {
+    client,
+    rpcCalls,
+    emit(overview: FingerprintOverview) { emitOverview?.(overview); },
+    isReleased: () => released,
+    hostListCalls: () => hostListCalls,
+  };
+}
+
+test("multi-host fingerprint stores stay isolated on Symbol.for registry and disposing one host preserves others", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const registryKey = Symbol.for("paseo-plus.fingerprint-hosts.v1");
+  assert.equal((globalThis as Record<symbol, unknown>)[registryKey], fingerprintHosts);
+
+  const hostA = createHostClient("host-a", "开发机 A", { failFirstHostList: true });
+  const hostB = createHostClient("host-b", "开发机 B");
+
+  const stopA = connectFingerprintStore(hostA.client);
+  const stopB = connectFingerprintStore(hostB.client);
+  t.after(() => { stopA(); stopB(); });
+
+  const overviewA: FingerprintOverview = { items: [makeTargetItem("model-a", "drift")] };
+  const overviewB: FingerprintOverview = { items: [makeTargetItem("model-b", "normal")] };
+
+  // Emit before host-a finishes hosts.list() retry -> per-client store works immediately
+  hostA.emit(overviewA);
+  assert.deepEqual(getFingerprintClientStore(hostA.client).read(), overviewA);
+  assert.equal(getFingerprintClientStore(hostB.client).read(), null);
+
+  await setImmediate();
+  // host-b resolved on first attempt, host-a needs backoff tick
+  hostB.emit(overviewB);
+  assert.deepEqual(getFingerprintOverview("host-b"), overviewB);
+  assert.equal(fingerprintHosts.read().has("host-b"), true);
+  assert.equal(fingerprintHosts.read().has("host-a"), false);
+
+  t.mock.timers.tick(500);
+  await setImmediate();
+  assert.equal(hostA.hostListCalls(), 2);
+  assert.deepEqual(getFingerprintOverview("host-a"), overviewA);
+  assert.deepEqual(getFingerprintOverview("host-b"), overviewB);
+  assert.equal(fingerprintHosts.read().get("host-a")?.label, "开发机 A");
+  assert.equal(fingerprintHosts.read().get("host-b")?.label, "开发机 B");
+
+  // RPC routing via registry goes to the matching host client
+  await fingerprintHosts.read().get("host-a")?.run({ action: "all" });
+  await fingerprintHosts.read().get("host-b")?.run({ action: "probe", key: "k-b" });
+  assert.deepEqual(hostA.rpcCalls, [{ action: "all" }]);
+  assert.deepEqual(hostB.rpcCalls, [{ action: "probe", key: "k-b" }]);
+
+  // Disposing host-a removes only host-a and does not clear host-b
+  stopA();
+  assert.equal(hostA.isReleased(), true);
+  assert.equal(fingerprintHosts.read().has("host-a"), false);
+  assert.equal(getFingerprintOverview("host-a"), null);
+  assert.equal(getFingerprintOverview(hostA.client), null);
+  assert.deepEqual(getFingerprintOverview("host-b"), overviewB);
+  assert.deepEqual(getFingerprintOverview(hostB.client), overviewB);
+
+  // Late event on disposed host-a must be ignored
+  hostA.emit({ items: [makeTargetItem("stale-a")] });
+  assert.equal(getFingerprintOverview("host-a"), null);
+  assert.deepEqual(getFingerprintOverview("host-b"), overviewB);
+});
+
+test("legacy mountFingerprintPills isolates two hosts even with identical agentId and model", async (t) => {
+  const { mountFingerprintPills } = createPillsModule(false);
+  const sharedAgent = { id: "same-agent", provider: "codex", workspaceId: "ws-1", model: "gpt-5", thinkingOptionId: "low" };
+
+  function makeLegacyHost(hostId: string) {
+    const base = createHostClient(hostId, hostId);
+    const pills = new Map<string, { label?: string }>();
+    const client = {
+      ...base.client,
+      addComposerPill(spec: { agentId: string; button: { label?: string } }) {
+        pills.set(spec.agentId, spec.button);
+        return {
+          update(patch: { label?: string }) { pills.set(spec.agentId, patch); },
+          remove() { pills.delete(spec.agentId); },
+        };
+      },
+      paseo: {
+        ...base.client.paseo,
+        agents: {
+          async list() {
+            return {
+              entries: [{ agent: sharedAgent }],
+              subscription: {
+                ready: Promise.resolve(),
+                subscribe: () => () => {},
+                release: async () => {},
+              },
+            };
+          },
+        },
+      },
+    } as unknown as PluginClientContext;
+    return { ...base, client, pills };
+  }
+
+  const hostA = makeLegacyHost("host-a");
+  const hostB = makeLegacyHost("host-b");
+  const stopStoreA = connectFingerprintStore(hostA.client);
+  const stopStoreB = connectFingerprintStore(hostB.client);
+  const unmountA = mountFingerprintPills(hostA.client);
+  const unmountB = mountFingerprintPills(hostB.client);
+  t.after(() => { unmountA(); unmountB(); stopStoreA(); stopStoreB(); });
+
+  await setImmediate();
+  hostA.emit({ items: [makeTargetItem("gpt-5", "drift")] });
+  hostB.emit({ items: [makeTargetItem("gpt-5", "normal")] });
+
+  assert.equal(hostA.pills.get("same-agent")?.label, "确认偏离");
+  assert.equal(hostB.pills.get("same-agent")?.label, "正常");
+
+  // Disconnecting hostA clears hostA's pill while hostB stays intact
+  stopStoreA();
+  assert.equal(hostA.pills.has("same-agent"), false);
+  assert.equal(hostB.pills.get("same-agent")?.label, "正常");
+});
+
+test("FingerprintOverviewTab supports hostId=all aggregation, per-host RPC routing, and single-host isolation", async (t) => {
+  const { createRenderer, collectText, findPressables } = tsxRenderer;
+  const renderer = createRenderer();
+  const fallbackRpcCalls: unknown[] = [];
+  const toastErrors: string[] = [];
+
+  const contextStack = new Map<symbol, unknown[]>();
+  const createContext = <T,>(defaultValue: T) => {
+    const id = Symbol("ctx");
+    const Provider = ({ value, children }: { value: T; children?: unknown }) => {
+      const Push = () => {
+        const stack = contextStack.get(id) ?? [];
+        stack.push(value);
+        contextStack.set(id, stack);
+        return null;
+      };
+      const Pop = () => {
+        contextStack.get(id)?.pop();
+        return null;
+      };
+      return [
+        renderer.reactRuntime.jsx(Push, {}),
+        children,
+        renderer.reactRuntime.jsx(Pop, {}),
+      ];
+    };
+    return { id, defaultValue, Provider };
+  };
+  const useContext = <T,>(ctx: { id: symbol; defaultValue: T }): T => {
+    const stack = contextStack.get(ctx.id);
+    return stack && stack.length > 0 ? (stack[stack.length - 1] as T) : ctx.defaultValue;
+  };
+  const createElement = (type: unknown, props: Record<string, unknown> | null, ...children: unknown[]) =>
+    renderer.reactRuntime.jsx(type, {
+      ...(props ?? {}),
+      ...(children.length === 1 ? { children: children[0] } : children.length > 1 ? { children } : {}),
+    });
+
+  const modules: Record<string, unknown> = {
+    react: { ...renderer.react, createContext, useContext, createElement, memo: (c: unknown) => c, useEffect: () => {} },
+    "react/jsx-runtime": renderer.reactRuntime,
+    "react-native": {
+      Platform: { OS: "web" },
+      StyleSheet: { create: Object, hairlineWidth: 1 },
+      View: "View",
+      Text: "Text",
+      Pressable: "Pressable",
+    },
+    "@getpaseo/plugin/client": {
+      useRpc: () => async (input: unknown) => {
+        fallbackRpcCalls.push(input);
+        return { started: 1 };
+      },
+      useAgent: () => ({ id: "ag-1", provider: "codex", model: "model-b", thinkingOptionId: "low" }),
+    },
+    "@getpaseo/plugin/client/ui": {
+      Icon: "Icon",
+      ScrollView: "ScrollView",
+      useToast: () => ({ show() {}, error(msg: string) { toastErrors.push(msg); } }),
+    },
+    "../../shared/fingerprint": sharedModule,
+    "../../shared/stats-text": statsText,
+    "../../shared/stats-view": statsView,
+    "../../shared/observatory-stats": observatoryStats,
+    "../observatory/local-time": timeModule,
+    "./local-time": timeModule,
+    "../ui/tokens": uiTokens,
+    "./uptime": uptimeModule,
+  };
+
+  const loadLocal = (rel: string) => {
+    const exports: Record<string, unknown> = {};
+    compileTsx(rel)(exports, (id) => {
+      assert.ok(modules[id], `Missing mock module: ${id}`);
+      return modules[id];
+    });
+    return exports;
+  };
+  // Compiling ./store.ts with renderer.react also verifies cross-bundle Symbol.for registry sharing!
+  const renderedStore = loadLocal("./store.ts") as typeof storeModule;
+  modules["./store"] = renderedStore;
+  for (const name of ["kit", "ui", "charts", "stats-common"]) {
+    modules["../observatory/" + name] = modules["./" + name] = loadLocal(`../observatory/${name}.tsx`);
+  }
+  const overviewTabExports = loadLocal("./overview-tab.tsx");
+  const { FingerprintOverviewTab } = overviewTabExports as {
+    FingerprintOverviewTab: React.ComponentType<{
+      theme: unknown;
+      hostId?: string | "all";
+      hostLabels?: Readonly<Record<string, string>>;
+    }>;
+  };
+  modules["./overview-tab"] = overviewTabExports;
+  const { FingerprintAgentPanel } = loadLocal("./panel.tsx") as {
+    FingerprintAgentPanel: React.ComponentType<{
+      host: { id: string; label: string };
+      theme: unknown;
+      params: { agentId: string };
+    }>;
+  };
+
+  const theme = {
+    colors: {
+      surface0: "#FFFFFF", surface1: "#F8FAFC", surface2: "#E2E8F0", border: "#CBD5E1",
+      foreground: "#172033", foregroundMuted: "#475569", accent: "#166534", accentForeground: "#FFFFFF",
+      statusWarning: "#92400E", statusSuccess: "#166534", statusDanger: "#991B1B",
+    },
+  };
+
+  const hostA = createHostClient("host-a-111", "研发主机");
+  const hostB = createHostClient("host-b-222", "研发主机");
+  const stopA = connectFingerprintStore(hostA.client);
+  const stopB = connectFingerprintStore(hostB.client);
+  t.after(() => { stopA(); stopB(); });
+  await setImmediate();
+
+  const itemA = makeTargetItem("model-a", "drift");
+  const itemB = makeTargetItem("model-b", "normal");
+  hostA.emit({ items: [itemA] });
+  hostB.emit({ items: [itemB] });
+
+  // 1. All-hosts view aggregates both hosts, disambiguates duplicate labels, and routes RPC per host
+  const allTree = renderer.render(
+    renderer.reactRuntime.jsx(FingerprintOverviewTab, { theme, hostId: "all" }),
+  );
+  const allText = collectText(allTree);
+  assert.match(allText, /model-a/);
+  assert.match(allText, /model-b/);
+  assert.match(allText, /研发主机 \(host-a\)/);
+  assert.match(allText, /研发主机 \(host-b\)/);
+
+  const probeButtons = findPressables(allTree, "立即探测");
+  assert.equal(probeButtons.length, 2);
+  await (probeButtons[0].props.onPress as () => Promise<void>)();
+  await (probeButtons[1].props.onPress as () => Promise<void>)();
+  assert.deepEqual(hostA.rpcCalls, [{ action: "probe", key: sharedModule.targetKey(itemA.target) }]);
+  assert.deepEqual(hostB.rpcCalls, [{ action: "probe", key: sharedModule.targetKey(itemB.target) }]);
+  assert.deepEqual(fallbackRpcCalls, []);
+
+  // Run-all in "all" mode dispatches to both hosts
+  const runAllBtn = findPressables(allTree, "全部探测")[0];
+  await (runAllBtn.props.onPress as () => Promise<void>)();
+  assert.equal(hostA.rpcCalls.length, 2);
+  assert.equal(hostB.rpcCalls.length, 2);
+  assert.deepEqual(hostA.rpcCalls.at(-1), { action: "all" });
+  assert.deepEqual(hostB.rpcCalls.at(-1), { action: "all" });
+
+  // 2. Single hostId view filters to host-b only and routes RPC to host-b (not fallback useRpc)
+  const hostBTree = renderer.render(
+    renderer.reactRuntime.jsx(FingerprintOverviewTab, { theme, hostId: "host-b-222" }),
+  );
+  const hostBText = collectText(hostBTree);
+  assert.doesNotMatch(hostBText, /model-a/);
+  assert.match(hostBText, /model-b/);
+  assert.doesNotMatch(hostBText, /研发主机/);
+  await (findPressables(hostBTree, "立即探测")[0].props.onPress as () => Promise<void>)();
+  assert.equal(hostB.rpcCalls.length, 3);
+  assert.equal(fallbackRpcCalls.length, 0);
+
+  // 3. Offline hostId shows disconnected notice rather than leaking other hosts
+  const offlineTree = renderer.render(
+    renderer.reactRuntime.jsx(FingerprintOverviewTab, { theme, hostId: "host-offline" }),
+  );
+  assert.match(collectText(offlineTree), /该主机当前未连接指纹监控/);
+
+  // 4. FingerprintAgentPanel wrapped with host-b only sees host-b's overview
+  const WrappedPanel = renderedStore.withFingerprintStore(hostB.client, FingerprintAgentPanel);
+  const panelTree = renderer.render(
+    renderer.reactRuntime.jsx(WrappedPanel, {
+      host: { id: "host-b-222", label: "B" },
+      theme,
+      params: { agentId: "ag-1" },
+    }),
+  );
+  assert.match(collectText(panelTree), /model-b/);
+  assert.equal(toastErrors.length, 0);
+
+  // 5. Duplicate host labels with colliding 6-char hostId prefixes fall back to full hostId
+  const prod1 = createHostClient("server-prod-01", "研发主机");
+  const prod2 = createHostClient("server-prod-02", "研发主机");
+  const stopProd1 = connectFingerprintStore(prod1.client);
+  const stopProd2 = connectFingerprintStore(prod2.client);
+  t.after(() => { stopProd1(); stopProd2(); });
+  await setImmediate();
+
+  const sharedTarget = makeTargetItem("gpt-5", "normal");
+  prod1.emit({ items: [sharedTarget] });
+  prod2.emit({ items: [sharedTarget] });
+
+  const collidedTree = renderer.render(
+    renderer.reactRuntime.jsx(FingerprintOverviewTab, { theme, hostId: "all" }),
+  );
+  const collidedText = collectText(collidedTree);
+  assert.match(collidedText, /研发主机 \(server-prod-01\)/);
+  assert.match(collidedText, /研发主机 \(server-prod-02\)/);
+  assert.doesNotMatch(collidedText, /研发主机 \(server\)/);
+
+  // 6. Single-host cards key by specificHostId so switching hosts with the same target resets tooltip state
+  const prod1Tree = renderer.render(
+    renderer.reactRuntime.jsx(FingerprintOverviewTab, { theme, hostId: "server-prod-01" }),
+  );
+  const prod1Bars = findPressables(prod1Tree, /正常/);
+  assert.equal(prod1Bars.length, 1);
+  (prod1Bars[0].props.onPress as () => void)();
+
+  const prod1PinnedTree = renderer.render(
+    renderer.reactRuntime.jsx(FingerprintOverviewTab, { theme, hostId: "server-prod-01" }),
+  );
+  assert.equal(findPressables(prod1PinnedTree, "关闭探测详情").length, 1);
+
+  const prod2Tree = renderer.render(
+    renderer.reactRuntime.jsx(FingerprintOverviewTab, { theme, hostId: "server-prod-02" }),
+  );
+  assert.equal(findPressables(prod2Tree, "关闭探测详情").length, 0);
 });

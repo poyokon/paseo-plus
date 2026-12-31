@@ -1,9 +1,15 @@
+import { allowsBotProject, type BotRecord } from "../../shared/bots";
 import {
   FactoryPlanSchema,
   type FactoryPlan, type FactoryProjectMvp, type FactoryRun, type FactoryReviewReport,
 } from "../../shared/factory";
 
 const key = (value: string) => value.normalize("NFKC").toLowerCase().replace(/\s+/gu, "");
+
+export function allowsBotRun(bot: Pick<BotRecord, "scope">, run: FactoryRun) {
+  return allowsBotProject(bot.scope, run.projectId) &&
+    (run.repos ?? []).every(repo => allowsBotProject(bot.scope, repo.projectId));
+}
 
 export function projectScope(entries: FactoryProjectMvp[] = [], projectIds: string[]) {
   return entries.filter(entry => projectIds.includes(entry.projectId));
@@ -119,6 +125,7 @@ export function applyUserChange(run: FactoryRun, feedback: string, advisories: s
     }
     for (const item of items) {
       if (item.state === "verified") item.state = "ready";
+      else if (item.state === "reviewing" || item.state === "failed") item.state = "pending";
       if (additions.length) item.state = "pending";
     }
     FactoryPlanSchema.parse(active);
@@ -126,7 +133,48 @@ export function applyUserChange(run: FactoryRun, feedback: string, advisories: s
   run.confirmedConstraints = [...new Set([...run.confirmedConstraints.filter(Boolean), ...additions])];
 }
 
-export function checkCoverage(run: FactoryRun, report: FactoryReviewReport, files: string[]) {
+export function normalizeCoveragePath(path: string): string {
+  return path.replace(/^(?:\.\/)+/u, "");
+}
+
+export function validateShardCoverage(
+  shardItemIds: readonly string[],
+  report: Pick<FactoryReviewReport, "verdict" | "coverage">,
+): void {
+  const allowed = new Set(shardItemIds);
+  const coverage = report.coverage;
+  if (coverage) {
+    const ids = new Set(coverage.items.map((entry) => entry.id));
+    if (ids.size !== coverage.items.length || [...ids].some((id) => !allowed.has(id))) {
+      throw new Error("分片复核编号重复或不属于本分片分配项");
+    }
+  }
+  if (report.verdict === "approved") {
+    if (coverage?.outsideScope.length) {
+      throw new Error("存在越界改动，请退回返工");
+    }
+    if (!coverage || shardItemIds.some((id) => !coverage.items.some((entry) => entry.id === id && entry.passed))) {
+      throw new Error("请逐项提供本分片的通过证据，漏验不得批准");
+    }
+  }
+}
+
+export function findUnassignedDiffFiles(
+  run: Pick<FactoryRun, "executionKind" | "build">,
+  coverage: FactoryReviewReport["coverage"],
+  files: readonly string[],
+): string[] {
+  const covered = new Set((coverage?.items ?? []).flatMap((entry) => entry.files).map(normalizeCoveragePath));
+  const required = run.executionKind === "git-code" ? files : run.build?.changedFiles ?? [];
+  return required.filter((file) => !covered.has(normalizeCoveragePath(file)));
+}
+
+export function checkCoverage(
+  run: FactoryRun,
+  report: FactoryReviewReport,
+  files: string[],
+  options?: { keepFailedState?: boolean },
+) {
   const items = run.plan?.items;
   if (!items) return;
   const coverage = report.coverage;
@@ -140,16 +188,22 @@ export function checkCoverage(run: FactoryRun, report: FactoryReviewReport, file
     if (coverage?.outsideScope.length) throw new Error("存在越界改动，请退回返工");
     if (!coverage || items.some(item => !coverage.items.some(entry => entry.id === item.id && entry.passed)))
       throw new Error("请逐项提供通过证据，漏验不得批准");
-    const normalize = (path: string) => path.replace(/^(?:\.\/)+/u, "");
-    const covered = new Set(coverage.items.flatMap(entry => entry.files).map(normalize));
-    const required = run.executionKind === "git-code" ? files : run.build?.changedFiles ?? [];
-    const missing = required.filter(file => !covered.has(normalize(file)));
+    const missing = findUnassignedDiffFiles(run, coverage, files);
     if (missing.length) throw new Error(`缺少改动归属：${missing.join("、")}`);
   }
-  const hasFailedItem = coverage?.items.some(item => !item.passed);
+  const hasFailedItem = Boolean(
+    coverage &&
+      (coverage.items.some((item) => !item.passed) ||
+        items.some((item) => !coverage.items.some((entry) => entry.id === item.id))),
+  );
+  const failedState = options?.keepFailedState ? "failed" : "pending";
   for (const item of items) {
     const evidence = coverage?.items.find(entry => entry.id === item.id);
-    item.state = approved && !report.unverified.length ? "verified" : evidence?.passed && (approved || hasFailedItem) ? "ready" : "pending";
+    item.state = approved && !report.unverified.length
+      ? "verified"
+      : evidence?.passed && (approved || hasFailedItem)
+        ? "ready"
+        : failedState;
     if (evidence) item.detail = evidence.evidence;
   }
 }

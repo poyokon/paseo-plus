@@ -192,7 +192,7 @@ test("native-logs parses Codex paired token_usage_record + token_count and Pi as
   assert.equal(piCalls[0]!.model, "gemini-3.8-flash-high");
 });
 
-test("turn-speed state machine protects turnId race, subtracts overlapping waits, and calibrates once per step", () => {
+test("turn-speed state machine protects turnId race, subtracts overlapping waits, and excludes tool steps from calibration", () => {
   let clock = Date.parse("2026-12-06T12:10:00.000Z");
   const calibrations: Array<{ model: string; value: number }> = [];
   const tracker = new turnSpeedMod.AgentTurnTracker(
@@ -232,12 +232,12 @@ test("turn-speed state machine protects turnId race, subtracts overlapping waits
   assert.equal(tracker.state.steps.length, 1);
   assert.equal(tracker.state.steps[0]!.outTokens, 200);
   assert.equal(tracker.state.steps[0]!.decodeMs, 4_000);
-  assert.equal(calibrations.length, 1);
+  assert.equal(calibrations.length, 0);
 
   // Subsequent wait/text events must NOT re-trigger calibration for the same closed step
   clock += 500;
   tracker.dispatch({ t: "tool_started", at: clock });
-  assert.equal(calibrations.length, 1);
+  assert.equal(calibrations.length, 0);
 
   // Turn 2 starts immediately (2ms later) while Turn 1's late turn_ended arrives afterwards
   clock += 100;
@@ -765,14 +765,17 @@ test("unified ledger combines Codex native calls and agy live tracker into separ
   assert.equal(codexProvider?.callsWindow, 1);
   assert.equal(codexProvider?.inputPerMin, 2000);
   assert.equal(codexProvider?.callsPerMin, 1);
-  assert.ok(snap.now.throughput60s > 10, `expected >10 tok/s 60s throughput, got ${snap.now.throughput60s}`);
-  assert.ok(snap.now.liveTokPerSec >= 60 && snap.now.liveTokPerSec <= 100, `expected ~80 live tok/s, got ${snap.now.liveTokPerSec}`);
+  assert.equal(snap.now.throughput60s, 12);
+  assert.equal(codexProvider?.output10s, 0);
+  assert.equal(snap.now.output10s, 120);
+  assert.equal(snap.now.liveTokPerSec, 12);
 
   const agyRow = snap.agents.find((a) => a.provider === "antigravity");
   const codexRow = snap.agents.find((a) => a.provider === "codex");
   assert.ok(agyRow && agyRow.source === "live-stream" && agyRow.status === "running");
   assert.ok(codexRow && codexRow.source === "native-log" && codexRow.agentId === "codex-agent-1");
   assert.equal(codexRow.title, "Codex Worker");
+  assert.equal(codexRow.lastOutputAt, base - 10_000);
 });
 
 test("untimed live-stream partial remainders never spike 10s buckets, while 22m timed turns spread evenly", () => {
@@ -910,33 +913,33 @@ test("liveTokPerSec clears during waits, resets post-wait, and expires after sil
   clock += 500;
   tracker.dispatch({ t: "text", at: clock, key: "m1", text: "a".repeat(540), kind: "visible" });
 
-  const streamingRate = tracker.liveTokPerSec(2, turnSpeedMod.DEFAULT_MAX_TOK_PER_SEC, clock);
+  const streamingRate = tracker.liveTokPerSec(2, clock);
   assert.ok(streamingRate !== null && streamingRate >= 90 && streamingRate <= 110, `expected ~100 tok/s, got ${streamingRate}`);
 
   // Entering tool wait immediately suppresses liveTokPerSec while preserving decodeTokPerSec
   clock += 200;
   tracker.dispatch({ t: "tool_started", at: clock });
-  assert.equal(tracker.liveTokPerSec(2, turnSpeedMod.DEFAULT_MAX_TOK_PER_SEC, clock), null);
+  assert.equal(tracker.liveTokPerSec(2, clock), null);
   assert.ok((tracker.summary(clock).decodeTokPerSec ?? 0) > 0);
 
   // Exiting tool wait does not leak pre-tool speed across the pause
   clock += 3_000;
   tracker.dispatch({ t: "tool_ended", at: clock });
-  assert.equal(tracker.liveTokPerSec(2, turnSpeedMod.DEFAULT_MAX_TOK_PER_SEC, clock), null);
+  assert.equal(tracker.liveTokPerSec(2, clock), null);
 
   // Post-tool streaming measures fresh speed cleanly
   clock += 1_000;
   tracker.dispatch({ t: "text", at: clock, key: "m2", text: "b".repeat(180), kind: "visible" });
   clock += 500;
   tracker.dispatch({ t: "text", at: clock, key: "m2", text: "b".repeat(360), kind: "visible" });
-  const resumedRate = tracker.liveTokPerSec(2, turnSpeedMod.DEFAULT_MAX_TOK_PER_SEC, clock);
+  const resumedRate = tracker.liveTokPerSec(2, clock);
   assert.ok(resumedRate !== null && resumedRate >= 90 && resumedRate <= 110, `expected ~100 tok/s after wait, got ${resumedRate}`);
 
   // Silence beyond 4s expires liveTokPerSec so headline/row fall back cleanly
-  assert.equal(tracker.liveTokPerSec(2, turnSpeedMod.DEFAULT_MAX_TOK_PER_SEC, clock + 4_500), null);
+  assert.equal(tracker.liveTokPerSec(2, clock + 4_500), null);
 });
 
-test("resolveHeadlineRate and resolveAgentDisplayRate unify live, decode, and fallback modes", () => {
+test("headline and row retain the last 10 seconds of settled output across idle transitions", () => {
   const base = Date.parse("2026-12-09T10:10:00.000Z");
   const ledger = new ledgerMod.UnifiedSpeedLedger(base);
 
@@ -969,19 +972,15 @@ test("resolveHeadlineRate and resolveAgentDisplayRate unify live, decode, and fa
     base,
   );
 
-  // When all sessions are idle, both headline and idle agent rows return 0 (idle)
+  // Half the settled call remains in the window.
   const snapIdle = ledger.buildSnapshot(base, 30, []);
   assert.ok(snapIdle.now.throughput60s > 0, "trailing 60s throughput is non-zero after recent call");
-  assert.deepEqual(sharedMod.resolveHeadlineRate(snapIdle), {
-    rate: 0,
-    mode: "idle",
-  });
+  assert.deepEqual(sharedMod.resolveHeadlineRate(snapIdle), { rate: 30, mode: "live" });
   assert.equal(snapIdle.agents.length, 1);
   assert.equal(snapIdle.agents[0]!.decodeTokPerSec, 60);
-  assert.deepEqual(sharedMod.resolveAgentDisplayRate(snapIdle.agents[0]!, snapIdle.generatedAt), {
-    rate: 0,
-    mode: "idle",
-  });
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(snapIdle.agents[0]!), { rate: 30, mode: "live" });
+  assert.equal(ledger.buildSummary(base, []).liveRate, 30);
+  assert.equal(ledger.buildSummary(base + 5_000, []).liveRate, 0);
 
   // With an active streaming agent, headline switches to liveTokPerSec and streaming row shows live rate
   let clock = base - 1_500;
@@ -1091,7 +1090,7 @@ test("pi/codex native-log trackers expose liveTokPerSec without double-counting 
   assert.equal(snap.now.activeAgents, 1, "must not double-count running pi agent from directory");
   assert.equal(snap.agents[0]!.output10m, 2_000, "must not double-count in-flight tail into native-log output10m");
   assert.equal(snap.agents[0]!.source, "native-log");
-  assert.ok(snap.now.liveTokPerSec >= 250 && snap.now.liveTokPerSec <= 350, `expected ~300 tok/s live rate, got ${snap.now.liveTokPerSec}`);
+  assert.equal(snap.now.liveTokPerSec, 145);
 
   const headline = sharedMod.resolveHeadlineRate(snap);
   assert.equal(headline.mode, "live");
@@ -1105,7 +1104,7 @@ test("pi/codex native-log trackers expose liveTokPerSec without double-counting 
   assert.equal(rowDisplay.rate, snap.agents[0]!.liveTokPerSec);
 });
 
-test("resolveHeadlineRate sums running decode + streaming speeds and excludes long/permission/delegated waits", () => {
+test("headline sums Pi native and Antigravity streaming output over the same wall-clock window", () => {
   const base = Date.parse("2026-12-09T10:40:00.000Z");
   const ledger = new ledgerMod.UnifiedSpeedLedger(base);
 
@@ -1175,16 +1174,12 @@ test("resolveHeadlineRate sums running decode + streaming speeds and excludes lo
   const snap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(base, 30, [agy, parent]));
   const headline = sharedMod.resolveHeadlineRate(snap);
   assert.equal(headline.mode, "live");
-  // Expected: Pi running decode (200) + Agy streaming (~80) = ~280 (excluding delegated parent's 100)
-  assert.ok(headline.rate >= 270 && headline.rate <= 290, `expected ~280 tok/s combined live rate, got ${headline.rate}`);
+  assert.equal(headline.rate, (1_600 + 120) / 10);
 
   const piRow = snap.agents.find((a) => a.agentId === "pi-running-decode")!;
   const parentRow = snap.agents.find((a) => a.agentId === "agy-parent")!;
   assert.equal(sharedMod.isAgentActivelyOutputting(piRow, snap.generatedAt), true);
-  assert.deepEqual(sharedMod.resolveAgentDisplayRate(piRow, snap.generatedAt), {
-    rate: 200,
-    mode: "decode",
-  });
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(piRow, snap.generatedAt), { rate: 160, mode: "live" });
   assert.equal(sharedMod.isAgentActivelyOutputting(parentRow, snap.generatedAt), false);
   assert.deepEqual(sharedMod.resolveAgentDisplayRate(parentRow, snap.generatedAt), {
     rate: 0,
@@ -1215,21 +1210,23 @@ test("silent running agent waiting on background command decays display rate to 
   tracker.dispatch({ t: "text", at: clock, key: "m1", text: "a".repeat(180), kind: "visible" });
   const lastTextAt = clock;
 
-  // Immediately after output (1s later): still actively outputting via live stream (~45.5 tok/s delta)
+  // 50 estimated tokens in the fixed 10s window.
   const snapFresh = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(lastTextAt + 1_000, 30, [tracker]));
   const freshRow = snapFresh.agents[0]!;
   assert.equal(freshRow.lastOutputAt, lastTextAt);
   assert.equal(sharedMod.resolveAgentDisplayRate(freshRow, snapFresh.generatedAt).mode, "live");
-  assert.ok(sharedMod.resolveAgentDisplayRate(freshRow, snapFresh.generatedAt).rate > 40);
-  assert.ok(sharedMod.resolveHeadlineRate(snapFresh).rate > 40);
-  assert.ok((freshRow.decodeTokPerSec ?? 0) > 85);
+  assert.equal(sharedMod.resolveAgentDisplayRate(freshRow, snapFresh.generatedAt).rate, 5);
+  assert.equal(sharedMod.resolveHeadlineRate(snapFresh).rate, 5);
+  assert.equal(freshRow.lastDecodeMs, 1_550);
+  assert.equal(freshRow.decodeTokPerSec, 32.3);
 
   // After 10s of silence with waiting === null: live & decode bridge both expire -> 0 tok/s
   const snapSilent10s = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(lastTextAt + 10_000, 30, [tracker]));
   const silentRow10s = snapSilent10s.agents[0]!;
   assert.equal(silentRow10s.status, "running");
   assert.equal(silentRow10s.waiting, null);
-  assert.ok((silentRow10s.decodeTokPerSec ?? 0) > 80, "turn decodeTokPerSec is preserved on the record");
+  assert.equal(silentRow10s.lastDecodeMs, 10_550);
+  assert.equal(silentRow10s.decodeTokPerSec, 4.7);
   assert.deepEqual(sharedMod.resolveAgentDisplayRate(silentRow10s, snapSilent10s.generatedAt), {
     rate: 0,
     mode: "idle",
@@ -1330,9 +1327,9 @@ test("active running agents sort ahead of silent running agents and stale native
   const snap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(base, 30, []));
   assert.equal(snap.agents[0]!.agentId, "pi-fresh", "actively outputting agent sorts ahead of silent running agent");
   assert.equal(snap.agents[1]!.agentId, "pi-stale");
-  assert.deepEqual(sharedMod.resolveAgentDisplayRate(snap.agents[0]!, snap.generatedAt), { rate: 80, mode: "decode" });
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(snap.agents[0]!, snap.generatedAt), { rate: 64, mode: "live" });
   assert.deepEqual(sharedMod.resolveAgentDisplayRate(snap.agents[1]!, snap.generatedAt), { rate: 0, mode: "idle" });
-  assert.deepEqual(sharedMod.resolveHeadlineRate(snap), { rate: 80, mode: "live" });
+  assert.deepEqual(sharedMod.resolveHeadlineRate(snap), { rate: 64, mode: "live" });
 });
 
 test("zero-output usage update after silence does not revive expired liveTokPerSec or headline rate", () => {
@@ -1361,7 +1358,9 @@ test("zero-output usage update after silence does not revive expired liveTokPerS
   clock = lastOutputAt + 7_000;
   tracker.dispatch({ t: "usage", at: clock, usage: { input: 2_000, cached: 500, ctxUsed: 2_500, output: 0 } });
 
-  assert.equal(tracker.liveTokPerSec(3, turnSpeedMod.DEFAULT_MAX_TOK_PER_SEC, clock), null);
+  assert.equal(tracker.liveTokPerSec(3, clock), null);
+  assert.equal(ledger.buildSummary(clock, [tracker]).liveRate, 3.5);
+  clock = lastOutputAt + 10_000;
   const snap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(clock, 30, [tracker]));
   const row = snap.agents[0]!;
   assert.equal(row.lastOutputAt, lastOutputAt);
@@ -1573,7 +1572,7 @@ test("collector preserves open waits across duplicate start / stale end and sync
     const snapLive = await subscribeOnce();
     const liveRow = snapLive.agents[0]!;
     assert.equal(liveRow.waiting, null);
-    assert.ok((liveRow.liveTokPerSec ?? 0) > 80, `expected live rate > 80 after waits clear, got ${liveRow.liveTokPerSec}`);
+    assert.equal(liveRow.liveTokPerSec, 10);
     assert.equal(sharedMod.resolveAgentDisplayRate(liveRow, snapLive.generatedAt).mode, "live");
   } finally {
     abort.abort();
@@ -1919,6 +1918,27 @@ test("seeded turns, mixed unattributed usage, >65m expired spans, and single-spa
       await rm(dir, { recursive: true, force: true });
     }
   }
+
+  await t.test("reasoning blocks stay distinct across interleaved ids, tools and usage boundaries", async () => {
+    await runCollectorScenario("reasoning", async ({ base, setClock, emit, pushAgent, snapFor }) => {
+      const thought = (text: string, id?: string) => emit({ type: "timeline", item: { type: "reasoning", text, id } });
+      emit({ type: "turn_started", turnId: "thought" });
+      thought("a".repeat(37), "a");
+      thought("b".repeat(37), "b");
+      thought("a".repeat(74), "a");
+      thought("a".repeat(73) + "!", "a");
+      thought("c".repeat(37));
+      emit({ type: "timeline", item: { type: "tool_call", callId: "x", status: "running" } });
+      setClock(base + 1_000);
+      emit({ type: "timeline", item: { type: "tool_call", callId: "x", status: "completed" } });
+      thought("d".repeat(37));
+      assert.equal((await snapFor(30)).agents[0]!.lastOutputTokens, 50);
+      setClock(base + 2_000);
+      pushAgent({ lastUsage: { outputTokens: 50 } });
+      thought("e".repeat(37));
+      assert.equal((await snapFor(30)).agents[0]!.lastOutputTokens, 60);
+    });
+  });
 
   for (const count of [1, 1440]) {
     await t.test(`seeded usage preserves visible output across settlement and disk reload (${count} bursts)`, async () => {
@@ -2427,7 +2447,7 @@ test("Antigravity parallel GENERIC tool calls spread large step output smoothly,
 
   // Reproduces real 21,848-token step with 5 parallel GENERIC tool calls spanning 118s (true rate ~185 tok/s, NOT 2,185 tok/s)
   // plus a mid-file untimed final reply (8,000 tokens followed by USER_INPUT) that must not spike any 10s bucket.
-  const bigStart = now - 130_000;
+  const bigStart = now - 120_000;
   await writeTranscript(workerId, [
     { step_index: 0, type: "SYSTEM_MESSAGE", status: "DONE", created_at: new Date(bigStart - 10_000).toISOString(), content: "sender=system [swarm] #1" },
     { step_index: 1, type: "SYSTEM_MESSAGE", status: "DONE", created_at: new Date(bigStart - 10_000).toISOString(), content: `sender=${coordId} work` },
@@ -2513,16 +2533,17 @@ test("Antigravity parallel GENERIC tool calls spread large step output smoothly,
   assert.equal(activeSnap.now.activeAgents, 1);
   const headline = sharedMod.resolveHeadlineRate(activeSnap);
   assert.equal(headline.mode, "live");
-  assert.ok(headline.rate >= 100 && headline.rate <= 200, `expected live swarm headline rate ~148 tok/s, got ${headline.rate}`);
+  assert.equal(headline.rate, 148.1);
   assert.equal(sharedMod.resolveAgentDisplayRate(activeSnap.agents[0]!, now).rate, headline.rate);
 
-  // 3. Once worker transitions to CASCADE_RUN_STATUS_IDLE (zombie 0001 row still present), coordinator returns to idle / 0 tok/s.
+  // The worker goes idle while its last 8s of timed output are still in the window.
   writeDb("CASCADE_RUN_STATUS_IDLE");
   await tailer.poll(false);
   const idleSnap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(now, 30, []));
   assert.equal(idleSnap.agents[0]?.status, "idle");
   assert.equal(idleSnap.now.activeAgents, 0);
-  assert.deepEqual(sharedMod.resolveHeadlineRate(idleSnap), { rate: 0, mode: "idle" });
+  assert.deepEqual(sharedMod.resolveHeadlineRate(idleSnap), headline);
+  assert.equal(ledger.buildSummary(now + 8_000, []).liveRate, 0);
 });
 
 test("Antigravity per-turn ACP usage resets baseline on turn_started across increasing/decreasing turns without losing tokens", async (t) => {
@@ -2664,6 +2685,1262 @@ test("Antigravity per-turn ACP usage resets baseline on turn_started across incr
       [`live:${agent.id}:t5:step:1`, nativeSid, 2_000, 0, 1_500],
     ],
   );
+});
+
+async function coldObserver(t: TestContext, sessionId?: string, provider = "antigravity") {
+  const dir = await mkdtemp(join(tmpdir(), "live-speed-cold-turn-"));
+  const previous = process.env.PASEO_PLUS_DATA_DIR;
+  process.env.PASEO_PLUS_DATA_DIR = dir;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+    else process.env.PASEO_PLUS_DATA_DIR = previous;
+    await rm(dir, { recursive: true, force: true });
+  });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse("2026-12-01T00:00:00Z") });
+  t.mock.method(nativeMod.NativeLogTailer.prototype, "poll", async () => false);
+  type Hook = (event: unknown, context: unknown) => Promise<void>;
+  const hooks = new Map<string, Hook>();
+  const subscriptions = new Map<unknown, Hook>();
+  const server = {
+    addHook(name: string, handler: Hook) {
+      hooks.set(name, handler);
+      return () => hooks.delete(name);
+    },
+    handle(method: unknown, handler: Hook) { subscriptions.set(method, handler); },
+  } as unknown as PluginServerContext;
+  const previousUsage = { inputTokens: 69_395, cachedInputTokens: 4_034_806, outputTokens: 9_593 };
+  const actual = { inputTokens: 5_271, cachedInputTokens: 463_134, outputTokens: 1_896 };
+  const agent = { id: "cold", provider, status: "running",
+    ...(sessionId ? { runtimeInfo: { sessionId } } : {}) };
+  let latest: Record<string, unknown> = agent;
+  let update: (msg: unknown) => void = () => assert.fail("snapshot listener missing");
+  let emit: (msg: unknown) => void = () => assert.fail("timeline listener missing");
+  const paseo = {
+    agents: {
+      list: async () => ({ entries: [], subscription: { release: async () => {} } }),
+      subscribe(fn: typeof update) { update = fn; return () => {}; },
+      ref: () => ({
+        refresh: async () => ({ agent: latest }),
+        timeline: {
+          subscribe(fn: typeof emit) {
+            emit = fn;
+            return Object.assign(() => {}, { ready: Promise.resolve() });
+          },
+        },
+      }),
+    },
+  };
+  const snapshot = (status: string, lastUsage: typeof actual) => {
+    latest = { ...agent, status, lastUsage };
+    update({ kind: "upsert", agent: latest });
+  };
+  const timings: LiveTimingEntry[] = [];
+  const register = () => registerLiveSpeed(server, { onLiveTiming: entry => { timings.push(entry); } });
+  let cleanup = register();
+  const restart = async () => {
+    await cleanup();
+    cleanup = register();
+  };
+  const finish = async () => {
+    await cleanup();
+    return JSON.parse(await readFile(join(dir, "live-speed.json"), "utf8")) as PersistedLiveSpeed;
+  };
+  const begin = async (turnId: string) => {
+    await hooks.get("agent.turn.before")!({ agent, turnId }, { paseo });
+    await setImmediate();
+  };
+  const after = (turnId: string) =>
+    hooks.get("agent.turn.after")!({ agent, turnId, outcome: { kind: "completed" } }, { paseo });
+  const text = (turnId: string, type: string, len: number, messageId: string) => {
+    emit({ event: { type: "timeline", turnId, item: { type, messageId, text: "x".repeat(len) } } });
+  };
+  const visible = (turnId: string) => {
+    t.mock.timers.tick(1_200);
+    text(turnId, "assistant_message", 360, "m");
+    t.mock.timers.tick(1_000);
+  };
+  const end = (turnId: string, usage?: typeof actual) => emit({ event: { type: "turn_completed", turnId, usage } });
+  const refresh = (lastUsage: typeof actual) => { latest = { ...agent, status: "idle", lastUsage }; };
+  const watch = async () => {
+    const controller = new AbortController();
+    t.after(() => controller.abort());
+    const snapshots: import("../../shared/live-speed").LiveSpeedSnapshot[] = [];
+    const summaries: import("../../shared/live-speed").LiveSpeedSummary[] = [];
+    let ready!: () => void;
+    const first = new Promise<void>(resolve => { ready = resolve; });
+    await subscriptions.get(sharedMod.watchLiveSpeedSubscription)!({ windowMinutes: 30 },
+      { paseo, signal: controller.signal, push: (x: typeof snapshots[number]) => { snapshots.push(x); ready(); } });
+    await subscriptions.get(sharedMod.watchLiveSpeedSummary)!({},
+      { paseo, signal: controller.signal, push: (x: typeof summaries[number]) => summaries.push(x) });
+    await first;
+    await setImmediate();
+    return { snapshots, summaries };
+  };
+  return { dir, previousUsage, actual, begin, after, text, snapshot, restart, finish, visible, end, refresh, watch, timings,
+    close: () => cleanup(),
+    update: (msg: unknown) => update(msg), emit: (msg: unknown) => emit(msg), agent, get latest() { return latest; } };
+}
+
+for (const withText of [true, false]) {
+  test(`Antigravity P1-01 confirms the first running usage at idle (text=${withText})`, async (t) => {
+    const c = await coldObserver(t);
+    await c.begin("a");
+    c.snapshot("running", c.actual);
+    if (withText) c.visible("a");
+    c.end("a");
+    c.refresh(c.actual);
+    await c.after("a");
+    c.snapshot("idle", c.actual);
+    const saved = await c.finish();
+    assert.deepEqual(saved.liveCalls.map(x => [x.input, x.cacheRead, x.output]), [[5_271, 463_134, 1_896]]);
+  });
+}
+
+test("Antigravity P1-02 ignores old usage first delivered after text and replaces estimates once", async (t) => {
+  const c = await coldObserver(t);
+  await c.begin("a");
+  c.visible("a");
+  c.snapshot("running", c.previousUsage);
+  c.end("a", c.actual);
+  c.refresh(c.actual);
+  await c.after("a");
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.input, x.cacheRead, x.output]), [[5_271, 463_134, 1_896]]);
+});
+
+test("Antigravity P1-03 routes late usage to A and never seeds B with A's snapshot", async (t) => {
+  const c = await coldObserver(t);
+  await c.begin("a");
+  c.snapshot("running", c.previousUsage);
+  c.visible("a");
+  const endedAt = Date.now();
+  c.end("a");
+  await c.begin("b");
+  c.snapshot("running", c.actual);
+  t.mock.timers.tick(272_000);
+  c.end("a", c.actual);
+  c.end("a", c.actual);
+  c.visible("b");
+  c.end("b", { inputTokens: 50, outputTokens: 50, cachedInputTokens: 0 });
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.key.split(":")[2], x.at, x.input, x.cacheRead, x.output]), [
+    ["a", endedAt, 5_271, 463_134, 1_896], ["b", Date.now(), 50, 0, 50],
+  ]);
+});
+
+for (const delivery of ["idle", "after", "restart"] as const) {
+  test(`Antigravity P1-03 reconciles 297s late after observer release via ${delivery}`, async (t) => {
+    const c = await coldObserver(t);
+    await c.begin("a");
+    c.visible("a");
+    const endedAt = Date.now();
+    c.end("a");
+    t.mock.timers.tick(297_000);
+    if (delivery === "restart") await c.restart();
+    if (delivery === "idle") {
+      c.snapshot("idle", c.actual);
+      c.snapshot("idle", c.actual);
+    } else {
+      c.refresh(c.actual);
+      await c.after("a");
+      await c.after("a");
+    }
+    const saved = await c.finish();
+    assert.deepEqual(saved.liveCalls.map(x => [x.at, x.input, x.cacheRead, x.output]), [[endedAt, 5_271, 463_134, 1_896]]);
+    assert.equal(saved.pendingTurns, undefined);
+  });
+}
+
+test("Antigravity P1-02 explicit completion overrides an idle snapshot with stale totals", async (t) => {
+  const c = await coldObserver(t);
+  await c.begin("a");
+  c.visible("a");
+  c.snapshot("idle", c.previousUsage);
+  c.end("a", c.actual);
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.input, x.cacheRead, x.output]), [[5_271, 463_134, 1_896]]);
+});
+
+test("Antigravity P1-02 final turn usage wins if after refreshed stale usage first", async (t) => {
+  const c = await coldObserver(t);
+  await c.begin("a");
+  c.visible("a");
+  c.refresh(c.previousUsage);
+  await c.after("a");
+  c.end("a", c.actual);
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.input, x.cacheRead, x.output]), [[5_271, 463_134, 1_896]]);
+});
+
+test("Antigravity P1-02 empty completion between stale idle and correct after remains correctable", async (t) => {
+  const c = await coldObserver(t);
+  await c.begin("a");
+  c.visible("a");
+  c.snapshot("idle", c.previousUsage);
+  c.end("a");
+  c.refresh(c.actual);
+  await c.after("a");
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.input, x.cacheRead, x.output]), [[5_271, 463_134, 1_896]]);
+  assert.equal(saved.pendingTurns, undefined);
+});
+
+test("Antigravity P1-03 persists a silent turn and restores it even without an estimated call", async (t) => {
+  const c = await coldObserver(t);
+  await c.begin("a");
+  const endedAt = Date.now();
+  c.end("a");
+  await c.restart();
+  t.mock.timers.tick(297_000);
+  c.refresh(c.actual);
+  await c.after("a");
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.at, x.output]), [[endedAt, 1_896]]);
+  assert.equal(saved.pendingTurns, undefined);
+});
+
+test("Antigravity P1-03 untagged snapshots cannot settle an earlier turn or leak into its successor", async (t) => {
+  const c = await coldObserver(t);
+  await c.begin("a");
+  c.visible("a");
+  c.end("a");
+  await c.begin("b");
+  c.snapshot("running", c.actual);
+  c.visible("b");
+  c.end("b");
+  c.refresh(c.actual);
+  await c.after("a");
+  await c.after("b");
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.key, x.output]), [["live:cold:a:rem", 100], ["live:cold:b:rem", 100]]);
+  assert.deepEqual(saved.pendingTurns?.map(x => x.turnId), ["a", "b"]);
+});
+
+function protoField(field: number, value: number | Buffer): Buffer {
+  const number = (n: number) => {
+    const bytes = [];
+    while (n >= 128) {
+      bytes.push((n % 128) + 128);
+      n = Math.floor(n / 128);
+    }
+    return Buffer.from([...bytes, n]);
+  };
+  return typeof value === "number" ? Buffer.concat([number(field * 8), number(value)]) :
+    Buffer.concat([number(field * 8 + 2), number(value.length), value]);
+}
+
+async function nativeObserver(t: TestContext) {
+  const sid = "7251ee04-72fd-49b8-97d3-713ab6af642b";
+  const c = await coldObserver(t, sid);
+  const original = process.env.ANTIGRAVITY_HOME;
+  process.env.ANTIGRAVITY_HOME = c.dir;
+  t.after(() => {
+    if (original === undefined) delete process.env.ANTIGRAVITY_HOME;
+    else process.env.ANTIGRAVITY_HOME = original;
+  });
+  await mkdir(join(c.dir, "conversations"));
+  const db = new DatabaseSync(join(c.dir, "conversations", sid + ".db"));
+  const base = Date.now() / 1_000;
+  db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB)");
+  const insert = db.prepare("INSERT INTO steps VALUES (?, ?, 3, ?)");
+  const stamp = (field: number, offset: number) => protoField(field, protoField(1, base + offset));
+  return { c, base, db, insert, stamp };
+}
+
+test("Antigravity P1-02 verifies a repeated cold snapshot against the native turn", async (t) => {
+  const { c, db, insert, stamp } = await nativeObserver(t);
+  try {
+    insert.run(0, 14, stamp(1, 0));
+    insert.run(1, 15, Buffer.concat([stamp(1, 0), stamp(7, 2), protoField(9, Buffer.concat([
+      protoField(2, 5_271), protoField(5, 463_134), protoField(3, 1_896),
+    ]))]));
+  } finally {
+    db.close();
+  }
+  await c.begin("a");
+  c.visible("a");
+  c.snapshot("running", c.previousUsage);
+  c.end("a");
+  c.refresh(c.previousUsage);
+  await c.after("a");
+  t.mock.timers.tick(5_000);
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.input, x.cacheRead, x.output]), [[5_271, 463_134, 1_896]]);
+  assert.equal(saved.pendingTurns, undefined);
+});
+
+test("Antigravity P1-03 never borrows a nearby native request that ended before the new turn", async (t) => {
+  const { c, db, insert, stamp } = await nativeObserver(t);
+  try {
+    insert.run(0, 14, stamp(1, -2));
+    insert.run(1, 15, Buffer.concat([stamp(1, -2), stamp(7, -1), protoField(9, protoField(3, 9_593))]));
+  } finally {
+    db.close();
+  }
+  await c.begin("a");
+  c.visible("a");
+  c.end("a");
+  t.mock.timers.tick(5_000);
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => x.output), [100]);
+  assert.deepEqual(saved.pendingTurns?.map(x => x.turnId), ["a"]);
+});
+
+test("Antigravity P1-03 recovers a superseded turn from its native requests without double counting", async (t) => {
+  const { c, db, insert, stamp } = await nativeObserver(t);
+  try {
+    const step = (at: number, end: number, id: string, input: number, cached: number, output: number) =>
+      Buffer.concat([stamp(1, at), stamp(7, end), protoField(9, Buffer.concat([
+        protoField(2, input), protoField(3, output), protoField(5, cached), protoField(11, Buffer.from(id)),
+      ]))]);
+    insert.run(0, 14, stamp(1, -120));
+    insert.run(1, 15, step(-120, -100, "old", 69_395, 4_034_806, 9_593));
+    insert.run(2, 14, stamp(1, 0));
+    insert.run(3, 15, step(0, 10, "one", 2_262, 231_093, 754));
+    insert.run(4, 15, step(0, 10, "one", 2_262, 231_093, 754));
+    insert.run(5, 15, step(10, 23, "two", 3_009, 232_041, 1_142));
+    insert.run(6, 14, stamp(1, 24));
+    insert.run(7, 15, step(24, 26, "next", 50, 0, 50));
+  } finally {
+    db.close();
+  }
+  await c.begin("a");
+  c.snapshot("running", c.previousUsage);
+  t.mock.timers.tick(23_000);
+  c.end("a");
+  t.mock.timers.tick(1_000);
+  await c.begin("b");
+  c.snapshot("running", c.actual);
+  t.mock.timers.tick(5_000);
+  c.end("b", { inputTokens: 50, cachedInputTokens: 0, outputTokens: 50 });
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.key, x.input, x.cacheRead, x.output]).sort(), [
+    ["live:cold:a:rem", 5_271, 463_134, 1_896], ["live:cold:b:rem", 50, 0, 50],
+  ]);
+  assert.equal(saved.pendingTurns, undefined);
+});
+
+test("Antigravity P1-03 retries a late native database and rejects incomplete metadata", async (t) => {
+  const { c, db, insert, stamp, base } = await nativeObserver(t);
+  const confirmed = Buffer.concat([stamp(1, 0), stamp(8, 2), protoField(9, protoField(3, 4_761))]);
+  try {
+    insert.run(0, 14, stamp(1, 0));
+    insert.run(1, 23, confirmed.subarray(0, confirmed.length - 1));
+    await c.begin("a");
+    c.visible("a");
+    c.end("a");
+    for (let i = 0; i < 99; i++) t.mock.timers.tick(3_000);
+    db.prepare("UPDATE steps SET metadata = ? WHERE idx = 1").run(confirmed);
+    for (let i = 0; i < 5; i++) t.mock.timers.tick(3_000);
+  } finally {
+    db.close();
+  }
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.at, x.output]), [[base * 1_000 + 2_200, 4_761]]);
+  assert.equal(saved.pendingTurns, undefined);
+});
+
+function replayAntigravityText(t: TestContext, c: Awaited<ReturnType<typeof coldObserver>>) {
+  t.mock.timers.tick(16);
+  c.snapshot("running", c.previousUsage);
+  c.update({ kind: "upsert", agent: { ...c.agent, lastUsage: { contextWindowUsedTokens: 80_000 } } });
+  c.snapshot("running", c.previousUsage);
+  t.mock.timers.tick(5_800);
+  c.text("one", "reasoning", 277, "r1");
+  t.mock.timers.tick(10_000);
+  c.text("one", "reasoning", 336, "r2");
+  for (const len of [4, 38, 44, 43, 61, 52, 43, 45, 56, 68, 34, 67, 48, 59, 49, 52, 54, 54, 33]) {
+    t.mock.timers.tick(300);
+    c.text("one", "assistant_message", len, "m");
+  }
+  t.mock.timers.tick(1_000);
+}
+
+function protoTime(field: number, ms: number): Buffer {
+  return protoField(field, Buffer.concat([protoField(1, Math.floor(ms / 1_000)), protoField(2, ms % 1_000 * 1_000_000)]));
+}
+
+async function nativeTimingFixture(t: TestContext, mismatch = false) {
+  const { c, base, db, insert } = await nativeObserver(t);
+  const origin = base * 1_000;
+  const step = (id: string, start: number, first: number, end: number, input: number, cache: number,
+      reasoning: number, visible: number) => Buffer.concat([
+    protoTime(1, origin + start), protoTime(6, origin + first), protoTime(7, origin + end),
+    protoField(9, Buffer.concat([
+      protoField(2, input), protoField(3, reasoning + visible), protoField(5, cache),
+      protoField(9, reasoning), protoField(10, visible), protoField(11, Buffer.from(id)),
+    ])),
+  ]);
+  try {
+    insert.run(188, 14, protoTime(1, origin + 16_911));
+    const first = step("one", 16_911, 22_597, 26_191, 2_262, 231_093, 364, 390);
+    insert.run(189, 15, first);
+    insert.run(190, 15, first);
+    insert.run(193, 15, step("two", 26_801, 32_774, 39_292, mismatch ? 3_010 : 3_009, 232_041, 677, 465));
+  } finally {
+    db.close();
+  }
+  t.mock.timers.tick(16_911);
+  await c.begin("one");
+  replayAntigravityText(t, c);
+  return { c, origin };
+}
+
+for (const mode of ["after", "explicit", "native", "reload"] as const) {
+  test(`Antigravity M2 recovers 1,707 untimed tokens in the two native decode intervals (${mode})`, async (t) => {
+    const { c, origin } = await nativeTimingFixture(t);
+    c.end("one", mode === "explicit" || mode === "reload" ? c.actual : undefined);
+    if (mode === "after") {
+      c.refresh(c.actual);
+      await c.after("one");
+      c.snapshot("idle", c.actual);
+    }
+    if (mode === "reload") {
+      await c.restart();
+      t.mock.timers.tick(297_000);
+      await c.after("one");
+    }
+    t.mock.timers.tick(3_100);
+    if (mode !== "reload") c.end("one", c.actual);
+    const saved = await c.finish();
+    assert.equal(saved.pendingTimings, undefined);
+    const ledger = new ledgerMod.UnifiedSpeedLedger(Date.now());
+    ledger.hydrateFromDisk(saved);
+    const calls = ledger.exportState().liveCalls;
+    assert.deepEqual(calls.map(x => [x.input, x.cacheRead, x.output]), [[5_271, 463_134, 1_896]]);
+    assert.equal(calls[0]!.untimed?.reduce((n, u) => n + u.output, 0) ?? 0, 0);
+    assert.deepEqual(calls[0]!.spans, [
+      { start: origin + 22_597, at: origin + 26_191, output: 754 },
+      { start: origin + 32_774, at: origin + 39_292, output: 1_142 },
+    ]);
+    const snap = ledger.buildSnapshot(Date.now(), 30, []);
+    assert.deepEqual(snap.buckets.filter(b => b.outputTokens || b.arrivalTokens).map(b =>
+      [b.at - origin, b.outputTokens, b.arrivalTokens ?? 0]), [[20_000, 754, 0], [30_000, 1_142, 0]]);
+    assert.equal(snap.providers[0]!.outputWindow, 1_896);
+    assert.equal(snap.agents[0]!.output10m, 1_896);
+    assert.equal(snap.agents[0]!.lastOutputAt, origin + 39_292);
+    assert.equal(snap.now.throughput60s, mode === "reload" ? 0 : 31.6);
+    assert.equal(snap.peak?.outputPerSec, 114.2);
+    assert.equal(ledger.buildSnapshot(origin + 90_000, 30, []).now.throughput60s, 19);
+  });
+}
+
+for (const [delay, withText] of [[3_100, false], [3_100, true], [23_100, true]] as const) {
+  test(`Antigravity ignores a replayed ACP snapshot after native recovery at ${delay} ms (text=${withText})`, async (t) => {
+    const { c } = await nativeTimingFixture(t);
+    c.end("one");
+    t.mock.timers.tick(delay);
+    await c.begin("two");
+    if (withText) c.visible("two");
+    c.snapshot("running", c.actual);
+    c.end("two");
+    const saved = await c.finish();
+    assert.deepEqual(saved.liveCalls.map(call => [call.key.split(":")[2], call.input, call.cacheRead, call.output]),
+      [["one", 5_271, 463_134, 1_896], ...(withText ? [["two", 0, 0, 100]] : [])]);
+    assert.deepEqual(saved.pendingTurns?.map(turn => turn.turnId), ["two"]);
+  });
+}
+
+for (const restart of [false, true]) {
+  test(`Antigravity corrects stale first idle 297s after observer release (restart=${restart})`, async (t) => {
+    const c = await coldObserver(t);
+    await c.begin("a");
+    c.visible("a");
+    const endedAt = Date.now();
+    c.snapshot("idle", c.previousUsage);
+    c.end("a");
+    t.mock.timers.tick(297_000);
+    if (restart) await c.restart();
+    c.refresh(c.previousUsage);
+    await c.after("a");
+    c.refresh(c.actual);
+    await c.after("a");
+    await c.after("a");
+    const saved = await c.finish();
+    assert.equal(saved.pendingTurns, undefined);
+    assert.deepEqual(saved.liveCalls.map(x => [x.at, x.input, x.cacheRead, x.output]),
+      [[endedAt, 5_271, 463_134, 1_896]]);
+  });
+}
+
+for (const delivery of ["idle", "restart", "after"] as const) {
+  test(`Antigravity corrects a first stale snapshot received after observer release via ${delivery}`, async (t) => {
+    const c = await coldObserver(t);
+    await c.begin("a");
+    c.visible("a");
+    const endedAt = Date.now();
+    c.end("a");
+    t.mock.timers.tick(30_000);
+    if (delivery === "after") {
+      c.refresh(c.previousUsage);
+      await c.after("a");
+    } else {
+      c.snapshot("idle", c.previousUsage);
+      c.snapshot("idle", c.previousUsage);
+    }
+    if (delivery === "restart") await c.restart();
+    t.mock.timers.tick(267_000);
+    c.refresh(c.actual);
+    await c.after("a");
+    await c.after("a");
+    const saved = await c.finish();
+    assert.deepEqual(saved.liveCalls.map(x => [x.key, x.at, x.input, x.cacheRead, x.output]),
+      [["live:cold:a:rem", endedAt, 5_271, 463_134, 1_896]]);
+    assert.equal(saved.pendingTurns, undefined);
+    assert.equal(saved.provisionalTurns, undefined);
+  });
+}
+
+test("Antigravity never assigns a successor's idle usage to a detached provisional turn", async (t) => {
+  const c = await coldObserver(t);
+  await c.begin("a");
+  c.visible("a");
+  c.end("a");
+  t.mock.timers.tick(30_000);
+  c.snapshot("idle", c.actual);
+  await c.begin("b");
+  const second = { inputTokens: 50, cachedInputTokens: 0, outputTokens: 50 };
+  c.snapshot("idle", second);
+  await c.after("a");
+  c.end("b", second);
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.key, x.input, x.output]),
+    [["live:cold:a:rem", 5_271, 1_896], ["live:cold:b:rem", 50, 50]]);
+});
+
+test("Antigravity M2 keeps the 189 observed tokens if the native totals disagree", async (t) => {
+  const { c } = await nativeTimingFixture(t, true);
+  c.end("one", c.actual);
+  t.mock.timers.tick(3_100);
+  const saved = await c.finish();
+  assert.equal(saved.liveCalls[0]!.spans?.reduce((n, s) => n + s.output, 0), 189);
+  assert.equal(saved.liveCalls[0]!.untimed?.reduce((n, s) => n + s.output, 0), 1_707);
+  assert.equal(saved.liveCalls[0]!.input, 5_271);
+});
+
+test("Antigravity M2 uses request-matched generation duration when the first-token timestamp is absent", async (t) => {
+  const { c, base, db, insert, stamp } = await nativeObserver(t);
+  const origin = base * 1_000;
+  const usage = (key: string) => Buffer.concat([
+    protoField(2, 5_271), protoField(3, 1_896), protoField(5, 463_134), protoField(11, Buffer.from(key)),
+  ]);
+  try {
+    insert.run(0, 14, stamp(1, 0));
+    insert.run(1, 15, Buffer.concat([stamp(1, 0), protoTime(7, origin + 14_500), protoField(9, usage("right"))]));
+    db.exec("CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)");
+    const add = db.prepare("INSERT INTO gen_metadata VALUES (?, ?)");
+    const gen = (id: string, delay: number, duration: number) => protoField(1, Buffer.concat([
+      protoField(4, usage(id)), protoTime(11, delay), protoTime(12, duration),
+    ]));
+    add.run(1, gen("right", 5_500, 9_000));
+    add.run(2, gen("other", 500, 14_000));
+  } finally {
+    db.close();
+  }
+  await c.begin("a");
+  t.mock.timers.tick(14_700);
+  c.end("a", c.actual);
+  t.mock.timers.tick(3_100);
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls[0]!.spans, [{ start: origin + 5_500, at: origin + 14_500, output: 1_896 }]);
+  const ledger = new ledgerMod.UnifiedSpeedLedger(Date.now());
+  ledger.hydrateFromDisk(saved);
+  const snap = ledger.buildSnapshot(Date.now(), 30, []);
+  assert.deepEqual(snap.buckets.slice(-2).map(b => b.outputTokens), [948, 948]);
+  assert.equal(snap.now.throughput60s, 31.6);
+});
+
+test("Antigravity accounts completed requests during a running tool, including 22ms bursts, exactly once", async (t) => {
+  const { c, db, base, insert } = await nativeObserver(t);
+  const at = base * 1_000;
+  const step = (n: number, ms: number, duration: number, output: number) => Buffer.concat([
+    protoTime(1, at + ms - 200), protoTime(6, at + ms), protoTime(7, at + ms + duration),
+    protoField(9, Buffer.concat([protoField(2, n), protoField(3, output), protoField(11, Buffer.from(String(n)))])),
+  ]);
+  try {
+    insert.run(0, 14, protoTime(1, at));
+    await c.begin("a");
+    const { snapshots, summaries } = await c.watch();
+    t.mock.timers.tick(250);
+    c.text("a", "reasoning", 100, "r");
+    t.mock.timers.tick(650);
+    c.text("a", "reasoning", 200, "r");
+    c.emit({ event: { type: "timeline", turnId: "a", item: { type: "tool_call", name: "shell", callId: "1", status: "running" } } });
+    insert.run(1, 15, step(1, 250, 650, 1_169));
+    insert.run(2, 15, step(1, 250, 650, 1_169));
+    db.prepare("INSERT INTO steps VALUES (3, 15, 8, ?)").run(step(2, 1_500, 22, 151));
+    t.mock.timers.tick(1_100);
+    await setImmediate();
+    assert.equal(snapshots.at(-1)!.now.output10s, 1_169);
+    assert.equal(snapshots.at(-1)!.providers[0]!.outputWindow, 1_169);
+    assert.equal(summaries.at(-1)!.liveRate, 116.9);
+    db.exec("UPDATE steps SET status=3 WHERE idx=3");
+    t.mock.timers.tick(1_100);
+    await setImmediate();
+    const latest = snapshots.at(-1)!;
+    assert.equal(latest.now.output10s, 1_320);
+    assert.equal(latest.now.output60s, 1_320);
+    assert.equal(latest.providers[0]!.outputWindow, 1_320);
+    assert.equal(latest.buckets.reduce((n, b) => n + b.outputTokens, 0), 1_320);
+    assert.equal(summaries.at(-1)!.liveRate, 132);
+    c.end("a", { inputTokens: 3, cachedInputTokens: 0, outputTokens: 1_320 });
+    await setImmediate();
+    assert.equal(snapshots.at(-1)!.now.output10s, 1_320);
+    t.mock.timers.tick(11_000);
+    await setImmediate();
+    assert.equal(summaries.at(-1)!.liveRate, 0);
+    assert.equal(snapshots.at(-1)!.now.output60s, 1_320);
+    const saved = await c.finish();
+    assert.deepEqual(saved.liveCalls.map(x => x.output), [1_320]);
+    assert.deepEqual(saved.liveCalls[0]!.spans?.map(s => s.output), [1_169, 151]);
+  } finally {
+    db.close();
+  }
+});
+
+test("Antigravity keeps healthy requests when an adjacent request has no timing", async (t) => {
+  const { c, db, insert, stamp } = await nativeObserver(t);
+  try {
+    insert.run(0, 14, stamp(1, 0));
+    for (const [i, output] of [1_896, 50, 2_800].entries()) {
+      insert.run(i + 1, 15, Buffer.concat([stamp(1, 2 * i), i === 1 ? Buffer.alloc(0) : stamp(6, 2 * i + 1),
+        stamp(7, 2 * i + 2), protoField(9, protoField(3, output))]));
+    }
+  } finally {
+    db.close();
+  }
+  await c.begin("a");
+  t.mock.timers.tick(6_200);
+  c.end("a");
+  t.mock.timers.tick(3_100);
+  const saved = await c.finish();
+  const ledger = new ledgerMod.UnifiedSpeedLedger(Date.now());
+  ledger.hydrateFromDisk(saved);
+  const snap = ledger.buildSnapshot(Date.now(), 30, []);
+  assert.equal(snap.now.output10s, 4_696);
+  assert.equal(snap.providers[0]?.outputWindow, 4_746);
+  assert.equal(snap.buckets.reduce((sum, b) => sum + (b.arrivalTokens ?? 0), 0), 50);
+});
+
+async function runningNativeRequest(t: TestContext, output: number, elapsed = 2_200, mode?: "warm" | "text") {
+  const { c, db, base, insert, stamp } = await nativeObserver(t);
+  t.after(() => db.close());
+  insert.run(0, 14, stamp(1, 0));
+  insert.run(1, 15, Buffer.concat([stamp(1, 0), stamp(6, 1), stamp(7, 2), protoField(9, protoField(3, output))]));
+  if (mode === "warm") {
+    await c.begin("prev");
+    c.end("prev", { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 });
+  }
+  await c.begin("a");
+  const { snapshots } = await c.watch();
+  if (mode === "text") {
+    t.mock.timers.tick(1_000);
+    c.text("a", "assistant_message", Math.round(output * 1.8), "m");
+    t.mock.timers.tick(1_000);
+    c.text("a", "assistant_message", Math.round(output * 3.6), "m");
+  }
+  t.mock.timers.tick(elapsed - (mode === "text" ? 2_000 : 0));
+  await setImmediate();
+  assert.equal(snapshots.at(-1)!.now.output10s, output);
+  const origin = base * 1_000;
+  return { c, snapshots, insert, stamp, origin, first: { start: origin + 1_000, at: origin + 2_000, output } };
+}
+
+for (const staleIdle of [false, true]) {
+  test(`Antigravity P1-01 preserves the pre-restart native interval when the final receipt grows (stale idle=${staleIdle})`, async (t) => {
+    const { c, first } = await runningNativeRequest(t, 6_000, 3_000);
+    await c.restart();
+    const { snapshots } = await c.watch();
+    assert.equal(snapshots.at(-1)!.now.output10s, 6_000);
+    await c.begin("a");
+    t.mock.timers.tick(12_000);
+    if (staleIdle) c.snapshot("idle", { inputTokens: 0, cachedInputTokens: 0, outputTokens: 10 });
+    c.end("a", { inputTokens: 0, cachedInputTokens: 0, outputTokens: 6_150 });
+    const saved = await c.finish();
+    assert.deepEqual(saved.liveCalls.map(x => x.output), [6_150]);
+    assert.deepEqual(saved.liveCalls[0]!.spans, [first]);
+    assert.deepEqual(saved.liveCalls[0]!.untimed?.map(x => x.output), [150]);
+    const ledger = new ledgerMod.UnifiedSpeedLedger(Date.now());
+    ledger.hydrateFromDisk(saved);
+    const snap = ledger.buildSnapshot(Date.now(), 30, []);
+    assert.equal(snap.now.output60s, 6_000);
+    assert.equal(snap.now.output10s, 0);
+    assert.equal(snap.providers[0]!.outputWindow, 6_150);
+  });
+}
+
+test("Antigravity P2-02 emits one historical timing for a confirmed native step despite duplicate receipts", async (t) => {
+  const { c, first } = await runningNativeRequest(t, 100, 2_200, "text");
+  const receipt = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 100 };
+  c.end("a", receipt);
+  c.end("a", receipt);
+  const saved = await c.finish();
+  assert.deepEqual(c.timings.map(x => [x.source, x.agentId, x.output]), [["antigravity", "cold", 100]]);
+  assert.deepEqual(saved.liveCalls.map(x => [x.output, x.spans]), [[100, [first]]]);
+});
+
+test("Antigravity retains a fast request in the live window and the historical timing store", async (t) => {
+  const { TokenStatsStore } = await import("../token-stats/store");
+  const { c, snapshots } = await runningNativeRequest(t, 6_000, 2_200, "text");
+  const receipt = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 6_000 };
+  c.end("a", receipt);
+  c.end("a", receipt);
+  await setImmediate();
+  const saved = await c.finish();
+  assert.equal(snapshots.at(-1)!.now.liveTokPerSec, 600);
+  assert.deepEqual(saved.liveCalls.map(call => call.output), [6_000]);
+  assert.equal(c.timings.length, 1);
+  const store = new TokenStatsStore();
+  assert.equal(store.recordLiveTiming(c.timings[0]!), true);
+  const restored = new TokenStatsStore();
+  assert.equal(restored.hydrate(store.serializeEnvelope(), Date.now()), true);
+  const stats = restored.buildSnapshot({ range: "7d", now: Date.now(), utcOffsetMinutes: 480 });
+  assert.equal(stats.records.fastest?.tps, 5_000);
+  assert.deepEqual(stats.speed, { p50: 5_000, p90: 5_000 });
+  assert.equal(stats.totals.output, 0);
+});
+
+test("Antigravity preserves native timing when the receipt only reports output", async (t) => {
+  const { c, first } = await runningNativeRequest(t, 100);
+  c.emit({ event: { type: "turn_completed", turnId: "a", usage: { outputTokens: 100 } } });
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.output, x.spans]), [[100, [first]]]);
+});
+
+test("Antigravity ignores an older idle subtotal after recovery and accepts the later increase", async (t) => {
+  const { c, snapshots, first } = await runningNativeRequest(t, 100);
+  c.end("a");
+  t.mock.timers.tick(3_100);
+  await setImmediate();
+  t.mock.timers.tick(25_000);
+  await setImmediate();
+  c.snapshot("idle", { inputTokens: 0, cachedInputTokens: 0, outputTokens: 10 });
+  assert.equal(snapshots.at(-1)!.now.output60s, 100);
+  c.snapshot("idle", { inputTokens: 10, cachedInputTokens: 0, outputTokens: 150 });
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.output, x.spans]), [[150, [first]]]);
+});
+
+test("Antigravity keeps the larger idle receipt during a delayed native timing retry", async (t) => {
+  const { c, first } = await runningNativeRequest(t, 100);
+  c.end("a");
+  c.snapshot("idle", { inputTokens: 10, cachedInputTokens: 0, outputTokens: 150 });
+  t.mock.timers.tick(3_100);
+  await setImmediate();
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.output, x.spans]), [[150, [first]]]);
+});
+
+test("Antigravity accepts a tagged correction when the first native subtotal appeared only after completion", async (t) => {
+  const { c, db, insert, stamp } = await nativeObserver(t);
+  t.after(() => db.close());
+  await c.begin("a");
+  t.mock.timers.tick(2_200);
+  c.end("a");
+  insert.run(0, 14, stamp(1, 0));
+  insert.run(1, 15, Buffer.concat([stamp(1, 0), stamp(6, 1), stamp(7, 2), protoField(9, protoField(3, 100))]));
+  t.mock.timers.tick(3_100);
+  await c.begin("b");
+  c.end("a", { inputTokens: 10, cachedInputTokens: 0, outputTokens: 150 });
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.key, x.output, x.spans?.[0]?.output]), [["live:cold:a:rem", 150, 100]]);
+});
+
+for (const [output, delivery, timing] of [
+  [25, "idle", "immediate"], [25, "after", "immediate"], [25, "idle", "tool"], [25, "after", "tool"],
+  [25, "idle", "recovered"], [100, "idle", "recovered"], [175, "idle", "recovered"],
+  [100, "after", "recovered"], [175, "after", "recovered"],
+] as const) {
+  test(`Antigravity keeps a successor's ${output} tokens with a pending native subtotal (${delivery}, ${timing})`, async (t) => {
+    const { c } = await runningNativeRequest(t, 100);
+    if (timing === "tool") {
+      const tool = (status: string) => c.emit({ event: { type: "timeline", turnId: "a",
+        item: { type: "tool_call", name: "shell", callId: "wait", status } } });
+      tool("running");
+      t.mock.timers.tick(12_000);
+      tool("completed");
+    }
+    c.end("a");
+    if (timing !== "immediate") t.mock.timers.tick(3_100);
+    await c.begin("b");
+    t.mock.timers.tick(1_000);
+    const successor = { inputTokens: 3, cachedInputTokens: 0, outputTokens: output };
+    if (delivery === "idle") c.snapshot("idle", successor);
+    else c.refresh(successor);
+    c.end("b");
+    if (delivery === "after") await c.after("b");
+    const receipt = { inputTokens: 10, cachedInputTokens: 0, outputTokens: 150 };
+    c.end("a", receipt);
+    c.end("a", receipt);
+    const saved = await c.finish();
+    assert.deepEqual(saved.liveCalls.map(x => [x.key, x.output]).sort(), [
+      ["live:cold:a:rem", 150], ["live:cold:b:rem", output],
+    ]);
+    assert.deepEqual(saved.liveCalls.map(x => [x.key, x.input]).sort(), [
+      ["live:cold:a:rem", 10], ["live:cold:b:rem", 3],
+    ]);
+  });
+}
+
+for (const restart of [false, true]) {
+  test(`Antigravity ignores the previous native receipt on the successor (restart=${restart})`, async (t) => {
+    const { c } = await runningNativeRequest(t, 100);
+    c.end("a");
+    if (restart) {
+      t.mock.timers.tick(28_100);
+      await c.restart();
+      await c.watch();
+    }
+    await c.begin("b");
+    c.snapshot("idle", { inputTokens: 0, cachedInputTokens: 0, outputTokens: 100 });
+    c.end("b");
+    const saved = await c.finish();
+    assert.deepEqual(saved.liveCalls.map(x => [x.key, x.output]), [["live:cold:a:rem", 100]]);
+    assert.deepEqual(saved.pendingTurns?.map(x => x.turnId), restart ? ["b"] : ["a", "b"]);
+  });
+}
+
+for (const confirmation of ["none", "before", "after", "different"] as const) {
+  test(`Antigravity resolves a silent successor's untagged snapshot against the earlier receipt (${confirmation})`, async (t) => {
+    const { c } = await runningNativeRequest(t, 100);
+    c.end("a");
+    t.mock.timers.tick(3_100);
+    await c.begin("b");
+    t.mock.timers.tick(1_000);
+    const receipt = { inputTokens: 10, cachedInputTokens: 0, outputTokens: 150 };
+    c.snapshot("idle", receipt);
+    c.end("b", confirmation === "before" ? receipt : undefined);
+    c.end("a", receipt);
+    c.end("a", receipt);
+    if (confirmation === "after") c.end("b", receipt);
+    if (confirmation === "different") c.snapshot("idle", { ...receipt, outputTokens: 25 });
+    const saved = await c.finish();
+    assert.deepEqual(saved.liveCalls.map(x => [x.key, x.output]).sort(), [
+      ["live:cold:a:rem", 150],
+      ...(confirmation === "none" ? [] : [["live:cold:b:rem", confirmation === "different" ? 25 : 150]]),
+    ]);
+  });
+}
+
+test("Antigravity keeps distinct idle receipts when another turn starts before native timing arrives", async (t) => {
+  const { c } = await runningNativeRequest(t, 100);
+  c.end("a");
+  t.mock.timers.tick(3_100);
+  await c.begin("b");
+  t.mock.timers.tick(1_000);
+  c.snapshot("idle", { inputTokens: 3, cachedInputTokens: 0, outputTokens: 175 });
+  c.end("b");
+  c.end("a", { inputTokens: 10, cachedInputTokens: 0, outputTokens: 150 });
+  await c.begin("c");
+  t.mock.timers.tick(1_000);
+  c.snapshot("idle", { inputTokens: 4, cachedInputTokens: 0, outputTokens: 120 });
+  c.end("c");
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.key, x.output]).sort(), [
+    ["live:cold:a:rem", 150], ["live:cold:b:rem", 175], ["live:cold:c:rem", 120],
+  ]);
+});
+
+for (const delivery of ["attached", "detached", "successor"] as const) {
+  test(`Antigravity P1-02 rejects a replayed larger previous usage after native recovery (${delivery})`, async (t) => {
+    const { c, snapshots, first } = await runningNativeRequest(t, 100);
+    c.snapshot("running", c.previousUsage);
+    c.end("a");
+    t.mock.timers.tick(3_100);
+    await setImmediate();
+    if (delivery !== "attached") {
+      t.mock.timers.tick(25_000);
+      await setImmediate();
+    }
+    c.snapshot("idle", c.previousUsage);
+    await setImmediate();
+    assert.equal(snapshots.at(-1)!.providers[0]!.outputWindow, 100);
+    const receipt = { inputTokens: 10, cachedInputTokens: 0, outputTokens: 150 };
+    if (delivery === "successor") {
+      await c.begin("b");
+      c.end("a", receipt);
+      c.end("a", receipt);
+    } else {
+      c.snapshot("idle", receipt);
+    }
+    const saved = await c.finish();
+    assert.deepEqual(saved.liveCalls.map(x => [x.key, x.input, x.output, x.spans]), [["live:cold:a:rem", 10, 150, [first]]]);
+    assert.deepEqual(saved.liveCalls[0]!.untimed?.map(x => x.output), [50]);
+  });
+}
+
+for (const restart of [false, true]) {
+  test(`Antigravity P1-02 corrects provisional idle totals against the original native subtotal (restart=${restart})`, async (t) => {
+    const { c, first } = await runningNativeRequest(t, 100);
+    c.end("a");
+    t.mock.timers.tick(3_100);
+    if (restart) t.mock.timers.tick(25_000);
+    c.snapshot("idle", c.previousUsage);
+    if (restart) {
+      await c.restart();
+      await c.watch();
+    }
+    c.snapshot("idle", { inputTokens: 0, cachedInputTokens: 0, outputTokens: 10 });
+    c.snapshot("idle", { inputTokens: 10, cachedInputTokens: 0, outputTokens: 150 });
+    const saved = await c.finish();
+    assert.deepEqual(saved.liveCalls.map(x => [x.input, x.cacheRead, x.output, x.spans]), [[10, 0, 150, [first]]]);
+    assert.deepEqual(saved.liveCalls[0]!.untimed?.map(x => x.output), [50]);
+  });
+}
+
+for (const delivery of ["successor", "detached", "restart"] as const) {
+  test(`Antigravity P1-02 corrects a recovered native subtotal once after ${delivery}`, async (t) => {
+    const { c, snapshots, first } = await runningNativeRequest(t, 100);
+    const receipt = { inputTokens: 10, cachedInputTokens: 0, outputTokens: 150 };
+    c.end("a");
+    t.mock.timers.tick(3_100);
+    await setImmediate();
+    assert.equal(snapshots.at(-1)!.now.output10s, 100);
+    if (delivery === "successor") {
+      await c.begin("b");
+      c.end("a", receipt);
+      c.end("a", receipt);
+      t.mock.timers.tick(1_000);
+      c.end("b", { inputTokens: 3, cachedInputTokens: 0, outputTokens: 25 });
+    } else {
+      t.mock.timers.tick(25_000);
+      await setImmediate();
+      if (delivery === "restart") {
+        await c.restart();
+        await c.watch();
+      }
+      c.snapshot("idle", receipt);
+      c.snapshot("idle", receipt);
+    }
+    const saved = await c.finish();
+    assert.deepEqual(saved.liveCalls.map(x => [x.key, x.input, x.output]).sort(), [
+      ["live:cold:a:rem", 10, 150], ...(delivery === "successor" ? [["live:cold:b:rem", 3, 25]] : []),
+    ]);
+    const a = saved.liveCalls.find(x => x.key === "live:cold:a:rem")!;
+    assert.deepEqual(a.spans, [first]);
+    assert.deepEqual(a.untimed?.map(x => x.output), [50]);
+  });
+}
+
+for (const lateTiming of [false, true, "idle", "warm"] as const) {
+  test(`Antigravity P1-03 preserves native output before a long tool and times only the text remainder (late=${lateTiming})`, async (t) => {
+    const { c, snapshots, first, origin, insert, stamp } = await runningNativeRequest(t, 100, 2_200,
+      lateTiming === "warm" ? "warm" : undefined);
+    const tool = (status: string) => c.emit({ event: { type: "timeline", turnId: "a",
+      item: { type: "tool_call", name: "shell", callId: "tool", status } } });
+    tool("running");
+    t.mock.timers.tick(11_800);
+    tool("completed");
+    t.mock.timers.tick(1_000);
+    c.text("a", "assistant_message", 270, "m");
+    t.mock.timers.tick(1_000);
+    c.text("a", "assistant_message", 540, "m");
+    t.mock.timers.tick(100);
+    const receipt = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 150 };
+    if (lateTiming === "warm") c.snapshot("running", receipt);
+    if (lateTiming === "idle") c.snapshot("idle", receipt);
+    else c.end("a", receipt);
+    await setImmediate();
+    assert.equal(snapshots.at(-1)!.now.output10s, 50);
+    assert.equal(snapshots.at(-1)!.now.output60s, 150);
+    const tail = { start: origin + 15_400, at: origin + 15_900, output: 50 };
+    const replaceTiming = lateTiming === true || lateTiming === "idle";
+    if (replaceTiming) {
+      insert.run(2, 15, Buffer.concat([stamp(1, 14), protoTime(6, tail.start), protoTime(7, tail.at),
+        protoField(9, protoField(3, 50))]));
+      t.mock.timers.tick(3_100);
+      await setImmediate();
+      if (lateTiming === "idle") {
+        c.snapshot("idle", { ...receipt, outputTokens: 120 });
+        t.mock.timers.tick(25_000);
+        await setImmediate();
+        c.snapshot("idle", { ...receipt, outputTokens: 120 });
+      }
+    }
+    const saved = await c.finish();
+    const spans = saved.liveCalls.flatMap(x => x.spans ?? []);
+    assert.equal(saved.liveCalls.reduce((n, x) => n + x.output, 0), 150);
+    assert.deepEqual(spans[0], first);
+    assert.equal(spans.slice(1).reduce((n, x) => n + x.output, 0), 50);
+    if (replaceTiming) assert.deepEqual(spans, [first, tail]);
+  });
+}
+
+for (const [skew, poll] of [[0, true], [100, true], [100, false]] as const) {
+  test(`Antigravity P1-04 restores sparse steps after expiry without replaying recent output (skew=${skew}, poll=${poll})`, () => {
+    const now = Date.now();
+    const old = now - 66 * 60_000;
+    const previous = new ledgerMod.UnifiedSpeedLedger(old);
+    const spans = [{ start: old - 1_000, at: old, output: 100 }, { start: now - 2_000, at: now - 500, output: 200 }];
+    for (const [i, span] of spans.entries()) {
+      const at = span.at + (i === 1 ? skew : 0);
+      previous.upsertCall({ key: `live:a:one:step:${i}`, agentId: "a", sessionId: "s", provider: "antigravity",
+        model: null, parentSessionId: null, source: "live-stream", ...span, at,
+        input: 10, cacheRead: 0, cacheWrite: 0 }, at);
+    }
+    const saved = previous.exportState(now);
+    assert.deepEqual(saved.liveCalls.map(x => x.key), ["live:a:one:step:1"]);
+    const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+    ledger.hydrateFromDisk(saved, now);
+    const turn = { agentId: "a", sessionId: "s", model: null, turnId: "one", stepCount: 0,
+      startedAt: old - 2_000, endedAt: now, baseline: null, superseded: false };
+    const usage = { input: 20, output: 300, cached: 0, cacheWrite: 0, spans, lastRequestAt: now - 500 };
+    const check = () => {
+      const snap = ledger.buildSnapshot(now, 30, []);
+      assert.equal(snap.now.output10s, 200);
+      assert.equal(snap.now.output60s, 200);
+      assert.equal(snap.buckets.reduce((n, b) => n + b.outputTokens, 0), 200);
+    };
+    check();
+    if (poll) {
+      for (const at of [old, now - 10_000]) {
+        const stale = { ...usage, lastRequestAt: at, spans: [{ start: at - 1_000, at, output: 300 }] };
+        assert.equal(ledger.updateRunningTurn(turn, stale), false);
+        check();
+      }
+      assert.equal(ledger.updateRunningTurn(turn, usage), true);
+      check();
+      assert.equal(ledger.updateRunningTurn(turn, usage), false);
+      check();
+    }
+    ledger.reconcileTurn(turn, usage);
+    const before = ledger.exportState(now);
+    assert.equal(ledger.applyNativeTiming(turn, { ...usage, input: 21 }), false);
+    assert.deepEqual(ledger.exportState(now), before);
+    assert.equal(ledger.applyNativeTiming(turn, usage), true);
+    check();
+    const settled = ledger.buildSnapshot(now, 30, []);
+    assert.equal(settled.providers[0]!.outputWindow, 200);
+    assert.equal(settled.buckets.reduce((sum, b) => sum + (b.arrivalTokens ?? 0), 0), 0);
+    assert.equal(ledger.exportState(now).liveCalls.reduce((n, x) => n + x.output, 0), 300);
+    assert.equal(ledger.exportState(now).liveCalls.some(x => x.inFlight), false);
+  });
+}
+
+test("Antigravity retains confirmed progress through restart and finalizes a slow tool without double counting", async (t) => {
+  const { c, db, insert, stamp } = await nativeObserver(t);
+  try {
+    insert.run(0, 14, stamp(1, 0));
+    insert.run(1, 15, Buffer.concat([stamp(1, 0), stamp(6, 1), stamp(7, 2), protoField(9, protoField(3, 6_000))]));
+  } finally {
+    db.close();
+  }
+  await c.begin("a");
+  await c.watch();
+  t.mock.timers.tick(3_000);
+  await setImmediate();
+  await c.restart();
+  const { snapshots } = await c.watch();
+  assert.equal(snapshots.at(-1)!.now.output10s, 6_000);
+  await c.begin("a");
+  t.mock.timers.tick(1_000);
+  await setImmediate();
+  assert.equal(snapshots.at(-1)!.providers[0]!.outputWindow, 6_000);
+  t.mock.timers.tick(11_000);
+  c.end("a");
+  await setImmediate();
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => x.output), [6_000]);
+  assert.equal(saved.liveCalls[0]?.spans?.[0]?.output, 6_000);
+});
+
+test("a final usage receipt can exceed the last running Antigravity request after an empty completion", async (t) => {
+  const { c, db, insert, stamp } = await nativeObserver(t);
+  try {
+    insert.run(0, 14, stamp(1, 0));
+    insert.run(1, 15, Buffer.concat([stamp(1, 0), stamp(6, 1), stamp(7, 2), protoField(9, protoField(3, 100))]));
+  } finally {
+    db.close();
+  }
+  await c.begin("a");
+  const { snapshots } = await c.watch();
+  t.mock.timers.tick(2_200);
+  await setImmediate();
+  assert.equal(snapshots.at(-1)!.now.output10s, 100);
+  c.end("a");
+  t.mock.timers.tick(3_100);
+  await setImmediate();
+  assert.equal(snapshots.at(-1)!.now.output10s, 100);
+  c.end("a", { inputTokens: 10, outputTokens: 150, cachedInputTokens: 0 });
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls.map(x => [x.input, x.output]), [[10, 150]]);
+  assert.deepEqual(saved.liveCalls[0]?.spans?.map(s => s.output), [100]);
+  assert.deepEqual(saved.liveCalls[0]?.untimed?.map(s => s.output), [50]);
+});
+
+test("a restored Antigravity step is not counted twice when the new tracker starts at step zero", () => {
+  const now = Date.now();
+  const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+  const turn = { agentId: "a", sessionId: "s", model: null, turnId: "one", stepCount: 0,
+    startedAt: now - 10_000, endedAt: now, baseline: null, superseded: false };
+  const spans = [{ start: now - 4_000, at: now - 3_000, output: 100 }, { start: now - 2_000, at: now - 500, output: 200 }];
+  const usage = { input: 20, output: 300, cached: 0, cacheWrite: 0, spans, lastRequestAt: now - 500 };
+  ledger.upsertCall({ key: "live:a:one:step:0", agentId: "a", sessionId: "s", provider: "antigravity",
+    model: null, parentSessionId: null, source: "live-stream", at: now - 3_000, start: now - 4_000,
+    input: 10, cacheRead: 0, cacheWrite: 0, output: 100 });
+  assert.equal(ledger.updateRunningTurn(turn, usage), true);
+  assert.equal(ledger.updateRunningTurn(turn, usage), false);
+  assert.equal(ledger.buildSnapshot(now, 30, []).now.output10s, 300);
+  ledger.reconcileTurn(turn, usage);
+  assert.equal(ledger.applyNativeTiming(turn, usage), true);
+  assert.equal(ledger.buildSnapshot(now, 30, []).now.output10s, 300);
+  assert.equal(ledger.exportState().liveCalls.some(c => c.inFlight), false);
+});
+
+for (const matches of [true, false]) {
+  test(`Antigravity resolves a mid-request followup only with independent usage proof (match=${matches})`, async (t) => {
+    const { c, db, insert, stamp } = await nativeObserver(t);
+    const group = protoField(12, Buffer.from("group"));
+    const step = (start: number, end: number, output: number) => Buffer.concat([
+      group, stamp(1, start), stamp(6, start + 1), stamp(7, end),
+      protoField(9, Buffer.concat([protoField(2, 1), protoField(3, output)])),
+    ]);
+    try {
+      insert.run(0, 14, Buffer.concat([group, stamp(1, 0)]));
+      insert.run(1, 15, step(0, 2, 741));
+      insert.run(2, 15, step(2, 6, 1_493));
+      insert.run(3, 14, Buffer.concat([group, stamp(1, 3), stamp(8, 6), protoField(33, 1)]));
+      insert.run(4, 15, step(6, 8, 748));
+      insert.run(5, 15, step(8, 10, 3_855));
+    } finally {
+      db.close();
+    }
+    await c.begin("a");
+    t.mock.timers.tick(10_100);
+    c.end("a", { inputTokens: matches ? 3 : 4, cachedInputTokens: 0, outputTokens: 6_096 });
+    t.mock.timers.tick(3_200);
+    const saved = await c.finish();
+    assert.deepEqual(saved.liveCalls.map(x => x.output), [6_096]);
+    assert.deepEqual(saved.liveCalls[0]?.spans?.map(s => s.output), matches ? [1_493, 748, 3_855] : undefined);
+  });
+}
+
+for (const timing of ["corrupt", "missing"] as const) {
+  test(`Antigravity M2 preserves confirmed totals and rejects a fake peak when timing is ${timing}`, async (t) => {
+    const { c, db, insert, stamp } = await nativeObserver(t);
+    try {
+      const first = timing === "corrupt" ? protoField(6, Buffer.from([128])) : Buffer.alloc(0);
+      insert.run(0, 14, stamp(1, 0));
+      insert.run(1, 15, Buffer.concat([stamp(1, 0), first, stamp(7, 2), protoField(9, protoField(3, 1_896))]));
+    } finally {
+      db.close();
+    }
+    await c.begin("a");
+    t.mock.timers.tick(2_200);
+    c.end("a");
+    t.mock.timers.tick(3_100);
+    const saved = await c.finish();
+    const ledger = new ledgerMod.UnifiedSpeedLedger(Date.now());
+    ledger.hydrateFromDisk(saved);
+    const snap = ledger.buildSnapshot(Date.now(), 30, []);
+    assert.equal(snap.providers[0]?.outputWindow, 1_896);
+    assert.equal(snap.buckets.at(-1)?.arrivalTokens, 1_896);
+    assert.equal(snap.now.throughput60s, 0);
+    assert.equal(snap.peak, null);
+  });
+}
+
+test("Antigravity M2 attributes a bounded checkpoint to the original interval after delayed settlement", async (t) => {
+  const { c, base, db, insert, stamp } = await nativeObserver(t);
+  const origin = base * 1_000;
+  try {
+    insert.run(0, 14, stamp(1, 0));
+    insert.run(1, 23, Buffer.concat([stamp(1, 0), protoTime(8, origin + 37_998), protoField(9, protoField(3, 4_761))]));
+  } finally {
+    db.close();
+  }
+  await c.begin("a");
+  t.mock.timers.tick(38_000);
+  c.end("a");
+  t.mock.timers.tick(297_000);
+  const saved = await c.finish();
+  assert.deepEqual(saved.liveCalls[0]!.spans, [{ start: origin, at: origin + 37_998, output: 4_761 }]);
+  const ledger = new ledgerMod.UnifiedSpeedLedger(Date.now());
+  ledger.hydrateFromDisk(saved);
+  const snap = ledger.buildSnapshot(Date.now(), 30, []);
+  assert.equal(snap.buckets.reduce((n, b) => n + b.outputTokens, 0), 4_761);
+  assert.equal(snap.now.throughput60s, 0);
+  assert.equal(snap.agents[0]!.throughput2m, 0);
+  assert.equal(snap.buckets.slice(-29).every(b => !b.arrivalTokens && !b.outputTokens), true);
+});
+
+test("Antigravity M2 updates a step and remainder atomically and does not add replayed shares", () => {
+  const now = Date.now(), base = now - 29_000;
+  const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+  const turn = { agentId: "a", sessionId: "s", model: null, turnId: "one", stepCount: 1,
+    startedAt: base, endedAt: now, baseline: null, superseded: false };
+  const common = { provider: "antigravity", agentId: "a", sessionId: "s", parentSessionId: null,
+    source: "live-stream" as const, model: null, start: null, cacheWrite: 0 };
+  ledger.upsertCall({ ...common, key: "live:a:one:step:0", at: base + 10_000, input: 2_262,
+    cacheRead: 231_093, output: 754, untimed: [{ at: base + 10_000, output: 754 }] });
+  ledger.upsertCall({ ...common, key: "live:a:one:rem", at: now, input: 3_009,
+    cacheRead: 232_041, output: 1_142, untimed: [{ at: now, output: 1_142 }] });
+  const native = { input: 5_271, cached: 463_134, cacheWrite: 0, output: 1_896, spans: [
+    { start: base + 4_000, at: base + 9_000, output: 754 },
+    { start: base + 18_000, at: base + 26_000, output: 1_142 },
+  ] };
+  const before = ledger.exportState();
+  assert.equal(ledger.applyNativeTiming(turn, { ...native, output: 1_897 }), false);
+  assert.deepEqual(ledger.exportState(), before);
+  assert.equal(ledger.applyNativeTiming(turn, native), true);
+  const first = ledger.buildSnapshot(now, 30, []);
+  assert.equal(ledger.applyNativeTiming(turn, native), true);
+  assert.deepEqual(ledger.buildSnapshot(now, 30, []), first);
+  assert.equal(first.providers[0]!.callsWindow, 2);
+  assert.equal(first.providers[0]!.outputWindow, 1_896);
+  assert.equal(first.now.inputPerMin, 5_271 + 463_134);
+  assert.equal(first.now.throughput60s, 31.6);
+  assert.equal(first.buckets.reduce((n, b) => n + b.outputTokens, 0), 1_896);
+  assert.equal(first.buckets.some(b => b.arrivalTokens), false);
+});
+
+test("Antigravity cold observer excludes previous usage and reconciles late totals once", async (t) => {
+  const c = await coldObserver(t);
+  const { begin, after, text, snapshot, actual, update, emit } = c;
+  let saved: PersistedLiveSpeed;
+  try {
+    await begin("one");
+    replayAntigravityText(t, c);
+    emit({ event: { type: "turn_completed", turnId: "one" } });
+    c.refresh(actual);
+    await after("one");
+    snapshot("idle", actual);
+
+    await begin("two");
+    snapshot("running", actual);
+    t.mock.timers.tick(1_000);
+    text("two", "assistant_message", 400, "m");
+    t.mock.timers.tick(1_000);
+    emit({ event: { type: "turn_completed", turnId: "two" } });
+    await after("two");
+    t.mock.timers.tick(1_000);
+    update({ kind: "upsert", agent: { ...c.latest, activeTurn: { turnId: "two" } } });
+    snapshot("idle", { inputTokens: 250, cachedInputTokens: 40, outputTokens: 100 });
+    snapshot("idle", { inputTokens: 250, cachedInputTokens: 40, outputTokens: 100 });
+
+    await begin("three");
+    t.mock.timers.tick(1_000);
+    text("three", "assistant_message", 360, "m");
+    t.mock.timers.tick(1_000);
+    emit({ event: { type: "turn_completed", turnId: "three" } });
+    await after("three");
+    t.mock.timers.tick(1_000);
+    emit({ event: { type: "turn_started", turnId: "four" } });
+    const confirmed = { inputTokens: 250, cachedInputTokens: 40, outputTokens: 100 };
+    emit({ event: { type: "turn_completed", turnId: "three", usage: actual } });
+    emit({ event: { type: "turn_completed", turnId: "four", usage: confirmed } });
+    emit({ event: { type: "turn_completed", turnId: "four", usage: confirmed } });
+  } finally {
+    saved = await c.finish();
+  }
+  const ledger = new ledgerMod.UnifiedSpeedLedger(Date.now());
+  ledger.hydrateFromDisk(saved);
+  assert.deepEqual(ledger.exportState().liveCalls.map((c) => [c.key, c.input, c.cacheRead, c.output]), [
+    ["live:cold:one:step:0", 5_271, 463_134, 1_896],
+    ["live:cold:two:step:0", 250, 40, 100],
+    ["live:cold:three:rem", 5_271, 463_134, 1_896],
+    ["live:cold:four:rem", 250, 40, 100],
+  ]);
 });
 
 test("archived Antigravity session persisted in live-speed.json is not double-counted by NativeLogTailer after plugin reload", async (t) => {
@@ -2840,7 +4117,7 @@ test("archived Antigravity session persisted in live-speed.json is not double-co
   }
 });
 
-test("multi-step live-stream hidden output and micro-bursts conserve totals in untimed without 500+ tok/s spikes", async (t) => {
+test("multi-step output preserves measured high rates and isolates untimed history", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "live-speed-span-cap-"));
   const originalDir = process.env.PASEO_PLUS_DATA_DIR;
   process.env.PASEO_PLUS_DATA_DIR = dir;
@@ -2927,7 +4204,7 @@ test("multi-step live-stream hidden output and micro-bursts conserve totals in u
       clock = tAt + 15_000;
       timeline({ event: { type: "timeline", item: { type: "tool_call", callId: `tc-${i}`, name: "run_command", status: "completed" } } });
     }
-    // Final visible answer streamed over 8.7s (~10,800 chars -> ~3,000 est tokens at 3.6 cpt, capped <= 300 tok/s = 2,610 tok)
+    // Final visible answer streamed over 8.7s (~10,800 chars -> 3,000 estimated tokens at 3.6 chars per token)
     clock = base + 240_000;
     timeline({ event: { type: "timeline", item: { type: "assistant_message", messageId: "final", text: "y".repeat(5_400) } } });
     clock = base + 248_700;
@@ -2939,7 +4216,7 @@ test("multi-step live-stream hidden output and micro-bursts conserve totals in u
     const snap = await snap30();
     assert.equal(snap.providers[0]!.outputWindow, 17_369, "outputWindow must strictly conserve all 17,369 tokens");
     assert.equal(snap.agents[0]!.output10m, 17_369, "output10m must strictly conserve all 17,369 tokens");
-    assert.ok(snap.peak !== null && snap.peak.outputPerSec <= 300, `peak must stay <= 300 tok/s, got ${snap.peak?.outputPerSec}`);
+    assert.equal(snap.buckets.reduce((sum, b) => sum + b.outputTokens, 0), 3_000);
   } finally {
     abort.abort();
     await cleanup();
@@ -2956,8 +4233,8 @@ test("multi-step live-stream hidden output and micro-bursts conserve totals in u
     if (sp.start === null) {
       assert.ok(sp.output <= 100, `point span must stay <= 100 tokens, got ${sp.output}`);
     } else {
-      const rate = sp.output / ((sp.at - sp.start) / 1000);
-      assert.ok(rate <= 301, `timed span rate must stay <= 300 tok/s, got ${rate.toFixed(1)}`);
+      assert.equal(sp.output, 3_000);
+      assert.equal(sp.at - sp.start, 8_700);
     }
   }
 
@@ -3139,7 +4416,7 @@ test("active external swarm children clear parent tool wait when producing token
     now,
   );
 
-  // Parent is waiting on a tool call (e.g. swarm_wait) while child is actively producing 100 tok/s
+  // The parent waits while the child contributes 8 seconds of output.
   const tracker = new turnSpeedMod.AgentTurnTracker(
     { agentId: "agent-coord", provider: "antigravity", model: "gemini-4-neon", title: "Swarm Coord", workspaceId: "ws-1" },
     { charsPerToken: () => 3.6, learnedCharsPerToken: () => undefined, onCalibration: () => {}, now: () => now },
@@ -3150,15 +4427,174 @@ test("active external swarm children clear parent tool wait when producing token
   const toolSnap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(now, 30, [tracker]));
   const coordRow = toolSnap.agents[0]!;
   assert.equal(coordRow.waiting, null, "active external children with recent output must clear parent tool wait");
-  assert.equal(coordRow.liveTokPerSec, 100);
-  assert.deepEqual(sharedMod.resolveAgentDisplayRate(coordRow, now), { rate: 100, mode: "live" });
-  assert.deepEqual(sharedMod.resolveHeadlineRate(toolSnap), { rate: 100, mode: "live" });
+  assert.equal(coordRow.liveTokPerSec, 171.4);
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(coordRow, now), { rate: 171.4, mode: "live" });
+  assert.deepEqual(sharedMod.resolveHeadlineRate(toolSnap), { rate: 171.4, mode: "live" });
 
-  // Permission wait must still take precedence and suppress live rate
+  // Permission wait changes activity state without erasing the recent output.
   tracker.dispatch({ t: "user_wait_started", at: now - 1_000 });
   const permSnap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(now, 30, [tracker]));
   assert.equal(permSnap.agents[0]!.waiting, "permission");
-  assert.deepEqual(sharedMod.resolveAgentDisplayRate(permSnap.agents[0]!, now), { rate: 0, mode: "idle" });
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(permSnap.agents[0]!, now), { rate: 171.4, mode: "live" });
+  assert.equal(sharedMod.isAgentActivelyOutputting(permSnap.agents[0]!, now), false);
+  assert.equal(ledger.buildSummary(now + 10_000, [tracker]).liveRate, 0);
+});
+
+test("Codex P2-01 replaces growing arguments on the same running tool and yields to native output", async (t) => {
+  t.mock.method(nativeMod.NativeLogTailer.prototype, "pollCodex", async () => false);
+  const observe = t.mock.method(ledgerMod.UnifiedSpeedLedger.prototype, "observeCodexTool");
+  const c = await coldObserver(t, "codex-live", "codex");
+  const start = Date.now();
+  await c.begin("one");
+  const { snapshots, summaries } = await c.watch();
+  const tool = (length: number) => c.emit({ event: { type: "timeline", turnId: "one", item: {
+    type: "tool_call", name: "run_command", callId: "same", status: "running",
+    detail: { type: "shell", command: "x".repeat(length), output: "y".repeat(50_000) },
+  } } });
+  const check = async (output: number) => {
+    t.mock.timers.tick(1_000);
+    await setImmediate();
+    assert.equal(snapshots.at(-1)!.now.output10s, output);
+    assert.equal(summaries.at(-1)!.liveRate, output / 10);
+  };
+  try {
+    t.mock.timers.tick(2_000);
+    tool(36);
+    await check(10);
+    tool(3_600);
+    tool(3_600);
+    await check(1_000);
+    const ledger = observe.mock.calls[0]!.this as InstanceType<typeof ledgerMod.UnifiedSpeedLedger>;
+    ledger.upsertCall({ key: "native:codex:one", provider: "codex", source: "native-log", agentId: null,
+      model: null, parentSessionId: null, sessionId: "codex-live", start, at: start + 2_000,
+      input: 20, cacheRead: 0, cacheWrite: 0, output: 1_250 });
+    await check(1_250);
+  } finally {
+    await c.close();
+  }
+});
+
+test("Codex exposes tool arguments before native settlement and never estimates results", async (t) => {
+  const poll = t.mock.method(nativeMod.NativeLogTailer.prototype, "pollCodex", async () => false);
+  const c = await coldObserver(t, "codex-live", "codex");
+  await c.begin("one");
+  const { snapshots, summaries } = await c.watch();
+  t.mock.timers.tick(2_000);
+  const tool = (status: string) => c.emit({ event: { type: "timeline", turnId: "one", item: {
+    type: "tool_call", name: "run_command", callId: "call", status,
+    detail: { type: "shell", command: "x".repeat(720), output: "y".repeat(50_000) },
+  } } });
+  tool("running");
+  tool("running");
+  t.mock.timers.tick(1_000);
+  await setImmediate();
+  assert.equal(poll.mock.callCount(), 1);
+  assert.equal(summaries.at(-1)!.liveRate, 20);
+  assert.equal(snapshots.at(-1)!.now.output10s, 200);
+  assert.equal(snapshots.at(-1)!.agents[0]!.approx, true);
+  tool("completed");
+  t.mock.timers.tick(1_000);
+  await setImmediate();
+  assert.equal(summaries.at(-1)!.liveRate, 20);
+  t.mock.timers.tick(9_000);
+  await setImmediate();
+  assert.equal(summaries.at(-1)!.liveRate, 0);
+  c.end("one");
+  await c.close();
+  await assert.rejects(readFile(join(c.dir, "live-speed.json")), { code: "ENOENT" });
+});
+
+test("Codex native replay never moves generation across tool execution", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "codex-tool-rate-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const now = Date.now();
+  const path = join(dir, "rollout-live.jsonl");
+  const usage = { input_tokens: 1000, output_tokens: 2_000, total_tokens: 3_000 };
+  const line = (offset: number, type: string, payload: unknown) =>
+    JSON.stringify({ timestamp: new Date(now + offset).toISOString(), type, payload }) + "\n";
+  const start = line(-21_000, "session_meta", { id: "codex-live" }) +
+    line(-20_000, "event_msg", { type: "task_started" }) +
+    line(-18_000, "token_usage_record", { thread_id: "codex-live", response_id: "r1", usage, thread_token_usage: usage });
+  const end = line(-2_000, "response_item", { type: "custom_tool_call_output" }) +
+    line(-1_900, "event_msg", { type: "token_count", info: { last_token_usage: usage, total_token_usage: usage } });
+  await writeFile(path, start);
+  const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+  const tailer = new nativeMod.NativeLogTailer({ roots: [{ source: "codex", path: dir }], now: () => now,
+    onCall: c => { ledger.upsertCall({ ...c, agentId: null, source: "native-log", provider: "codex" }, now); } });
+  await tailer.poll(true);
+  const snap = ledger.buildSnapshot(now, 30, []);
+  assert.equal(snap.now.output60s, 2_000);
+  assert.equal(snap.now.output10s, 0);
+  assert.equal(snap.providers[0]!.outputWindow, 2_000);
+  await writeFile(path, start + end);
+  await writeFile(join(dir, "rollout-secondary.jsonl"),
+    line(-1_000, "session_meta", { id: "second" }) +
+    line(-900, "event_msg", { type: "task_started" }) +
+    line(-878, "token_usage_record", { thread_id: "second", response_id: "r2", usage, thread_token_usage: usage }));
+  await Promise.all([tailer.pollCodex(new Set(["codex-live"])), tailer.poll(true)]);
+  const replay = ledger.buildSnapshot(now, 30, []);
+  assert.equal(replay.now.output60s, 4_000);
+  assert.equal(replay.now.output10s, 2_000);
+  assert.equal(replay.agents.find(a => a.sessionId === "second")?.lastDecodeMs, 22);
+});
+
+test("Codex preserves the first usage timestamp even when the request start is unknown", () => {
+  const now = Date.now();
+  const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+  const call = { key: "native:codex:one", agentId: null, sessionId: "s", provider: "codex",
+    model: null, parentSessionId: null, source: "native-log" as const, at: now - 10_001, start: null,
+    input: 10, cacheRead: 0, cacheWrite: 0, output: 329 };
+  assert.equal(ledger.upsertCall(call, now), true);
+  assert.equal(ledger.upsertCall({ ...call, at: now - 10_000 }, now), false);
+  const snapshot = ledger.buildSnapshot(now, 30, []);
+  assert.equal(snapshot.agents[0]?.lastOutputAt, now - 10_001);
+  assert.equal(snapshot.providers[0]?.outputWindow, 329);
+  assert.equal(snapshot.now.output10s, 0);
+});
+
+test("Codex tool estimates yield to native counts, preserve child output and skip time waiting on commands", () => {
+  const now = Date.parse("2026-12-22T12:00:00Z");
+  const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+  const tracker = new turnSpeedMod.AgentTurnTracker({ agentId: "a", provider: "codex" }, {
+    nativeSettlement: true, charsPerToken: () => 3.6, learnedCharsPerToken: () => undefined, onCalibration: () => {},
+  });
+  ledger.updateDirectory({ agentId: "a", provider: "codex", sessionId: "s", status: "running",
+    model: null, title: null, workspaceId: null });
+  tracker.dispatch({ t: "turn_started", at: now, turnId: "1" });
+  ledger.observeCodexTool(tracker, "first", 720, now + 2_000);
+  tracker.dispatch({ t: "tool_started", at: now + 2_000 });
+  ledger.observeCodexTool(tracker, "first", 720, now + 2_001);
+  assert.equal(ledger.buildSummary(now + 2_000, [tracker]).liveRate, 20);
+  const call = { provider: "codex", agentId: null, source: "native-log" as const, model: null, start: now,
+    at: now + 1_985, input: 20, output: 1_400, cacheRead: 0, cacheWrite: 0 };
+  ledger.upsertCall({ ...call, key: "child", sessionId: "s1", parentSessionId: "s", output: 100 }, now + 2_000);
+  assert.equal(ledger.buildSummary(now + 2_000, [tracker]).liveRate, 30);
+  ledger.upsertCall({ ...call, key: "parent", sessionId: "s", parentSessionId: null }, now + 2_000);
+  assert.equal(ledger.buildSummary(now + 2_000, [tracker]).liveRate, 150);
+  assert.equal(ledger.buildSnapshot(now + 2_000, 30, [tracker]).now.output60s, 1_500);
+  tracker.dispatch({ t: "tool_ended", at: now + 18_000 });
+  ledger.observeCodexTool(tracker, "next", 360, now + 19_000);
+  assert.equal(ledger.buildSummary(now + 19_000, [tracker]).liveRate, 10);
+  tracker.dispatch({ t: "turn_ended", at: now + 20_000, turnId: "1", kind: "completed" });
+  tracker.dispatch({ t: "turn_started", at: now + 21_000, turnId: "2" });
+  assert.equal(ledger.buildSummary(now + 21_000, [tracker]).liveRate, 0);
+});
+
+test("Codex owned child sessions replace their own tool estimates when native usage arrives", () => {
+  const now = Date.now();
+  const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+  const tracker = new turnSpeedMod.AgentTurnTracker({ agentId: "child", provider: "codex" }, {
+    nativeSettlement: true, charsPerToken: () => 3.6, learnedCharsPerToken: () => undefined, onCalibration: () => {},
+  });
+  ledger.updateDirectory({ agentId: "child", provider: "codex", sessionId: "c", status: "running",
+    model: null, title: null, workspaceId: null });
+  tracker.dispatch({ t: "turn_started", at: now - 2_000, turnId: "1" });
+  ledger.observeCodexTool(tracker, "first", 720, now);
+  assert.equal(ledger.buildSummary(now, [tracker]).liveRate, 20);
+  ledger.upsertCall({ provider: "codex", agentId: null, source: "native-log", model: null,
+    key: "child", sessionId: "c", parentSessionId: "p", start: now - 2_000, at: now,
+    input: 20, output: 250, cacheRead: 0, cacheWrite: 0 }, now);
+  assert.equal(ledger.buildSummary(now, [tracker]).liveRate, 25);
 });
 
 test("NativeLogTailer excludes codex archived_sessions roots and directories while tailing active sessions", async (t) => {
@@ -3325,7 +4761,7 @@ test("collector backs off native polling and suppresses duplicate broadcasts whe
     pollCalls.length = 0;
     pushed.length = 0;
 
-    // 1. Completely idle: no 3s/9s native scans and no 5s duplicate broadcasts for 55s
+    // 1. Completely idle: no 1s/9s native scans and no duplicate broadcasts for 55s
     t.mock.timers.tick(55_000);
     await drain();
     assert.equal(pollCalls.length, 0, "must not poll native logs during idle backoff window");
@@ -3351,30 +4787,30 @@ test("collector backs off native polling and suppresses duplicate broadcasts whe
 
     t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
     await drain();
-    assert.equal(pollCalls.length, 1, "must wake immediately to 3s polling on agent.turn.before");
+    assert.equal(pollCalls.length, 1, "must wake immediately to 1s polling on agent.turn.before");
     assert.equal(pollCalls[0]!.rescan, true, "first active poll after waking from idle must rescan");
     assert.ok(pushed.length >= 1, "active running turn must broadcast live updates");
     assert.equal(pushed.at(-1)!.now.activeAgents, 1);
 
-    t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
-    await drain();
-    t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
-    await drain();
-    t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
-    await drain();
+    assert.equal(collectorMod.ACTIVE_TICK_MS, 1_000);
+    assert.equal(collectorMod.ACTIVE_NATIVE_POLL_MS, 1_000);
+    for (let i = 0; i < 9; i += 1) {
+      t.mock.timers.tick(1_000);
+      await drain();
+    }
     assert.deepEqual(
       pollCalls.map((c) => c.rescan),
-      [true, false, false, true],
-      "active polling keeps 3s tail / 9s rescan cadence while running",
+      [true, ...Array(8).fill(false), true],
+      "active polling keeps 1s tail / 9s rescan cadence while running",
     );
 
     // Stay running past ACTIVE_GRACE_MS to verify fast polling continues while hasAnyRunning() is true
     const countBeforeLongRun = pollCalls.length;
-    for (let i = 0; i < 8; i += 1) {
+    for (let i = 0; i < 12; i += 1) {
       t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
       await drain();
     }
-    assert.equal(pollCalls.length - countBeforeLongRun, 8, "fast polling continues as long as agent is running");
+    assert.equal(pollCalls.length - countBeforeLongRun, 12, "fast polling continues as long as agent is running");
 
     // 5. Turn finishes: stays in fast polling during post-turn grace window, then backs off to 60s idle
     pollCalls.length = 0;
@@ -3388,11 +4824,11 @@ test("collector backs off native polling and suppresses duplicate broadcasts whe
     assert.ok(pushed.length >= 1, "turn end broadcasts transition to idle immediately");
     assert.equal(pushed.at(-1)!.now.activeAgents, 0);
 
-    for (let i = 0; i < 6; i += 1) {
+    for (let i = 0; i < 19; i += 1) {
       t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
       await drain();
     }
-    assert.ok(pollCalls.length >= 5, `expected fast polling during grace window, got ${pollCalls.length}`);
+    assert.ok(pollCalls.length >= 18, `expected fast polling during grace window, got ${pollCalls.length}`);
 
     // Cross out of ACTIVE_GRACE_MS (20s)
     t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
@@ -3540,6 +4976,11 @@ test("collector wakes immediately from sidebar only, detaches idle observers and
     t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
     await drain();
     assert.equal(pushed.length, 1, "unchanged running summary is suppressed");
+    for (let i = 0; i < 9; i += 1) {
+      t.mock.timers.tick(1_000);
+      await drain();
+    }
+    assert.equal(pushed.length, 2, "active subscriptions emit a heartbeat within the stale-host deadline");
 
     // Agent status flips back to idle -> backs off after grace window
     status = "idle";
@@ -3547,7 +4988,7 @@ test("collector wakes immediately from sidebar only, detaches idle observers and
     await drain();
     assert.equal(pushed.at(-1)!.runningCount, 0);
 
-    for (let i = 0; i < 7; i += 1) {
+    for (let i = 0; i < 21; i += 1) {
       t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
       await drain();
     }
@@ -3734,4 +5175,331 @@ test("native arrivals preserve accounting but cannot inflate chart scale or peak
   check();
   ledger.upsertCall({ ...call, start: now - 6000, output: 60 }, now);
   assert.equal(ledger.buildSnapshot(now, 30, []).peak?.outputPerSec, 16);
+});
+
+test("concurrent unconfirmed blocks and expired history cannot revive the rate", () => {
+  const base = Date.parse("2026-12-09T10:00:00Z");
+  const ledger = new ledgerMod.UnifiedSpeedLedger(base);
+  const trackers = [0, 100, 249, 250, 300].map((span) => {
+    const agentId = "burst-" + span;
+    ledger.updateDirectory({ agentId, sessionId: agentId, provider: "antigravity", model: "neon",
+      workspaceId: null, title: null, status: "running" });
+    ledger.upsertCall({
+      key: agentId, provider: "antigravity", agentId, source: "live-stream", sessionId: agentId,
+      parentSessionId: null, model: "neon", start: base - 20_000, at: base - 11_000,
+      input: 0, cacheRead: 0, cacheWrite: 0, output: 3_600,
+    }, base);
+    const tracker = new turnSpeedMod.AgentTurnTracker({ agentId, provider: "antigravity", model: "neon" }, {
+      charsPerToken: () => 2, learnedCharsPerToken: () => 2,
+      onCalibration: () => assert.fail("block calibrated"),
+    });
+    tracker.dispatch({ t: "turn_started", at: base });
+    tracker.dispatch({ t: "text", at: base, key: "m", text: "x".repeat(200) });
+    if (span) tracker.dispatch({ t: "text", at: base + span, key: "m", text: "x".repeat(700) });
+    return tracker;
+  });
+  const check = (offset: number) => {
+    const now = base + offset;
+    const snap = ledger.buildSnapshot(now, 30, trackers);
+    assert.equal(snap.agents.length, trackers.length);
+    assert.equal(snap.now.liveTokPerSec, 0);
+    assert.equal(sharedMod.resolveHeadlineRate(snap).rate, 0);
+    assert.equal(ledger.buildSummary(now, trackers).liveRate, 0);
+    for (const row of snap.agents) {
+      assert.equal(row.liveTokPerSec, null);
+      assert.equal(row.decodeTokPerSec, null);
+    }
+  };
+  check(300);
+  check(1_000);
+  for (const tracker of trackers) tracker.dispatch({ t: "tool_started", at: base + 1_100 });
+  check(4_900);
+  for (const tracker of trackers) {
+    tracker.dispatch({ t: "usage", at: base + 5_000, usage: { output: 300 } });
+    assert.equal(tracker.summary(base + 5_000).realOutTokens, 300);
+  }
+  check(5_100);
+});
+
+test("M3 native parent and external workers share a running row with independent token spans", () => {
+  const now = Date.parse("2026-12-22T12:00Z");
+  const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+  const provider = "codex";
+  ledger.updateDirectory({ agentId: "a", sessionId: "parent", workspaceId: null, provider,
+    model: null, title: null, status: "running" });
+  const children = ["child1", "child2"].map(sessionId => ({ provider, sessionId, parentSessionId: "parent" }));
+  ledger.updateParentLinks(children);
+  ledger.updateActiveExternalSessions(children);
+  for (const info of [...children, { sessionId: "parent", parentSessionId: null, provider }]) {
+    ledger.upsertCall({ ...info, key: info.sessionId, agentId: null, model: null, source: "native-log",
+      start: now - 10_000, at: now, output: 600, input: 0, cacheRead: 0, cacheWrite: 0 }, now);
+  }
+  const snap = ledger.buildSnapshot(now, 30, []);
+  assert.equal(snap.agents.length, 1);
+  assert.equal(snap.now.activeAgents, 1);
+  assert.equal(snap.providers[0]!.activeAgents, 1);
+  assert.equal(snap.agents[0]!.output10s, 1_800);
+  assert.deepEqual(ledger.buildSummary(now, []), { liveRate: 180, runningCount: 1, waiting: false });
+});
+
+test("M3 unconfirmed frames stay out of measured output and peak during streaming", () => {
+  const now = Date.parse("2026-12-22T12:00:05Z");
+  const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+  const tracker = new turnSpeedMod.AgentTurnTracker({ agentId: "a", provider: "antigravity" }, {
+    charsPerToken: () => 3.6, learnedCharsPerToken: () => undefined, onCalibration: () => {},
+  });
+  tracker.dispatch({ t: "turn_started", at: now });
+  tracker.dispatch({ t: "text", at: now, key: "m", text: "x".repeat(1_080) });
+  const snap = ledger.buildSnapshot(now, 30, [tracker]);
+  assert.equal(snap.providers[0]!.outputWindow, 300);
+  assert.equal(snap.now.output10s, 0);
+  assert.equal(snap.now.output60s, 0);
+  assert.equal(snap.buckets.at(-1)!.measuredTokens, 0);
+  assert.equal(snap.peak, null);
+
+  const native = { key: "pulse", provider: "codex", sessionId: "c", agentId: null, parentSessionId: null,
+    source: "native-log" as const, model: null, start: null, at: now, output: 500, input: 0, cacheRead: 0, cacheWrite: 0 };
+  ledger.upsertCall(native, now);
+  ledger.upsertCall({ ...native, key: "timed", start: now - 1_000, output: 100 }, now);
+  const mixed = ledger.buildSnapshot(now, 30, [tracker]);
+  assert.equal(mixed.buckets.at(-1)!.outputTokens, 900);
+  assert.equal(mixed.buckets.at(-1)!.measuredTokens, 100);
+  assert.equal(mixed.peak?.outputPerSec, 10);
+
+  tracker.dispatch({ t: "text", at: now + 1_000, key: "m", text: "x".repeat(1_440) });
+  const resumed = ledger.buildSnapshot(now + 1_000, 30, [tracker]);
+  assert.equal(resumed.buckets.at(-1)!.measuredTokens, 500);
+  assert.equal(resumed.peak?.outputPerSec, 50);
+  assert.equal(resumed.now.liveTokPerSec, 50);
+});
+
+test("M3 a lone unconfirmed block stays out of both rate windows after turn end", async (t) => {
+  const c = await coldObserver(t);
+  await c.begin("burst");
+  const start = Date.now();
+  c.text("burst", "assistant_message", 1_080, "m");
+  t.mock.timers.tick(5_000);
+  c.end("burst");
+  const saved = await c.finish();
+  const ledger = new ledgerMod.UnifiedSpeedLedger(start);
+  ledger.hydrateFromDisk(saved, Date.now());
+  const snap = ledger.buildSnapshot(Date.now(), 30, []);
+  assert.equal(snap.providers[0]!.outputWindow, 300);
+  assert.equal(snap.now.output10s, 0);
+  assert.equal(snap.now.output60s, 0);
+  assert.equal(snap.peak, null);
+});
+
+test("M3 overlapping waits are subtracted once and a late settlement cannot move output into the current window", () => {
+  const base = Date.parse("2026-12-22T12:00Z");
+  const tracker = new turnSpeedMod.AgentTurnTracker({ agentId: "a", provider: "antigravity" }, {
+    charsPerToken: () => 4, learnedCharsPerToken: () => 4, onCalibration: () => {},
+  });
+  tracker.dispatch({ t: "turn_started", at: base });
+  tracker.dispatch({ t: "text", key: "block", text: "x".repeat(800), at: base });
+  tracker.dispatch({ t: "tool_started", at: base + 1_000 });
+  tracker.dispatch({ t: "user_wait_started", at: base + 2_000 });
+  tracker.dispatch({ t: "tool_ended", at: base + 3_000 });
+  tracker.dispatch({ t: "delegated_started", at: base + 4_000 });
+  tracker.dispatch({ t: "user_wait_ended", at: base + 5_000 });
+  tracker.dispatch({ t: "delegated_ended", at: base + 6_000 });
+  tracker.dispatch({ t: "usage", usage: { output: 201 }, at: base + 8_000 });
+  const spans = turnSpeedMod.boundedStepSpans(tracker.state, tracker.state.steps[0]!);
+  assert.deepEqual(spans, [{ start: base, at: base + 1_000, output: 67 },
+    { start: base + 6_000, at: base + 8_000, output: 134 }]);
+  const now = base + 30_000;
+  const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+  const call = { key: "late", agentId: "a", sessionId: "a", provider: "antigravity", source: "live-stream" as const,
+    model: null, parentSessionId: null, start: null, at: now, output: 201, input: 0, cacheRead: 0, cacheWrite: 0 };
+  ledger.upsertCall(call, now);
+  assert.equal(ledger.buildSnapshot(now, 30, []).now.output60s, 0);
+  ledger.upsertCall({ ...call, spans }, now);
+  assert.equal(ledger.upsertCall({ ...call, spans }, now), false);
+  const snap = ledger.buildSnapshot(now, 30, []);
+  assert.equal(snap.now.output10s, 0);
+  assert.equal(snap.now.output60s, 201);
+  assert.equal(ledger.buildSummary(now, []).liveRate, 0);
+  assert.equal(ledger.buildSnapshot(base + 61_000, 30, []).now.output60s, 134);
+});
+
+test("M3 five confirmed block deliveries use 1.1s of output before tool wait, never the arrival time", async (t) => {
+  const c = await coldObserver(t);
+  await c.begin("block");
+  const start = Date.now();
+  c.text("block", "assistant_message", 1_080, "block");
+  t.mock.timers.tick(1_100);
+  c.emit({ event: { type: "timeline", turnId: "block",
+    item: { type: "tool_call", callId: "tool", name: "run_command", status: "running" } } });
+  t.mock.timers.tick(3_900);
+  c.end("block", { ...c.actual, outputTokens: 300 });
+  const saved = await c.finish();
+  assert.equal(saved.liveCalls.length, 1);
+  const block = saved.liveCalls[0]!;
+  assert.deepEqual(block.spans, [{ start, at: start + 1_100, output: 300 }]);
+  const ledger = new ledgerMod.UnifiedSpeedLedger(start);
+  for (let i = 0; i < 5; i++) {
+    const agentId = "agent-" + i;
+    ledger.upsertCall({ ...block, agentId, sessionId: agentId, key: agentId }, Date.now());
+  }
+  for (const [ms, rate] of [[5_000, 150], [10_000, 150], [10_550, 75], [11_100, 0]] as const) {
+    const snap = ledger.buildSnapshot(start + ms, 30, []);
+    assert.equal(snap.now.liveTokPerSec, rate);
+    assert.equal(ledger.buildSummary(start + ms, []).liveRate, rate);
+    assert.equal(snap.now.throughput60s, 25);
+    assert.equal(snap.peak?.outputPerSec, 150);
+  }
+});
+
+for (const count of [12, 40]) {
+  test(`M3 ${count} concurrent sessions add before the 32-row display limit and expire on wall time`, () => {
+    const now = Date.parse("2026-12-22T12:00Z");
+    const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+    const trackers = [];
+    for (let i = 0; i < count; i++) {
+      const agentId = "agent-" + i;
+      const provider = i % 4 === 3 ? "codex" : "antigravity";
+      ledger.updateDirectory({ agentId, sessionId: agentId, provider, status: "running", model: null,
+        title: null, workspaceId: null });
+      if (provider === "antigravity") {
+        const tracker = new turnSpeedMod.AgentTurnTracker({ agentId, provider }, {
+          charsPerToken: () => 3.6, learnedCharsPerToken: () => undefined, onCalibration: () => {},
+        });
+        tracker.dispatch({ t: "turn_started", at: now - 10_000 });
+        tracker.dispatch({ t: "text", at: now - 10_000, key: "m", text: "x".repeat(180) });
+        tracker.dispatch({ t: "text", at: now, key: "m", text: "x".repeat(3_600) });
+        trackers.push(tracker);
+        continue;
+      }
+      ledger.upsertCall({ key: agentId, agentId, provider, source: "native-log",
+        sessionId: agentId, parentSessionId: null, model: null, start: now - 10_000, at: now,
+        input: 0, cacheRead: 0, cacheWrite: 0, output: 1_000 }, now);
+    }
+    for (const [delay, perAgent, minute] of [[0, 100, 1_000], [5_000, 50, 1_000], [10_000, 0, 1_000],
+      [55_000, 0, 500], [60_000, 0, 0]] as const) {
+      const at = now + delay;
+      const snap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(at, 30, trackers));
+      assert.equal(snap.agents.length, Math.min(count, 32));
+      assert.equal(snap.now.activeAgents, count);
+      assert.equal(snap.now.output60s, count * minute);
+      assert.equal(snap.now.throughput60s, Math.round(count * minute / 6) / 10);
+      assert.equal(snap.now.liveTokPerSec, count * perAgent);
+      assert.equal(sharedMod.resolveHeadlineRate(snap).rate, count * perAgent);
+      assert.deepEqual(ledger.buildSummary(at, trackers), { liveRate: count * perAgent, runningCount: count, waiting: false });
+      assert.equal(snap.providers.find(p => p.provider === "antigravity")!.liveTokPerSec, count * 3 / 4 * perAgent);
+      assert.equal(snap.providers.find(p => p.provider === "codex")!.liveTokPerSec, count / 4 * perAgent);
+      assert.ok(snap.agents.every(row => sharedMod.resolveAgentDisplayRate(row, at).rate === perAgent));
+    }
+  });
+}
+
+test("M3 variable stream uses recent deltas and native confirmation replaces only the covered estimate", () => {
+  const base = Date.parse("2026-12-22T12:00Z");
+  const ledger = new ledgerMod.UnifiedSpeedLedger(base);
+  const tracker = new turnSpeedMod.AgentTurnTracker({ agentId: "c", provider: "codex" }, {
+    nativeSettlement: true,
+    charsPerToken: () => 4, learnedCharsPerToken: () => 4, onCalibration: () => {},
+  });
+  tracker.dispatch({ t: "turn_started", at: base });
+  let tokens = 0;
+  for (let i = 0; i <= 20; i++) {
+    tokens += i <= 10 ? 10 : 100;
+    tracker.dispatch({ t: "text", at: base + i * 1_000, key: "stream", text: "x".repeat(tokens * 4) });
+  }
+  const now = base + 20_000;
+  assert.equal(ledger.buildSnapshot(now, 30, [tracker]).now.output60s, 1_110);
+  assert.equal(ledger.buildSummary(now, [tracker]).liveRate, 100);
+  tracker.dispatch({ t: "usage", at: now, usage: { output: 1_600 } });
+  assert.equal(ledger.buildSummary(now, [tracker]).liveRate, 100, "native usage must not punch a hole before the next poll");
+  const call = { key: "native", agentId: "c", provider: "codex", sessionId: "c", parentSessionId: null,
+    source: "native-log" as const, model: null, start: base, at: now - 5_000, output: 600,
+    input: 0, cacheRead: 0, cacheWrite: 0 };
+  ledger.upsertCall({ ...call, start: now - 7_000, output: 80 }, now);
+  assert.equal(ledger.buildSummary(now, [tracker]).liveRate, 88, "preserve estimates on both sides of a late interval");
+  ledger.upsertCall(call, now);
+  const partial = ledger.buildSnapshot(now, 30, [tracker]);
+  assert.equal(partial.now.output10s, 200 + 500);
+  assert.equal(partial.now.output60s, 600 + 500);
+  assert.equal(ledger.buildSummary(now, [tracker]).liveRate, 70);
+  ledger.upsertCall({ ...call, at: now, output: 1_600 }, now);
+  const final = ledger.buildSnapshot(now, 30, [tracker]);
+  assert.equal(final.agents.length, 1);
+  assert.equal(final.now.output10s, 800);
+  assert.equal(final.now.output60s, 1_600);
+  assert.equal(final.now.liveTokPerSec, 80);
+  assert.equal(ledger.buildSummary(now + 10_000, [tracker]).liveRate, 0);
+});
+
+test("large initial seeded content is never reclassified as a new high-speed stream", () => {
+  const tracker = new turnSpeedMod.AgentTurnTracker({ agentId: "s", provider: "acp" }, {
+    charsPerToken: () => 4, learnedCharsPerToken: () => undefined, onCalibration: () => {},
+  });
+  tracker.dispatch({ t: "turn_started", at: 0, observedFrom: 500 });
+  tracker.dispatch({ t: "text", at: 500, key: "m", text: "x".repeat(100_000) });
+  tracker.dispatch({ t: "text", at: 1_000, key: "m", text: "x".repeat(100_004) });
+  assert.equal(tracker.summary(1_000).estTokens, 25_001);
+  assert.deepEqual(tracker.estimatedRateSpans(), [{ start: 500, at: 1_000, output: 1 }]);
+  assert.equal(tracker.liveTokPerSec(3, 1_000), 2);
+  assert.equal(tracker.summary(1_000).decodeTokPerSec, null);
+});
+
+test("sustained streaming has no per-session speed ceiling", () => {
+  const rates = [500, 501, 1_399, 5_000].map(rate => {
+    const tracker = new turnSpeedMod.AgentTurnTracker({ agentId: String(rate), provider: "acp" }, {
+      charsPerToken: () => 4, learnedCharsPerToken: () => undefined, onCalibration: () => {},
+    });
+    tracker.dispatch({ t: "turn_started", at: 0 });
+    for (let i = 0; i <= 20; i++) {
+      tracker.dispatch({ t: "text", at: i * 50, key: "x", text: "a".repeat(4 + Math.round(i * rate / 5)) });
+    }
+    assert.ok((tracker.summary(1_000).decodeTokPerSec ?? 0) >= rate);
+    return tracker.liveTokPerSec(3, 1_000);
+  });
+  assert.deepEqual(rates, [500, 501, 1_399, 5_000]);
+});
+
+test("fast small frames retain rate accuracy, bursts reset samples and clean frames recover", () => {
+  const tracker = new turnSpeedMod.AgentTurnTracker({ agentId: "stream", provider: "acp" }, {
+    charsPerToken: () => 4, learnedCharsPerToken: () => undefined, onCalibration: () => {},
+  });
+  tracker.dispatch({ t: "turn_started", at: 0 });
+  const send = (at: number, length: number) => tracker.dispatch({ t: "text", at, key: "m", text: "x".repeat(length) });
+  for (let i = 0; i <= 25; i++) send(i * 40, 16 * (i + 1));
+  assert.equal(tracker.liveTokPerSec(3, 1_000), 100);
+  send(1_150, 1_216);
+  assert.equal(tracker.liveTokPerSec(3, 1_150), null);
+  assert.equal(tracker.summary(3_000).decodeTokPerSec, null);
+  send(1_650, 1_416);
+  assert.equal(tracker.liveTokPerSec(3, 1_650), 100);
+  tracker.dispatch({ t: "tool_started", at: 1_800 });
+  tracker.dispatch({ t: "delegated_started", at: 2_000 });
+  tracker.dispatch({ t: "tool_ended", at: 2_500 });
+  assert.equal(tracker.summary(3_000).decodeMs, 1_800);
+  tracker.dispatch({ t: "delegated_ended", at: 3_000 });
+  assert.equal(tracker.summary(3_200).decodeMs, 2_000);
+});
+
+test("legacy floor falls back to the default and only clean visible streaming steps update it", () => {
+  const ledger = new ledgerMod.UnifiedSpeedLedger(0);
+  const model = "gemini-4-neon";
+  ledger.hydrateFromDisk({ version: 1, liveCalls: [], calibrations: { [model]: 2, other: 4.2 } }, 0);
+  assert.equal(ledger.charsPerTokenFor(model), 3.6);
+  assert.equal(ledger.charsPerTokenFor("other"), 4.2);
+  const values: number[] = [];
+  const tracker = new turnSpeedMod.AgentTurnTracker({ agentId: "a", provider: "antigravity", model }, {
+    charsPerToken: () => ledger.charsPerTokenFor(model),
+    learnedCharsPerToken: () => ledger.learnedCalibration(model),
+    onCalibration: (key, value) => { values.push(value); ledger.setCalibration(key, value); },
+  });
+  for (const turnId of ["single", "hidden", "mixed", "clean"]) {
+    tracker.dispatch({ t: "turn_started", at: 0, turnId });
+    tracker.dispatch({ t: "text", at: 100, key: "m", text: "x".repeat(200) });
+    if (turnId === "mixed") tracker.dispatch({ t: "text", at: 300, key: "r", kind: "reasoning", text: "r".repeat(150) });
+    if (turnId !== "single") tracker.dispatch({ t: "text", at: 900, key: "m", text: "x".repeat(400) });
+    const usage = { output: turnId === "hidden" ? 220 : turnId === "single" ? 50 : 100 };
+    tracker.dispatch({ t: "usage", at: 1_500, usage });
+    tracker.dispatch({ t: "turn_ended", kind: "completed", at: 1_600, usage });
+    assert.equal(tracker.summary().realOutTokens, usage.output);
+    assert.equal(values.length, turnId === "clean" ? 1 : 0);
+  }
+  assert.ok(Math.abs(values[0]! - 3.72) < 1e-10);
 });

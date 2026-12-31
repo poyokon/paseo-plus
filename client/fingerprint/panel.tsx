@@ -5,9 +5,9 @@ import { matchFingerprintTarget } from "../../shared/fingerprint";
 import { FingerprintTargetCard } from "./overview-tab";
 import { useFingerprintOverview } from "./store";
 
-export function FingerprintAgentPanel({ theme, params }: PluginAgentPanelProps) {
+export function FingerprintAgentPanel({ host, theme, params }: PluginAgentPanelProps) {
   const agent = useAgent(params.agentId);
-  const overview = useFingerprintOverview();
+  const overview = useFingerprintOverview(host.id);
   const item = agent && overview && matchFingerprintTarget(overview.items, agent);
   return <ScrollView contentContainerStyle={{ padding: 8, minWidth: 0 }}>
     {item ? <FingerprintTargetCard theme={theme} item={item} /> :

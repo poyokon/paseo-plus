@@ -1,7 +1,7 @@
 import type { ForkContext } from "./chat-stream";
 import { resolveEnterKey } from "./logic";
 import { type BotRecord, type BotImage, BOT_ID_METADATA_KEY, normalizeProviderId } from "../../shared/bots";
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { AgentRef, PluginClientContext } from "@getpaseo/plugin/client";
 
 export const BOTS_SCREEN_ID = "bots";
 
@@ -23,6 +23,8 @@ export type TopicDraft = ImageQueue & {
   hostId: string;
   botId: string;
   text: string;
+  subscribeText(listener: () => void): () => void;
+  publishText(): void;
   provider: string;
   model: string;
   modeId?: string;
@@ -33,11 +35,14 @@ export type TopicDraft = ImageQueue & {
   thinkingOptionId?: string | null;
   busy?: "submit" | "resume" | "check";
   error?: string;
-  completed?: boolean;
   checkRequired?: boolean;
   returnChatId?: string;
   fork?: ForkContext;
 };
+
+export function isRecoverable(draft: TopicDraft) {
+  return Boolean(draft.operation || draft.fork || draft.text || hasImages(draft));
+}
 
 const browser = globalThis as typeof globalThis & {
   localStorage?: { getItem(key: string): string | null; setItem(key: string, value: string): void };
@@ -83,10 +88,22 @@ export function isDraftRoute(href: string | undefined, draftId: string) {
 export function trackDraftRoute(
   read = readDraftRoute,
   subscribe = subscribeDraftRoute,
+  openingDraftId?: string,
 ) {
-  const start = read();
+  let start = read();
   let stayed = true;
-  const current = () => stayed && (stayed = read() === start);
+  const current = () => {
+    if (!stayed) return false;
+    const href = read();
+    if (href === start) return true;
+    if (!openingDraftId || !href || !isDraftRoute(href, openingDraftId)) {
+      stayed = false;
+      return false;
+    }
+    openingDraftId = undefined;
+    start = href;
+    return true;
+  };
   const unsubscribe = subscribe(current);
   const timer = browser.document && !browser.navigation ? setInterval(current, 100) : undefined;
   return { current, dispose() { unsubscribe(); clearInterval(timer); } };
@@ -141,18 +158,21 @@ function createReply(release: () => void) {
 }
 
 export function createBotLauncher(openScreen: PluginClientContext["openScreen"]) {
+  let upstream: { request: string; ref: AgentRef } | undefined;
   let workspace: { hostId: string } | undefined;
   const bookmarks = new Set<string>();
   const receipts = new Map<string, QuickReceipt>();
   let syncing: SyncTarget | undefined;
-  const sidebarViews = new Map<string, { query: string; collapsed: string[]; listWidth: number; panelWidth: number }>();
+  const sidebarViews = new Map<string, { query: string; collapsed: string[]; listWidth: number; panelWidth: number; outlineOpen?: boolean }>();
   const replies = new Map<string, ReturnType<typeof createReply>>();
   let version = 0;
   let navigation = 0;
   const drafts = new Map<string, TopicDraft>();
+  const hostDrafts = (hostId: string) => [...drafts.values()].filter(draft => draft.hostId === hostId);
   const active = new Map<string, string>();
   const listeners = new Set<() => void>();
   const views = new Map<symbol, { draftId: string; saveSelection?: (release: boolean) => void }>();
+  const pendingSends = new Map<TopicDraft, (view?: symbol) => void>();
   const draftKey = (hostId: string, botId: string) => JSON.stringify([hostId, botId]);
   const snapshot = () => version;
   const subscribe = (listener: () => void) => {
@@ -172,6 +192,7 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
   const showDraft = (draft: TopicDraft) => {
     advance();
     focusOrigin = { draftId: draft.id, revision: navigation, element: browser.document?.activeElement };
+    pendingSends.get(draft)?.();
     openScreen({ screenId: BOTS_SCREEN_ID, params: { hostId: draft.hostId, botId: draft.botId, draftId: draft.id } });
   };
   const discard = (draft: TopicDraft) => {
@@ -186,17 +207,34 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
     if (!draft || separate || draft.operation || draft.fork || fork) {
       const id = newChatRequestId();
       const previous = draft;
+      const textListeners = new Set<() => void>();
       draft = { id: `draft-${id}`, hostId, botId, provider: normalizeProviderId(runtime.provider), model: runtime.model,
+        subscribeText(listener) {
+          textListeners.add(listener);
+          return () => { textListeners.delete(listener); };
+        },
+        publishText() { textListeners.forEach(listener => listener()); },
         modeId: runtime.modeId, options: runtime.options, thinkingOptionId: runtime.thinkingOptionId ?? null, text, returnChatId, fork };
       drafts.set(draft.id, draft);
       active.set(key, draft.id);
-      if (previous && !previous.fork && !previous.text && !hasImages(previous) && !previous.operation) discard(previous);
+      if (previous && !isRecoverable(previous)) discard(previous);
     }
     showDraft(draft);
   };
 
   return {
     sidebarViews, bookmarks, openDraft, getActive, showDraft, discard, snapshot, subscribe, publish,
+    openUpstream(ref: AgentRef) {
+      const request = newChatRequestId();
+      upstream = { request, ref };
+      openScreen({ screenId: BOTS_SCREEN_ID, params: { upstreamRequest: request } });
+    },
+    takeUpstream(request: string) {
+      if (upstream?.request !== request) return;
+      const { ref } = upstream;
+      upstream = undefined;
+      return ref;
+    },
     mountWorkspace(hostId: string) {
       const current = workspace = { hostId };
       publish();
@@ -256,19 +294,18 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
       const draft = drafts.get(id);
       return draft?.hostId === hostId && draft.botId === botId ? draft : undefined;
     },
-    recoveries(hostId: string) {
-      return [...drafts.values()].filter(draft => draft.hostId === hostId &&
-        (draft.completed || draft.operation || draft.fork || getActive(draft.hostId, draft.botId) !== draft));
-    },
+    hostDrafts,
+    recoveries: (hostId: string) => hostDrafts(hostId).filter(isRecoverable),
     mount(draft: TopicDraft, view: symbol, saveSelection?: (release: boolean) => void) {
       [...views.values()].at(-1)?.saveSelection?.(true);
       views.set(view, { draftId: draft.id, saveSelection });
+      pendingSends.get(draft)?.(view);
       publish();
       return () => {
         if ([...views.keys()].at(-1) === view) saveSelection?.(true);
         views.delete(view);
         queueMicrotask(() => {
-          if (drafts.has(draft.id) && ![...views.values()].some(view => view.draftId === draft.id) && !draft.text && !draft.fork && !hasImages(draft) && !draft.operation && !draft.completed) {
+          if (drafts.has(draft.id) && ![...views.values()].some(view => view.draftId === draft.id) && !isRecoverable(draft)) {
             discard(draft);
           } else publish();
         });
@@ -277,15 +314,38 @@ export function createBotLauncher(openScreen: PluginClientContext["openScreen"])
     owns(draft: TopicDraft, view: symbol) {
       return drafts.get(draft.id) === draft && [...views.keys()].at(-1) === view;
     },
-    complete(draft: TopicDraft, retainReceipt: boolean) {
-      draft.completed = true;
+    trackSubmission(draft: TopicDraft, view: symbol) {
+      let owner: symbol | undefined = view;
+      let revision = navigation;
+      let route = trackDraftRoute();
+      const resume = (mountedView?: symbol) => {
+        const reopening = !mountedView;
+        if (reopening || !route.current()) {
+          route.dispose();
+          route = trackDraftRoute(readDraftRoute, subscribeDraftRoute, reopening ? draft.id : undefined);
+          revision = navigation;
+        }
+        const top = [...views.entries()].at(-1);
+        owner = mountedView ?? (top?.[1].draftId === draft.id ? top[0] : undefined);
+      };
+      if (draft.operation === "text") pendingSends.set(draft, resume);
+      return {
+        current() {
+          const href = readDraftRoute();
+          if (revision !== navigation || !route.current() || !isDraftRoute(href, draft.id)) return false;
+          return drafts.get(draft.id) === draft && (owner ? [...views.keys()].at(-1) === owner : !!href);
+        },
+        dispose() {
+          route.dispose();
+          if (pendingSends.get(draft) === resume) pendingSends.delete(draft);
+        },
+      };
+    },
+    complete(draft: TopicDraft) {
       draft.fork = undefined;
       draft.text = "";
       draft.images = draft.imageError = undefined;
-      if (!retainReceipt) return discard(draft);
-      const key = draftKey(draft.hostId, draft.botId);
-      if (active.get(key) === draft.id) active.delete(key);
-      publish();
+      discard(draft);
     },
     open(agentId: string, hostId: string, botId: string) {
       advance();

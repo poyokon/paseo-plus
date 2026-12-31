@@ -513,6 +513,7 @@ export function resolveRunSessionSlot(run: FactoryRun, agentId: string): Factory
   if (readString(run.slotAgentIds?.planner) === targetId) return "planner";
   if (readString(run.slotAgentIds?.builder) === targetId) return "builder";
   if (readString(run.slotAgentIds?.reviewer) === targetId) return "reviewer";
+  if (run.reviewShards?.some((shard) => readString(shard.agentId) === targetId)) return "reviewer";
   if (readString(run.activeAgentId) === targetId) {
     const activeSlot = normalizeSlot(run.activeSlot);
     if (activeSlot) return activeSlot;

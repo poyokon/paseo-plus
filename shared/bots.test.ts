@@ -59,7 +59,7 @@ test("validates avatar and safe IDs, project scopes, provider selection", () => 
 
 test("Bot settings default to native conversation and shared project placement", () => {
   assert.deepEqual(botsSettings.schema.parse({}), {
-    openMode: "native", projectMode: "shared", workspaceRoot: "", projectId: null,
+    hideSidebarEntry: false, openMode: "native", projectMode: "shared", workspaceRoot: "", projectId: null,
   });
 });
 

@@ -188,12 +188,13 @@ async function toolFixture(t: TestContext) {
   f.sent.push({ agentId: bot.id, messageId: "b1", text: "独立话题" });
   f.options.owner = async id => id === bot.id ? { id: "helper", name: "Helper" } : undefined;
   const handlers = new Map<string, (input: unknown, context?: unknown) => Promise<unknown>>();
+  const hooks = new Map<string, (input: unknown, context: unknown) => Promise<unknown>>();
   let open!: (input: unknown) => Promise<{ tools: AgentToolDefinition[] } | undefined>;
   const server = {
     handle(contract: { name: string }, handler: typeof open) { handlers.set(contract.name, handler); },
     addHook(name: string, hook: typeof open) {
-      assert.equal(name, "agent.open.before");
-      open = hook;
+      hooks.set(name, hook);
+      if (name === "agent.open.before") open = hook;
       return () => {};
     },
   };
@@ -215,7 +216,7 @@ async function toolFixture(t: TestContext) {
       return (result.text && !expectError ? JSON.parse(result.text) : undefined) as { todo: Todo; todos: Todo[]; total: number; archived: boolean; pending: boolean; deleted: boolean };
     };
   }
-  return { ...f, handlers, discover, regular: await session(f.agent), bot: await session(bot), signal: controller.signal };
+  return { ...f, hooks, handlers, discover, regular: await session(f.agent), bot: await session(bot), signal: controller.signal };
 }
 
 test("interactive sessions share tools, honor host policy and bind create/capture to the actual caller", async t => {
@@ -394,4 +395,46 @@ test("v1 project fallback is read-only, survives rewrite and stays cleared after
   const cleared = await new TodoStore(f.path).get(old.id);
   assert.equal(cleared.projectId, null);
   assert.deepEqual(cleared.source, old.source);
+});
+
+test("upstream capture and assignment use separate identities and archive only one agent", async t => {
+  const f = await toolFixture(t);
+  const bot = { id: "paseo-bots:helper", name: "Upstream" };
+  f.options.findBot = async id => id === bot.id ? bot : undefined;
+  f.agents.set("sibling", { ...f.agent, id: "sibling" });
+  Object.assign(f.agent, { labels: { "paseo-bots.bot": "helper" } });
+  const { todo, archived } = await f.regular("todo_capture", { archiveSource: true, assigneeBotId: bot.id });
+  assert.equal(todo.source.kind, "bot");
+  assert.equal(todo.source.botId, bot.id);
+  assert.equal(todo.assigneeBotName, bot.name);
+  assert.ok(archived && f.agents.get("a")?.archivedAt);
+  assert.ok(!f.agents.get("sibling")?.archivedAt);
+  assert.deepEqual(f.archivedWorkspaces, []);
+});
+
+test("running upstream capture waits for its own completed turn and revalidates ownership", async t => {
+  for (const changed of [true, false]) {
+    const f = await toolFixture(t);
+    Object.assign(f.agent, { labels: { "paseo-bots.bot": "helper" }, status: "running", activeTurn: { turnId: "t" } });
+    const result = await f.regular("todo_capture", { archiveSource: true });
+    assert.equal(result.archived, false);
+    assert.equal(result.todo.source.botId, "paseo-bots:helper");
+    Object.assign(f.agent, { status: "idle", activeTurn: null, ...(changed && { labels: {} }) });
+    await f.hooks.get("agent.turn.after")!({ agent: f.agent, turnId: "t", outcome: { kind: "completed" } }, { paseo: f.paseo });
+    assert.equal(!!f.agents.get("a")?.archivedAt, !changed);
+    assert.deepEqual(f.archivedWorkspaces, []);
+  }
+});
+
+test("outline captures the chosen turn locally without summarizing the latest turn or archiving", async t => {
+  const f = await fixture(t);
+  const { captureTodo } = await import("../../shared/todos");
+  const outlineExcerpt = "用户：早先的问题\n助手：已处理 fakeConfiguredKey";
+  assert.equal(captureTodo.input.safeParse({ ...input, outlineExcerpt }).success, false);
+  const result = await capture(f.store, f.paseo, { ...input, archiveSource: false, outlineExcerpt }, f.options);
+  assert.equal(result.archived, false);
+  assert.equal(result.todo.source.agentId, "a");
+  assert.match(result.todo.excerpt, /早先的问题/);
+  assert.doesNotMatch(result.todo.excerpt, /fakeConfiguredKey|继续检查/);
+  assert.equal(result.todo.summary, result.todo.excerpt);
 });

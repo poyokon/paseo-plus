@@ -12,14 +12,16 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
-import type { QuotaAccount, QuotaSnapshot, QuotaWindow } from "../../shared/quota";
+import type { QuotaSnapshot, QuotaWindow } from "../../shared/quota";
 import { formatClock } from "./format";
+import type { MergedQuotaAccount, MergedQuotaSnapshot } from "./multi-host";
 
 type QuotaCardProps = {
   theme: PluginTheme;
   compact: boolean;
-  snapshot?: QuotaSnapshot | null;
+  snapshot?: MergedQuotaSnapshot | QuotaSnapshot | null;
   loading: boolean;
+  showHostBadge?: boolean;
   onRefresh: () => void;
 };
 
@@ -143,11 +145,12 @@ function QuotaWindowRow({ quota, theme, now, compact, current }: {
   </View>;
 }
 
-function AccountCard({ account, theme, compact, now }: {
-  account: QuotaAccount;
+function AccountCard({ account, theme, compact, now, showHostBadge = false }: {
+  account: MergedQuotaAccount;
   theme: PluginTheme;
   compact: boolean;
   now: number;
+  showHostBadge?: boolean;
 }) {
   const colors = theme.colors;
   const [expanded, setExpanded] = useState(false);
@@ -156,6 +159,9 @@ function AccountCard({ account, theme, compact, now }: {
   const summary = account.windows.filter(q => q.summary || (q.alarm && currentReading(account,q,now)));
   const fold = compact && summary.length > 0 && summary.length < account.windows.length;
   const shown = fold && !expanded ? summary : account.windows;
+  const hostLabels = account.hostLabels ?? (account.hostLabel ? [account.hostLabel] : []);
+  const hostBadge = hostLabels.slice(0, 2).join(" · ")
+    + (hostLabels.length > 2 ? ` +${hostLabels.length - 2}` : "");
   return (
     <View style={{ gap: 8 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
@@ -164,6 +170,7 @@ function AccountCard({ account, theme, compact, now }: {
           <Text style={{fontWeight:"800",fontSize:12,color:"#ffffff"}}>{account.source.charAt(0).toUpperCase()}</Text>
         </View>
         <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700", flexShrink: 1 }}>{account.source}</Text>
+        {showHostBadge && hostBadge && <Badge theme={theme} tone="blue" icon="Server" label={hostBadge} />}
         {account.maskedAccount && (
           <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{account.maskedAccount}</Text>
         )}
@@ -184,9 +191,10 @@ function AccountCard({ account, theme, compact, now }: {
   );
 }
 
-export function QuotaCard({ theme, compact, snapshot, loading, onRefresh }: QuotaCardProps) {
+export function QuotaCard({ theme, compact, snapshot, loading, showHostBadge = false, onRefresh }: QuotaCardProps) {
   const [clock, setClock] = useState(Date.now);
-  const accounts = snapshot?.accounts ?? [];
+  const accounts = (snapshot?.accounts ?? []) as readonly MergedQuotaAccount[];
+  const hostErrors = snapshot && "hostErrors" in snapshot ? snapshot.hostErrors : undefined;
   const hasCountdown = accounts.length > 0;
   useEffect(() => {
     if (!hasCountdown) return;
@@ -218,7 +226,10 @@ export function QuotaCard({ theme, compact, snapshot, loading, onRefresh }: Quot
       {!!error && <Text style={{color:colors.statusWarning,fontSize:12}}>
         {accounts.length ? "额度同步失败，显示的是上次结果：" : "额度暂时读不到："}{error}
       </Text>}
-      {accounts.length === 0 && !error && (
+      {!error && !!hostErrors?.length && <Text style={{color:colors.statusWarning,fontSize:12}}>
+        部分主机额度同步失败：{hostErrors.map(item => `${item.hostLabel}（${item.error}）`).join("；")}
+      </Text>}
+      {accounts.length === 0 && !error && !hostErrors?.length && (
         <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
           {refreshing ? "正在读取额度…" : "宿主还没有可读的额度：在这台主机上登录 Claude Code、Codex 等之后会出现在这里。"}
         </Text>
@@ -226,7 +237,7 @@ export function QuotaCard({ theme, compact, snapshot, loading, onRefresh }: Quot
       {accounts.length > 0 && (
         <View style={{ gap: 14 }}>
           {accounts.map(account => (
-            <AccountCard key={account.key} account={error ? { ...account, status: "error" } : account} theme={theme} compact={compact} now={now} />
+            <AccountCard key={account.key} account={error ? { ...account, status: "error" } : account} theme={theme} compact={compact} now={now} showHostBadge={showHostBadge} />
           ))}
         </View>
       )}

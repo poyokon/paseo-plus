@@ -158,7 +158,7 @@ export async function isCommitAncestor(
 
 export async function inspectRecoveryWorktree(
   cwd: string, baseSha: string | null, exec: DeliveryCommandRunner = defaultExec,
-): Promise<{ dirty: boolean; advanced: boolean }> {
+): Promise<{ dirty: boolean; advanced: boolean; head: string }> {
   if (!baseSha || !GIT_FULL_SHA_RE.test(baseSha)) throw new Error("无法核实工作树基线");
   const head = await git(exec, cwd, ["rev-parse", "HEAD"]);
   if (!GIT_FULL_SHA_RE.test(head)) throw new Error("无法核实工作树 HEAD");
@@ -168,6 +168,7 @@ export async function inspectRecoveryWorktree(
   const pathspec = await hasSymlinkedNodeModules(cwd) ? ["--", ".", ":!node_modules"] : [];
   return {
     dirty: Boolean(await git(exec, cwd, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", ...pathspec])),
+    head,
     advanced: head.toLowerCase() !== baseSha.toLowerCase(),
   };
 }
@@ -1256,8 +1257,8 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
     at: nowIso,
   });
   await input.onConfirmed?.(receipt);
-  input.assertOpen?.();
   if (!allowCleanup || missingWorktree || merged || input.recoverLegacyPr) return receipt;
+  input.assertOpen?.();
   let previewCleanupNote: string | undefined;
   const previewReleased = await input.onReleasePreview?.().then(() => true, (error) => {
     previewCleanupNote = `Preview 释放未确认：${errorDetail(error)}`;

@@ -1,5 +1,6 @@
+import { useVisibleProjects } from "../insights/projects";
 import type { PluginProjectSnapshot, PluginTheme } from "@getpaseo/plugin";
-import { useProject, useProjects, type ProjectRef } from "@getpaseo/plugin/client";
+import { useProject, type ProjectRef } from "@getpaseo/plugin/client";
 import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -523,6 +524,7 @@ function SelectedProjectSubmitBar({
 function StartModalForm({
   theme,
   hostId,
+  hostLabel,
   initialProjectId,
   readOnly,
   onClose,
@@ -530,6 +532,7 @@ function StartModalForm({
 }: {
   theme: PluginTheme;
   hostId: string;
+  hostLabel?: string;
   initialProjectId?: string | null;
   readOnly: boolean;
   onClose(): void;
@@ -581,9 +584,9 @@ function StartModalForm({
     [hostId],
   );
 
-  const allProjectRefs = useProjects(allProjectsQuery);
-  const filteredProjectRefs = useProjects(filteredProjectsQuery);
-  const gitProjectRefs = useProjects(gitProjectsQuery);
+  const allProjectRefs = useVisibleProjects(allProjectsQuery);
+  const filteredProjectRefs = useVisibleProjects(filteredProjectsQuery);
+  const gitProjectRefs = useVisibleProjects(gitProjectsQuery);
   const availableIds = useMemo(() => allProjectRefs.map((ref) => ref.id), [allProjectRefs]);
   const gitProjectIdSet = useMemo(() => new Set(gitProjectRefs.map((ref) => ref.id)), [gitProjectRefs]);
   const refById = useMemo(
@@ -719,7 +722,15 @@ function StartModalForm({
       </Text>
 
       {readOnly ? (
-        <Notice theme={theme} tone="warning" message="主机连接未就绪，暂时无法新建任务。" />
+        <Notice
+          theme={theme}
+          tone="warning"
+          message={
+            hostLabel
+              ? `目标主机「${hostLabel}」已断连或未就绪，暂时无法新建任务。`
+              : "主机连接未就绪，暂时无法新建任务。"
+          }
+        />
       ) : null}
 
       {projectGroups.length > 0 ? (
@@ -1185,6 +1196,7 @@ function StartModalForm({
 export function FactoryStartModal({
   theme,
   hostId,
+  hostLabel,
   open,
   initialProjectId,
   readOnly = false,
@@ -1193,6 +1205,7 @@ export function FactoryStartModal({
 }: {
   theme: PluginTheme;
   hostId: string;
+  hostLabel?: string;
   open: boolean;
   initialProjectId?: string | null;
   readOnly?: boolean;
@@ -1200,13 +1213,14 @@ export function FactoryStartModal({
   onStarted(run: FactoryRun): void;
 }) {
   return (
-    <Modal title="新建任务" open={open} onOpenChange={onOpenChange}>
+    <Modal title={hostLabel ? `新建任务 · ${hostLabel}` : "新建任务"} open={open} onOpenChange={onOpenChange}>
       <Modal.Content>
         {open ? (
           <StartModalForm
             key={`${hostId}:${initialProjectId ?? ""}`}
             theme={theme}
             hostId={hostId}
+            hostLabel={hostLabel}
             initialProjectId={initialProjectId}
             readOnly={readOnly}
             onClose={() => onOpenChange(false)}

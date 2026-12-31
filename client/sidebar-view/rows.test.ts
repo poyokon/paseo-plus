@@ -444,3 +444,93 @@ test("Button with showBusyIndicator omits empty icon slot when idle without icon
     else globalDoc.document = prevDocument;
   }
 });
+
+test("upstream section opens its active agent and falls back when the projected image fails", async () => {
+  const renderer = createRenderer();
+  const ref = { kind: "agent", hostId: "h", key: "h/a", id: "a" };
+  const agent = { kind: "upstream", ref, workspaceId: "shared", botId: "b", title: "跟进",
+    name: "助手", statusLabel: "运行中", indicator: "running", avatar: { imageId: "image" } };
+  const opens: unknown[] = [];
+  const archived: unknown[] = [];
+  const captured: unknown[] = [];
+  const errors: string[] = [];
+  const redirected: unknown[] = [];
+  let cached = true;
+  let evicted = false;
+  let disconnected = false;
+  const modules: Record<string, unknown> = {
+    react: { ...renderer.react, memo: (fn: unknown) => fn }, "react/jsx-runtime": renderer.reactRuntime,
+    "react-native": { View: "View", Pressable: "Pressable", Text: "Text", Image: "Image" },
+    "@getpaseo/plugin/client": { useAgent: () => cached, usePaseo: () => ({ agents: { ref: (target: unknown) => ({
+      archive: async () => { archived.push(target); if (archived.length === 1) throw Error("offline"); },
+    }) } }) },
+    "../ui/primitives": { Button: "Button" },
+    "@getpaseo/plugin/client/ui": { Icon: "Icon", Modal: Object.assign(({ children }: { children: unknown }) => children,
+      { Content: "Content" }), useToast: () => ({ show() {}, error: (msg: string) => errors.push(msg) }) },
+    "@tanstack/react-query": { useQuery: () => ({ data: "data:image/gif;base64,R0lGODlh" }) },
+    "../bots/store": { useBotHosts: () => new Map() },
+    "./error-boundary": { SectionErrorBoundary: "Boundary" }, "./styles": { sidebarStyles: {} },
+    "./model": model, "../ui/tokens": tokens,
+  };
+  function load(file: string) {
+    const exports: Record<string, unknown> = {};
+    compileTsx(new URL(file + ".tsx", import.meta.url))(exports, id => modules[id]);
+    modules[file] = exports;
+    return exports;
+  }
+  load("./rows");
+  load("./upstream-row");
+  const { CollapsibleWorkspaceSection } = load("./sections");
+  const tree = renderer.render(renderer.reactRuntime.jsx(CollapsibleWorkspaceSection, {
+    workspaces: [agent], shared: { onCaptureAgent: (target: unknown) => captured.push(target), activeAgentKey: ref.key, theme: { colors },
+      openUpstream: (target: unknown) => {
+        if (disconnected) throw Error("offline");
+        redirected.push(target);
+      },
+      navigation: { openAgent(target: unknown) {
+        if (evicted) throw Error("agentUnavailable");
+        opens.push(target);
+      } } },
+  }));
+  assert.match(collectText(tree), /跟进.*助手.*· 运行中/);
+  assert.doesNotMatch(collectText(tree), /Bots/);
+  const press = findAll(tree, n => n.props.accessibilityLabel === "打开会话 跟进，Bot 助手")[0];
+  (press.props.onPress as () => void)();
+  assert.deepEqual(opens, [ref]);
+  assert.ok(findAll(tree, n => (n.props.style as { backgroundColor?: string })?.backgroundColor === colors.surface2).length);
+  const image = findAll(tree, n => n.type === "Image")[0];
+  assert.equal((image.props.style as { width: number }).width, 30);
+  (image.props.onError as () => void)();
+  assert.equal(findAll(renderer.rerender(), n => n.props.name === "Bot").length, 1);
+  function click(label: string) {
+    const button = findAll(renderer.rerender(), n => (n.props.accessibilityLabel ?? n.props.label) === label)[0];
+    return (button.props.onPress as () => Promise<void>)();
+  }
+  evicted = true;
+  await click("打开会话 跟进，Bot 助手");
+  evicted = false;
+  cached = false;
+  await click("打开会话 跟进，Bot 助手");
+  assert.deepEqual(opens, [ref]);
+  assert.deepEqual(redirected, [ref, ref]);
+  disconnected = true;
+  await click("打开会话 跟进，Bot 助手");
+  assert.match(errors.pop()!, /无法打开会话/);
+  await click("转入待办 跟进");
+  assert.deepEqual(captured, [{ agentId: "a", workspaceId: "shared", hostId: "h", title: "跟进" }]);
+  await click("归档会话 跟进");
+  await click("取消");
+  assert.equal(archived.length, 0);
+  await click("归档会话 跟进");
+  await Promise.all([click("确认归档"), click("确认归档")]);
+  assert.deepEqual(archived, [ref]);
+  assert.match(errors[0], /归档失败/);
+  await click("确认归档");
+  assert.deepEqual(archived, [ref, ref]);
+  const pending = renderer.render(renderer.reactRuntime.jsx(CollapsibleWorkspaceSection, {
+    workspaces: [{ ...agent, indicator: "done", statusLabel: "", pending: { kind: "factory", label: "待验收" } }],
+    shared: { theme: { colors } },
+  }));
+  assert.match(collectText(pending), /待验收/);
+  assert.doesNotMatch(collectText(pending), /忽略/);
+});

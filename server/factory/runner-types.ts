@@ -1,5 +1,6 @@
 import type { FactoryBotsBridge } from "../bots/autonomy";
 import type {
+  FactoryRun,
   FactoryRemoteDeliveryIntent,
   FactorySettings,
   FactorySlot,
@@ -67,6 +68,15 @@ export type SubmissionTracker = {
   agentId: string | null;
   turnToken: number;
   expectedTool: FactoryToolName;
+  rescueReceipt?: boolean;
+  received: boolean;
+};
+
+export type ShardSubmissionTracker = {
+  shardId: string;
+  executionId: string;
+  agentId: string | null;
+  turnToken: number;
   received: boolean;
 };
 
@@ -74,6 +84,8 @@ export type AgentBinding = {
   runId: string;
   slot: FactorySlot;
   turnToken: number;
+  shardId?: string;
+  executionId?: string;
 };
 
 export type CriticalRemoteStep = "pr_opening" | "pr_merging" | "push_pr";
@@ -89,11 +101,15 @@ export type VerifiedExternalPr = {
 };
 
 export type FactoryRunnerOptions = {
+  designRules?: () => import("../../shared/design-visual").ProjectRule[];
+  onDesignFeedback?: (source: "request" | "review", feedback: string[]) => Promise<unknown> | void;
+  serverPaseo?: PaseoApi;
   bots?: FactoryBotsBridge;
   settings: () => Promise<FactorySettings>;
   store?: FactoryStore;
   conversationNotificationStorage?: ConversationNotificationStorage;
   notificationTimeoutMs?: number;
+  shutdownDrainTimeoutMs?: number;
   hostChecks?: HostChecksManager;
   verifyWorkspace?: typeof verifyFactoryWorkspace;
   prepareInvestigation?: typeof prepareInvestigationWorkspace;
