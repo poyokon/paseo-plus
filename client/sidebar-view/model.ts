@@ -560,7 +560,7 @@ export function compareProjectsForMode(
 }
 
 export function indicatorPriority(indicator: WorkspaceIndicator): number {
-  return INDICATOR_PRIORITY[indicator] ?? 4;
+  return INDICATOR_PRIORITY[indicator] ?? 5;
 }
 
 export function pickHighestSeverityIndicator(
@@ -679,8 +679,8 @@ export function compareUnreadWorkspaces(
   left: WorkspaceSortInput,
   right: WorkspaceSortInput,
 ): number {
-  const leftRank = UNREAD_PRIORITY[left.indicator] ?? 4;
-  const rightRank = UNREAD_PRIORITY[right.indicator] ?? 4;
+  const leftRank = UNREAD_PRIORITY[left.indicator] ?? 5;
+  const rightRank = UNREAD_PRIORITY[right.indicator] ?? 5;
   if (leftRank !== rightRank) {
     return leftRank - rightRank;
   }

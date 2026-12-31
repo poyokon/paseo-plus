@@ -478,14 +478,64 @@ test("MCP Bot tasks need independent permission and live ownership at creation a
 });
 
 test("upstream helpers, routines and ambiguous identities cannot use either opt-in", async () => {
-  for (const label of ["paseo-bots.helper", "paseo-bots.routine", "paseo-plus.bot-id", "invalid"]) {
-    const h = harness({ autoArchive: true, autoArchiveBot: true }, createGrantStore(), async () => taskBot,
-      undefined, { findOwner: async id => ({ id, name: "Bot" }) });
-    h.actor.labels["paseo-bots.bot"] = label === "invalid" ? "bad id" : "bot";
-    h.actor.labels[label] = "bot";
+  for (const label of ["paseo-bots.helper", "paseo-bots.routine", "paseo-plus.bot-id", "invalid", "missing", "ended-legacy"]) {
+    const h = harness({ autoArchive: true, autoArchiveBot: true }, createGrantStore(),
+      async () => label === "ended-legacy" ? { ...taskBot, threads: [{ ...taskBot.threads[0], endedAt: "now" }] } : taskBot,
+      undefined, { findOwner: async id => label === "missing" ? undefined : { id, name: "Bot" } });
+    if (label === "ended-legacy") {
+      h.actor.metadata["paseo-plus.bot-id"] = "bot";
+    } else {
+      h.actor.labels["paseo-bots.bot"] = label === "invalid" ? "bad id" : "bot";
+      if (label !== "missing" && label !== "invalid") h.actor.labels[label] = "bot";
+    }
     await h.after();
+    await h.restore();
+    h.pr.isMerged = true;
+    h.emit();
+    await tick();
     assert.equal(h.grants.get(h.ws.id), undefined, label);
-    assert.equal(h.ws.metadata[CREATION_KEY], undefined);
+    assert.equal(h.ws.metadata[CREATION_KEY], undefined, label);
+    assert.deepEqual(h.calls.labels, [], label);
+    assert.equal(h.calls.notices, 0, label);
+    assert.equal(h.calls.archives, 0, label);
+    await h.stop();
+  }
+});
+
+test("aborted Bot post-write verification never falls back to supervisor labels or reminders", async () => {
+  for (const original of [false, true]) for (const cause of ["pinned", "revoked", "proof"]) {
+    const botId = original ? upstreamOwnerId("bot") : "bot";
+    const h = harness({ autoArchive: true, autoArchiveBot: true }, createGrantStore(),
+      async () => original ? undefined : taskBot, undefined,
+      { findOwner: async id => id === botId ? { id, name: "Bot" } : undefined });
+    if (original) h.actor.labels["paseo-bots.bot"] = "bot";
+    else h.actor.metadata["paseo-plus.bot-id"] = "bot";
+    h.onWrite(() => {
+      if (cause === "pinned") Object.assign(h.ws, { pinnedAt: "now" });
+      if (cause === "revoked") { h.toggle(false); h.toggle(true); }
+      if (cause === "proof") h.ws.gitRuntime.currentBranch = "other";
+    });
+    await h.after();
+    await h.restore();
+    h.pr.isMerged = true;
+    h.emit();
+    await tick();
+    assert.equal(h.grants.get(h.ws.id), undefined, `${original}:${cause}`);
+    assert.deepEqual(h.calls.labels, [], `${original}:${cause}`);
+    assert.equal(h.calls.notices, 0, `${original}:${cause}`);
+    assert.equal(h.calls.archives, 0, `${original}:${cause}`);
+    await h.stop();
+  }
+});
+
+test("before strips supervisor source for upstream bots and routines", async () => {
+  for (const label of ["paseo-bots.bot", "paseo-bots.routine"]) {
+    const h = harness({ autoArchive: true, deleteMergedBranch: true });
+    h.actor.labels[label] = "bot";
+    await h.create();
+    assert.equal(h.ws.metadata[WORKSPACE_SOURCE], undefined, label);
+    assert.equal(h.grants.get(h.ws.id), undefined, label);
+    assert.deepEqual(h.calls.labels, [], label);
     await h.stop();
   }
 });

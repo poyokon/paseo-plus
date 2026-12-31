@@ -18,22 +18,35 @@ type Workspace = Awaited<ReturnType<Paseo["workspaces"]["list"]>>["entries"][num
 type Resolve = (id: string) => Promise<BotRecord | undefined>;
 export type Upstream = Pick<UpstreamBots, "findOwner">;
 
-export async function taskCaller(paseo: Paseo, caller: string, parent: string, upstream?: Upstream) {
+export type CallerCheck =
+  | { status: "ok"; botId: string | null }
+  | { status: "rejected" }
+  | { status: "unavailable" | "mismatched" };
+
+export async function inspectTaskCaller(paseo: Paseo, caller: string, parent: string, upstream?: Upstream): Promise<CallerCheck> {
   const actor = (await boundedProbe(AbortSignal.timeout(2000),
     () => paseo.agents.ref(caller).refresh()).catch(() => null))?.agent;
-  if (!actor || actor.id !== caller || actor.internal || actor.archivedAt || actor.workspaceId !== parent ||
-      isExcludedBotSession(actor) || isUpstreamHelper(actor) || isUpstreamRoutine(actor)) return;
-  const botId = boundBotId(actor);
-  const original = upstreamBotId(actor);
-  const legacy = Object.hasOwn(actor.metadata ?? {}, BOT_ID_METADATA_KEY) || Object.hasOwn(actor.labels ?? {}, BOT_ID_METADATA_KEY);
-  if (Object.hasOwn(actor.labels ?? {}, UPSTREAM_BOT_LABEL)) {
-    if (!original || legacy) return;
-    const id = upstreamOwnerId(original);
-    if ((await upstream?.findOwner(id))?.id === id) return { botId: id };
-    return;
+  if (!actor || actor.id !== caller) return { status: "unavailable" };
+  if (actor.internal || actor.archivedAt || isExcludedBotSession(actor) || isUpstreamHelper(actor) || isUpstreamRoutine(actor)) {
+    return { status: "rejected" };
   }
-  if (legacy && !botId) return;
-  return { botId };
+  const hasUpstream = Object.hasOwn(actor.labels ?? {}, UPSTREAM_BOT_LABEL);
+  const hasLegacy = Object.hasOwn(actor.metadata ?? {}, BOT_ID_METADATA_KEY) || Object.hasOwn(actor.labels ?? {}, BOT_ID_METADATA_KEY);
+  if (actor.workspaceId !== parent) return hasUpstream || hasLegacy ? { status: "rejected" } : { status: "mismatched" };
+  if (hasUpstream) {
+    const original = upstreamBotId(actor);
+    if (!original || hasLegacy) return { status: "rejected" };
+    const id = upstreamOwnerId(original);
+    return (await upstream?.findOwner(id))?.id === id ? { status: "ok", botId: id } : { status: "rejected" };
+  }
+  const botId = boundBotId(actor);
+  if (hasLegacy && !botId) return { status: "rejected" };
+  return { status: "ok", botId };
+}
+
+export async function taskCaller(paseo: Paseo, caller: string, parent: string, upstream?: Upstream) {
+  const result = await inspectTaskCaller(paseo, caller, parent, upstream);
+  return result.status === "ok" ? { botId: result.botId } : undefined;
 }
 
 export async function ownedTask(paseo: Paseo, ws: Workspace, botId: string, resolve: Resolve, upstream?: Upstream) {

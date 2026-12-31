@@ -3,7 +3,9 @@ import { TASK_BOT, taskCandidate } from "../../shared/bot-workspaces";
 import type { BotRecord } from "../../shared/bots";
 import { randomUUID } from "node:crypto";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { boundBotId, isExcludedBotSession } from "../../shared/bots";
+import {
+  BOT_ID_METADATA_KEY, boundBotId, isExcludedBotSession, isUpstreamHelper, isUpstreamRoutine, UPSTREAM_BOT_LABEL,
+} from "../../shared/bots";
 import {
   isSupervisorSource, SUPERVISOR_AGENT, supervisorSettings, type SupervisorSettings, supervisorTitle, WORKSPACE_SOURCE,
 } from "../../shared/supervisor-workspaces";
@@ -11,7 +13,7 @@ import { pluginDataFile } from "../data-dir";
 import { CREATION_KEY, createGrantStore, fingerprint, type Grant } from "./grants";
 import { boundedProbe } from "./cleanup-safety";
 import { upstreamOwnerKey } from "../../shared/upstream-bots";
-import { taskCaller, type Upstream, type registerBotCleanup } from "./bot-cleanup";
+import { inspectTaskCaller, taskCaller, type Upstream, type registerBotCleanup } from "./bot-cleanup";
 import type { createWorktreeManager } from "./service";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -50,6 +52,7 @@ export function registerSupervisorWorkspaces(
   const settings = server.registerSettings(supervisorSettings);
   const issuing = new Map<string, Issued>();
   const signing = new Set<string>();
+  const suppressed = new Set<string>();
   const attempted = new Map<string, string>();
   let permissionVersion = 0;
   const notices = new Map<string, string>();
@@ -141,7 +144,7 @@ export function registerSupervisorWorkspaces(
         return;
       }
     }
-    if (task || !url || !config.remindAfterMerge || closed || ws.metadata?.[NOTICE_KEY] === url || notices.get(id) === url ||
+    if (task || suppressed.has(id) || !url || !config.remindAfterMerge || closed || ws.metadata?.[NOTICE_KEY] === url || notices.get(id) === url ||
       !(await read())?.remindAfterMerge) return;
     const sent = await server.notifications.send({
       key: "supervisor-merged-" + id + "-" + ws.githubRuntime?.pullRequest?.number,
@@ -239,7 +242,10 @@ export function registerSupervisorWorkspaces(
         topic.agentId === caller && !topic.endedAt && topic.workspaceId === actor.workspaceId);
     if (!task && !supervisor) return;
     if (!task && caller && (!actor || actor.id !== caller || actor.internal || actor.archivedAt ||
-      isExcludedBotSession(actor) || boundBotId(actor))) {
+      isExcludedBotSession(actor) || isUpstreamHelper(actor) || isUpstreamRoutine(actor) ||
+      Object.hasOwn(actor.labels ?? {}, UPSTREAM_BOT_LABEL) ||
+      Object.hasOwn(actor.metadata ?? {}, BOT_ID_METADATA_KEY) ||
+      Object.hasOwn(actor.labels ?? {}, BOT_ID_METADATA_KEY))) {
       const metadata = { ...request.metadata };
       delete metadata[WORKSPACE_SOURCE];
       return { ...request, metadata };
@@ -284,39 +290,44 @@ export function registerSupervisorWorkspaces(
   });
 
   async function prepareAfter(paseo: Paseo, ws: Workspace, caller: string, source: "supervisor" | "unmarked",
-    config: SupervisorSettings & { revision: string }, version: number) {
-    if (!ws.parentWorkspaceId || ws.parentWorkspaceId === ws.id) return;
+    config: SupervisorSettings & { revision: string }, version: number): Promise<
+      { kind: "updated"; workspace: Workspace } | { kind: "keep" } | { kind: "suppress" }
+    > {
+    if (!ws.parentWorkspaceId || ws.parentWorkspaceId === ws.id) return { kind: "keep" };
     const handle = paseo.workspaces.ref(ws.id);
     signing.add(ws.id);
     try {
-      const actor = await taskCaller(paseo, caller, ws.parentWorkspaceId, upstream);
-      if (!actor) return;
-      const { botId } = actor;
-      if (!botId && source !== "supervisor") return;
-      if (botId && !upstreamOwnerKey(botId) && !await legacyTopic(caller, ws.parentWorkspaceId, botId)) return;
-      if (closed || version !== permissionVersion) return;
+      const checked = await inspectTaskCaller(paseo, caller, ws.parentWorkspaceId, upstream);
+      if (checked.status === "rejected") return { kind: "suppress" };
+      if (checked.status !== "ok") return { kind: "keep" };
+      const { botId } = checked;
+      if (!botId && source !== "supervisor") return { kind: "keep" };
+      if (botId && !upstreamOwnerKey(botId) && !await legacyTopic(caller, ws.parentWorkspaceId, botId)) return { kind: "suppress" };
+      if (closed || version !== permissionVersion) return botId ? { kind: "suppress" } : { kind: "keep" };
       const ownership = { [WORKSPACE_SOURCE]: "supervisor", [SUPERVISOR_AGENT]: caller,
         ...(botId ? { [TASK_BOT]: botId } : {}) };
       if (!(botId ? config.autoArchiveBot : config.autoArchive)) {
-        if (!botId && isSupervisorSource(ws.metadata)) return;
+        if (!botId && isSupervisorSource(ws.metadata)) return { kind: "keep" };
         const markers = botId ? ownership : { [WORKSPACE_SOURCE]: "supervisor" };
         await handle.setMetadata(markers);
-        return { ...ws, metadata: { ...ws.metadata, ...markers } };
+        return { kind: "updated", workspace: { ...ws, metadata: { ...ws.metadata, ...markers } } };
       }
       const patch = { ...ownership, [CREATION_KEY]: randomUUID() };
       const expected = fingerprint({ ...ws, metadata: { ...ws.metadata, ...patch } });
-      if (!expected) return;
+      if (!expected) return botId ? { kind: "suppress" } : { kind: "keep" };
       await handle.setMetadata(patch);
       await pending.get(ws.id);
       const refreshed = await handle.refresh();
       if (!refreshed || !eligible(refreshed) || refreshed.pinnedAt || refreshed.metadata?.[TASK_BOT] !== (botId ?? undefined) ||
-          closed || version !== permissionVersion || grants.get(ws.id)) return;
+          closed || version !== permissionVersion || grants.get(ws.id)) {
+        return botId ? { kind: "suppress" } : { kind: "keep" };
+      }
       const proof = fingerprint(refreshed);
-      if (proof !== expected) return;
+      if (proof !== expected) return botId ? { kind: "suppress" } : { kind: "keep" };
       attempted.delete(ws.id);
       await grants.put({ id: ws.id, ...(botId ? { botId } : {}), revision: config.revision, proof, checkout: false,
         closedTasks: false, deleteBranch: false });
-      return refreshed;
+      return { kind: "updated", workspace: refreshed };
     } finally {
       signing.delete(ws.id);
     }
@@ -355,8 +366,12 @@ export function registerSupervisorWorkspaces(
     } else if (fallback && creationSource(ws.metadata) === source && ws.workspaceKind === "worktree" &&
         !ws.pinnedAt && !ws.background && !ws.internal && !ws.archivingAt && ws.workspaceDirectory === workspace.cwd && !grants.get(ws.id)) {
       if (signing.has(ws.id)) return;
-      const refreshed = await prepareAfter(context.paseo, ws, caller, source, config, version);
-      if (refreshed) ws = refreshed;
+      const outcome = await prepareAfter(context.paseo, ws, caller, source, config, version);
+      if (outcome.kind === "suppress") {
+        suppressed.add(ws.id);
+        return;
+      }
+      if (outcome.kind === "updated") ws = outcome.workspace;
       else if (!prepared) return;
     } else if (!prepared) return;
     observe(paseo);
@@ -371,6 +386,7 @@ export function registerSupervisorWorkspaces(
     alerts.delete(workspace.id);
     attempted.delete(workspace.id);
     notices.delete(workspace.id);
+    suppressed.delete(workspace.id);
     await grants.forget(workspace.id);
   });
   const removeTurn = server.addHook("agent.turn.after", async (_event, context) => observe(backgroundPaseo(server, context)));
