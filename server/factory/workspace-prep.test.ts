@@ -107,11 +107,13 @@ function makeProject(overrides: Partial<PaseoProject> & Pick<PaseoProject, "proj
 }
 
 function makeWorkspace(overrides: Partial<PaseoWorkspace> & Pick<PaseoWorkspace, "id" | "projectId" | "projectRootPath">): PaseoWorkspace {
+  const workspaceDirectory = overrides.workspaceDirectory ?? overrides.projectRootPath;
+  assert.ok(workspaceDirectory);
   return {
     projectDisplayName: overrides.projectDisplayName ?? "Demo Project",
     projectKind: overrides.projectKind ?? "git",
     workspaceKind: overrides.workspaceKind ?? "worktree",
-    workspaceDirectory: overrides.workspaceDirectory ?? overrides.projectRootPath,
+    workspaceDirectory,
     name: overrides.name ?? overrides.id,
     archivingAt: overrides.archivingAt ?? null,
     status: overrides.status ?? "done",

@@ -33,7 +33,7 @@ type Confirmation = { expires: number; checks: Array<{ check: Check; deleteBranc
 type Result = { id: string; path: string; status: "success" | "skipped" | "failed"; message: string };
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-const canonical = (path?: string) => path ? realpath(path).catch(() => null) : Promise.resolve(null);
+const canonical = (path?: string | null) => path ? realpath(path).catch(() => null) : Promise.resolve(null);
 const inside = (root: string, path?: string | null) => {
   if (!path) return false;
   const child = relative(root, path);
@@ -607,7 +607,7 @@ export function createWorktreeManager(
           !fresh.pinnedAt && !fresh.archivingAt && !fresh.internal && !fresh.background &&
           !fresh.lastUserMessageAt && fresh.status === "done" && fresh.setupStatus !== "running" &&
           !fresh.scripts.some(s => s.lifecycle === "running");
-        if (!path || !ws.createdAt || !ws.parentWorkspaceId || !same(ws) || !await authorized(ws)) return "状态变化或有人工操作";
+        if (!path || !ws.projectId || !ws.projectRootPath || !ws.createdAt || !ws.parentWorkspaceId || !same(ws) || !await authorized(ws)) return "状态变化或有人工操作";
         if (ws.workspaceKind === "worktree") {
           const id = hash([ws.projectId, ws.projectRootPath, path]);
           const check = await find(paseo, id, ws.projectId, undefined, { requireSession: false });
@@ -675,7 +675,7 @@ export function createWorktreeManager(
         const path = created.workspaceDirectory;
         const branch = created.gitRuntime?.currentBranch;
         const caller = created.metadata?.[SUPERVISOR_AGENT];
-        if (!path || !branch || !created.parentWorkspaceId || !caller || !isSupervisorSource(created.metadata)) return false;
+        if (!path || !branch || !created.projectId || !created.projectRootPath || !created.parentWorkspaceId || !caller || !isSupervisorSource(created.metadata)) return false;
         const id = hash([created.projectId, created.projectRootPath, path]);
         const requireSession = checkout || !prUrl;
         const eligible = ({ owner, row, remote }: Check) =>

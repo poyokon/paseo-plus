@@ -1,10 +1,10 @@
-import type { PluginHookEvents } from "@getpaseo/plugin/server";
+import type { PluginHookPayload } from "@getpaseo/plugin/server";
 import { isAbsolute, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { redactSecrets } from "../next-prompt/predictor";
 
-export type Permission = PluginHookEvents["agent.permission.before"]["request"];
+export type Permission = PluginHookPayload<"agent.permission.before">["request"];
 
 export type Operation =
   | { kind: "tabs" | "providers" }

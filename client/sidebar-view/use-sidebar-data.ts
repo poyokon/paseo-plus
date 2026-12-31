@@ -311,7 +311,7 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
   const shellGroups = useWorkspaces({
     hosts: hostFilter,
     where: ws => hideBotThreads && isShell(ws),
-    groupBy: ws => ws.project.key,
+    groupBy: ws => ws.project?.key ?? ws.ref.key,
   });
   const shellProjects = useMemo(() => new Set(shellGroups.map(group => group.key)), [shellGroups]);
   const isHiddenBotWorkspace = (ws: PluginWorkspaceSnapshot) =>
@@ -580,7 +580,7 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
         isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides)
       ) {
         if (!managedTask(ws) && !isHiddenBotWorkspace(ws)) {
-          keys.push(`proj:${ws.project.key}`);
+          keys.push(`proj:${ws.project?.key ?? ws.ref.key}`);
         }
         if (
           !isFactoryOnlyWorkspace(ws, factoryAgentWorkspaceKeys, ordinaryAgentWorkspaceKeys) &&
@@ -650,11 +650,11 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
       const hasRunning = runningAgentWorkspaceKeys.has(ws.ref.key);
       const effectiveIndicator = resolveEffectiveWorkspaceIndicator(ws.indicator, hasRunning);
       const allKey: GroupKey = {
-        key: `all:${ws.project.key}`,
+        key: `all:${ws.project?.key ?? ws.ref.key}`,
         title: effectiveIndicator !== "done" ? effectiveIndicator : undefined,
       };
       if (isSearching && matchesWorkspaceQuery(withBotWorkspaceSearchMeta(ws), searchTerms, hasRunning)) {
-        return [allKey, `match:${ws.project.key}`];
+        return [allKey, `match:${ws.project?.key ?? ws.ref.key}`];
       }
       return allKey;
     },

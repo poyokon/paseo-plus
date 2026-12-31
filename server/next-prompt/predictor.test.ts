@@ -20,6 +20,7 @@ const loader = registerHooks({
     return next(specifier, context);
   },
 });
+const { hookIdentity } = await import("../../test-support/plugin-context");
 const [
   { registerNextPrompt: contribute },
   { DEFAULT_NEXT_PROMPT_SETTINGS, dismissNextPromptRpc, nextPromptSettings, nextPromptSettingsSchema, nextPromptSubscription, refreshNextPromptRpc },
@@ -407,7 +408,7 @@ function startPlugin(paseo: Paseo, settings = DEFAULT_NEXT_PROMPT_SETTINGS, agen
       return () => { hooks.delete(name); };
     },
   } as unknown as PluginServerContext);
-  const context = { paseo };
+  const context = { ...hookIdentity, paseo };
   const agent = { id: agentId, workspaceId: "workspace", background: false, parentAgentId: null };
   return {
     cleanup,
@@ -1119,7 +1120,7 @@ for (const focused of [false, true]) {
     if (focused) {
       assert.equal(events.at(-1)?.kind, "eligible");
       const rpc = Proxy.revocable(fakePaseo(reads), {});
-      const ack = plugin.refresh({ auto: true, enqueue: true, turnId: "current" }, { paseo: rpc.proxy });
+      const ack = plugin.refresh({ auto: true, enqueue: true, turnId: "current" }, { ...hookIdentity, paseo: rpc.proxy });
       rpc.revoke();
       assert.deepEqual(ack, { ok: true, error: null });
       await setImmediate();

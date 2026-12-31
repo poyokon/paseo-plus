@@ -4,6 +4,7 @@ import type { PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/pl
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
 
 const loader = registerLocalTs();
+const { openCapabilities } = await import("../../test-support/plugin-context");
 const { skillHome, deliveredSkills } = await import("../../test-support/engineering-skills");
 after(() => loader.deregister());
 const { appendBotPrompt, registerBotPrompt } = await import("./prompt");
@@ -19,6 +20,7 @@ const bot = botRecordSchema.parse({
   createdAt: date, updatedAt: date,
 });
 const request: PluginSessionOpenRequest = {
+  capabilities: openCapabilities(),
   agentId: "agent", workspaceId: "workspace", provider: "codex", cwd: "/example",
   reason: "create", purpose: "interactive", title: null, background: false,
   labels: {}, metadata: { [BOT_ID_METADATA_KEY]: bot.id }, tools: [], env: {}, mcpServers: {},
@@ -340,7 +342,7 @@ for (const binding of ["Plus", "upstream"]) {
     for (const provider of ["codex", "codex/gpt-5"]) {
       for (const variant of [
         ...(["resume", "refresh", "import"] as const).map(reason => ({ reason })),
-        { capabilities: { appendSystemPrompt: false } },
+        { capabilities: openCapabilities({ appendSystemPrompt: false }) },
         { appendSystemPrompt: [plus ? BOT_PROMPT_MARKER : "[paseo-plus:upstream-bot]"] },
       ]) {
         let allowed = true, automated = false;
@@ -368,7 +370,7 @@ for (const binding of ["Plus", "upstream"]) {
     for (const label of ["paseo-bots.routine", "paseo-bots.helper"]) {
       assert.equal(await open({ ...resume, labels: { ...origin.labels, [label]: "job" } }), undefined);
     }
-    assert.equal(await open({ ...resume, capabilities: { disabledTools: [name] } }), undefined);
+    assert.equal(await open({ ...resume, capabilities: openCapabilities({ disabledTools: [name] }) }), undefined);
   });
 
   test(`${binding} keeps the existing engineering tool when only the prompt is missing`, async t => {
@@ -385,7 +387,7 @@ for (const binding of ["Plus", "upstream"]) {
     assert.deepEqual(reopened.appendSystemPrompt, create!.appendSystemPrompt);
     assert.deepEqual(deliveredSkills((await execute(reopened.tools[0])).text!), ["project-goals"]);
     for (const capabilities of [{ tools: false }, { disabledTools: [name] }]) {
-      const disabled = await appendBotPrompt({ ...input, capabilities }, read, undefined, undefined, resolve);
+      const disabled = await appendBotPrompt({ ...input, capabilities: openCapabilities(capabilities) }, read, undefined, undefined, resolve);
       assert.equal(disabled?.tools.length, 0);
       assert.match(disabled!.appendSystemPrompt!.join("\n"), /共享读取工具不可用/);
     }

@@ -11,6 +11,7 @@ import type {
 } from "./tools";
 
 const loader = registerLocalTs();
+const { testNotifications } = await import("../../test-support/plugin-context");
 after(() => {
   loader.deregister();
 });
@@ -39,6 +40,7 @@ function makeToolContext(
       metadata: {},
     },
     paseo: {} as AgentToolContext["paseo"],
+    notifications: testNotifications,
     signal: new AbortController().signal,
   };
 }

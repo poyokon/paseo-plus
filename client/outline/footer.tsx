@@ -1,18 +1,13 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { type PluginClientContext, useSettings, useSubscription, useWorkspaceLayout } from "@getpaseo/plugin/client";
+import { type PluginChatFooterItemProps as Props, type PluginClientContext, useSettings, useSubscription, useWorkspaceLayout } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useState, type ComponentType } from "react";
+import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { outlineSettings, watchOutlineChapter, watchOutlineFooter, type OutlineFooter, type Turn } from "../../shared/outline";
 import { Button, row } from "../ui/primitives";
 import { createUiTokens, readableSurfaceTheme, readableTextColor } from "../ui/tokens";
 
-type Props = { agentId: string; workspaceId?: string; theme: PluginTheme; host: { id: string } };
-type FooterHost = PluginClientContext & {
-  addChatFooterItem?(item: { id: string; Component: ComponentType<Props> }): () => void;
-};
-
-export function registerOutlineFooter(client: FooterHost) {
+export function registerOutlineFooter(client: PluginClientContext) {
   return client.addChatFooterItem?.({ id: "session-outline", Component: NativeFooter }) ?? (() => {});
 }
 

@@ -175,7 +175,7 @@ export async function backgroundWorkspace(store: BotStore, bot: StoredBot, setti
   await store.transaction(bots => {
     const saved = owner(bots).backgroundHomes?.[id];
     if (!saved || saved.token !== home.token || !matches(bot, verified, saved)) throw invalid();
-    saved.projectId = verified.projectId;
+    saved.projectId = verified.projectId ?? undefined;
     saved.confirmed = true;
   });
   return verified;

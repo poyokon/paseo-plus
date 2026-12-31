@@ -18,6 +18,7 @@ const loader = registerHooks({
     return next(specifier, context);
   },
 });
+const { hookIdentity } = await import("../../test-support/plugin-context");
 after(() => {
   loader.deregister();
 });
@@ -173,9 +174,10 @@ function createFakePaseo(config: {
   } as unknown as PluginHandlerContext["paseo"];
 
   return {
+    ...hookIdentity,
     paseo,
     signal: new AbortController().signal,
-  } as PluginHandlerContext;
+  };
 }
 
 async function waitTick(ms = 40): Promise<void> {
@@ -763,7 +765,7 @@ test("Bot title uses workspace SDK during a CLI outage and retries once without 
     async applyTitle() { if (++applied === 1) throw new Error("DAEMON_UNREACHABLE ECONNREFUSED"); },
   });
   t.after(cleanup);
-  await harness.hooks.get("agent.turn.after")!({ agent, turnId: "turn-1", outcome: { kind: "completed" } }, { paseo: caller.proxy });
+  await harness.hooks.get("agent.turn.after")!({ agent, turnId: "turn-1", outcome: { kind: "completed" } }, { ...hookIdentity, paseo: caller.proxy });
   caller.revoke();
   for (let i = 0; i < 40 && applied < 2; i++) await waitTick(10);
   assert.equal(applied, 2);

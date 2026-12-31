@@ -30,6 +30,7 @@ import type { FactoryToolHandlers } from "./tools";
 import type { PreparedInvestigationWorkspace, PreparedProjectWorktree } from "./workspace-prep";
 
 const loader = registerLocalTs();
+const { testNotifications } = await import("../../test-support/plugin-context");
 const { skillHome, deliveredSkills } = await import("../../test-support/engineering-skills");
 
 const {
@@ -3689,6 +3690,7 @@ test("headless Autopilot launched from chat skips Stage 1, auto-reworks on CI fa
       provider: "codex", cwd: dir, title: "主管", background: false, metadata: {},
     },
     paseo,
+    notifications: testNotifications,
     signal: new AbortController().signal,
   });
   assert.equal(result.isError, undefined, result.text);
@@ -11030,6 +11032,7 @@ test("service-interrupted git-code runs reconcile non-blockingly on load and bef
           provider: "codex", cwd: dir, title: "主管", background: false, metadata: {},
         },
         paseo,
+        notifications: testNotifications,
         signal: new AbortController().signal,
       },
     );

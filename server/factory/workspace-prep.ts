@@ -771,7 +771,7 @@ export async function verifyFactoryWorkspace(
     throw new WorkspacePrepError("WORKTREE_VALIDATION_FAILED", "工厂工作区任务归属不匹配，已阻断派发");
   }
   if (target.worktreeIsolated) {
-    if (!target.branch || metadata?.[FACTORY_WORKSPACE_BRANCH_KEY] !== target.branch) {
+    if (!ws.projectRootPath || !target.branch || metadata?.[FACTORY_WORKSPACE_BRANCH_KEY] !== target.branch) {
       throw new WorkspacePrepError("WORKTREE_VALIDATION_FAILED", "无法核实工厂工作树分支");
     }
     await verifyIsolatedWorktree({ cwd: target.cwd, projectCwd: ws.projectRootPath, expectedBranch: target.branch });
@@ -851,7 +851,7 @@ async function resolveFactoryTarget(input: FactoryTargetInput) {
   const source = workspaceId
     ? await paseo.workspaces.ref(workspaceId).refresh()
     : (await paseo.projects.list()).projects.find((entry) => entry.projectId === projectId);
-  if (!source || ("id" in source && (source.id !== workspaceId || source.archivingAt)) ||
+  if (!source?.projectId || !source.projectRootPath || ("id" in source && (source.id !== workspaceId || source.archivingAt)) ||
       (projectId && source.projectId !== projectId)) {
     throw new WorkspacePrepError(workspaceId ? "WORKSPACE_NOT_FOUND" : "PROJECT_NOT_FOUND", "找不到匹配的项目或工作区");
   }
@@ -860,7 +860,7 @@ async function resolveFactoryTarget(input: FactoryTargetInput) {
   const cwd = "workspaceDirectory" in source
     ? await resolveExistingDirectory(source.workspaceDirectory || "", "工作区目录")
     : projectCwd;
-  return { source, projectName, projectCwd, cwd };
+  return { projectId: source.projectId, projectName, projectCwd, cwd };
 }
 
 async function probeFactoryDirectory(cwd: string) {
@@ -872,8 +872,8 @@ async function probeFactoryDirectory(cwd: string) {
 }
 
 export async function probeFactoryTarget(input: FactoryTargetInput): Promise<ProbedFactoryTarget> {
-  const { source, projectName, projectCwd, cwd } = await resolveFactoryTarget(input);
-  return { projectId: source.projectId, projectName, projectCwd, cwd, ...await probeFactoryDirectory(cwd) };
+  const { projectId, projectName, projectCwd, cwd } = await resolveFactoryTarget(input);
+  return { projectId, projectName, projectCwd, cwd, ...await probeFactoryDirectory(cwd) };
 }
 
 export async function prepareInvestigationWorkspace(
@@ -885,10 +885,10 @@ export async function prepareInvestigationWorkspace(
   }
   if (!input.runId?.trim()) throw new WorkspacePrepError("INVALID_INPUT", "缺少工厂任务 ID");
   const { paseo } = input;
-  const { source, projectName, projectCwd, cwd } = await resolveFactoryTarget(input);
+  const { projectId, projectName, projectCwd, cwd } = await resolveFactoryTarget(input);
   const directory = await probeFactoryDirectory(cwd);
   const expected = input.expectedTarget;
-  if (expected && (source.projectId !== expected.projectId || projectCwd !== expected.projectCwd ||
+  if (expected && (projectId !== expected.projectId || projectCwd !== expected.projectCwd ||
       cwd !== expected.cwd || directory.isGitRepo !== expected.isGitRepo)) {
     throw new WorkspacePrepError("INVALID_DIRECTORY", "项目目录或 Git 状态在准备期间发生变化，请重新启动任务");
   }
@@ -905,15 +905,15 @@ export async function prepareInvestigationWorkspace(
     idempotencyKey: `factory:${owner}`,
     metadata: {
       [FACTORY_WORKSPACE_OWNER_KEY]: owner,
-      [FACTORY_WORKSPACE_PROJECT_KEY]: source.projectId,
+      [FACTORY_WORKSPACE_PROJECT_KEY]: projectId,
       [FACTORY_WORKSPACE_RUN_KEY]: input.runId,
     },
-    source: { kind: "directory", path: cwd, projectId: source.projectId },
+    source: { kind: "directory", path: cwd, projectId },
   });
   if (handle.id !== id) {
     throw new WorkspacePrepError("WORKTREE_VALIDATION_FAILED", "未创建独立工厂工作区，拒绝复用，已保留返回的工作区");
   }
-  const target = { workspaceId: id, projectId: source.projectId, cwd, worktreeIsolated: false, branch: null };
+  const target = { workspaceId: id, projectId, cwd, worktreeIsolated: false, branch: null };
   const rollback = existingIds
     ? () => compensateInvestigation(paseo, handle, target, input.runId, owner)
     : undefined;
@@ -931,7 +931,7 @@ export async function prepareInvestigationWorkspace(
   }
 
   return {
-    projectId: source.projectId,
+    projectId,
     projectName,
     projectCwd,
     workspaceId: id,

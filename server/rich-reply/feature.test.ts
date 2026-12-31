@@ -5,6 +5,7 @@ import type { richReplySettingsSchema } from "../../shared/rich-reply";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
 
 const loader = registerLocalTs();
+const { openCapabilities } = await import("../../test-support/plugin-context");
 after(() => {
   loader.deregister();
 });
@@ -16,7 +17,7 @@ const [
 
 type SettingsState = PluginSettingsState<typeof richReplySettingsSchema>;
 
-function makeRequest(overrides?: Partial<PluginSessionOpenRequest> & {
+function makeRequest(overrides?: Partial<Omit<PluginSessionOpenRequest, "capabilities">> & {
   capabilities?: { appendSystemPrompt?: boolean };
   parentAgentId?: string | null;
   internal?: boolean;
@@ -36,6 +37,7 @@ function makeRequest(overrides?: Partial<PluginSessionOpenRequest> & {
     env: {},
     mcpServers: {},
     ...overrides,
+    capabilities: openCapabilities(overrides?.capabilities),
   };
 }
 
