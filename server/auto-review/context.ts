@@ -7,7 +7,7 @@ export { injection };
 
 type Timeline = ReturnType<PluginHookContext["paseo"]["agents"]["ref"]>["timeline"];
 type Entries = Awaited<ReturnType<Timeline["refetch"]>>["entries"];
-type Observation = { turn: number; scope: "workspace" | "unverified"; check: "branch" | "revision" | "changes" | "tests"; outcome: "success" | "failure"; value?: string };
+type Observation = { turn: number; scope: "workspace" | "unverified"; check: "branch" | "revision" | "changes" | "tests" | "ci"; outcome: "success" | "failure"; value?: string };
 export type ToolSummary = { turn: number; name: string; status: string; target?: string };
 export type RootEvidenceMessage = { role: "user" | "assistant"; text: string };
 export type RootEvidence = {
@@ -49,6 +49,156 @@ function summarizeTool(item: Entries[number]["item"], turn: number): ToolSummary
   return target ? { turn, name: item.name, status: item.status, target } : { turn, name: item.name, status: item.status };
 }
 
+const GH_PR_STATES = new Set(["OPEN", "CLOSED", "MERGED"]);
+const GH_MERGEABLE = new Set(["MERGEABLE", "CONFLICTING", "UNKNOWN"]);
+const GH_MERGE_STATE = new Set(["CLEAN", "BEHIND", "BLOCKED", "DIRTY", "UNSTABLE", "HAS_HOOKS", "DRAFT", "UNKNOWN"]);
+const GH_PASS_CONCLUSIONS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
+const GH_FAIL_CONCLUSIONS = new Set(["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"]);
+const GH_PENDING_STATUSES = new Set(["QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED"]);
+const GH_PASS_BUCKETS = new Set(["pass", "skipping"]);
+const GH_FAIL_BUCKETS = new Set(["fail", "cancel"]);
+const GH_PENDING_BUCKETS = new Set(["pending", "queued", "in_progress"]);
+const GH_REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const GH_SHELL_META = /[;&|`$<>()\r\n]/;
+const GH_UNSAFE_FORMAT_FLAG = /(?:^|\s)(?:--jq|-q|--template|-t)(?:=|\s|$)/;
+
+function classifyGhCheck(item: Record<string, unknown>): "passed" | "failed" | "pending" {
+  const bucket = typeof item.bucket === "string" ? item.bucket.trim().toLowerCase() : "";
+  if (bucket) {
+    if (GH_PASS_BUCKETS.has(bucket)) return "passed";
+    if (GH_FAIL_BUCKETS.has(bucket)) return "failed";
+    if (GH_PENDING_BUCKETS.has(bucket)) return "pending";
+  }
+  const conclusion = typeof item.conclusion === "string" ? item.conclusion.trim().toUpperCase() : "";
+  if (conclusion) {
+    if (GH_PASS_CONCLUSIONS.has(conclusion)) return "passed";
+    if (GH_FAIL_CONCLUSIONS.has(conclusion)) return "failed";
+    return "pending";
+  }
+  const status = typeof item.status === "string" ? item.status.trim().toUpperCase() : "";
+  if (status && GH_PENDING_STATUSES.has(status)) return "pending";
+  const state = typeof item.state === "string" ? item.state.trim().toUpperCase() : "";
+  if (state === "SUCCESS") return "passed";
+  if (state === "FAILURE" || state === "ERROR") return "failed";
+  if (state === "PENDING" || state === "EXPECTED") return "pending";
+  return "pending";
+}
+
+function parseGhPrTarget(command: string): { repo?: string; pr?: string } {
+  const tokens = command.trim().split(/\s+/);
+  let repo: string | undefined;
+  let pr: string | undefined;
+  for (let i = 3; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if ((token === "--repo" || token === "-R") && i + 1 < tokens.length) {
+      const candidate = tokens[++i]!.replace(/^['"]|['"]$/g, "");
+      if (GH_REPO_PATTERN.test(candidate) && !sensitive(candidate, false)) repo = candidate;
+      continue;
+    }
+    if (token.startsWith("--repo=")) {
+      const candidate = token.slice("--repo=".length).replace(/^['"]|['"]$/g, "");
+      if (GH_REPO_PATTERN.test(candidate) && !sensitive(candidate, false)) repo = candidate;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      if ((token === "--json" || token === "-q" || token === "--jq") && i + 1 < tokens.length) i++;
+      continue;
+    }
+    if (!pr && /^#?\d{1,7}$/.test(token)) pr = "#" + token.replace(/^#/, "");
+  }
+  return { repo, pr };
+}
+
+function ghCiObservation(
+  command: string,
+  output: string | undefined,
+  outcome: "success" | "failure",
+  turn: number,
+  scope: "workspace" | "unverified",
+): Observation | null {
+  const trimmed = command.trim();
+  if (!output || output.length > 65_536 || GH_SHELL_META.test(trimmed) || GH_UNSAFE_FORMAT_FLAG.test(trimmed)) return null;
+  const isView = /^gh\s+pr\s+view(?:\s|$)/.test(trimmed) && /(?:^|\s)--json(?:=|\s+)/.test(trimmed);
+  const isChecks = /^gh\s+pr\s+checks(?:\s|$)/.test(trimmed);
+  if (!isView && !isChecks) return null;
+  const { repo, pr: cmdPr } = parseGhPrTarget(trimmed);
+  let pr = cmdPr;
+  const parts: string[] = [];
+  let passed = 0;
+  let failed = 0;
+  let pending = 0;
+  let total = 0;
+
+  if (isView) {
+    if (outcome !== "success") return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(output);
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    const rollup = obj.statusCheckRollup;
+    if (!Array.isArray(rollup) || rollup.length === 0 || rollup.length > 200) return null;
+    for (const entry of rollup) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+      const status = classifyGhCheck(entry as Record<string, unknown>);
+      if (status === "passed") passed++;
+      else if (status === "failed") failed++;
+      else pending++;
+    }
+    total = rollup.length;
+    if (!pr && typeof obj.number === "number" && Number.isInteger(obj.number) && obj.number > 0 && obj.number <= 9_999_999) {
+      pr = "#" + obj.number;
+    }
+    if (repo) parts.push("repo=" + repo);
+    if (pr) parts.push("pr=" + pr);
+    if (typeof obj.state === "string" && GH_PR_STATES.has(obj.state)) parts.push("state=" + obj.state);
+    if (typeof obj.mergeable === "string" && GH_MERGEABLE.has(obj.mergeable)) parts.push("mergeable=" + obj.mergeable);
+    if (typeof obj.mergeStateStatus === "string" && GH_MERGE_STATE.has(obj.mergeStateStatus)) parts.push("mergeState=" + obj.mergeStateStatus);
+  } else if (/(?:^|\s)--json(?:=|\s+)/.test(trimmed)) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(output);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > 200) return null;
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+      const status = classifyGhCheck(entry as Record<string, unknown>);
+      if (status === "passed") passed++;
+      else if (status === "failed") failed++;
+      else pending++;
+    }
+    total = parsed.length;
+    if (repo) parts.push("repo=" + repo);
+    if (pr) parts.push("pr=" + pr);
+  } else {
+    const lines = output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    if (lines.length === 0 || lines.length > 200) return null;
+    for (const line of lines) {
+      const cols = line.split("\t");
+      if (cols.length < 2) return null;
+      const bucket = cols[1]!.trim().toLowerCase();
+      if (GH_PASS_BUCKETS.has(bucket)) passed++;
+      else if (GH_FAIL_BUCKETS.has(bucket)) failed++;
+      else if (GH_PENDING_BUCKETS.has(bucket)) pending++;
+      else return null;
+    }
+    total = lines.length;
+    if (repo) parts.push("repo=" + repo);
+    if (pr) parts.push("pr=" + pr);
+  }
+
+  const allPassed = outcome === "success" && failed === 0 && pending === 0 && passed === total && total > 0;
+  parts.push(allPassed ? `checks=${passed}/${total} passed` : `checks=${passed} passed,${failed} failed,${pending} pending`);
+  const summary = parts.join(" ");
+  if (summary.length > 160) return null;
+  return { turn, scope, check: "ci", outcome: allPassed ? "success" : "failure", value: summary };
+}
+
 function observation(item: Entries[number]["item"], turn: number, cwd: string): Observation | null {
   if (item.type !== "tool_call" || item.agentMessage || item.name !== "run_command" ||
       item.detail.type !== "shell" || (item.detail.cwd !== undefined && item.detail.cwd !== cwd) ||
@@ -64,7 +214,7 @@ function observation(item: Entries[number]["item"], turn: number, cwd: string): 
     return { turn, scope, check: "branch", outcome, value };
   if (/^git (?:status|diff)(?: --(?:short|check|stat))?$/.test(command)) return { turn, scope, check: "changes", outcome };
   if (/^(?:npm (?:test|run check)|node --test)$/.test(command)) return { turn, scope, check: "tests", outcome };
-  return null;
+  return ghCiObservation(command, output, outcome, turn, scope);
 }
 
 export type ReviewContext = {

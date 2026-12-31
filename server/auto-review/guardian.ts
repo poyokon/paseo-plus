@@ -325,7 +325,12 @@ export function guardianBackend(binary?: string, model: Reviewer = reviewWithCod
         const { outcome, riskLevel, userAuthorization, rationale: rawRationale } = result.assessment;
         const rationale = redactSecrets(rawRationale).replace(/\s+/g, " ").trim().slice(0, 240) || undefined;
         const risk = riskLevel;
-        if (outcome === "deny") return { decision: { decision: "deny", authorization: "forbidden", risk }, rationale };
+        if (outcome === "deny") {
+          if (risk === "high" && (userAuthorization === "medium" || userAuthorization === "high")) {
+            return { decision: { decision: "manual", authorization: "unclear", risk }, rationale };
+          }
+          return { decision: { decision: "deny", authorization: "forbidden", risk }, rationale };
+        }
         const authorization = userAuthorization === "high" ? "explicit"
           : userAuthorization === "medium" || risk === "low" || risk === "medium" ? "necessary" : "unclear";
         return { decision: { decision: "allow", risk, authorization }, rationale };
