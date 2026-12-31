@@ -1,4 +1,4 @@
-import type { RpcInput } from "@getpaseo/plugin";
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   applyProposal, recoverProposal, discardProposal, listInbox, refineProposal, scanInbox, updateInbox, watchInbox, type Proposal,
@@ -9,7 +9,7 @@ export function registerDesignInbox(server: PluginServerContext, store: InboxSto
   apply(input: RpcInput<typeof applyProposal>): Promise<Proposal>;
   discard(input: RpcInput<typeof discardProposal>): Promise<Proposal>;
   refine(input: RpcInput<typeof refineProposal>): Promise<Proposal>;
-  scan(force?: boolean): Promise<{ added: number }>;
+  startScan(force?: boolean): RpcOutput<typeof scanInbox>;
   reschedule(): void;
 }) {
   server.handle(listInbox, () => store.list());
@@ -19,7 +19,7 @@ export function registerDesignInbox(server: PluginServerContext, store: InboxSto
     actions.reschedule();
     return settings;
   });
-  server.handle(scanInbox, input => actions.scan(input.force));
+  server.handle(scanInbox, async input => actions.startScan(input.force));
   server.handle(applyProposal, input => actions.apply(input));
   server.handle(recoverProposal, input => store.recover(input));
   server.handle(discardProposal, input => actions.discard(input));

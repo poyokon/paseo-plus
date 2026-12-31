@@ -10,11 +10,12 @@ import { registerLocalTs } from "../../test-support/local-ts.mjs";
 const loader = registerLocalTs();
 const { InboxStore } = await import("./store");
 const { proposalActions } = await import("./actions");
+const { registerDesignInbox } = await import("./service");
 const { Radar } = await import("./radar");
 const { learn } = await import("./learning");
 const { DEFAULT_NEXT_PROMPT_SETTINGS } = await import("../../shared/next-prompt");
 const { publicAddress, selectSourceAddress } = await import("./source");
-const { designSource, defaultSources } = await import("../../shared/design-inbox");
+const { designSource, defaultSources, scanInbox, inboxFile, inboxSnapshot } = await import("../../shared/design-inbox");
 loader.deregister();
 
 const readNextPromptSettings = async () => DEFAULT_NEXT_PROMPT_SETTINGS;
@@ -154,6 +155,110 @@ test("scheduled learning recovers after failed scans and persists candidates wit
   assert.ok(Object.values((await store.list()).settings.sourceStates).every(s => s.status === "unchanged"));
 });
 
+test("scan-now acknowledges before a blocked fetch, coalesces with scheduled scans and handles no sources", { timeout: 3000 }, async t => {
+  const { store } = await isolated(t);
+  const { settings } = await store.list();
+  await store.update({ ...settings, sources: settings.sources.slice(0, 1) });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let calls = 0;
+  const radar = new Radar(store, { readNextPromptSettings, fetcher: async () => {
+    calls++;
+    await gate;
+    return "设计规范";
+  }, complete: async () => ['{"proposals":[]}'] });
+  t.after(() => { release(); return radar.close(); });
+  let trigger!: () => Promise<unknown>;
+  registerDesignInbox({ handle(rpc: unknown, handler: (input: {}) => Promise<unknown>) {
+    if (rpc === scanInbox) trigger = () => handler({});
+  } } as Parameters<typeof registerDesignInbox>[0], store, {
+    ...proposalActions(store, { readNextPromptSettings }), startScan: force => radar.start(force), reschedule: () => radar.reschedule(),
+  });
+  assert.deepEqual(await Promise.all([trigger(), trigger()]), [{ started: true }, { started: false }]);
+  const pending = radar.scan();
+  assert.equal(pending, radar.scan(true));
+  release();
+  assert.deepEqual(await pending, { added: 0 });
+  assert.equal(calls, 1);
+  await store.update({ ...settings, sources: [] });
+  const empty = radar.scan();
+  assert.deepEqual(await trigger(), { started: false });
+  assert.deepEqual(await empty, { added: 0 });
+  assert.equal(calls, 1);
+});
+
+test("watch streams each source, preserves concurrent edits and commits only the final result", { timeout: 3000 }, async t => {
+  const { store, file } = await isolated(t);
+  const { settings } = await store.list();
+  const sources = settings.sources.slice(0, 3);
+  await store.update({ ...settings, sources });
+  const before = await readFile(file, "utf8");
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const radar = new Radar(store, { readNextPromptSettings, fetcher: async url => {
+    if (url === sources[0].url) await gate;
+    return "设计规范";
+  }, complete: async () => ['{"proposals":[]}'] });
+  const stop = new AbortController();
+  t.after(() => { stop.abort(); return radar.close(); });
+  const events: InboxEvent[] = [];
+  const midway = new Promise<void>(resolve => store.subscribe(async event => {
+    events.push(event);
+    if ("radar" in event && event.radar.progress?.completed === 2) resolve();
+  }, stop.signal));
+  const pending = radar.scan();
+  await midway;
+  assert.equal(await readFile(file, "utf8"), before);
+  const resumed = await new Promise<InboxEvent>(resolve => store.subscribe(async event => resolve(event), stop.signal));
+  const progress = inboxSnapshot.parse(resumed).radar.progress!;
+  assert.deepEqual(progress.activeSources, [sources[0].name]);
+  assert.equal(progress.completed, 2);
+  assert.equal(progress.total, 3);
+  assert.equal(inboxFile.safeParse({ ...JSON.parse(before), radar: { progress } }).success, false);
+  await store.update({ ...settings, sources, intervalHours: 12 });
+  assert.deepEqual((await store.list()).radar.progress, progress);
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")).radar, {});
+  release();
+  await pending;
+  const updates = events.flatMap(event => "radar" in event && event.radar.progress ? [event.radar.progress] : []);
+  assert.deepEqual(updates.map(p => [p.completed, p.activeSources.length]),
+    [[0, 1], [0, 2], [1, 1], [1, 2], [2, 1], [2, 1], [3, 0]]);
+  const final = inboxSnapshot.parse(events.at(-1));
+  assert.equal(final.radar.progress, undefined);
+  assert.equal(final.settings.intervalHours, 12);
+  assert.deepEqual(final.radar.result, { total: 3, added: 0, failed: 0 });
+  const restarted = await new InboxStore().list();
+  assert.ok(restarted.radar.lastScan);
+  assert.equal(restarted.radar.progress, undefined);
+  assert.equal(restarted.radar.result, undefined);
+  assert.equal(Object.keys(restarted.settings.sourceStates).length, 3);
+});
+
+test("close cancels blocked workers and clears progress without writing a partial scan", { timeout: 3000 }, async t => {
+  const { store, file } = await isolated(t);
+  const signals: AbortSignal[] = [];
+  const radar = new Radar(store, { readNextPromptSettings, fetcher: async (_, signal) => {
+    signals.push(signal);
+    return new Promise<string>(() => {});
+  } });
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  const events: InboxEvent[] = [];
+  const started = new Promise<void>(resolve => store.subscribe(async event => {
+    events.push(event);
+    if ("radar" in event && event.radar.progress?.activeSources.length === 2) resolve();
+  }, stop.signal));
+  radar.start();
+  await started;
+  await radar.close();
+  await radar.close();
+  assert.equal(signals.length, 2);
+  assert.ok(signals.every(signal => signal.aborted));
+  assert.deepEqual(inboxSnapshot.parse(events.at(-1)).radar, {});
+  assert.deepEqual((await store.list()).radar, {});
+  await assert.rejects(readFile(file), { code: "ENOENT" });
+});
+
 test("radar cleans, deduplicates, coalesces, skips unchanged bodies and isolates failures", async t => {
   const { store, target } = await isolated(t);
   const { settings } = await store.list();
@@ -200,6 +305,60 @@ test("radar cleans, deduplicates, coalesces, skips unchanged bodies and isolates
   await radar.scan(true);
   assert.equal(calls, 14);
   assert.equal(JSON.parse(await readFile(target, "utf8")).id, "ap-known");
+});
+
+test("a 45s AI timeout isolates one uncooperative model and persists the remaining sources", { timeout: 3000 }, async t => {
+  const { store, target } = await isolated(t);
+  const { settings } = await store.list();
+  const sources = settings.sources.slice(0, 3);
+  await store.update({ ...settings, sources });
+  const timeouts: AbortController[] = [];
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    if (ms !== 45_000) return timeout(ms);
+    const controller = new AbortController();
+    timeouts.push(controller);
+    return controller.signal;
+  });
+  const draft = learn("review", ["工具栏按钮重叠"])[0].draft;
+  const signals: AbortSignal[] = [];
+  const radar = new Radar(store, { readNextPromptSettings, fetcher: async () => "设计规范",
+    complete: async (_, payload, _schema, _settings, signal) => {
+      signals.push(signal);
+      if (JSON.parse(payload).source === sources[0].name) {
+        timeouts[0].abort();
+        return new Promise<string[]>(() => {});
+      }
+      return [JSON.stringify({ proposals: [{ ...draft, diffSummary: "工具栏按钮需要换行。" }] })];
+    } });
+  t.after(() => radar.close());
+  assert.deepEqual(await radar.scan(), { added: 1 });
+  assert.equal(timeouts.length, 3);
+  assert.deepEqual(signals.map(signal => signal.aborted), [true, false, false]);
+  const saved = await new InboxStore().list();
+  assert.deepEqual(sources.map(s => saved.settings.sourceStates[s.id].status), ["error", "ok", "ok"]);
+  assert.match(saved.settings.sourceStates[sources[0].id].error!, /AI 提炼超时/);
+  assert.deepEqual((await store.list()).radar.result, { added: 1, total: 3, failed: 1 });
+  assert.equal(saved.items[0].status, "pending");
+  await assert.rejects(readFile(target), { code: "ENOENT" });
+});
+
+test("close aborts an active AI request without recording a source failure", { timeout: 3000 }, async t => {
+  const { store } = await isolated(t);
+  let ready!: (signal: AbortSignal) => void;
+  const started = new Promise<AbortSignal>(resolve => { ready = resolve; });
+  const radar = new Radar(store, { readNextPromptSettings, fetcher: async () => "设计规范",
+    complete: async (_, _payload, _schema, _settings, signal) => {
+      ready(signal);
+      return new Promise<string[]>(() => {});
+    } });
+  radar.start();
+  const signal = await started;
+  await radar.close();
+  assert.ok(signal.aborted);
+  const snapshot = await store.list();
+  assert.deepEqual(snapshot.radar, {});
+  assert.deepEqual(snapshot.settings.sourceStates, {});
 });
 
 test("unconfigured model reports actionable errors without fabricated proposals", async t => {

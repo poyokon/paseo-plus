@@ -4149,9 +4149,9 @@ test("design preferences keep draft local and confirm only the explicitly chosen
   assert.match(collectText(render()), /宽松\s*的列表/);
 });
 
-function learningLibrary(visualRpc?: (name: string, input: unknown) => Promise<unknown>) {
+function learningLibrary(visualRpc?: (name: string, input: unknown) => Promise<unknown>, theme = baseTheme) {
   const h = createWorkbenchHarness({ visualRpc });
-  const render = () => h.renderer.render({ type: h.inboxMod.DesignInboxScreen, key: "library", props: h.screenProps() });
+  const render = () => h.renderer.render({ type: h.inboxMod.DesignInboxScreen, key: "library", props: h.screenProps({ theme }) });
   const button = (label: string) => {
     const match = findAll(render(), node => node.type === "Pressable" &&
       (node.props.accessibilityLabel === label || collectText(node).trim() === label))[0];
@@ -4173,7 +4173,7 @@ function learningLibrary(visualRpc?: (name: string, input: unknown) => Promise<u
   };
   const selected = (label: string) => assert.equal((button(label).props.accessibilityState as { selected: boolean }).selected, true);
   const settings = inbox.designSettings.parse({ enabled: false, intervalHours: 24, target: "~/anti-patterns.jsonl" });
-  const push = (items: unknown[], error?: string) => h.inboxFeed.push({ items, settings, radar: { error } });
+  const push = (items: unknown[], error?: string, radar = {}) => h.inboxFeed.push({ items, settings, radar: { error, ...radar } });
   const resize = (width: number) => {
     const view = findAll(render(), node => typeof node.props.onLayout === "function")[0];
     (view.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width } } });
@@ -4194,6 +4194,52 @@ function libraryProposal(index: number, discarded = false) {
       severity: "P1", dont: "固定宽度", do: "允许标题换行", enforcement: "gate3_visual", graduation_hint: "检查窄屏" },
   });
 }
+
+test("design library follows manual and scheduled radar progress across tabs and shows results in both themes", async () => {
+  const light = { colors: { ...baseTheme.colors, surface0: "#ffffff", surface1: "#fafafa", surface2: "#eeeeee",
+    foreground: "#111111", foregroundMuted: "#444444", accent: "#116644" } };
+  for (const theme of [baseTheme, light]) {
+    const ui = learningLibrary(undefined, theme);
+    const source = "长名称".repeat(26);
+    const progress = { startedAt: new Date().toISOString(), total: 6, completed: 3, activeSources: [source, "指南"] };
+    await ui.press("知识库");
+    assert.match(await ui.press("立即扫描"), /正在启动/);
+    assert.equal(ui.button("立即扫描").props.disabled, true);
+    ui.push([], "上次故障", { progress });
+    for (const width of [320, 390, 1024, 1440]) {
+      ui.resize(width);
+      const tree = ui.render();
+      const [status] = findAll(tree, node => node.props.accessibilityLiveRegion === "polite" &&
+        String(node.props.accessibilityLabel).includes(source));
+      assert.ok(status);
+      assert.match(collectText(status), /扫描中 3\/6/);
+      assert.equal(collectText(status).includes(source), width >= 520);
+      assert.doesNotMatch(collectText(tree), /上次故障|超时/);
+      const style = status.props.style as { maxWidth: number; flexShrink: number };
+      assert.ok(style.maxWidth + 100 <= width * 0.91);
+      assert.equal(style.flexShrink, 1);
+      assert.equal(findAll(status, node => node.type === "Text")[0].props.numberOfLines, 1);
+      assert.equal(ui.button("立即扫描").props.disabled, true);
+      (ui.button("立即扫描").props.onPress as () => void)();
+    }
+    assert.equal(ui.calls.length, 1);
+    assert.equal(ui.calls[0].name, inbox.scanInbox.name);
+    await ui.press("发现");
+    ui.push([], undefined, { progress: { ...progress, completed: 4 } });
+    assert.match(await ui.press("知识库"), /扫描中 4\/6/);
+    ui.push([], undefined, { nextScanAt: new Date(Date.now() + 3600000).toISOString(), result: { total: 6, added: 2, failed: 0 } });
+    const done = collectText(ui.render());
+    assert.match(done, /后同步.*新增 2 条/s);
+    assert.doesNotMatch(done, /扫描中/);
+    assert.equal(ui.button("立即扫描").props.disabled, false);
+    ui.push([], undefined, { progress });
+    assert.match(collectText(ui.render()), /扫描中 3\/6/);
+    assert.equal(ui.button("立即扫描").props.disabled, true);
+    ui.push([], "指南 · AI 提炼超时", { result: { total: 6, added: 1, failed: 1 } });
+    assert.match(collectText(ui.render()), /新增 1 条 · 1 源异常.*指南 · AI 提炼超时/s);
+    assert.equal(ui.calls.length, 1);
+  }
+});
 
 test("design library bounds wrapped controls and long scan failures, paginates and restores ignored proposals", async () => {
   const ui = learningLibrary();
