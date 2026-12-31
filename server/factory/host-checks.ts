@@ -672,15 +672,9 @@ function isAllowedGit(args: readonly string[]): string | null {
   return `git ${sub ?? ""} 不在允许的只读验证子命令内`;
 }
 
-const ALLOWED_PYTHON_MODULES = new Set(["pytest", "unittest", "mypy", "ruff", "py_compile"]);
-const SAFE_PYTHON_PREFIX_FLAG = /^-[BusEIq]+$/;
-
-function isAllowedPythonArgs(args: readonly string[], allowedModules: ReadonlySet<string>): boolean {
-  let index = 0;
-  while (index < args.length && SAFE_PYTHON_PREFIX_FLAG.test(args[index]!)) {
-    index++;
-  }
-  return args[index] === "-m" && allowedModules.has(args[index + 1] ?? "");
+function isAllowedPythonArgs(args: readonly string[], allowedModules: readonly string[]): boolean {
+  const index = args[0] === "-B" ? 1 : 0;
+  return args[index] === "-m" && allowedModules.includes(args[index + 1] ?? "");
 }
 
 function isAllowedSegment(file: string, args: readonly string[]): string | null {
@@ -715,8 +709,8 @@ function isAllowedSegment(file: string, args: readonly string[]): string | null 
     return null;
   }
   if (file === "python" || file === "python3") {
-    if (!isAllowedPythonArgs(args, ALLOWED_PYTHON_MODULES)) {
-      return `${file} 仅允许 -m pytest / unittest / mypy / ruff / py_compile（可前置 -B/-u/-s/-E/-I/-q）`;
+    if (!isAllowedPythonArgs(args, ["pytest", "unittest", "mypy", "ruff", "py_compile"])) {
+      return `${file} 仅允许 -m pytest / unittest / mypy / ruff / py_compile（可前置 -B）`;
     }
     return null;
   }
@@ -724,7 +718,7 @@ function isAllowedSegment(file: string, args: readonly string[]): string | null 
     if (args[0] !== "run") return "uv 仅允许 uv run 验证命令";
     const target = args[1];
     if (target === "pytest" || target === "mypy" || target === "ruff") return null;
-    if ((target === "python" || target === "python3") && isAllowedPythonArgs(args.slice(2), ALLOWED_PYTHON_MODULES)) {
+    if ((target === "python" || target === "python3") && isAllowedPythonArgs(args.slice(2), ["pytest", "unittest"])) {
       return null;
     }
     return `uv run ${target ?? ""} 不在允许列表内`;
