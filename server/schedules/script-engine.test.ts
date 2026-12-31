@@ -2967,3 +2967,180 @@ test("R2 B1/B2/B4/B5: mode-fetch TOCTOU blocks send, post-register abort rolls b
 });
 
 
+
+type TestChat = {
+  id: string; workspaceId: string; labels: Record<string, string>; provider: string; updatedAt: string;
+  currentModeId: string; archivedAt?: string; status?: string; internal?: boolean; parentAgentId?: string;
+};
+
+async function upstreamFixture(t: TestContext, timeout?: number) {
+  const { UpstreamBots } = await import("../bots/upstream");
+  const dir = await createTempDir(t);
+  const source = join(dir, "bots.json");
+  const upstream = new UpstreamBots(source, join(dir, "bindings.json"));
+  const bot = { id: "ops", name: "Ops", provider: "codex", model: "m", modeId: "ask",
+    thinkingOptionId: "high", options: { service_tier: "fast" }, soul: "Ops persona" };
+  const save = (patch = {}) => writeFile(source, JSON.stringify({ bots: [{ ...bot, ...patch }] }));
+  await save();
+  await upstream.update(bot.id, { botId: bot.id, enabled: true, agentMemorySpace: null,
+    scope: { mode: "home_only", projectIds: [] }, autonomy: { mode: "internal_autonomous", allowedActions: ["factory_launch_preview"] } });
+  const labels = { "paseo-bots.bot": "ops" };
+  const ws = { id: "home", background: true, workspaceDirectory: join(dir, "Bots", "ops"), metadata: { ...labels } };
+  const autonomy = createBotAutonomy();
+  const chats = new Map<string, TestChat>();
+  const chat = (id: string): TestChat => ({ id, workspaceId: ws.id, labels: { ...labels },
+    provider: "codex", updatedAt: "2026-12-01T00:00:00Z", currentModeId: "ask" });
+  const archived: string[] = [];
+  const created: { agentId: string; config: unknown; labels: Record<string, string> }[] = [];
+  const sent: { id: string; prompt: string; messageId: string }[] = [];
+  const hooks = { onCreate: async (_agent: TestChat) => {}, onSend: async () => {}, failSend: false };
+  const paseo = {
+    providers: { snapshot: async () => ({ entries: [{ provider: "codex", models: [{ id: "default", isDefault: true }],
+      modes: [{ id: "ask", isUnattended: false }, { id: "unsafe", isUnattended: true }] }] }) },
+    workspaces: {
+      list: async () => ({ entries: [ws] }),
+      ref: (id: string) => ({
+        refresh: async () => id === ws.id ? ws : null,
+        archive: async () => { archived.push("WORKSPACE"); },
+        agents: { create: async (input: typeof created[number]) => {
+          created.push(input);
+          const agent = { ...chat(input.agentId), labels: input.labels };
+          chats.set(agent.id, agent);
+          await hooks.onCreate(agent);
+          return agent;
+        } },
+      }),
+    },
+    agents: {
+      list: async () => ({ entries: [...chats.values()].map(agent => ({ agent })) }),
+      ref: (id: string) => ({
+        refresh: async () => ({ agent: chats.get(id) }),
+        archive: async () => { archived.push(id); },
+        send: async (prompt: string, { messageId }: { messageId: string }) => {
+          sent.push({ id, prompt, messageId });
+          await hooks.onSend();
+          if (hooks.failSend) throw new Error("failed");
+        },
+      }),
+    },
+  } as unknown as PluginHandlerContext["paseo"];
+  const engine = createScriptEngine({
+    upstream, paseo, bots: { autonomy, resolveActiveAgentForBot: async () => assert.fail("legacy lookup") },
+    storeFilePath: join(dir, "schedules.json"), timers: createFakeTimers().timers, dispatchTimeoutMs: timeout,
+    runner: async () => ({
+      stdout: '{"health":"warning","code":"HTTP_530"}', stderr: "", stdoutTruncated: false,
+      lastLineTruncated: false, stderrTruncated: false, exitCode: 0, signal: null, timedOut: false,
+      aborted: false, spawnErrorCode: null, durationMs: 12,
+    }),
+  });
+  t.after(() => engine.close());
+  const run = async (sessionMode: ScriptScheduleConfig["escalation"]["sessionMode"] = "new_thread_per_incident") => {
+    const cfg = await engine.upsert(makeScriptInput(dir, "", { id: "script.upstream",
+      escalation: { kind: "bot", botId: "paseo-bots:ops", sessionMode, notifyDesktop: false } }));
+    return engine.runNow(cfg.id);
+  };
+  return { run, save, ws, hooks, chats, chat, sent, archived, created, upstream, autonomy, engine };
+}
+
+test("upstream incident creates an original labeled chat with private runtime and sends the inspection", async t => {
+  const f = await upstreamFixture(t);
+  const { meta } = await f.run();
+  assert.equal(meta.escalationStatus, "queued");
+  const [created] = f.created;
+  assert.deepEqual(created.labels, { "paseo-bots.bot": "ops" });
+  assert.deepEqual(created.config, { provider: "codex/m", modeId: "ask", thinkingOptionId: "high",
+    options: { service_tier: "fast" }, systemPrompt: "Ops persona" });
+  assert.equal(meta.escalatedAgentId, created.agentId);
+  assert.equal(meta.escalatedBotId, "paseo-bots:ops");
+  assert.match(f.sent[0].prompt, /只读安全护栏/);
+  assert.equal(f.sent[0].id, created.agentId);
+  assert.deepEqual(f.archived, []);
+});
+
+test("upstream rollback archives only the fresh agent on partial creation, revoked binding, unsafe live mode or failed send", async t => {
+  for (const failure of ["create", "revoke", "unsafe", "send", "timeout"]) {
+    const f = await upstreamFixture(t, failure === "timeout" ? 150 : undefined);
+    f.chats.set("existing", f.chat("existing"));
+    const pending = createDeferred();
+    f.hooks.onCreate = async agent => {
+      if (failure === "create") throw new Error("lost reply");
+      if (failure === "revoke") await f.upstream.update("ops");
+      if (failure === "unsafe") agent.currentModeId = "unsafe";
+      if (failure === "timeout") await pending.promise;
+    };
+    f.hooks.failSend = failure === "send";
+    const { meta } = await f.run();
+    pending.resolve();
+    assert.notEqual(meta.escalationStatus, "queued", failure);
+    assert.equal(f.created.length, 1);
+    await waitForCondition(() => f.archived.length > 0);
+    assert.deepEqual(f.archived, [f.created[0].agentId]);
+    assert.equal(f.autonomy.hasAutomatedTurn(f.created[0].agentId), false);
+    assert.equal(f.sent.length, failure === "send" ? 1 : 0);
+    assert.ok(!(await f.engine.getSnapshotSlice()).scriptTasks["script.upstream"].escalationState.incidentAgentId);
+  }
+});
+
+test("upstream fails closed before creation on workspace conflict, disabled binding and unsafe config", async t => {
+  for (const reason of ["owner", "untagged", "binding", "mode", "archived"]) {
+    const f = await upstreamFixture(t);
+    if (reason === "owner") f.ws.metadata["paseo-bots.bot"] = "different";
+    if (reason === "untagged") Reflect.deleteProperty(f.ws.metadata, "paseo-bots.bot");
+    if (reason === "binding") await f.upstream.update("ops");
+    if (reason === "mode") await f.save({ modeId: "unsafe" });
+    if (reason === "archived") await f.save({ archived: true });
+    assert.equal((await f.run()).meta.escalationStatus, "skipped_no_agent");
+    assert.deepEqual([f.created, f.sent, f.archived], [[], [], []]);
+  }
+});
+
+test("upstream reuse selects only the latest eligible live chat, and both modes mark the exact scheduled message", async t => {
+  for (const mode of ["reuse_active_thread", "reuse_active", "new_thread_per_incident"] as const) {
+    const f = await upstreamFixture(t);
+    const bad: Partial<TestChat>[] = [
+      { status: "closed" }, { archivedAt: "2026-12-10" }, { internal: true }, { parentAgentId: "other" },
+      { labels: { "paseo-bots.bot": "ops", "paseo-bots.routine": "" } },
+      { labels: { "paseo-bots.bot": "ops", "paseo-bots.helper": "" } },
+      { labels: { "paseo-bots.bot": "other" } }, { currentModeId: "unsafe" },
+      { currentModeId: "full-access" }, { workspaceId: "other" },
+    ];
+    bad.forEach((patch, i) => f.chats.set(String(i), { ...f.chat(String(i)), updatedAt: "2026-12-24", ...patch }));
+    f.chats.set("old", f.chat("old"));
+    f.chats.set("current", { ...f.chat("current"), updatedAt: "2026-12-10" });
+    assert.equal((await f.run(mode)).meta.escalationStatus, "queued");
+    const [sent] = f.sent;
+    assert.equal(sent.id, mode === "new_thread_per_incident" ? f.created[0].agentId : "current");
+    assert.equal(f.created.length, mode === "new_thread_per_incident" ? 1 : 0);
+    const mark = f.autonomy.getAutomatedTurn(sent.id);
+    assert.equal(mark?.kind, "schedule");
+    assert.equal(mark?.botId, "paseo-bots:ops");
+    assert.equal(mark?.messageId, sent.messageId);
+    assert.deepEqual(f.archived, []);
+  }
+});
+
+test("upstream reuse refuses unsafe configured and live modes and never rolls back existing chats", async t => {
+  for (const failure of ["configured", "live", "send", "missing"]) {
+    const f = await upstreamFixture(t);
+    if (failure !== "missing") f.chats.set("old", { ...f.chat("old"), currentModeId: failure === "live" ? "unsafe" : "ask" });
+    if (failure === "configured") await f.save({ modeId: "unsafe" });
+    f.hooks.failSend = failure === "send";
+    assert.equal((await f.run("reuse_active_thread")).meta.escalationStatus, failure === "send" ? "failed" : "skipped_no_agent");
+    assert.equal(f.sent.length, failure === "send" ? 1 : 0);
+    assert.deepEqual([f.archived, f.created], [[], []]);
+  }
+});
+
+test("upstream committed timeout preserves an uncertain send and archives only on a late rejection", async t => {
+  const f = await upstreamFixture(t, 250);
+  const pending = createDeferred();
+  f.hooks.onSend = () => pending.promise;
+  f.hooks.failSend = true;
+  const { meta } = await f.run();
+  assert.equal(meta.escalationStatus, "sent");
+  assert.deepEqual(f.archived, []);
+  pending.resolve();
+  await waitForCondition(() => f.archived.length > 0);
+  assert.deepEqual(f.archived, [f.created[0].agentId]);
+  assert.equal(f.autonomy.hasAutomatedTurn(f.created[0].agentId), false);
+});

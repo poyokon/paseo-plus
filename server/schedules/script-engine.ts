@@ -31,6 +31,9 @@ import {
   resolveScriptEscalationSessionMode,
   validateScriptScheduleInput,
 } from "../../shared/schedules-model";
+import { upstreamOwnerKey } from "../../shared/upstream-bots";
+import type { UpstreamBots } from "../bots/upstream";
+import { UpstreamDelivery } from "./upstream";
 import type { FactoryBotsBridge } from "../bots/autonomy";
 import { dispatchAuthorizedBotScheduledMessage } from "../bots/scheduler";
 import { runScriptCommand, type ScriptRunnerFn } from "./script-runner";
@@ -82,6 +85,7 @@ export interface ScriptEngineOptions {
   store?: ScriptStore;
   storeFilePath?: string;
   runner?: ScriptRunnerFn;
+  upstream?: UpstreamBots;
   bots?: ScriptEscalationBotsBridge;
   notifications?: PluginNotifications;
   paseo?: PaseoApi;
@@ -345,6 +349,7 @@ function isSameEscalationTarget(
 export class ScriptEngine {
   private readonly store: ScriptStore;
   private readonly runner: ScriptRunnerFn;
+  private readonly upstream?: UpstreamBots;
   private readonly bots?: ScriptEscalationBotsBridge;
   private readonly notifications?: PluginNotifications;
   private readonly now: () => number;
@@ -372,6 +377,7 @@ export class ScriptEngine {
   constructor(options: ScriptEngineOptions = {}) {
     this.store = options.store ?? new ScriptStore(options.storeFilePath);
     this.runner = options.runner ?? runScriptCommand;
+    this.upstream = options.upstream;
     this.bots = options.bots;
     this.notifications = options.notifications;
     this.paseo = options.paseo;
@@ -1613,38 +1619,50 @@ export class ScriptEngine {
       | { status: "queued" | "sent" | "failed" | "lease_lost" }
       | { status: "skipped_no_agent"; reason: "thread_gone" | "unauthorized" };
 
+    const upstreamKey = upstreamOwnerKey(config.escalation.botId);
+    const upstream = upstreamKey && this.upstream && this.paseo && this.bots?.autonomy
+      ? new UpstreamDelivery(this.upstream, config.escalation.botId!, this.paseo) : undefined;
+    const available = upstreamKey !== undefined ? !!upstream : !!this.bots?.resolveBotById;
+    const rollback = (botId: string, agentId: string, paseo: PaseoApi) =>
+      upstream ? upstream.rollback(agentId) : this.bots?.rollbackScheduledThread?.(botId, agentId, paseo);
+
     const tryDispatchToAgent = async (
       botId: string,
       agentId: string,
     ): Promise<DispatchOutcome> => {
       if (!verifyLease() || this.closed) return { status: "lease_lost" };
       if (dispatchController.signal.aborted) return { status: "failed" };
-      if (!this.paseo || !this.bots?.resolveBotById) {
+      if (!this.paseo || !this.bots || !available) {
         return { status: "skipped_no_agent", reason: "unauthorized" };
       }
       try {
-        const raced = await raceWithAbort(
-          dispatchAuthorizedBotScheduledMessage({
-            botId,
-            agentId,
-            prompt,
-            paseo: this.paseo,
-            resolveBot: () => this.bots!.resolveBotById!(botId),
-            autonomy: this.bots.autonomy,
-            messageId,
-            signal: dispatchController.signal,
-            deadlineMs,
-            now: Date.now,
-            verifyLease,
-            requireNonUnattended: true,
-            onBeforeSend: () => {
-              sendCommitted = true;
-            },
-          }),
-          dispatchController.signal,
-        );
+        const dispatch = dispatchAuthorizedBotScheduledMessage({
+          botId,
+          agentId,
+          prompt,
+          paseo: this.paseo,
+          authorizeUpstream: upstream ? () => upstream.authorize(agentId) : undefined,
+          resolveBot: () => this.bots!.resolveBotById!(botId),
+          autonomy: this.bots.autonomy,
+          messageId,
+          signal: dispatchController.signal,
+          deadlineMs,
+          now: Date.now,
+          verifyLease,
+          requireNonUnattended: true,
+          onBeforeSend: () => {
+            sendCommitted = true;
+          },
+        });
+        const raced = await raceWithAbort(dispatch, dispatchController.signal);
         if (raced.aborted) {
-          if (sendCommitted) return { status: "sent" };
+          if (sendCommitted) {
+            if (upstream) {
+              void dispatch.then(result => result.status === "failed" ? upstream.rollback(agentId) : undefined)
+                .catch(() => undefined);
+            }
+            return { status: "sent" };
+          }
           if (!verifyLease() || this.closed) return { status: "lease_lost" };
           return { status: "failed" };
         }
@@ -1677,22 +1695,23 @@ export class ScriptEngine {
       const paseoApi = this.paseo;
       const botsApi = this.bots;
       const createThreadFn = botsApi?.createScheduledThread;
-      if (!paseoApi || !botsApi || !createThreadFn) {
+      if (!paseoApi || !botsApi || (!upstream && !createThreadFn)) {
         return { kind: "skipped_no_agent" };
       }
       const title = `${titlePrefix}｜${config.title}`.slice(0, 56);
       try {
-        const createPromise = createThreadFn(botId, title, paseoApi, {
+        const options = {
           agentId: randomUUID(),
           signal: dispatchController.signal,
           verifyLease,
-        });
+        };
+        const createPromise = upstream ? upstream.create(title, options) : createThreadFn!(botId, title, paseoApi, options);
         const raced = await raceWithAbort(createPromise, dispatchController.signal);
         if (raced.aborted) {
           void createPromise
             .then((late) => {
               if (late?.agentId) {
-                return botsApi.rollbackScheduledThread?.(botId, late.agentId, paseoApi);
+                return rollback(botId, late.agentId, paseoApi);
               }
               return undefined;
             })
@@ -1702,7 +1721,7 @@ export class ScriptEngine {
         }
         if (!verifyLease() || this.closed) {
           if (raced.value?.agentId) {
-            await botsApi.rollbackScheduledThread?.(botId, raced.value.agentId, paseoApi).catch(() => undefined);
+            await rollback(botId, raced.value.agentId, paseoApi)?.catch(() => undefined);
           }
           return { kind: "lease_lost" };
         }
@@ -1740,10 +1759,10 @@ export class ScriptEngine {
         const sessionMode = resolveScriptEscalationSessionMode(config.escalation);
         meta.escalatedBotId = botId;
 
-        if (!this.paseo || !this.bots?.resolveBotById) {
+        if (!this.paseo || !this.bots || !available) {
           meta.escalationStatus = "skipped_no_agent";
         } else if (sessionMode === "reuse_active") {
-          const agentId = await this.resolveBotAgentIdGuarded(botId, dispatchController.signal);
+          const agentId = await this.resolveBotAgentIdGuarded(botId, dispatchController.signal, upstream);
           if (!verifyLease() || this.closed) {
             return { delivered: false, desktopNotified, leaseLost: true, sendCommitted: false };
           }
@@ -1782,10 +1801,11 @@ export class ScriptEngine {
             if (created.kind === "created") {
               nextDedicatedAgentId = created.agentId;
               const outcome = await tryDispatchToAgent(botId, created.agentId);
+              if (outcome.status === "lease_lost" || (upstream && outcome.status !== "queued" && outcome.status !== "sent")) {
+                await rollback(botId, created.agentId, this.paseo)?.catch(() => undefined);
+                nextDedicatedAgentId = null;
+              }
               if (outcome.status === "lease_lost") {
-                await this.bots?.rollbackScheduledThread
-                  ?.(botId, created.agentId, this.paseo)
-                  .catch(() => undefined);
                 return {
                   delivered: false,
                   desktopNotified,
@@ -1840,10 +1860,11 @@ export class ScriptEngine {
               if (created.kind === "created") {
                 nextIncidentAgentId = created.agentId;
                 const outcome = await tryDispatchToAgent(botId, created.agentId);
+                if (outcome.status === "lease_lost" || (upstream && outcome.status !== "queued" && outcome.status !== "sent")) {
+                  await rollback(botId, created.agentId, this.paseo)?.catch(() => undefined);
+                  nextIncidentAgentId = null;
+                }
                 if (outcome.status === "lease_lost") {
-                  await this.bots?.rollbackScheduledThread
-                    ?.(botId, created.agentId, this.paseo)
-                    .catch(() => undefined);
                   return {
                     delivered: false,
                     desktopNotified,
@@ -1991,7 +2012,7 @@ export class ScriptEngine {
         const effectivePendingBotId = pending.targetBotId ?? targetRunMeta?.escalatedBotId;
         const targetMismatch =
           effectivePendingBotId !== startedConfig.escalation.botId ||
-          (pending.sessionMode !== undefined && pending.sessionMode !== currentSessionMode);
+          (pending.sessionMode !== undefined && resolveScriptEscalationSessionMode(pending) !== currentSessionMode);
         const needsClearOnly =
           startedConfig.plan !== "active" ||
           startedConfig.policy.notify === "silent" ||
@@ -2152,10 +2173,12 @@ export class ScriptEngine {
   private async resolveBotAgentIdGuarded(
     botId: string,
     signal: AbortSignal,
+    upstream?: UpstreamDelivery,
   ): Promise<string | undefined> {
     if (!this.bots || signal.aborted) return undefined;
     try {
       const lookup = async (): Promise<string | undefined> => {
+        if (upstream) return upstream.activeAgent(signal);
         if (this.bots?.resolveTargetAgentForRun) {
           const resolved = await this.bots.resolveTargetAgentForRun(botId);
           if (resolved?.agentId) return resolved.agentId;

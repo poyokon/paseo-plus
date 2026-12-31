@@ -7,9 +7,20 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { sidebarBotsRpc, upstreamAvatarRpc, upstreamAvatarSchema, upstreamImage, listUpstreamBotsRpc, saveUpstreamBindingRpc, deleteUpstreamBindingRpc,
   upstreamOwnerId, upstreamOwnerKey, upstreamBotSchema, upstreamBindingSchema, type UpstreamBot, type UpstreamBinding } from "../../shared/upstream-bots";
+import { botRuntimeSchema } from "../../shared/bots";
 import { pluginDataFile, writeJsonAtomic } from "../data-dir";
 
-const settings = z.object({ bots: z.array(upstreamBotSchema.extend({ avatar: z.unknown().optional() })) });
+const settings = z.object({ bots: z.array(z.unknown()) });
+const identity = upstreamBotSchema.extend({
+  avatar: z.unknown().optional(), archived: z.unknown().optional(), enabled: z.unknown().optional(),
+});
+const privateScheduleConfig = botRuntimeSchema.extend({
+  model: botRuntimeSchema.shape.model.nullish(),
+  modeId: botRuntimeSchema.shape.modeId.nullish(),
+  thinkingOptionId: botRuntimeSchema.shape.thinkingOptionId.nullish(),
+  soul: z.string().default(""),
+  hostId: z.string().nullable().optional(),
+});
 const avatarSource = upstreamAvatarSchema.omit({ imageId: true }).extend({ imageUrl: z.unknown().optional() });
 
 function safeImage(value: unknown) {
@@ -26,10 +37,16 @@ function safeImage(value: unknown) {
       format === "webp" && /^52494646.{8}57454250/.test(magic)) return result.data;
 }
 
-type Directory = { stamp: string; bots: UpstreamBot[]; images: Map<string, string> };
+type Directory = { stamp: string; bots: UpstreamBot[]; images: Map<string, string>; configs: Map<string, z.infer<typeof privateScheduleConfig>> };
 function projectDirectory(doc: unknown, stamp: string): Directory {
   const images = new Map<string, string>();
-  const bots = settings.parse(doc).bots.map(({ avatar, ...bot }) => {
+  const configs: Directory["configs"] = new Map();
+  const raw = settings.parse(doc).bots;
+  const rows = raw.map(row => identity.parse(row));
+  if (new Set(rows.map(bot => bot.id)).size !== rows.length) throw new Error("原版 Bot ID 重复");
+  const bots = rows.map(({ avatar, archived = false, enabled = true, ...bot }, index) => {
+    const config = privateScheduleConfig.safeParse(raw[index]);
+    if (archived === false && enabled === true && config.success) configs.set(bot.id, config.data);
     const parsed = avatarSource.safeParse(avatar);
     if (!parsed.success) return bot;
     const { imageUrl, ...style } = parsed.data;
@@ -39,8 +56,7 @@ function projectDirectory(doc: unknown, stamp: string): Directory {
     images.set(bot.id, image);
     return { ...bot, avatar: { ...style, imageId } };
   });
-  if (new Set(bots.map(bot => bot.id)).size !== bots.length) throw new Error("原版 Bot ID 重复");
-  return { stamp, bots, images };
+  return { stamp, bots, images, configs };
 }
 const bindings = z.array(upstreamBindingSchema).refine(rows => new Set(rows.map(b => b.botId)).size === rows.length);
 
@@ -95,6 +111,16 @@ export class UpstreamBots {
     if (bot) return { id, name: bot.name };
   }
 
+  async scheduledBot(ownerId: string) {
+    const key = upstreamOwnerKey(ownerId);
+    if (!key || !(await this.readBindings()).some(row => row.enabled && row.botId === key)) return;
+    const directory = await this.directory();
+    const bot = directory?.bots.find(entry => entry.id === key);
+    const config = directory?.configs.get(key);
+    if (!bot || !config) return;
+    return structuredClone({ ...bot, ...config });
+  }
+
   async policy(botId: string) {
     const binding = (await this.readBindings()).find(row => row.botId === botId && row.enabled);
     if (!binding || !(await this.discover()).some(bot => bot.id === botId)) return;
@@ -130,7 +156,11 @@ export class UpstreamBots {
   register(server: PluginServerContext) {
     server.handle(sidebarBotsRpc, async () => (await this.discover()).map(({ id, name, avatar }) => ({ id, name, avatar })));
     server.handle(upstreamAvatarRpc, ({ botId, imageId }) => this.avatar(botId, imageId));
-    server.handle(listUpstreamBotsRpc, async () => ({ bots: await this.discover(), bindings: await this.readBindings() }));
+    server.handle(listUpstreamBotsRpc, async () => {
+      const [directory, bindings] = await Promise.all([this.directory(), this.readBindings()]);
+      const scheduleBotIds = bindings.filter(row => row.enabled && directory?.configs.has(row.botId)).map(row => row.botId);
+      return { bots: structuredClone(directory?.bots ?? []), bindings, scheduleBotIds };
+    });
     server.handle(saveUpstreamBindingRpc, async input => {
       await this.update(input.botId, input);
       return input;

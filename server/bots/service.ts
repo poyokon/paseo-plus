@@ -1,4 +1,5 @@
 import { backgroundPaseo } from "../background-paseo";
+import { upstreamOwnerId } from "../../shared/upstream-bots";
 import { UpstreamBots } from "./upstream";
 import { messageIds } from "../../shared/bot-messages";
 import { assertHome, assertNewHome, backgroundWorkspace, boundWorkspaceId, canRegisterHome, checkFactoryHome, isWorkspacePermitted, readWorkspace, verifyBoundHome, verifyHomeAgent } from "./background";
@@ -14,7 +15,7 @@ import {
   BOT_BACKGROUND_METADATA_KEY, BOT_TOPIC_WORKSPACE_METADATA_KEY,
   adoptBotAgentRpc, allowsBotProject, botBindingIssue, botChatRpc, botProviderModel, botRecordSchema, boundBotId,
   closeBotThreadRpc, commitBotDraftRpc, createBotRpc, createBotThreadRpc, deleteBotRpc, ensureBotAgentRpc,
-  findBotAgentRpc, getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, listBotsRpc, normalizeProviderId,
+  findBotAgentRpc, getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, listBotsRpc, normalizeProviderId, upstreamBotId, isUpstreamRoutine,
   pinBotThreadRpc, renameBotThreadRpc, selectBotThreadRpc,
   upsertBotScheduleRpc, deleteBotScheduleRpc, toggleBotScheduleRpc, runBotScheduleRpc,
   handoffBotThreadRpc, readBotHandoffRpc, updateBotRpc, watchBotsSubscription,
@@ -1640,10 +1641,11 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   const removeBefore = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
     const recovery = scheduler.observe(backgroundPaseo(server, { paseo }));
     const botId = isExcludedBotSession(agent) ? null : boundBotId(agent);
-    if (!turnId || (!botId && !bridge.autonomy.hasAutomatedTurn(agent.id))) return;
+    const original = !botId && !isExcludedBotSession(agent) && !isUpstreamRoutine(agent) && upstreamBotId(agent);
+    if (!turnId || (!botId && !original && !bridge.autonomy.hasAutomatedTurn(agent.id))) return;
     bridge.autonomy.beginTurn(agent.id, turnId);
     await recovery;
-    let shouldInspect = bridge.autonomy.hasAutomatedTurn(agent.id);
+    let shouldInspect = !!original || bridge.autonomy.hasAutomatedTurn(agent.id);
     if (!shouldInspect && botId) {
       const bots = await store.read().catch(() => null);
       shouldInspect = bots === null || bots.some(
@@ -1653,8 +1655,10 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     if (!shouldInspect) return;
     const user = await turnMessage(agent.id, turnId, paseo).catch(() => undefined);
     if (!user?.messageId) return;
-    const inspection = botId && user.text.startsWith(BOT_SCHEDULE_MARKER + "\n")
-      ? { botId, kind: "schedule" as const } : undefined;
+    const owner = original ? upstreamOwnerId(original) : botId;
+    const inspection = owner && (user.text.startsWith(BOT_SCHEDULE_MARKER + "\n") ||
+      user.text.startsWith(BOT_SCHEDULE_MARKER + " 【定时脚本 · "))
+      ? { botId: owner, kind: "schedule" as const } : undefined;
     bridge.autonomy.identifyTurn(agent.id, turnId, user.messageId, inspection);
   });
   async function notifyBackground(agentId: string, botId: string, key: string, body: string, paseo: Paseo) {

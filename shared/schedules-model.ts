@@ -100,12 +100,13 @@ export const SCRIPT_ESCALATION_SESSION_MODE_LABELS: Readonly<
   new_thread_per_incident: "每次新异常开新会话",
   dedicated_thread: "固定任务专属会话",
   reuse_active: "复用 Bot 当前活跃话题",
+  reuse_active_thread: "复用 Bot 当前活跃话题",
 };
 
 export function resolveScriptEscalationSessionMode(
   escalation: Pick<ScriptScheduleConfig["escalation"], "sessionMode">,
 ): ScriptEscalationSessionMode {
-  return escalation.sessionMode ?? "reuse_active";
+  return escalation.sessionMode === "reuse_active_thread" ? "reuse_active" : escalation.sessionMode ?? "reuse_active";
 }
 
 export const SCRIPT_ESCALATION_EVENT_LABELS: Readonly<Record<ScriptEscalationEventKind, string>> = {

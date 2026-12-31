@@ -50,6 +50,7 @@ import {
   updateDraftTriggerType,
   updateScriptFormArg,
   validateScriptForm,
+  type AvailableBotChoice,
   type ScheduleDraftUiState,
   type ScheduleUiTokens,
   type ScriptPresetKey,
@@ -273,11 +274,6 @@ function ChipRow<T extends string>({
       })}
     </View>
   );
-}
-
-export interface AvailableBotChoice {
-  id: string;
-  name: string;
 }
 
 export function DraftSheetModal({
@@ -769,6 +765,9 @@ export function DraftSheetModal({
                         scriptBorderFor("escalation.botId"),
                       ]}
                     />
+                    <Text style={{ fontSize: 11, color: t.muted, lineHeight: 16 }}>
+                      原版 Bot 需在本机启用 Plus 外挂适配，并已有专属工作区。
+                    </Text>
                   </FieldRow>
 
                   <FieldRow t={t} label="会话方式">

@@ -1298,3 +1298,24 @@ for (const mode of ["confirm_each_action", "report_only", "internal_autonomous"]
     assert.deepEqual(calls, [policy.id, "push-pr", ...(mode === "internal_autonomous" ? [policy.id] : [])]);
   });
 }
+
+test("upstream scheduled chat blocks all factory writes even with an enabled autonomous binding", async t => {
+  const runner = new FactoryRunner({ settings: async () => DEFAULT_FACTORY_SETTINGS });
+  t.after(() => runner.close());
+  const handlers = runner.getToolHandlers();
+  const autonomy = createBotAutonomy();
+  handlers.bots = {
+    autonomy, resolveBotForAgent: async () => undefined, resolveActiveAgentForBot: async () => undefined,
+    resolveUpstream: async () => ({ id: "paseo-bots:demo", botId: "demo", enabled: true, agentMemorySpace: null,
+      autonomy: draft.autonomy, scope: { mode: "all_projects", projectIds: [] } }),
+  };
+  const agent = { id: "lead", workspaceId: "ws", labels: { "paseo-bots.bot": "demo" } };
+  const context = { agent, paseo: { agents: { ref: () => ({ refresh: async () => ({ agent }) }) } } } as unknown as AgentToolContext;
+  autonomy.markAutomatedTurn(agent.id, { botId: "paseo-bots:demo", messageId: "alert", kind: "schedule" });
+  const tools = createFactoryTools(handlers);
+  for (const tool of [...tools.all, ...tools.autopilotTools]) {
+    if (!["factory_autopilot_status", "factory_list_docker_envs"].includes(tool.name)) {
+      assert.match((await tool.execute({}, context)).text!, /定时巡检轮次仅允许只读/, tool.name);
+    }
+  }
+});

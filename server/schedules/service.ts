@@ -24,6 +24,7 @@ import {
   type ScriptEscalationBotsBridge,
   type ScriptSnapshotSlice,
 } from "./script-engine";
+import type { UpstreamBots } from "../bots/upstream";
 import type { ScriptRunnerFn } from "./script-runner";
 import type { ScriptStore } from "./script-store";
 
@@ -37,6 +38,7 @@ export interface RegisterSchedulesOptions extends ScheduleCollectorOptions {
   scriptStore?: ScriptStore;
   scriptStorePath?: string;
   runner?: ScriptRunnerFn;
+  upstream?: UpstreamBots;
   bots?: ScriptEscalationBotsBridge;
   notifications?: PluginNotifications;
   paseo?: PaseoApi;
@@ -116,6 +118,7 @@ export function registerSchedules(
       storeFilePath: options.scriptStorePath,
       runner: options.runner,
       bots: options.bots,
+      upstream: options.upstream,
       notifications: options.notifications ?? server.notifications,
       paseo: options.paseo ?? serverPaseo(server),
       now,

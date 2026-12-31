@@ -1009,3 +1009,17 @@ test("returning from a located attempt restores incident scope, search and sourc
   assert.equal(returned.search, ui.search);
   assert.equal(resolveScheduleSelection(vm, returned).selectedIncident?.id, inc.id);
 });
+
+test("schedule targets keep colliding original and Plus IDs distinct, retain disabled names and respect order", async () => {
+  const { scheduleBotTargets, scheduleBotLabel } = await import("./model");
+  const plus = [{ id: "ops", name: "Ops" }];
+  const upstream = { bots: [...plus, { id: "disabled", name: "Past" }], scheduleBotIds: ["ops"] };
+  for (const originalFirst of [false, true]) {
+    const { choices, names } = scheduleBotTargets(plus, upstream, originalFirst);
+    assert.deepEqual(choices.map(b => b.id), originalFirst ? ["paseo-bots:ops", "ops"] : ["ops", "paseo-bots:ops"]);
+    assert.equal(scheduleBotLabel("paseo-bots:ops", names), "Ops · 原版 (paseo-bots:ops)");
+    assert.equal(scheduleBotLabel("paseo-bots:disabled", names), "Past · 原版 (paseo-bots:disabled)");
+    assert.equal(scheduleBotLabel("missing", names), "missing");
+  }
+  assert.deepEqual(scheduleBotTargets(plus, undefined, true).choices, plus);
+});

@@ -1,3 +1,4 @@
+import { upstreamOwnerId } from "../../shared/upstream-bots";
 import type {
   ScheduleAccess,
   ScheduleFeedPayload,
@@ -294,6 +295,33 @@ export function resolveScriptRunMeta(
   return Object.prototype.hasOwnProperty.call(scriptMeta.runMetaByKey, key)
     ? scriptMeta.runMetaByKey[key] ?? null
     : null;
+}
+
+export interface AvailableBotChoice {
+  id: string;
+  name: string;
+}
+
+export function scheduleBotTargets(
+  plus: readonly AvailableBotChoice[],
+  upstream: { bots: readonly AvailableBotChoice[]; scheduleBotIds?: readonly string[] } | undefined,
+  originalFirst: boolean,
+) {
+  const legacy = plus.map(({ id, name }) => ({ id, name }));
+  const enabled = new Set(upstream?.scheduleBotIds);
+  const originals = (upstream?.bots ?? []).map(bot => ({
+    id: upstreamOwnerId(bot.id), name: bot.name + " · 原版", enabled: enabled.has(bot.id),
+  }));
+  const available = originals.filter(bot => bot.enabled);
+  return {
+    choices: originalFirst ? [...available, ...legacy] : [...legacy, ...available],
+    names: new Map([...legacy, ...originals].map(bot => [bot.id, bot.name])),
+  };
+}
+
+export function scheduleBotLabel(id?: string | null, names?: ReadonlyMap<string, string>) {
+  const name = id && names?.get(id);
+  return name ? `${name} (${id})` : id ?? "";
 }
 
 export function resolveEscalatedAgentId(
