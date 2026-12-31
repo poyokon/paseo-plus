@@ -277,6 +277,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     openWorkspace: [] as unknown[],
     openPanel: [] as { runId?: string }[],
     settingsSave: [] as { values: FactorySettings; revision: number }[],
+    copied: [] as string[],
     toasts: [] as string[],
   };
 
@@ -522,6 +523,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
   );
 
   const clientUi = {
+    async copyText(value: string) { calls.copied.push(value); },
     Icon: (props: Record<string, unknown>) => ({ type: "Icon", props, key: null }),
     Modal: ModalStub,
     ScrollView: (props: Record<string, unknown>) => ({ type: "ScrollView", props, key: null }),
@@ -1160,7 +1162,7 @@ test("Start modal defaults to preview stopAt, gates PR/merge authorization with 
   assert.equal(mergeDeniedCall.autoMergePr, false);
 });
 
-test("Artifact Bench question strip enforces zero fake pre-selection, immediate start, collapsed AI notes, destructive undo, and chat link", async () => {
+test("Artifact Bench question strip enforces zero fake pre-selection, immediate start, visible plan summary, destructive undo, and chat link", async () => {
   const stage1Run = makeRun("run-plan", {
     revision: 5,
     phase: "prepare",
@@ -1170,14 +1172,14 @@ test("Artifact Bench question strip enforces zero fake pre-selection, immediate 
     confirmedConstraints: ["不改动已有公共 API 签名"],
   });
   const h = createWorkbenchHarness({ runs: [stage1Run] });
-  const { FactoryArtifactBench } = h.artifactBenchMod as {
-    FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
+  const { FactoryRunDetailShell } = h.artifactBenchMod as {
+    FactoryRunDetailShell: (props: Record<string, unknown>) => unknown;
   };
   const openedAgents: string[] = [];
 
   const renderBench = () =>
     h.renderer.render({
-      type: FactoryArtifactBench,
+      type: FactoryRunDetailShell,
       key: null,
       props: {
         theme: baseTheme,
@@ -1189,15 +1191,13 @@ test("Artifact Bench question strip enforces zero fake pre-selection, immediate 
 
   let tree = renderBench();
   const benchText = collectText(tree);
-  assert.ok(benchText.includes("自动化流水线"));
-  assert.ok(benchText.includes("阶段 1/3 · 调研与规划"));
+  assert.match(benchText, /确认方案.*流水线进度/s);
   assert.ok(benchText.includes("需要回复 1 个问题"));
   assert.ok(benchText.includes("默认开启并在交付后自动清理临时目录 · 推荐"));
   assert.ok(benchText.includes("保持关闭以便人工保留分支现场"));
   assert.ok(benchText.includes("选推荐项"));
-  assert.ok(benchText.includes("AI 说明与记录"));
-  assert.ok(!benchText.includes("实现三阶段软件工厂工作台，保留完整语义且不截断任何选项说明"), "Plan summary stays hidden until the plan disclosure is expanded");
-  assert.ok(!benchText.includes("不改动已有公共 API 签名"), "Constraints prose must stay inside collapsed AI notes");
+  assert.doesNotMatch(benchText, /技术详情|AI 说明与记录/);
+  assert.match(benchText, /方案摘要.*实现三阶段软件工厂工作台.*已确认约束.*不改动已有公共 API 签名/s);
 
   (findPressableByText(tree, "对话").props.onPress as () => void)();
   assert.deepEqual(openedAgents, ["lead-plan-1"]);
@@ -1223,31 +1223,28 @@ test("Artifact Bench question strip enforces zero fake pre-selection, immediate 
   const firstRootRef = findAll(tree, (vnode) => typeof vnode.props.ref === "function")[0]?.props.ref;
   assert.equal(typeof firstRootRef, "function");
 
+  (findPressableByText(tree, "更多").props.onPress as () => void)();
+  tree = renderBench();
   (findPressableByText(tree, "丢弃").props.onPress as () => void)();
   tree = renderBench();
   const secondRootRef = findAll(tree, (vnode) => typeof vnode.props.ref === "function")[0]?.props.ref;
   assert.equal(secondRootRef, firstRootRef, "Destructive Coyote Time bindRootRef must remain referentially stable across re-renders");
   assert.equal(h.calls.discardRun.length, 0, "Destructive discard must enter Coyote Time grace window");
-  assert.ok(collectText(tree).includes("3 秒内可撤销"));
+  assert.ok(collectText(tree).includes("3.5 秒内可撤销"));
 
   (findPressableByText(tree, "撤销").props.onPress as () => void)();
   tree = renderBench();
   assert.equal(h.calls.discardRun.length, 0);
   assert.ok(collectText(tree).includes("✓ 已撤销"));
 
-  (findPressableByText(tree, "AI 说明与记录").props.onPress as () => void)();
-  tree = renderBench();
-  const expandedText = collectText(tree);
-  assert.doesNotMatch(expandedText, /实现三阶段软件工厂工作台，保留完整语义且不截断任何选项说明/);
-  assert.ok(expandedText.includes("不改动已有公共 API 签名"));
-
+  assert.match(collectText(tree), /不改动已有公共 API 签名/);
   (findPressableByText(tree, "查看规划").props.onPress as () => void)();
   assert.match(collectText(renderBench()), /实现三阶段软件工厂工作台，保留完整语义且不截断任何选项说明/);
 
   h.cleanupRefs(tree);
 });
 
-test("Vibe Kanban renders 3 zero-paragraph columns, opens split Artifact Bench, and preserves selection across live updates", async () => {
+test("Vibe Kanban renders 3 zero-paragraph columns, opens full width with optional rail, and preserves selection across live updates", async () => {
   const stage2Run = makeRun("run-build", {
     title: "正在编码任务",
     phase: "build",
@@ -1322,13 +1319,23 @@ test("Vibe Kanban renders 3 zero-paragraph columns, opens split Artifact Bench, 
   let text = collectText(tree);
   assert.ok(text.includes("正在修改"));
   assert.doesNotMatch(text, /现在无需操作|请留意任务进展/);
-  assert.doesNotMatch(text, /npm run typecheck|client\/factory\/screen\.tsx|流水线进度/);
-  (findPressableByText(tree, "技术详情").props.onPress as () => void)();
-  tree = renderScreen();
-  text = collectText(tree);
-  assert.ok(text.includes("自动返工"));
-  assert.ok(text.includes("npm run typecheck"));
-  assert.ok(text.includes("client/factory/screen.tsx"));
+  assert.doesNotMatch(text, /npm run typecheck|client\/factory\/screen\.tsx|另一个任务/);
+  assert.match(text, /返回看板.*展开任务列表.*流水线进度/s);
+  function press(label: string) {
+    (findPressableByText(tree, label).props.onPress as () => void)();
+    tree = renderScreen();
+  }
+  press("返回看板");
+  assert.match(collectText(tree), /另一个任务/);
+  press("正在编码任务");
+  press("复核与检查");
+  assert.match(collectText(tree), /npm run typecheck/);
+  press("展开任务列表");
+  assert.match(collectText(tree), /折叠任务列表.*另一个任务.*npm run typecheck/s);
+  press("折叠任务列表");
+  assert.doesNotMatch(collectText(tree), /另一个任务/);
+  press("改动与预览");
+  assert.match(collectText(tree), /client\/factory\/screen\.tsx/);
 
   h.feedState.runs = [
     makeRun("run-other", {
@@ -1356,17 +1363,8 @@ test("Vibe Kanban renders 3 zero-paragraph columns, opens split Artifact Bench, 
   assert.ok(text.includes("正在复核结果"));
   assert.ok(text.includes("对话"));
 
-  const openChatButtons = findAll(
-    tree,
-    (vnode) => vnode.type === "Pressable" && collectText(vnode).trim() === "对话",
-  );
-  assert.ok(openChatButtons.length > 0);
-  (openChatButtons[openChatButtons.length - 1]!.props.onPress as () => void)();
-  assert.deepEqual(h.calls.openAgent, [{ agentId: "agent-reviewer-1", serverId: "host-1" }]);
-
-  assert.doesNotMatch(collectText(tree), /暂停/);
-  (findPressableByText(tree, "更多").props.onPress as () => void)();
-  tree = renderScreen();
+  press("回主管对话");
+  assert.deepEqual(h.calls.openAgent, [{ agentId: "lead-run-build", serverId: "host-1" }]);
   await (findPressableByText(tree, "暂停").props.onPress as () => Promise<void>)();
   assert.deepEqual(h.calls.controlRun, [
     { runId: "run-build", expectedRevision: 6, action: "pause" },
@@ -1385,11 +1383,11 @@ test("Artifact Bench reports the actual result after clicking continue", async (
   });
   for (const returned of [held, ready]) {
     const h = createWorkbenchHarness({ runs: [held], controlRun: async () => returned });
-    const { FactoryArtifactBench } = h.artifactBenchMod as {
-      FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
+    const { FactoryRunDetailShell } = h.artifactBenchMod as {
+      FactoryRunDetailShell: (props: Record<string, unknown>) => unknown;
     };
     const renderBench = (run: FactoryRun, readOnly = false) => h.renderer.render({
-      type: FactoryArtifactBench,
+      type: FactoryRunDetailShell,
       key: run.id,
       props: { theme: baseTheme, run, readOnly, onOpenAgent() {} },
     });
@@ -1417,7 +1415,7 @@ test("Artifact Bench reports the actual result after clicking continue", async (
   }
 });
 
-test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Graceful Degradation, adaptive delivery, blocked override, Vacuously True guard, and collapsed AI notes", async () => {
+test("Artifact Bench renders independent tabs, clickable file diff with Graceful Degradation, adaptive delivery, blocked override, Vacuously True guard, and empty check history", async () => {
   const readyRun = makeRun("run-accept", {
     revision: 8,
     phase: "review",
@@ -1462,15 +1460,15 @@ test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Grac
     runs: [readyRun],
     diffError: "git diff failed: lock file busy",
   });
-  const { FactoryArtifactBench } = h.artifactBenchMod as {
-    FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
+  const { FactoryRunDetailShell } = h.artifactBenchMod as {
+    FactoryRunDetailShell: (props: Record<string, unknown>) => unknown;
   };
   const openedAgents: string[] = [];
 
   let currentRun = readyRun;
   const renderBench = () =>
     h.renderer.render({
-      type: FactoryArtifactBench,
+      type: FactoryRunDetailShell,
       key: currentRun.id,
       props: {
         theme: baseTheme,
@@ -1481,28 +1479,33 @@ test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Grac
     });
 
   let tree = renderBench();
+  assert.match(collectText(tree), /采纳交付.*已完成核心实现与测试/s);
+  assert.doesNotMatch(collectText(tree), /server\/factory\/service.ts|npm run check/);
+  const go = (label: string) => {
+    (findPressableByText(tree, label).props.onPress as () => void)();
+    tree = renderBench();
+  };
+  go("改动与预览");
   const readyText = collectText(tree);
-  assert.ok(readyText.includes("可以验收"));
   assert.ok(readyText.replace(/\s+/g, "").includes("2文件"));
   assert.ok(readyText.replace(/\s+/g, "").includes("+64"));
   assert.ok(readyText.replace(/\s+/g, "").includes("-8"));
-  assert.ok(readyText.includes("42 ✓"));
+  assert.match(readyText, /Preview 实时预览/);
   assert.ok(readyText.includes("打开 ↗"));
   assert.ok(readyText.replace(/\s+/g, "").includes("变更文件（2）"));
   assert.ok(readyText.includes("server/factory/service.ts"));
-  assert.ok(readyText.includes("npm run check"));
-  assert.ok(readyText.includes("直接合进主分支"));
-  assert.ok(readyText.includes("发 PR 给团队看"));
-  assert.ok(readyText.includes("先留着分支"));
-  assert.ok(readyText.includes("独立复核通过，无 P0/P1 阻断项。"), "Review summary must be directly visible for transparent acceptance");
-  assert.ok(readyText.includes("已完成核心实现与测试"), "Build summary must be directly visible for transparent acceptance");
-  assert.ok(readyText.includes("补充窄屏空态文案微调"), "Review advisories must be visible before delivery");
-
-  (findPressableByText(tree, "继续对话调整").props.onPress as () => void)();
+  go("回主管对话");
   assert.deepEqual(openedAgents, ["lead-review-1"]);
 
   await (findPressableByText(tree, "打开 ↗").props.onPress as () => Promise<void>)();
+  go("复核与检查");
+  const reviewText = collectText(tree);
+  assert.match(reviewText, /42\s*✓/);
+  assert.ok(reviewText.includes("npm run check"));
+  assert.ok(reviewText.includes("独立复核通过，无 P0/P1 阻断项。"), "Review summary must be directly visible for transparent acceptance");
+  assert.ok(reviewText.includes("补充窄屏空态文案微调"), "Review advisories must be visible before delivery");
   await (findPressableByText(tree, "日志 ↗").props.onPress as () => Promise<void>)();
+
   assert.deepEqual(h.calls.openExternalUrl, [
     "http://127.0.0.1:4173/",
     "http://127.0.0.1:43120/logs/chk-1.txt",
@@ -1511,7 +1514,9 @@ test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Grac
   await (findPressableByText(tree, "跑检查").props.onPress as () => Promise<void>)();
   assert.deepEqual(h.calls.runChecks, [{ runId: "run-accept", withPreview: true }]);
 
+  go("改动与预览");
   assert.equal(h.calls.getDiff.length, 0);
+
   (findPressableByText(tree, "server/factory/service.ts").props.onPress as () => void)();
   await Promise.resolve();
   await Promise.resolve();
@@ -1528,9 +1533,13 @@ test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Grac
   assert.equal(h.calls.getDiff.length, 2);
   assert.ok(collectText(tree).includes("registerFactory"));
 
-  (findPressableByText(tree, "发 PR 给团队看").props.onPress as () => void)();
-  tree = renderBench();
-  await (findPressableByText(tree, "采纳交付").props.onPress as () => Promise<void>)();
+  go("采纳交付");
+  assert.deepEqual(h.calls.acceptRun, []);
+  assert.ok(collectText(tree).includes("直接合进主分支"));
+  assert.ok(collectText(tree).includes("发 PR 给团队看"));
+  assert.ok(collectText(tree).includes("先留着分支"));
+  go("发 PR 给团队看");
+  await (findPressableByText(tree, "确认交付").props.onPress as () => Promise<void>)();
   tree = renderBench();
   assert.equal(h.calls.acceptRun.length, 1, "Positive delivery must execute IMMEDIATELY with zero Coyote delay");
   assert.deepEqual(h.calls.acceptRun[0], {
@@ -1562,12 +1571,13 @@ test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Grac
     },
   });
   tree = renderBench();
+  go("采纳交付");
   const opsText = collectText(tree);
-  assert.ok(opsText.includes("标记完成"));
-  assert.ok(opsText.includes("本地"));
+  assert.match(opsText, /结束任务并保存报告/);
   assert.ok(!opsText.includes("直接合进主分支"));
   assert.ok(!opsText.includes("发 PR 给团队看"));
-  await (findPressableByText(tree, "标记完成").props.onPress as () => Promise<void>)();
+  await (findPressableByText(tree, "保存报告并结束").props.onPress as () => Promise<void>)();
+
   tree = renderBench();
   assert.equal(h.calls.acceptRun.length, 2);
   assert.deepEqual(h.calls.acceptRun[1], {
@@ -1599,9 +1609,13 @@ test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Grac
     },
   });
   tree = renderBench();
+  assert.match(collectText(tree), /复核与检查\s*●\s*2/);
+  go("复核与检查");
   assert.ok(collectText(tree).replace(/\s+/g, "").includes("阻塞项（1）"));
+  go("采纳交付");
   assert.ok(collectText(tree).includes("忽略阻塞强制交付"));
-  assert.equal(findPressableByText(tree, "采纳交付").props.disabled, true, "Blocked git-code run must require explicit risk override");
+  assert.equal(findPressableByText(tree, "确认交付").props.disabled, true, "Blocked git-code run must require explicit risk override");
+
 
   const overrideCheckbox = findAll(
     tree,
@@ -1609,7 +1623,8 @@ test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Grac
   )[0]!;
   (overrideCheckbox.props.onPress as () => void)();
   tree = renderBench();
-  const acceptBlockedBtn = findPressableByText(tree, "采纳交付");
+  const acceptBlockedBtn = findPressableByText(tree, "确认交付");
+
   assert.equal(Boolean(acceptBlockedBtn.props.disabled), false);
   await (acceptBlockedBtn.props.onPress as () => Promise<void>)();
   assert.equal(h.calls.acceptRun.length, 3);
@@ -1645,11 +1660,14 @@ test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Grac
     },
   });
   tree = renderBench();
+  go("复核与检查");
   const uncheckedText = collectText(tree);
   assert.ok(uncheckedText.includes("未检查"), "0 checkRuns must never be vacuously ready");
   assert.ok(uncheckedText.includes("0 次运行"));
   assert.ok(!uncheckedText.includes("可验收"));
 
+  (findPressableByText(tree, "更多").props.onPress as () => void)();
+  tree = renderBench();
   (findPressableByText(tree, "丢弃").props.onPress as () => void)();
   tree = renderBench();
   assert.equal(h.calls.discardRun.length, 0);
@@ -1795,7 +1813,7 @@ test("Workbench surfaces the conversation action and /factory slash command star
   });
 
   assert.ok(collectText(tree).includes("待处理"));
-  (findPressableByText(tree, /^\s*对话\s*$/).props.onPress as () => void)();
+  (findPressableByText(tree, "回主管对话").props.onPress as () => void)();
   assert.deepEqual(h.calls.openPanel, [{ runId: "run-inbox-1" }]);
   assert.deepEqual(h.calls.openAgent, [{ agentId: "lead-inbox-1", serverId: "host-1" }]);
 
@@ -2115,11 +2133,13 @@ test("Workspace panel and badge reflect workspace-bound factory run cleanly", ()
   const panelText = collectText(panelTree);
   assert.ok(panelText.includes("当前工作区任务"));
   assert.match(panelText, /正在实现改动/);
-  assert.doesNotMatch(panelText, /文件改动|自动检查|流水线进度/);
-  (findPressableByText(panelTree, "技术详情").props.onPress as () => void)();
-  const details = collectText(h.renderer.rerender());
-  assert.match(details, /文件改动/);
-  assert.match(details, /自动检查/);
+  assert.match(panelText, /流水线进度/);
+  assert.doesNotMatch(panelText, /文件改动|自动检查|技术详情/);
+  (findPressableByText(panelTree, "改动与预览").props.onPress as () => void)();
+  const changes = h.renderer.rerender();
+  assert.match(collectText(changes), /文件改动/);
+  (findPressableByText(changes, "复核与检查").props.onPress as () => void)();
+  assert.match(collectText(h.renderer.rerender()), /自动检查/);
 });
 
 test("FactorySidebarItem renders standard status dot counters (blue/yellow/green) even with a green accent and omits archived runs", () => {
@@ -2233,11 +2253,11 @@ test("Artifact Bench displays Autopilot PR auto-merge status, 4-way cleanup rece
   });
 
   const h = createWorkbenchHarness({ runs: [mergedRun] });
-  const { FactoryArtifactBench } = h.artifactBenchMod as {
-    FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
+  const { FactoryRunDetailShell } = h.artifactBenchMod as {
+    FactoryRunDetailShell: (props: Record<string, unknown>) => unknown;
   };
   const tree = h.renderer.render({
-    type: FactoryArtifactBench,
+    type: FactoryRunDetailShell,
     key: mergedRun.id,
     props: {
       theme: baseTheme,
@@ -2246,22 +2266,26 @@ test("Artifact Bench displays Autopilot PR auto-merge status, 4-way cleanup rece
       onOpenAgent() {},
     },
   });
-  const text = collectText(tree);
-  assert.ok(text.includes("已合并完成"));
+  const receipt = collectText(tree);
+  (findPressableByText(tree, "改动与预览").props.onPress as () => void)();
+  const changes = h.renderer.rerender();
+  const text = collectText(changes);
+  assert.ok(receipt.includes("已合并完成"));
   assert.ok(text.includes("PR 评审与合并"));
   assert.ok(text.includes("GitHub #88 · 已合并 ↗"));
-  assert.ok(text.includes("远程分支 ✓"));
-  assert.ok(text.includes("本地 Worktree ✓"));
-  assert.ok(text.includes("临时工作区归档 ✓"));
-  assert.ok(text.includes("Preview 释放 ✓"));
+  assert.ok(receipt.includes("远程分支 ✓"));
+  assert.ok(receipt.includes("本地 Worktree ✓"));
+  assert.ok(receipt.includes("临时工作区归档 ✓"));
+  assert.ok(receipt.includes("Preview 释放 ✓"));
   assert.ok(text.includes("发布到 Staging"));
 
-  await (findPressableByText(tree, "GitHub #88 · 已合并 ↗").props.onPress as () => Promise<void>)();
+  await (findPressableByText(changes, "GitHub #88 · 已合并 ↗").props.onPress as () => Promise<void>)();
+
   assert.deepEqual(h.calls.openExternalUrl, ["https://github.com/org/repo/pull/88"]);
   h.cleanupRefs(tree);
 });
 
-test("Workbench shows the result first and keeps pipeline, sessions and evidence in technical details", async () => {
+test("Workbench shows the result first and links progress to sessions and separates evidence", async () => {
   const vmRun = makeRun("run-vm", {
     title: "双 VM 环境拆机迁移",
     phase: "review",
@@ -2367,19 +2391,20 @@ test("Workbench shows the result first and keeps pipeline, sessions and evidence
   tree = renderScreen();
 
   const overviewText = collectText(tree);
-  assert.doesNotMatch(overviewText, /流水线进度|任务会话|88%|0 个 Git 改动/);
+  assert.match(overviewText, /流水线进度/);
+  assert.doesNotMatch(overviewText, /技术详情|会话执行记录|0 个 Git 改动/);
   assert.ok(overviewText.includes("双VM手动部署各8测通过，未切流。"));
 
-  (findPressableByText(tree, "技术详情").props.onPress as () => void)();
+  (findPressableByText(tree, "复核与检查").props.onPress as () => void)();
   tree = renderScreen();
-  const technicalText = collectText(tree);
-  assert.ok(technicalText.includes("流水线进度"));
-  assert.ok(technicalText.replace(/\s+/g, "").includes("任务会话（3）"));
-  assert.ok(technicalText.includes("切流前确认 app_staging 是否克隆 app_dev"));
-  assert.ok(technicalText.includes("正式域名切流后联调"));
-  assert.ok(technicalText.includes("0 个 Git 改动"));
-
-  (findPressableByText(tree, "编码会话").props.onPress as () => void)();
+  assert.match(collectText(tree), /切流前确认 app_staging 是否克隆 app_dev/);
+  assert.match(collectText(tree), /正式域名切流后联调/);
+  (findPressableByText(tree, "改动与预览").props.onPress as () => void)();
+  tree = renderScreen();
+  assert.match(collectText(tree), /0 个 Git 改动/);
+  (findPressableByText(tree, "总览").props.onPress as () => void)();
+  tree = renderScreen();
+  (findPressableByText(tree, /2\s*\.\s*编码/).props.onPress as () => void)();
   tree = renderScreen();
   const detailText = collectText(tree);
   assert.ok(detailText.replace(/\s+/g, "").includes("编码会话"));
@@ -2399,14 +2424,14 @@ test("Workbench shows the result first and keeps pipeline, sessions and evidence
   (findPressableByText(tree, "打开原对话 ↗").props.onPress as () => void)();
   assert.deepEqual(h.calls.openAgent, [{ agentId: "ag-builder-vm", serverId: "host-1" }]);
 
-  (findPressableByText(tree, "任务总览").props.onPress as () => void)();
+  (findPressableByText(tree, "总览").props.onPress as () => void)();
   tree = renderScreen();
-  assert.ok(collectText(tree).includes("双VM手动部署各8测通过，未切流。"));
-  assert.deepEqual(findPressableByText(tree, "技术详情").props.accessibilityState, { expanded: false });
+  assert.match(collectText(tree), /双VM手动部署各8测通过，未切流。/);
+  assert.doesNotMatch(collectText(tree), /会话执行记录/);
   h.cleanupRefs(tree);
 });
 
-test("Narrow workbench switches tasks, folds details per task and opens only a ready preview", async () => {
+test("Narrow workbench switches tasks, resets tabs per task and opens only a ready preview", async () => {
   const previewRun = makeRun("ready-preview", {
     title: "检查首页效果",
     phase: "build",
@@ -2432,12 +2457,12 @@ test("Narrow workbench switches tasks, folds details per task and opens only a r
   press("检查首页效果");
   tree = render();
   assert.match(collectText(tree), /正在实现改动/);
-  assert.doesNotMatch(collectText(tree), /恢复报告|流水线进度/);
-  await (findPressableByText(tree, "看效果").props.onPress as () => Promise<void>)();
-  assert.deepEqual(h.calls.openExternalUrl, ["https://example.test/preview"]);
-  press("技术详情");
-  assert.match(collectText(render()), /流水线进度/);
+  assert.doesNotMatch(collectText(tree), /恢复报告/);
+  assert.match(collectText(tree), /流水线进度/);
+  press("改动与预览");
   tree = render();
+  await (findPressableByText(tree, "打开 ↗").props.onPress as () => Promise<void>)();
+  assert.deepEqual(h.calls.openExternalUrl, ["https://example.test/preview"]);
   press("任务列表");
   tree = render();
   press("恢复报告");
@@ -2445,10 +2470,10 @@ test("Narrow workbench switches tasks, folds details per task and opens only a r
   assert.match(collectText(tree), /实现失败/);
   assert.match(collectText(tree), /检查失败，请核对配置。/);
   assert.doesNotMatch(collectText(tree), /丢弃/);
-  assert.doesNotMatch(collectText(tree), /看效果|流水线进度/);
+  assert.doesNotMatch(collectText(tree), /打开 ↗|Preview 实时预览/);
   assert.equal(findPressableByText(tree, "重试").props.disabled, false);
   assert.deepEqual(h.calls.controlRun, []);
-  press("技术详情");
+  press("事件与调度");
   tree = render();
   assert.match(collectText(tree), /检查失败，请核对配置。/);
   press("更多");
@@ -2518,7 +2543,12 @@ test("FactoryScreen supports single archive, archive-all completed, and collapsi
   (findPressableByText(tree, "更多").props.onPress as () => void)();
   tree = renderScreen();
   await (findPressableByText(tree, /^\s*归档\s*$/).props.onPress as () => Promise<void>)();
+  assert.equal(h.calls.archiveRuns.length, 1);
+  tree = renderScreen();
+  assert.match(collectText(tree), /3\.5 秒内可撤销/);
+  (findPressableByText(tree, "立即执行").props.onPress as () => void)();
   assert.deepEqual(h.calls.archiveRuns[1], { runIds: ["run-done-a"], archived: true });
+
 
   const archivedToggle = findPressableByText(tree, "已归档");
   (archivedToggle.props.onPress as () => void)();
@@ -2531,7 +2561,12 @@ test("FactoryScreen supports single archive, archive-all completed, and collapsi
   (findPressableByText(tree, "更多").props.onPress as () => void)();
   tree = renderScreen();
   await (findPressableByText(tree, /^\s*恢复归档\s*$/).props.onPress as () => Promise<void>)();
+  assert.equal(h.calls.archiveRuns.length, 2);
+  tree = renderScreen();
+  assert.match(collectText(tree), /3\.5 秒内可撤销/);
+  (findPressableByText(tree, "立即执行").props.onPress as () => void)();
   assert.deepEqual(h.calls.archiveRuns[2], { runIds: ["run-arch-1"], archived: false });
+
   h.cleanupRefs(tree);
 });
 
@@ -2778,12 +2813,12 @@ test("multi-repo UI flows: StartModal preset/multi-select payloads and ArtifactB
   });
 
   const benchHarness = createWorkbenchHarness({ runs: [multiRun] });
-  const { FactoryArtifactBench } = benchHarness.artifactBenchMod as {
-    FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
+  const { FactoryRunDetailShell } = benchHarness.artifactBenchMod as {
+    FactoryRunDetailShell: (props: Record<string, unknown>) => unknown;
   };
   const renderBench = () =>
     benchHarness.renderer.render({
-      type: FactoryArtifactBench,
+      type: FactoryRunDetailShell,
       key: null,
       props: {
         theme: baseTheme,
@@ -2794,6 +2829,8 @@ test("multi-repo UI flows: StartModal preset/multi-select payloads and ArtifactB
     });
 
   let benchTree = renderBench();
+  (findPressableByText(benchTree, "改动与预览").props.onPress as () => void)();
+  benchTree = renderBench();
   const benchText = collectText(benchTree).replace(/\s+/g, "");
   assert.ok(benchText.includes("关联项目（2）"), "ArtifactBench must render 关联项目（2） section for multi-repo run");
   assert.ok(benchText.includes("送检系统(2仓)"));
@@ -2817,29 +2854,30 @@ test("Artifact Bench exposes a working PR link during CI and omits illegal contr
       detail: "正在等待 PR CI 检查", at: "2026-12-16T15:00:00Z" }],
   });
   const h = createWorkbenchHarness({ runs: [waiting] });
-  const { FactoryArtifactBench } = h.artifactBenchMod as {
-    FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
+  const { FactoryRunDetailShell } = h.artifactBenchMod as {
+    FactoryRunDetailShell: (props: Record<string, unknown>) => unknown;
   };
   const render = (run: FactoryRun) => h.renderer.render({
-    type: FactoryArtifactBench, key: run.id,
+    type: FactoryRunDetailShell, key: run.id,
     props: { theme: baseTheme, run, readOnly: false, onOpenAgent() {} },
   });
   const tree = render(waiting);
   assert.match(collectText(tree), /等待 CI/);
   assert.doesNotMatch(collectText(tree), /采纳交付|可以验收|自动交付中/);
-  await (findPressableByText(tree, "GitHub #99 · 打开 ↗").props.onPress as () => Promise<void>)();
+  await (findPressableByText(tree, "查看合并请求").props.onPress as () => Promise<void>)();
+
   assert.deepEqual(h.calls.openExternalUrl, [waiting.prUrl]);
 
   const running = makeRun("run-stalled", { phase: "build", status: "running", events: [], createdAt: "2026-12-16T14:00:00Z", updatedAt: "2026-12-16T14:00:00Z" });
   h.setClockNowMs(Date.parse("2026-12-16T14:30:00Z"));
   const stalled = render(running);
-  assert.match(collectText(stalled), /上次更新在.*暂时不用操作/);
+  assert.match(collectText(stalled), /30 分钟前收到上次进度.*暂时不用操作/);
   assert.doesNotMatch(collectText(stalled), /重试/);
   await (findPressableByText(stalled, "暂停").props.onPress as () => Promise<void>)();
   assert.deepEqual(h.calls.controlRun, [{ runId: running.id, expectedRevision: running.revision, action: "pause" }]);
 });
 
-test("ArtifactBench renders top-bar discard (without worktree cleanup) and remote recovery actions on reconcile pause", async () => {
+test("ArtifactBench renders overflow discard (without worktree cleanup) and remote recovery actions on reconcile pause", async () => {
   const pausedRun = makeRun("run-paused-drift", {
     revision: 7,
     phase: "review",
@@ -2867,14 +2905,14 @@ test("ArtifactBench renders top-bar discard (without worktree cleanup) and remot
   });
 
   const h = createWorkbenchHarness({ runs: [pausedRun] });
-  const { FactoryArtifactBench } = h.artifactBenchMod as {
-    FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
+  const { FactoryRunDetailShell } = h.artifactBenchMod as {
+    FactoryRunDetailShell: (props: Record<string, unknown>) => unknown;
   };
   let currentRun = pausedRun;
   let readOnly = false;
   const renderBench = () =>
     h.renderer.render({
-      type: FactoryArtifactBench,
+      type: FactoryRunDetailShell,
       key: null,
       props: {
         theme: baseTheme,
@@ -2885,6 +2923,8 @@ test("ArtifactBench renders top-bar discard (without worktree cleanup) and remot
     });
 
   let tree = renderBench();
+  (findPressableByText(tree, "更多").props.onPress as () => void)();
+  tree = renderBench();
   const text = collectText(tree);
   assert.ok(text.includes("远端 PR 漂移 / 对账暂停"));
   assert.ok(text.includes("丢弃"));
@@ -2934,6 +2974,8 @@ test("ArtifactBench renders top-bar discard (without worktree cleanup) and remot
       },
     });
     tree = renderBench();
+    (findPressableByText(tree, "改动与预览").props.onPress as () => void)();
+    tree = renderBench();
     const staleText = collectText(tree);
     assert.match(staleText, /GitHub #99 · 合并回执待核对/);
     assert.doesNotMatch(staleText, /· (外部)?已合并 ↗/);
@@ -2952,6 +2994,8 @@ test("ArtifactBench renders top-bar discard (without worktree cleanup) and remot
     ],
   });
   tree = renderBench();
+  (findPressableByText(tree, "更多").props.onPress as () => void)();
+  tree = renderBench();
   const readyText = collectText(tree);
   assert.ok(readyText.includes("远端 PR 漂移 / 对账暂停"));
   const discardButtons = findAll(
@@ -2964,13 +3008,14 @@ test("ArtifactBench renders top-bar discard (without worktree cleanup) and remot
 
   readOnly = true;
   tree = renderBench();
-  for (const label of ["同步远端 HEAD", "确认外部已合并", "确认外部已关闭", "丢弃"]) {
+  assert.doesNotMatch(collectText(tree), /丢弃/);
+  for (const label of ["同步远端 HEAD", "确认外部已合并", "确认外部已关闭"]) {
     assert.equal(findPressableByText(tree, label).props.disabled, true);
   }
   h.cleanupRefs(tree);
 });
 
-test("FactoryArtifactBench exposes PR status refresh and external merge closure for idle pr_ready runs", async () => {
+test("FactoryRunDetailShell exposes PR status refresh and external merge closure for idle pr_ready runs", async () => {
   const idleRun = makeRun("run-idle-pr", {
     revision: 4,
     phase: "review",
@@ -2986,13 +3031,13 @@ test("FactoryArtifactBench exposes PR status refresh and external merge closure 
     ],
   });
   const h = createWorkbenchHarness({ runs: [idleRun] });
-  const { FactoryArtifactBench } = h.artifactBenchMod as {
-    FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
+  const { FactoryRunDetailShell } = h.artifactBenchMod as {
+    FactoryRunDetailShell: (props: Record<string, unknown>) => unknown;
   };
   let currentRun = idleRun;
   const renderBench = () =>
     h.renderer.render({
-      type: FactoryArtifactBench,
+      type: FactoryRunDetailShell,
       key: null,
       props: { theme: baseTheme, run: currentRun, readOnly: false, onOpenAgent: () => {} },
     });
@@ -3051,11 +3096,11 @@ test("Artifact Bench keeps the guarded reuse path for reloaded legacy PR receipt
     },
   });
   const h = createWorkbenchHarness({ runs: [held] });
-  const { FactoryArtifactBench } = h.artifactBenchMod as {
-    FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
+  const { FactoryRunDetailShell } = h.artifactBenchMod as {
+    FactoryRunDetailShell: (props: Record<string, unknown>) => unknown;
   };
   const render = (run: FactoryRun) => h.renderer.render({
-    type: FactoryArtifactBench, key: run.id,
+    type: FactoryRunDetailShell, key: run.id,
     props: { theme: baseTheme, run, readOnly: false, onOpenAgent() {} },
   });
   const pausedTree = render(held);
@@ -3072,6 +3117,7 @@ test("Artifact Bench keeps the guarded reuse path for reloaded legacy PR receipt
     events: [{ id: "resume", phase: "review", slot: "user", kind: "run_resumed",
       detail: "一键续跑任务", at: "2026-12-16T15:01:00Z" }],
   });
+  (findPressableByText(render(resumed), "采纳交付").props.onPress as () => void)();
   const readyTree = render(resumed);
   await (findPressableByText(readyTree, "复用原 PR").props.onPress as () => Promise<void>)();
   assert.deepEqual(h.calls.acceptRun, [{
@@ -3225,11 +3271,11 @@ test("任务详情在自动执行、等待、失败及完成时原地展示同�
     const run = makeRun("plan-test", state);
     const h = createWorkbenchHarness({ runs: [run] });
     const render = () => h.renderer.render({
-      type: h.artifactBenchMod.FactoryArtifactBench, key: run.id,
-      props: { theme: baseTheme, run, readOnly: true, workbench: true, onOpenAgent() {} },
+      type: h.artifactBenchMod.FactoryRunDetailShell, key: run.id,
+      props: { theme: baseTheme, run, readOnly: true, onOpenAgent() {} },
     });
     const tree = render();
-    assert.doesNotMatch(collectText(tree), /规划摘要示例|执行步骤示例|验收标准示例/);
+    assert.doesNotMatch(collectText(tree), /执行步骤示例|验收标准示例/);
     (findPressableByText(tree, "查看规划").props.onPress as () => void)();
     const opened = render();
     if (state.plan) {
@@ -3239,7 +3285,7 @@ test("任务详情在自动执行、等待、失败及完成时原地展示同�
       assert.match(collectText(opened), /暂无规划/);
     }
     (findPressableByText(opened, "收起规划").props.onPress as () => void)();
-    assert.doesNotMatch(collectText(render()), /规划摘要示例|暂无规划/);
+    assert.doesNotMatch(collectText(render()), /执行步骤示例|暂无规划/);
     assert.deepEqual(h.calls.controlRun, []);
   }
 });
@@ -3257,13 +3303,13 @@ test("工作台首屏展示具体阻塞和无预览交付入口，展开后仍�
   });
   const h = createWorkbenchHarness({ runs: [ready, blocked] });
   const render = (run: typeof ready, readOnly = false) => h.renderer.render({
-    type: h.artifactBenchMod.FactoryArtifactBench, key: run.id,
-    props: { theme: baseTheme, run, readOnly, workbench: true, onOpenAgent() {} },
+    type: h.artifactBenchMod.FactoryRunDetailShell, key: run.id,
+    props: { theme: baseTheme, run, readOnly, onOpenAgent() {} },
   });
   assert.match(collectText(render(blocked)), /明细报表缺少日期。/);
   const tree = render(ready, true);
   assert.doesNotMatch(collectText(tree), /保存报告/);
-  (findPressableByText(render(ready), "保存报告").props.onPress as () => void)();
+  (findPressableByText(render(ready), "采纳交付").props.onPress as () => void)();
   const connected = render(ready);
   const confirmation = findPressableByText(connected, "保存报告并结束");
   assert.equal(confirmation.props.disabled, false);
@@ -3296,6 +3342,30 @@ test("narrow search stays on the list, reveals completed matches and can be clea
   tree = render();
   assert.match(collectText(tree), /CSV 报表/);
   assert.doesNotMatch(collectText(tree), /正在导入/);
+});
+
+test("看板全宽详情搜索无匹配时显示空态，清空后恢复所选任务且不展开列表", () => {
+  const other = makeRun("other", { title: "其他任务", phase: "prepare", status: "needs_input" });
+  const selected = makeRun("selected", { title: "看板选中任务", phase: "build", status: "running" });
+  const h = createWorkbenchHarness({ runs: [other, selected] });
+  const render = () => h.renderer.render({ type: h.screenMod.FactoryScreen, key: null, props: h.screenProps() });
+  const [root] = findAll(render(), node => node.type === "View" && typeof node.props.onLayout === "function");
+  (root.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width: 1200 } } });
+  (findPressableByText(render(), "看板").props.onPress as () => void)();
+  (findPressableByText(render(), selected.title).props.onPress as () => void)();
+  const detail = render();
+  assert.match(collectText(detail), /返回看板.*展开任务列表.*看板选中任务/s);
+  (findInputByLabel(detail, "搜索任务").props.onChangeText as (value: string) => void)("no match");
+  const empty = render();
+  const text = collectText(empty);
+  assert.equal(text.match(/没有匹配的任务/g)?.length, 1);
+  assert.doesNotMatch(text, /看板选中任务|其他任务|还没有任务|流水线进度/);
+  assert.match(text, /返回看板.*展开任务列表/s);
+  const [clear] = findAll(empty, node => node.type === "Pressable" && node.props.accessibilityLabel === "清空搜索");
+  (clear.props.onPress as () => void)();
+  const restored = collectText(render());
+  assert.match(restored, /返回看板.*展开任务列表.*看板选中任务.*流水线进度/s);
+  assert.doesNotMatch(restored, /其他任务|没有匹配的任务/);
 });
 
 test("desktop search matches the visible status and restores the selected detail when cleared", () => {
@@ -3350,19 +3420,21 @@ test("read-only change stats are static and a clean pause stays neutral", () => 
   });
   const h = createWorkbenchHarness({ runs: [run] });
   const render = () => h.renderer.render({
-    type: h.artifactBenchMod.FactoryArtifactBench, key: run.id,
-    props: { theme: baseTheme, run, readOnly: true, workbench: true, onOpenAgent() {} },
+    type: h.artifactBenchMod.FactoryRunDetailShell, key: run.id,
+    props: { theme: baseTheme, run, readOnly: true, onOpenAgent() {} },
   });
   const tree = render();
   assert.match(collectText(tree), /已暂停/);
   assert.doesNotMatch(collectText(tree), /已暂停[：:]|可继续/);
-  (findPressableByText(tree, "技术详情").props.onPress as () => void)();
+  (findPressableByText(tree, "改动与预览").props.onPress as () => void)();
+
   const details = render();
   assert.match(collectText(details), /文件改动.*1\s+文件/);
   assert.equal(findAll(details, (node) => node.type === "Pressable" && collectText(node).includes("文件改动")).length, 0);
   assert.deepEqual(h.calls.getDiff, []);
-  assert.match(collectText(details), /流水线进度/);
-  assert.equal(findAll(details, (node) => node.type === "Pressable" && /1\. 规划|2\. 实现|3\. 复核/.test(collectText(node))).length, 0);
+  assert.match(collectText(tree), /流水线进度/);
+  assert.equal(findAll(tree, (node) => node.type === "Pressable" && /1\. 规划|2\. 实现|3\. 复核/.test(collectText(node))).length, 0);
+
 });
 
 test("workbench details show only additional sanitized failure information", () => {
@@ -3375,13 +3447,14 @@ test("workbench details show only additional sanitized failure information", () 
     const run = makeRun("details-failure", { phase: "build", status: "failed", lastError: error });
     const h = createWorkbenchHarness({ runs: [run] });
     const render = () => h.renderer.render({
-      type: h.artifactBenchMod.FactoryArtifactBench, key: run.id,
-      props: { theme: baseTheme, run, readOnly: true, workbench: true, onOpenAgent() {} },
+      type: h.artifactBenchMod.FactoryRunDetailShell, key: run.id,
+      props: { theme: baseTheme, run, readOnly: true, onOpenAgent() {} },
     });
     const initial = render();
     assert.equal(collectText(initial).split(summary).length - 1, 1);
     if (detail) assert.ok(!collectText(initial).includes(detail));
-    (findPressableByText(initial, "技术详情").props.onPress as () => void)();
+    (findPressableByText(initial, "事件与调度").props.onPress as () => void)();
+
     const expanded = collectText(render());
     assert.equal(expanded.split(summary).length - 1, 1);
     if (detail) assert.ok(expanded.includes(detail));
@@ -3430,10 +3503,11 @@ test("technical preview row shows a failed launch and never opens a stale URL", 
     });
     const h = createWorkbenchHarness({ runs: [run] });
     const render = () => h.renderer.render({
-      type: h.artifactBenchMod.FactoryArtifactBench, key: run.id,
-      props: { theme: baseTheme, run, readOnly: true, workbench: true, onOpenAgent() {} },
+      type: h.artifactBenchMod.FactoryRunDetailShell, key: run.id,
+      props: { theme: baseTheme, run, readOnly: true, onOpenAgent() {} },
     });
-    (findPressableByText(render(), "技术详情").props.onPress as () => void)();
+    (findPressableByText(render(), "改动与预览").props.onPress as () => void)();
+
     const tree = render();
     const [row] = findAll(tree, (node) => node.type === "View" &&
       Array.isArray(node.props.children) &&
@@ -3462,14 +3536,15 @@ test("workbench shows the review-ready outcome before the build summary and in t
   ] as const) {
     const h = createWorkbenchHarness({ runs: [run] });
     const render = () => h.renderer.render({
-      type: h.artifactBenchMod.FactoryArtifactBench, key: run.id,
-      props: { theme: baseTheme, run, readOnly: true, workbench: true, onOpenAgent() {} },
+      type: h.artifactBenchMod.FactoryRunDetailShell, key: run.id,
+      props: { theme: baseTheme, run, readOnly: true, onOpenAgent() {} },
     });
     const initial = render();
     const text = collectText(initial);
     assert.ok(text.includes(expected) && text.indexOf(expected) < text.indexOf("复核记录"), text);
-    (findPressableByText(initial, "技术详情").props.onPress as () => void)();
-    assert.match(collectText(render()), new RegExp("自动化流水线\\s*" + expected));
+    (findPressableByText(initial, "复核与检查").props.onPress as () => void)();
+    assert.ok(collectText(render()).includes(expected));
+    assert.match(collectText(render()), /复核结论.*复核记录/s);
   }
 });
 
@@ -3515,7 +3590,7 @@ test("FactoryStartModal hides Bot workspace projects while keeping normal repos 
   assert.doesNotMatch(text, /bot-workspaces/);
 });
 
-test("任务清单首屏展示目标、已开发、摘要、当前、剩余和排除项", () => {
+test("复核页任务清单展示目标、已开发、摘要、当前、剩余和排除项", () => {
   const plan = sharedFactory.FactoryPlanSchema.parse({
     goal: "完成借阅", summary: "登记借阅", steps: ["借阅"], acceptance: ["检索", "登记", "查询"],
     items: [
@@ -3527,10 +3602,11 @@ test("任务清单首屏展示目标、已开发、摘要、当前、剩余和�
   const run = makeRun("library", { phase: "build", status: "running", activeSlot: "builder", plan });
   const h = createWorkbenchHarness({ runs: [run] });
   const tree = h.renderer.render({
-    type: h.artifactBenchMod.FactoryArtifactBench, key: run.id,
-    props: { theme: baseTheme, run, readOnly: true, workbench: true, onOpenAgent() {} },
+    type: h.artifactBenchMod.FactoryRunDetailShell, key: run.id,
+    props: { theme: baseTheme, run, readOnly: true, onOpenAgent() {} },
   });
-  const text = collectText(tree);
+  (findPressableByText(tree, "复核与检查").props.onPress as () => void)();
+  const text = collectText(h.renderer.rerender());
   for (const label of ["完成借阅", "已开发 1/3 · 剩余 2 项", "已开发", "已补齐检索接口", "M2", "当前", "剩余", "排除项", "预约"]) assert.ok(text.includes(label), label);
   assert.doesNotMatch(text, /待复核/);
 });
@@ -3556,10 +3632,12 @@ test("清单按开发期与复核期语义计数，只有执行中的开发项�
   ] as const) {
     const run = makeRun("library", { phase, status, activeSlot, plan });
     const h = createWorkbenchHarness({ runs: [run] });
-    const tree = h.renderer.render({
-      type: h.artifactBenchMod.FactoryArtifactBench, key: run.id,
-      props: { theme: baseTheme, run, readOnly: true, workbench: true, onOpenAgent() {} },
+    let tree = h.renderer.render({
+      type: h.artifactBenchMod.FactoryRunDetailShell, key: run.id,
+      props: { theme: baseTheme, run, readOnly: true, onOpenAgent() {} },
     });
+    (findPressableByText(tree, "复核与检查").props.onPress as () => void)();
+    tree = h.renderer.rerender();
     const copy = collectText(tree);
     const inBuild = phase === "build" && activeSlot !== "reviewer" && status !== "canceled" && status !== "done";
     const active = inBuild && status === "running";
@@ -3601,20 +3679,23 @@ test("workbench points to the current worker for authorization and keeps save lo
   const h = createWorkbenchHarness({ runs: [waiting, ready] });
   const opened: string[] = [];
   const render = (run: FactoryRun) => h.renderer.render({
-    type: h.artifactBenchMod.FactoryArtifactBench, key: run.id,
-    props: { theme: baseTheme, run, readOnly: false, workbench: true, onOpenAgent: (id: string) => opened.push(id) },
+    type: h.artifactBenchMod.FactoryRunDetailShell, key: run.id,
+    props: { theme: baseTheme, run, readOnly: false, onOpenAgent: (id: string) => opened.push(id) },
   });
   const card = render(waiting);
-  assert.match(collectText(card), /需要授权.*查看授权请求.*先暂停/s);
+  assert.match(collectText(card), /需要授权.*查看授权请求/s);
+  (findPressableByText(card, "更多").props.onPress as () => void)();
+  assert.match(collectText(render(waiting)), /先暂停/);
   assert.doesNotMatch(collectText(card), /internal-command|暂时不用操作/);
   (findPressableByText(card, "查看授权请求").props.onPress as () => void)();
   assert.deepEqual(opened, ["worker"]);
   assert.deepEqual(h.calls.controlRun, []);
 
   const blocked = render({ ...ready, checkRuns: [] });
-  assert.match(collectText(blocked), /帮我修好并检查/);
+  (findPressableByText(blocked, "复核与检查").props.onPress as () => void)();
+  assert.match(collectText(render({ ...ready, checkRuns: [] })), /帮我修好并检查/);
   assert.doesNotMatch(collectText(blocked), /保存成果|保存到本地并结束/);
-  (findPressableByText(render(ready), "保存成果").props.onPress as () => void)();
+  (findPressableByText(render(ready), "采纳交付").props.onPress as () => void)();
   assert.deepEqual(h.calls.acceptRun, []);
   const confirm = render(ready);
   assert.match(collectText(confirm), /改动只保存在本地/);
@@ -3965,21 +4046,19 @@ test("并行复核展示实时条目状态、多路执行中调度记录与分�
   });
 
   const h = createWorkbenchHarness({ runs: [parallelRun] });
-  const selectedSessions: string[] = [];
   const tree = h.renderer.render({
-    type: h.artifactBenchMod.FactoryArtifactBench,
+    type: h.artifactBenchMod.FactoryRunDetailShell,
     key: parallelRun.id,
     props: {
       theme: baseTheme,
       run: parallelRun,
       readOnly: true,
-      workbench: true,
-      onSelectSession: (id: string) => selectedSessions.push(id),
       onOpenAgent() {},
     },
   });
 
-  const topText = collectText(tree);
+  (findPressableByText(tree, "复核与检查").props.onPress as () => void)();
+  const topText = collectText(h.renderer.rerender());
   assert.match(topText, /正在并行复核（1\/4，2 路进行中）/);
   assert.match(topText, /已核验 1\/4 · 复核中 1 · 未通过 1 · 待复核 1 项/);
   assert.match(topText, /M1 · 已验收/);
@@ -3989,67 +4068,34 @@ test("并行复核展示实时条目状态、多路执行中调度记录与分�
   assert.match(topText, /缺少越权拒绝用例/);
   assert.match(topText, /M4 · 待复核/);
 
-  (findPressableByText(tree, "技术详情").props.onPress as () => void)();
+  (findPressableByText(h.renderer.rerender(), "岗位会话").props.onPress as () => void)();
+  (findPressableByText(h.renderer.rerender(), "选择岗位会话").props.onPress as () => void)();
   const expanded = h.renderer.rerender();
   const detailText = collectText(expanded);
-  assert.match(detailText, /并行 2 路/);
+  assert.match(detailText, /2 路进行中/);
   assert.match(detailText, /独立复核 · M1/);
   assert.match(detailText, /独立复核 · M2/);
   assert.match(detailText, /独立复核 · M3/);
-  assert.match(detailText, /阶段 2\/3 · 并行独立复核 \(1\/4\)/);
-
-  (findPressableByText(expanded, "调度记录").props.onPress as () => void)();
+  assert.match(detailText, /独立复核 · M4/);
+  (findPressableByText(expanded, "事件与调度").props.onPress as () => void)();
   const dispatchExpanded = collectText(h.renderer.rerender());
-  assert.match(dispatchExpanded, /独立复核 \[M2\]/);
-  assert.match(dispatchExpanded, /独立复核 \[M3\]/);
+  assert.match(dispatchExpanded, /独立复核.*M2/);
+  assert.match(dispatchExpanded, /独立复核.*M3/);
   assert.equal(dispatchExpanded.match(/执行中/g)?.length ?? 0, 2);
   assert.doesNotMatch(dispatchExpanded, /耗时未知/);
 
-  const sessions = factoryModel.buildRunSessions(parallelRun, makeProfiles(), {
-    planner: "prof-planner",
-    builder: "prof-builder",
-    reviewer: "prof-reviewer",
-  });
-  const shard1Session = sessions.find((s) => s.agentId === "rev-m1")!;
-  const shard2Session = sessions.find((s) => s.agentId === "rev-m2")!;
-  const switchedTo: string[] = [];
-  const sessionTree1 = h.renderer.render({
-    type: h.sessionDetailMod.FactorySessionDetailView,
-    key: shard1Session.agentId,
-    props: {
-      theme: baseTheme,
-      run: parallelRun,
-      session: shard1Session,
-      allSessions: sessions,
-      readOnly: true,
-      onBackToRun() {},
-      onSelectSession: (id: string) => switchedTo.push(id),
-      onOpenAgent() {},
-    },
-  });
-  const s1Text = collectText(sessionTree1);
-  assert.match(s1Text, /独立复核分片 · M1/);
-  assert.match(s1Text, /登录鉴权校验完整通过/);
-  (findPressableByText(sessionTree1, "独立复核 · M2").props.onPress as () => void)();
-  assert.deepEqual(switchedTo, ["rev-m2"]);
-
-  const sessionTree2 = h.renderer.render({
-    type: h.sessionDetailMod.FactorySessionDetailView,
-    key: shard2Session.agentId,
-    props: {
-      theme: baseTheme,
-      run: parallelRun,
-      session: shard2Session,
-      allSessions: sessions,
-      readOnly: true,
-      onBackToRun() {},
-      onSelectSession: (id: string) => switchedTo.push(id),
-      onOpenAgent() {},
-    },
-  });
-  const s2Text = collectText(sessionTree2);
-  assert.match(s2Text, /独立复核分片 · M2/);
-  assert.match(s2Text, /正在只读核验负责验收项与共享检查证据/);
+  const press = (label: string) => (findPressableByText(h.renderer.rerender(), label).props.onPress as () => void)();
+  press("岗位会话");
+  press("选择岗位会话");
+  press("独立复核 · M1");
+  const first = collectText(h.renderer.rerender());
+  assert.match(first, /独立复核分片 · M1/);
+  assert.match(first, /登录鉴权校验完整通过/);
+  press("选择岗位会话");
+  press("独立复核 · M2");
+  const second = collectText(h.renderer.rerender());
+  assert.match(second, /独立复核分片 · M2/);
+  assert.match(second, /正在只读核验负责验收项与共享检查证据/);
 });
 
 test("quality report shows the source, rework evidence and recovered verdict on refresh", async () => {
@@ -4379,4 +4425,102 @@ test("design preferences enabled confirmation keeps AA text after accent substit
     const ratio = (light + 0.05) / (dark + 0.05);
     assert.ok(ratio >= 4.5, color + " on " + backgroundColor + " contrast " + ratio.toFixed(2));
   }
+});
+
+test("详情五个标签隔离内容，复核选择使用当前版本，事件阶段与异常筛选叠加", async () => {
+  const run = makeRun("tabs", {
+    phase: "review", status: "ready", originAgentId: "supervisor", activeAgentId: "worker",
+    review: { verdict: "rework", summary: "需要修复", blockers: ["缺少校验", "缺少测试"], advisories: ["整理命名"],
+      unverified: ["真机验证"], commitSha: null, at: "2026-12-19",
+      coverage: { items: [{ id: "M1", evidence: "覆盖证据", files: ["file.ts"], passed: false }], outsideScope: [] } },
+    events: [
+      { id: "1", phase: "prepare", slot: "host", at: "2026-12-19", kind: "run_failed", detail: "规划错误" },
+      { id: "2", phase: "build", slot: "host", at: "2026-12-19", kind: "run_failed", detail: "执行错误" },
+      { id: "3", phase: "build", slot: "host", at: "2026-12-19", kind: "slot_started", detail: "已启动" },
+    ],
+  });
+  const h = createWorkbenchHarness({ runs: [run] });
+  const opened: string[] = [];
+  const render = () => h.renderer.render({ type: h.artifactBenchMod.FactoryRunDetailShell, key: run.id,
+    props: { theme: baseTheme, run, readOnly: false, onOpenAgent: (id: string) => opened.push(id) } });
+  const press = (label: string) => (findPressableByText(render(), label).props.onPress as () => void)();
+  assert.equal(findAll(render(), node => node.type === "Pressable" && node.props.accessibilityRole === "tab").length, 5);
+  assert.doesNotMatch(collectText(render()), /技术详情|覆盖证据|执行错误/);
+  press("回主管对话");
+  assert.deepEqual(opened, ["supervisor"]);
+  press("复核与检查");
+  assert.match(collectText(render()), /覆盖证据/);
+  press("复制阻塞摘要");
+  assert.match(h.calls.copied[0], /缺少校验.*缺少测试/s);
+  press("缺少测试");
+  press("整理命名");
+  press("发起返工");
+  assert.deepEqual(h.calls.requestChanges, [{ runId: run.id, expectedRevision: run.revision, feedback: "缺少测试", selectedAdvisories: ["整理命名"] }]);
+  press("事件与调度");
+  assert.match(collectText(render()), /已启动.*执行错误.*规划错误/s);
+  press("开发自证");
+  press("仅异常");
+  assert.match(collectText(render()), /执行错误/);
+  assert.doesNotMatch(collectText(render()), /已启动|规划错误|覆盖证据/);
+  h.cleanupRefs(render());
+});
+
+test("岗位会话按详情宽度切换，源会话仅打开原对话，系统审计过滤普通事件", () => {
+  const run = makeRun("width", { phase: "build", status: "running", activeSlot: "builder", activeAgentId: "worker",
+    originAgentId: "origin", leadAgentId: "origin", slotAgentIds: { builder: "worker" },
+    events: ["permission_waiting", "slot_started"].map(kind =>
+      ({ id: kind, kind, slot: "builder", phase: "build", at: "2026-12-17", detail: kind })) });
+  const h = createWorkbenchHarness({ runs: [run] });
+  const opened: string[] = [];
+  const render = () => h.renderer.render({ type: h.artifactBenchMod.FactoryRunDetailShell, key: run.id,
+    props: { theme: baseTheme, run, readOnly: false, onOpenAgent: (id: string) => opened.push(id) } });
+  function press(label: string) { (findPressableByText(render(), label).props.onPress as () => void)(); }
+  function resize(width: number) {
+    const root = findAll(render(), n => n.type === "View" && !!n.props.onLayout)[0];
+    (root.props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { width } } });
+  }
+  press("岗位会话");
+  resize(760);
+  assert.equal(findAll(render(), node => node.type === "ScrollView" && (node.props.style as { width?: number })?.width === 240).length, 1);
+  assert.match(collectText(render()), /源会话.*编码与返工.*系统审计.*会话执行记录/s);
+  press("打开原对话 ↗");
+  assert.deepEqual(opened, ["origin"]);
+  press("系统审计");
+  resize(759);
+  assert.doesNotMatch(collectText(render()), /编码与返工|slot_started|会话执行记录/);
+  assert.match(collectText(render()), /permission_waiting/);
+  press("选择岗位会话");
+  assert.match(collectText(render()), /编码与返工/);
+  assert.doesNotMatch(collectText(render()), /流水线进度/);
+  h.cleanupRefs(render());
+});
+
+test("同一编码会话再次派发时，按时间分隔各轮消息，旧轮不引用最新产出", () => {
+  const times = ["2026-12-17T10:00:00Z", "2026-12-17T11:00:00Z"];
+  const run = makeRun("reused", {
+    phase: "review", status: "ready", requirementRevision: 1, reworkRound: 1,
+    slotAgentIds: { builder: "worker" },
+    build: { at: times[1], changedFiles: [], summary: "最新一轮产出", commitSha: null },
+    dispatches: times.map((startedAt, reworkRound) => ({
+      agentId: "worker", executionId: "exec-" + reworkRound, startedAt, reworkRound,
+      requirementRevision: 1, slot: "builder", role: "开发", profileId: "dev", provider: "codex", model: "model",
+      effort: "high", observedModel: null, observedEffort: null, modeId: null, complexity: "routine", quotaPct: null, reason: "编码",
+    })),
+  });
+  const detail = sharedFactory.FactorySessionDetailSchema.parse({
+    runId: run.id, agentId: "worker", stats: {},
+    entries: times.map((timestamp, index) => ({ timestamp, id: "msg-" + index, kind: "assistant", title: "轮次消息" + index })),
+  });
+  const h = createWorkbenchHarness({ runs: [run], sessionDetails: { worker: detail } });
+  const render = () => h.renderer.render({ type: h.artifactBenchMod.FactoryRunDetailShell, key: run.id,
+    props: { theme: baseTheme, run, readOnly: false, onOpenAgent() {} } });
+  function press(label: string) { (findPressableByText(render(), label).props.onPress as () => void)(); }
+  press("岗位会话");
+  assert.match(collectText(render()), /最新一轮产出.*轮次消息1/s);
+  assert.doesNotMatch(collectText(render()), /轮次消息0/);
+  press("选择岗位会话");
+  press("编码 · v1 · 返工 0");
+  assert.match(collectText(render()), /轮次消息0/);
+  assert.doesNotMatch(collectText(render()), /最新一轮产出|轮次消息1/);
+  h.cleanupRefs(render());
 });

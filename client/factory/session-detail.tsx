@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useAgent } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
-import { useMemo, useState } from "react";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { useLayoutEffect, useMemo, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import type {
   FactoryRun,
@@ -10,25 +10,21 @@ import type {
 import { StatusDot, row } from "../ui/primitives";
 import { alphaHex, createUiTokens, readableTextColor, font, radius, space, stroke } from "../ui/tokens";
 import {
-  applyLiveAgentToSession,
+  buildSessionTree,
+  dispatchLabel,
+  systemAuditEvents,
+  type LiveAgentHint,
+  type SessionTreeNode,
   buildRunProgress,
   formatCompactTime,
   type FactoryTone,
   type RunProgressStage,
   type RunSessionItem,
 } from "./model";
+import { PipelineEvents } from "./dispatch-history";
 import { useFactorySessionDetail } from "./store";
 
 const MONO_FONT = Platform.OS === "ios" ? "Menlo" : Platform.OS === "android" ? "monospace" : "monospace";
-
-export function useLiveSession(session: RunSessionItem, hostId?: string): RunSessionItem {
-  const liveAgent = useAgent(
-    hostId && session.agentId
-      ? { kind: "agent", id: session.agentId, hostId, key: JSON.stringify([hostId, session.agentId]) }
-      : session.agentId,
-  );
-  return useMemo(() => applyLiveAgentToSession(session, liveAgent), [session, liveAgent]);
-}
 
 function toneColor(t: ReturnType<typeof createUiTokens>, tone: FactoryTone): string {
   return t.statusTones[tone];
@@ -183,121 +179,6 @@ export function RunProgressTrack({
   );
 }
 
-function LiveSessionPill({
-  theme,
-  session,
-  hostId,
-  selected,
-  onPress,
-}: {
-  theme: PluginTheme;
-  session: RunSessionItem;
-  hostId?: string;
-  selected: boolean;
-  onPress(): void;
-}) {
-  const t = createUiTokens(theme);
-  const live = useLiveSession(session, hostId);
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityState={{ selected }}
-      onPress={onPress}
-      style={({ pressed }) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 6,
-        paddingHorizontal: 10,
-        paddingVertical: 5,
-        borderRadius: radius.small,
-        borderWidth: stroke.thin,
-        borderColor: selected ? t.foreground : t.border,
-        backgroundColor: selected ? t.foreground : pressed ? t.surface2 : t.surface0,
-      })}
-    >
-      <StatusDot theme={theme} tone={live.tone} size={6} />
-      <Text
-        style={{
-          color: selected ? t.surface0 : t.foreground,
-          fontSize: 12,
-          fontWeight: selected ? "600" : "500",
-        }}
-      >
-        {live.roleLabel}
-      </Text>
-      <Text
-        style={{
-          color: selected ? alphaHex(t.surface0, 0.78) : t.muted,
-          fontSize: 11,
-        }}
-      >
-        {live.statusLabel}
-      </Text>
-    </Pressable>
-  );
-}
-
-export function RunSessionSwitcherBar({
-  theme,
-  sessions,
-  hostId,
-  selectedAgentId,
-  onSelectOverview,
-  onSelectSession,
-}: {
-  theme: PluginTheme;
-  sessions: readonly RunSessionItem[];
-  hostId?: string;
-  selectedAgentId: string | null;
-  onSelectOverview(): void;
-  onSelectSession(agentId: string): void;
-}) {
-  const t = createUiTokens(theme);
-  const overviewSelected = selectedAgentId === null;
-  return (
-    <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ selected: overviewSelected }}
-        onPress={onSelectOverview}
-        style={({ pressed }) => ({
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 5,
-          paddingHorizontal: 10,
-          paddingVertical: 5,
-          borderRadius: radius.small,
-          borderWidth: stroke.thin,
-          borderColor: overviewSelected ? t.foreground : t.border,
-          backgroundColor: overviewSelected ? t.foreground : pressed ? t.surface2 : t.surface0,
-        })}
-      >
-        <Icon name="Layers" size={12} color={overviewSelected ? t.surface0 : t.muted} />
-        <Text
-          style={{
-            color: overviewSelected ? t.surface0 : t.foreground,
-            fontSize: 12,
-            fontWeight: overviewSelected ? "600" : "500",
-          }}
-        >
-          任务总览
-        </Text>
-      </Pressable>
-
-      {sessions.map((session) => (
-        <LiveSessionPill
-          key={session.agentId}
-          theme={theme}
-          session={session}
-          hostId={hostId}
-          selected={selectedAgentId === session.agentId}
-          onPress={() => onSelectSession(session.agentId)}
-        />
-      ))}
-    </View>
-  );
-}
-
 type TimelineFilter = "all" | "changes" | "messages";
 
 function entryIconName(kind: FactorySessionTimelineEntry["kind"]): string {
@@ -364,7 +245,7 @@ function matchesTimelineFilter(entry: FactorySessionTimelineEntry, filter: Timel
       entry.kind === "error"
     );
   }
-  return entry.kind === "assistant" || entry.kind === "user" || entry.kind === "todo" || entry.kind === "error";
+  return entry.kind === "assistant";
 }
 
 function StageDeliverableBox({
@@ -643,26 +524,19 @@ function StageDeliverableBox({
 export function FactorySessionDetailView({
   theme,
   run,
-  session: baseSession,
-  allSessions,
-  hostId,
+  session,
+  node,
   readOnly,
-  onBackToRun,
-  onSelectSession,
   onOpenAgent,
 }: {
   theme: PluginTheme;
   run: FactoryRun;
   session: RunSessionItem;
-  allSessions: readonly RunSessionItem[];
-  hostId?: string;
+  node?: SessionTreeNode;
   readOnly: boolean;
-  onBackToRun(): void;
-  onSelectSession(agentId: string): void;
   onOpenAgent(agentId: string): void;
 }) {
   const t = createUiTokens(theme);
-  const session = useLiveSession(baseSession, hostId);
 
   const [filter, setFilter] = useState<TimelineFilter>("all");
   const [newestFirst, setNewestFirst] = useState(true);
@@ -676,26 +550,39 @@ export function FactorySessionDetailView({
   }
 
   const sessionDetail = useFactorySessionDetail(run.id, session.agentId, {
-    enabled: !readOnly,
+    enabled: !readOnly && session.agentId !== run.originAgentId?.trim(),
     poll: session.isActive,
   });
   const detail = sessionDetail.detail;
   const loading = sessionDetail.loading;
   const loadError = sessionDetail.error;
-  const isRunning = session.isActive || detail?.status === "running" || detail?.status === "initializing";
+  const isRunning = session.isActive && !readOnly;
+  const dispatch = node?.dispatch;
+  const reused = dispatch && run.dispatches?.some(item =>
+    item.agentId === session.agentId && item.executionId !== dispatch.executionId);
+  const start = reused ? Date.parse(dispatch.startedAt) : null;
+  const end = node?.nextDispatchAt ? Date.parse(node.nextDispatchAt) : Infinity;
 
   const filteredEntries = useMemo(() => {
-    const list = (detail?.entries ?? []).filter((entry) => matchesTimelineFilter(entry, filter));
-    return newestFirst ? [...list].reverse() : list;
-  }, [detail?.entries, filter, newestFirst]);
+    const list = (detail?.entries ?? []).filter(entry => {
+      if (!matchesTimelineFilter(entry, filter)) return false;
+      if (start === null) return true;
+      const at = Date.parse(entry.timestamp ?? "");
+      return at >= start && at < end;
+    });
+    return newestFirst ? list.reverse() : list;
+  }, [detail?.entries, filter, newestFirst, start, end]);
 
   const slotFallbackEvents = useMemo(() => {
-    if (!session.slot) return [];
+    if (reused || !session.slot || node?.historical || session.shard || filter !== "all") return [];
     return run.events.filter((ev) => ev.slot === session.slot).slice(-20).reverse();
-  }, [run.events, session.slot]);
+  }, [run.events, session.slot, node?.historical, session.shard, filter, reused]);
 
-  const effectiveModel = detail?.model || session.modelLabel;
-  const effectiveUpdatedAt = detail?.lastActivityAt || detail?.updatedAt || session.updatedAt;
+  const advisory = dispatch?.advisory && dispatch.requirementRevision === run.requirementRevision &&
+    dispatch.reworkRound === run.reworkRound && run.dispatches?.findLast(item => item.advisory) === dispatch
+    ? run.advisorReport : null;
+  const effectiveModel = node?.historical ? session.modelLabel : detail?.model || session.modelLabel;
+  const effectiveUpdatedAt = node?.historical ? session.updatedAt : detail?.lastActivityAt || detail?.updatedAt || session.updatedAt;
 
   return (
     <View
@@ -704,20 +591,12 @@ export function FactorySessionDetailView({
         borderWidth: stroke.thin,
         borderColor: t.border,
         borderRadius: radius.large,
-        padding: 20,
-        gap: 16,
+        padding: space.sm,
+        gap: space.md,
       }}
     >
       <View style={{ gap: 10 }}>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm, flexWrap: "wrap" }}>
-          <RunSessionSwitcherBar
-            theme={theme}
-            sessions={allSessions}
-            hostId={hostId}
-            selectedAgentId={session.agentId}
-            onSelectOverview={onBackToRun}
-            onSelectSession={onSelectSession}
-          />
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
             <Pressable
               accessibilityRole="button"
@@ -793,15 +672,7 @@ export function FactorySessionDetailView({
         </View>
       </View>
 
-      <RunProgressTrack
-        theme={theme}
-        run={run}
-        activeAgentId={session.agentId}
-        onSelectOverview={onBackToRun}
-        onSelectSession={onSelectSession}
-      />
-
-      {detail?.lastError || loadError ? (
+      {(!node?.nextDispatchAt && detail?.lastError) || loadError ? (
         <View
           style={{
             backgroundColor: alphaHex(t.danger, t.dark ? 0.1 : 0.06),
@@ -817,12 +688,17 @@ export function FactorySessionDetailView({
         >
           <Icon name="AlertTriangle" size={14} color={t.danger} />
           <Text selectable style={{ color: t.foreground, fontSize: 12, lineHeight: 18, flex: 1 }}>
-            {detail?.lastError || loadError}
+            {loadError || detail?.lastError}
           </Text>
         </View>
       ) : null}
 
-      <StageDeliverableBox theme={theme} run={run} session={session} />
+      {advisory ? <Text selectable style={{ color: t.foreground, lineHeight: 20 }}>顾问意见 · {advisory.summary}</Text>
+        : node?.historical && node.dispatch ? (
+        <Text selectable style={{ color: t.muted, lineHeight: 20 }}>
+          {node.label} · {dispatchLabel(node.dispatch)}{"\n"}{node.dispatch.reason}
+        </Text>
+      ) : <StageDeliverableBox theme={theme} run={run} session={session} />}
 
       <View
         style={{
@@ -850,7 +726,8 @@ export function FactorySessionDetailView({
             <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "700" }}>
               会话执行记录
             </Text>
-            {detail ? (
+            {reused ? <Text style={{ color: t.muted, fontSize: 11 }}>仅显示最近 80 条内可按时间归入本轮的记录</Text>
+              : detail ? (
               <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
                 {[
                   `命令 ${detail.stats.shellCommands}`,
@@ -1083,4 +960,108 @@ export function FactorySessionDetailView({
       </View>
     </View>
   );
+}
+
+export function useLiveSession(id: string, hostId?: string) {
+  const ref = useMemo(() => hostId
+    ? { kind: "agent" as const, id, hostId, key: JSON.stringify([hostId, id]) } : id, [id, hostId]);
+  return useAgent(ref);
+}
+
+function SessionStatus({ id, hostId, update }: {
+  id: string;
+  hostId?: string;
+  update: (agentId: string, snapshot: LiveAgentHint | null) => void;
+}) {
+  const live = useLiveSession(id, hostId);
+  const { title, status, model, requiresAttention, attentionReason, lastActivityAt, updatedAt } = live ?? {};
+  useLayoutEffect(() => {
+    update(id, status ? { id, title, status, model, requiresAttention, attentionReason, lastActivityAt, updatedAt } : null);
+  }, [id, update, title, status, model, requiresAttention, attentionReason, lastActivityAt, updatedAt]);
+  return null;
+}
+
+export function FactorySessions({ theme, run, hostId, sessions, readOnly, elapsed, selected, onSelect, onOpenAgent }: {
+  theme: PluginTheme;
+  run: FactoryRun;
+  hostId?: string;
+  sessions: readonly RunSessionItem[];
+  readOnly: boolean;
+  elapsed: string;
+  selected: { key?: string; agentId?: string } | null;
+  onSelect(value: { key: string }): void;
+  onOpenAgent(agentId: string): void;
+}) {
+  const t = createUiTokens(theme);
+  const [wide, setWide] = useState(false);
+  const [open, setOpen] = useState(false);
+  const [agents, setAgents] = useState(new Map<string, LiveAgentHint>());
+  const update = useMemo(() => (id: string, live: LiveAgentHint | null) => setAgents(prev => {
+    if (!live && !prev.has(id)) return prev;
+    const next = new Map(prev);
+    if (live) next.set(id, live);
+    else next.delete(id);
+    return next;
+  }), []);
+  const { nodes, groups, defaultNode } = useMemo(() => buildSessionTree(run, sessions, agents), [run, sessions, agents]);
+  const ids = new Set(nodes.flatMap(node => node.session ? [node.session.agentId] : []));
+  const current = nodes.findLast(node => node.key === selected?.key ||
+    (selected?.agentId && node.session?.agentId === selected.agentId && !node.dispatch?.advisory)) ?? defaultNode;
+  const latest = run.dispatches?.findLast(item => item.inputTokens != null || item.outputTokens != null);
+  const muted = { color: t.muted, fontSize: font.small, lineHeight: 18 };
+  const summary = <View style={{ gap: 2, padding: space.sm }}>
+    <Text style={muted}>总耗时 {elapsed} · {run.dispatches?.length ?? 0} 次派发</Text>
+    <Text style={muted}>末次用量（入 / 出） {latest?.inputTokens ?? "—"} / {latest?.outputTokens ?? "—"}</Text>
+  </View>;
+  const choices = groups.map(group => (
+    <View key={group.label} style={{ gap: 3 }}>
+      {group.label !== "系统审计" && <Text style={{ ...muted, paddingHorizontal: space.sm, paddingTop: space.sm, fontWeight: "600" }}>
+        {group.label}
+      </Text>}
+      {group.nodes.map(node => {
+        const active = node.key === current.key;
+        const subtitle = node.dispatch ? dispatchLabel(node.dispatch) : node.session?.modelLabel;
+        return <Pressable key={node.key} accessibilityRole="button" accessibilityState={{ selected: active }}
+          accessibilityLabel={node.label}
+          onPress={() => {
+            setOpen(false);
+            if (node.sourceId) onOpenAgent(node.sourceId);
+            else onSelect({ key: node.key });
+          }}
+          style={({ pressed }) => ({ padding: space.sm, gap: 3, borderRadius: radius.small,
+            backgroundColor: active ? t.accentSoft : pressed ? t.surface2 : "transparent" })}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+            <StatusDot theme={theme} tone={node.session?.tone ?? (node.shard?.status === "failed" ? "danger" : "muted")} size={7} />
+            <Text style={{ ...muted, flex: 1, color: t.foreground, fontWeight: active ? "700" : "500" }}>{node.label}</Text>
+            <Text style={muted}>{node.session?.statusLabel ?? node.shard?.status}</Text>
+          </View>
+          {!!subtitle && <Text style={muted}>{subtitle}</Text>}
+          {!!node.marker && <Text style={{ ...muted, color: t.statusInfo }}>{node.marker}</Text>}
+        </Pressable>;
+      })}
+    </View>
+  ));
+
+  return <View style={{ flex: 1, minWidth: 0, minHeight: 0, flexDirection: wide ? "row" : "column", gap: space.sm }}
+    onLayout={event => setWide(event.nativeEvent.layout.width >= 760)}>
+    {[...ids].map(id => <SessionStatus key={id} id={id} hostId={hostId} update={update} />)}
+    {wide ? <ScrollView style={{ width: 240, flexGrow: 0, flexShrink: 0, borderRightWidth: stroke.thin, borderColor: t.border }}
+      contentContainerStyle={{ paddingRight: space.sm, paddingVertical: space.sm }}>{summary}{choices}</ScrollView>
+      : <View style={{ maxHeight: "55%", borderBottomWidth: stroke.thin, borderColor: t.border }}>
+          {summary}
+          <Pressable accessibilityRole="button" accessibilityLabel="选择岗位会话" accessibilityState={{ expanded: open }}
+            onPress={() => setOpen(value => !value)}
+            style={{ ...row, backgroundColor: t.surface1, borderRadius: radius.small, minHeight: 42, paddingHorizontal: space.sm }}>
+            <Text style={{ flex: 1, color: t.foreground }}>{current.label}</Text>
+            <Icon name={open ? "ChevronUp" : "ChevronDown"} size={15} color={t.muted} />
+          </Pressable>
+          {open && <ScrollView style={{ flexShrink: 1 }}>{choices}</ScrollView>}
+        </View>}
+    <ScrollView key={current.key} style={{ flex: 1, minWidth: 0 }} contentContainerStyle={{ paddingVertical: space.sm }}>
+      {current.session ? <FactorySessionDetailView theme={theme} run={run} session={current.session} node={current}
+          readOnly={readOnly} onOpenAgent={onOpenAgent} />
+        : current.shard ? <Text style={muted}>{current.label} · {current.shard.error || current.shard.summary || "尚未分配会话"}</Text>
+        : <PipelineEvents theme={theme} events={systemAuditEvents(run)} />}
+    </ScrollView>
+  </View>;
 }

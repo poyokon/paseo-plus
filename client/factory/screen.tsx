@@ -19,7 +19,7 @@ import {
 } from "../../shared/factory";
 import { Button, ConfirmBar, Notice, SearchField, StatusDot, row } from "../ui/primitives";
 import { createUiTokens, font, radius, readableSurfaceTheme, readableTextColor, space, stroke } from "../ui/tokens";
-import { FactoryArtifactBench } from "./artifact-bench";
+import { FactoryRunDetailShell } from "./artifact-bench";
 import { ConversationSample } from "./conversation-sample";
 import {
   buildFactoryHostLabels,
@@ -31,21 +31,17 @@ import {
 import {
   batchCleanupRows,
   batchSkipLabel,
-  buildRunSessions,
   buildScopedKanbanColumns,
   primaryConversationAgentId,
   resolveScopedWorkbenchSelection,
   runTitle,
   scopedFactoryRunKey,
-  sessionSelectionId,
   summarizeSidebarIndicators,
   workbenchRunOverview,
   type KanbanColumnKey,
-  type RunSessionItem,
   type ScopedFactoryRun,
   type ScopedKanbanColumn,
 } from "./model";
-import { FactorySessionDetailView } from "./session-detail";
 import { FactorySettingsScreen } from "./settings";
 import { FactoryStartModal } from "./start-modal";
 import {
@@ -502,22 +498,16 @@ function SelectedRunBenchPane({
   hostLabel,
   store,
   run,
-  sessions,
   selectedAgentId,
   readOnly,
-  onSelectOverview,
-  onSelectSession,
 }: {
   props: PluginScreenProps;
   runHostId: string;
   hostLabel?: string;
   store: FactoryStore | null;
   run: FactoryRun;
-  sessions: readonly RunSessionItem[];
   selectedAgentId: string | null;
   readOnly: boolean;
-  onSelectOverview(): void;
-  onSelectSession(agentId: string): void;
 }) {
   const { theme, layout, host, navigation } = props;
   const toast = useToast();
@@ -549,78 +539,23 @@ function SelectedRunBenchPane({
     }
   }
 
-  const activeSession = selectedAgentId
-    ? sessions.find((item) => item.agentId === selectedAgentId) ?? {
-        agentId: selectedAgentId,
-        slot: null,
-        roleLabel: "会话",
-        title: "任务会话",
-        status: "idle" as const,
-        statusLabel: "已结束",
-        tone: "muted" as const,
-        isActive: false,
-        modelLabel: null,
-        summary: null,
-        updatedAt: run.updatedAt,
-        eventCount: 0,
-      }
-    : null;
-
   return (
-    <ScrollView
-      key={
-        selectedAgentId
-          ? `${runHostId}:${sessionSelectionId(run.id, selectedAgentId)}`
-          : `${runHostId}:${run.id}`
-      }
-      style={{ flex: 1 }}
-      contentContainerStyle={{
-        padding: layout.compact ? space.md : space.xl,
-        maxWidth: 780,
-        width: "100%",
-        alignSelf: "flex-start",
-        gap: hostLabel ? space.sm : 0,
-      }}
-    >
-      {hostLabel ? (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-          <HostTag theme={theme} label={hostLabel} />
-        </View>
-      ) : null}
+    <View style={{ flex: 1, minHeight: 0, minWidth: 0, padding: layout.compact ? space.md : space.lg }}>
       <MaybeFactoryStoreProvider store={store}>
-        {activeSession ? (
-          <FactorySessionDetailView
-            key={`${runHostId}:${run.id}:${activeSession.agentId}`}
-            theme={theme}
-            run={run}
-            session={activeSession}
-            allSessions={sessions}
-            hostId={runHostId}
-            readOnly={readOnly}
-            onBackToRun={onSelectOverview}
-            onSelectSession={onSelectSession}
-            onOpenAgent={openAgent}
-          />
-        ) : (
-          <FactoryArtifactBench
-            key={`${runHostId}:${run.id}`}
-            theme={theme}
-            run={run}
-            hostId={runHostId}
-            readOnly={readOnly}
-            showTitle
-            workbench
-            showConversationLink={Boolean(navigation || (isCurrentHost && workspaceLayout))}
-            onOpenWorkspace={navigation ? () => {
-              navigation.openWorkspace({ workspaceId: run.workspaceId, serverId: runHostId });
-            } : undefined}
-            sessions={sessions}
-            onSelectSession={onSelectSession}
-            onOpenAgent={openAgent}
-          />
-        )}
+        <FactoryRunDetailShell
+          key={JSON.stringify([runHostId, run.id, selectedAgentId])}
+          theme={theme}
+          run={run}
+          hostId={runHostId}
+          hostLabel={hostLabel}
+          readOnly={readOnly}
+          initialAgentId={selectedAgentId}
+          showConversationLink={Boolean(navigation || (isCurrentHost && workspaceLayout))}
+          onOpenWorkspace={navigation ? () => navigation.openWorkspace({ workspaceId: run.workspaceId, serverId: runHostId }) : undefined}
+          onOpenAgent={openAgent}
+        />
       </MaybeFactoryStoreProvider>
-    </ScrollView>
+    </View>
   );
 }
 
@@ -985,7 +920,8 @@ function FactoryWorkspace(props: PluginScreenProps & { staticPreview?: boolean }
   const [hostFilter, setHostFilter] = useState<string>(() => params.hostId ?? "all");
   const [selectedId, setSelectedId] = useState<string | null>(params.runId ?? null);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(params.hostId ?? (params.runId ? host.id : null));
-  const [viewMode, setViewMode] = useState<"split" | "board">("split");
+  const [viewMode, setViewMode] = useState<"split" | "board" | "detail">("split");
+  const [railCollapsed, setRailCollapsed] = useState(false);
   const [narrowDetailOpen, setNarrowDetailOpen] = useState(Boolean(params.runId));
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [collapsedCols, setCollapsedCols] = useState<Partial<Record<KanbanColumnKey, boolean>>>({});
@@ -1173,14 +1109,6 @@ function FactoryWorkspace(props: PluginScreenProps & { staticPreview?: boolean }
   const selectedEntry = selection?.entry ?? null;
   const effectiveSelectedSessionAgentId =
     selection?.kind === "session" ? selection.agentId : null;
-  const selectedRunSessions = useMemo(
-    () =>
-      selectedEntry
-        ? buildRunSessions(selectedEntry.run, selectedEntry.feed.profiles, selectedEntry.feed.slotBindings)
-        : [],
-    [selectedEntry],
-  );
-
   const dualPane = isDualPaneWorkbench(layout.compact, containerWidth);
   const canShowBoard = !layout.compact && containerWidth >= KANBAN_BOARD_MIN_WIDTH;
 
@@ -1194,15 +1122,9 @@ function FactoryWorkspace(props: PluginScreenProps & { staticPreview?: boolean }
   function handleSelect(id: string, entryHostId: string) {
     setSelectedId(id);
     setSelectedHostId(entryHostId);
-    if (dualPane) {
-      setViewMode("split");
-    } else {
-      setNarrowDetailOpen(true);
-    }
-  }
-
-  function handleSelectSession(runId: string, agentId: string, entryHostId: string) {
-    handleSelect(sessionSelectionId(runId, agentId), entryHostId);
+    if (canShowBoard && viewMode === "board") setViewMode("detail");
+    else if (!dualPane) setViewMode("split");
+    setNarrowDetailOpen(true);
   }
 
   function openRunChat(entry: ScreenFactoryRunEntry) {
@@ -1433,18 +1355,16 @@ function FactoryWorkspace(props: PluginScreenProps & { staticPreview?: boolean }
     </ScrollView>
   );
 
-  const detailContent = noMatches ? null : selectedEntry ? (
+  const showRail = viewMode !== "detail" && (!railCollapsed || noMatches);
+  const detailContent = noMatches ? (showRail ? null : noMatchesMessage) : selectedEntry ? (
     <SelectedRunBenchPane
       props={{ ...props, theme }}
       runHostId={selectedEntry.hostId}
-      hostLabel={showHostBadge ? selectedEntry.hostLabel : undefined}
+      hostLabel={isMultiHost ? selectedEntry.hostLabel : undefined}
       store={selectedEntry.store}
       run={selectedEntry.run}
-      sessions={selectedRunSessions}
       selectedAgentId={effectiveSelectedSessionAgentId}
       readOnly={selectedEntry.readOnly}
-      onSelectOverview={() => handleSelect(selectedEntry.run.id, selectedEntry.hostId)}
-      onSelectSession={(agentId) => handleSelectSession(selectedEntry.run.id, agentId, selectedEntry.hostId)}
     />
   ) : (
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: space.xl, gap: space.md }}>
@@ -1500,20 +1420,25 @@ function FactoryWorkspace(props: PluginScreenProps & { staticPreview?: boolean }
           flexWrap: "wrap",
         }}
       >
-        {canShowBoard || (!dualPane && narrowDetailOpen) ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, flexShrink: 0 }}>
+        {dualPane || narrowDetailOpen ? (
+          <View style={row}>
             {!dualPane && narrowDetailOpen ? (
-              <Button
-                theme={theme}
-                variant="ghost"
-                icon="ChevronLeft"
-                label="任务列表"
-                onPress={() => setNarrowDetailOpen(false)}
-              />
+              <Button theme={theme} variant="ghost" icon="ChevronLeft" label="任务列表"
+                onPress={() => { setNarrowDetailOpen(false); setViewMode("split"); }} />
             ) : null}
-            {canShowBoard ? (
-              <ViewModeToggle theme={theme} value={viewMode} onChange={setViewMode} />
+            {canShowBoard && viewMode === "detail" ? (
+              <Button theme={theme} variant="ghost" label="← 返回看板" onPress={() => setViewMode("board")} />
+            ) : canShowBoard ? (
+              <ViewModeToggle theme={theme} value={viewMode === "board" ? "board" : "split"} onChange={setViewMode} />
             ) : null}
+            {dualPane && !(canShowBoard && viewMode === "board") && (
+              <Button theme={theme} variant="ghost" size="sm"
+                label={viewMode === "detail" || railCollapsed ? "展开任务列表" : "折叠任务列表"}
+                onPress={() => {
+                  setRailCollapsed(viewMode !== "detail" && !railCollapsed);
+                  setViewMode("split");
+                }} />
+            )}
             {canShowBoard && viewMode === "board" && toolbarSummary ? (
               <Text style={{ color: t.muted, fontSize: font.small, fontVariant: ["tabular-nums"] }}>
                 {toolbarSummary}
@@ -1699,7 +1624,7 @@ function FactoryWorkspace(props: PluginScreenProps & { staticPreview?: boolean }
         </ScrollView>
       ) : dualPane ? (
         <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
-          <View
+          {showRail && <View
             style={{
               width: RAIL_WIDTH,
               borderRightWidth: stroke.thin,
@@ -1708,7 +1633,7 @@ function FactoryWorkspace(props: PluginScreenProps & { staticPreview?: boolean }
             }}
           >
             {railContent}
-          </View>
+          </View>}
           <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>{detailContent}</View>
         </View>
       ) : narrowDetailOpen && selectedEntry ? (

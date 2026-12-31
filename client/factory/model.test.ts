@@ -36,6 +36,7 @@ const {
   buildPlanDecisionBrief,
   buildRunProgress,
   buildRunSessions,
+  buildSessionTree, systemAuditEvents,
   buildTriageQueue,
   detectRunStall,
   formatCompactTime,
@@ -2249,4 +2250,47 @@ test("parallel review shards drive live status, progress, and multi-reviewer ses
   );
   assert.equal(sessions[2]?.summary, "M1 已核验通过");
   assert.equal(sessions[3]?.shard?.id, "shard-2");
+});
+
+test("岗位树保留每轮派发，合并实时状态和分片，排除源会话时间线", () => {
+  const dispatch = {
+    slot: "builder" as const, requirementRevision: 1, reworkRound: 0, profileId: "dev", role: "开发",
+    provider: "codex", model: "m1", modeId: null, effort: "medium", observedModel: null, observedEffort: null,
+    reason: "实现", complexity: "routine" as const, quotaPct: 45, startedAt: "2026-12-17T08:00:00.000Z",
+  };
+  const shardId = "11111111-1111-4111-8111-111111111111";
+  const run = makeRun("history", {
+    phase: "build", status: "running", activeAgentId: "reviewer", activeSlot: "reviewer",
+    reworkRound: 1, originAgentId: "source", leadAgentId: "source", slotAgentIds: { builder: "new" },
+    dispatches: [
+      { ...dispatch, agentId: "source", executionId: "invalid", slot: "planner" },
+      { ...dispatch, agentId: "plan", executionId: "p", slot: "planner" },
+      { ...dispatch, agentId: "old", executionId: "b1" },
+      { ...dispatch, agentId: "new", executionId: "b2", reworkRound: 1, effort: "high", model: "m2" },
+      { ...dispatch, agentId: "reviewer", executionId: shardId, slot: "reviewer" },
+      { ...dispatch, agentId: "advisor", executionId: "a", advisory: true },
+    ],
+    reviewShards: [{ id: "s1", executionId: shardId, agentId: "reviewer", itemIds: ["M1"],
+      status: "running", requirementRevision: 1, reworkRound: 1, received: false,
+      blockers: [], unverified: [], advisories: [], workspaceId: null, verdict: null, summary: null,
+      commitSha: null, startedAt: null, finishedAt: null, error: null }],
+    events: ["permission_waiting", "remote_head_drifted", "run_resumed", "effort_upgraded", "slot_started"].map(kind =>
+      ({ kind, id: kind, phase: "build", slot: "host", detail: kind, at: dispatch.startedAt })),
+  });
+  const tree = buildSessionTree(run);
+  assert.deepEqual(tree.groups.map(group => group.label), ["源会话", "规划", "编码与返工", "独立复核与顾问", "系统审计"]);
+  assert.deepEqual(tree.groups[2].nodes.map(n => n.session?.agentId), ["old", "new"]);
+  assert.equal(tree.groups[2].nodes[0].historical, true);
+  assert.match(tree.groups[2].nodes[1].marker!, /模型切换.*推理升档/);
+  assert.equal(tree.groups[3].nodes.length, 2);
+  assert.equal(tree.defaultNode.shard?.id, "s1");
+  assert.equal(tree.nodes.some(n => n.session?.agentId === "source"), false);
+  assert.equal(buildRunProgress(run).stages[0].agentId, "plan");
+  assert.equal(systemAuditEvents(run).length, 4);
+  const done = { ...run, phase: "done" as const, status: "done" as const };
+  assert.equal(buildSessionTree(done).defaultNode.session?.agentId, "reviewer");
+  const idle = { ...run, activeAgentId: null, status: "ready" as const };
+  assert.equal(buildSessionTree(idle, undefined, new Map([["new", { id: "new", status: "error" }]])).defaultNode.session?.agentId, "new");
+  assert.deepEqual(buildSessionTree(makeRun("empty", { leadAgentId: null, activeAgentId: null, slotAgentIds: {} }))
+    .groups.map(group => group.label), ["系统审计"]);
 });
