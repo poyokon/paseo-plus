@@ -76,7 +76,7 @@ export function SidebarFilterPanel({
           accessibilityRole="button"
           accessibilityLabel={
             hiddenUnreadCount > 0
-              ? `${optionsExpanded ? "收起视图选项" : "展开视图选项"}，另有 ${hiddenUnreadCount} 个被筛选隐藏的未读工作区`
+              ? `${optionsExpanded ? "收起视图选项" : "展开视图选项"}，另有 ${hiddenUnreadCount} 条被筛选隐藏的未读提醒`
               : optionsExpanded
                 ? "收起视图选项"
                 : "展开视图选项"
@@ -145,7 +145,7 @@ export function SidebarFilterPanel({
             >
               <Icon name="BellDot" size={12} color={colors.statusWarning} />
               <Text style={[sidebarStyles.hiddenUnreadBannerText, { color: colors.statusWarning }]}>
-                当前筛选隐藏了 {hiddenUnreadCount} 个未读工作区
+                当前筛选隐藏了 {hiddenUnreadCount} 条未读提醒
               </Text>
               {selectedHostId !== null ? (
                 <Button

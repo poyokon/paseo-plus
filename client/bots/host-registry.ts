@@ -5,13 +5,14 @@ import { captureTodo } from "../../shared/todos";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { botsSettings, readAvatarRpc, type BotRecord, type BotsSettingsValues } from "../../shared/bots";
 import type { createBotListFeed } from "./list-feed";
-import { watchUpstreamSessions, type UpstreamSessions } from "./upstream-feed";
+import { watchUpstreamSessions, type UpstreamChildren, type UpstreamSessions } from "./upstream-feed";
 
 type Directory = Pick<BotsSettingsValues, "workspaceRoot" | "projectId">;
 export type BotHost = {
   bots: readonly BotRecord[];
   upstream: ReadonlyMap<string, SidebarBot>;
   sessions: UpstreamSessions;
+  children: UpstreamChildren;
   capture(input: RpcInput<typeof captureTodo>): Promise<RpcOutput<typeof captureTodo>>;
   readUpstreamAvatar(botId: string, imageId: string): Promise<string | null>;
   directory?: Directory;
@@ -61,6 +62,7 @@ export function registerBotHost(client: PluginClientContext, feed: ReturnType<ty
   const readAvatar = (id: string) => client.rpc(readAvatarRpc, { id });
   const readUpstreamAvatar = (botId: string, imageId: string) => client.rpc(upstreamAvatarRpc, { botId, imageId });
   let upstream = new Map<string, SidebarBot>();
+  let children: UpstreamChildren = new Map();
   let sessions: UpstreamSessions = new Map();
   let request = 0;
   async function refreshUpstream() {
@@ -79,7 +81,7 @@ export function registerBotHost(client: PluginClientContext, feed: ReturnType<ty
   function update() {
     const { snapshot } = feed.read();
     source.update(snapshot?.hostId ? {
-      hostId: snapshot.hostId, host: { bots: snapshot.bots, directory, insightsRoot, readAvatar, upstream, readUpstreamAvatar, sessions, capture },
+      hostId: snapshot.hostId, host: { bots: snapshot.bots, directory, insightsRoot, readAvatar, upstream, readUpstreamAvatar, sessions, children, capture },
     } : null);
   }
   void client.rpc(getInsightsRoot, {}).then(path => {
@@ -88,7 +90,8 @@ export function registerBotHost(client: PluginClientContext, feed: ReturnType<ty
     update();
   }).catch(() => {});
   const stopList = feed.subscribe(update);
-  const stopSessions = watchUpstreamSessions(client.paseo.agents, next => {
+  const stopSessions = watchUpstreamSessions(client.paseo.agents, (next, descendants) => {
+    children = descendants;
     sessions = next;
     update();
   });
