@@ -8,7 +8,7 @@ import { VisualLearning } from "./visual";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl, useRpc, useSubscription, type PluginScreenProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, SidebarRow, TextInput } from "@getpaseo/plugin/client/ui";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Switch, Text, View } from "react-native";
 import {
   applyProposal, DESIGN_INBOX_SCREEN_ID, discardProposal, recoverProposal, refineProposal, designSource, designSettings, scanInbox, updateInbox, watchInbox, type InboxEvent, type InboxSnapshot, type Proposal, type Rule,
@@ -34,7 +34,12 @@ export function useDesignInbox() {
   const [event, setEvent] = useState<InboxEvent>();
   const snapshot = event && "items" in event ? event : undefined;
   const [attempt, retry] = useState(0);
-  const sub = useSubscription(watchInbox, { attempt }, setEvent);
+  const [awaitingProgress, setAwaitingProgress] = useState(false);
+  const receive = useMemo(() => (next: InboxEvent) => {
+    setEvent(next);
+    setAwaitingProgress(false);
+  }, []);
+  const sub = useSubscription(watchInbox, { attempt }, receive);
   const apply = useRpc(applyProposal);
   const refine = useRpc(refineProposal);
   const recover = useRpc(recoverProposal);
@@ -55,9 +60,17 @@ export function useDesignInbox() {
     catch (cause) { setError(String(cause).slice(0, 240)); }
     finally { lock.current = false; setBusy(""); }
   }
-  return { snapshot, offline, retry: () => retry(attempt + 1), error, clear: () => setError(""),
+  const scanning = awaitingProgress || busy === "scan" || !!snapshot?.radar.progress;
+  return { snapshot, scanning, offline, retry: () => retry(attempt + 1), error, clear: () => setError(""),
     disabled: !!busy || !!offline || sub.status !== "live", busy, execute, save, apply, refine, recover, discard,
-    scan: () => execute("scan", () => scan({})),
+    scan: () => {
+      if (scanning || !snapshot) return;
+      return execute("scan", async () => {
+        setAwaitingProgress(true);
+        try { await scan({}); }
+        catch (cause) { setAwaitingProgress(false); throw cause; }
+      });
+    },
     count: snapshot?.items.filter(item => item.status === "pending").length ?? 0 };
 }
 
@@ -157,23 +170,33 @@ function Settings({ theme, feed, settings, close }: Controls & { settings: Inbox
 
 function SyncStatus({ theme, feed, width }: Controls & { width: number }) {
   const t = createUiTokens(theme);
-  const { nextScanAt, lastScan, error } = feed.snapshot!.radar;
-  const [now, tick] = useState(Date.now());
+  const { nextScanAt, lastScan, error, progress, result } = feed.snapshot!.radar;
+  const [, tick] = useState(0);
   useLayoutEffect(() => {
-    if (!nextScanAt) return;
-    const timer = setInterval(() => tick(Date.now()), 30000);
+    if (!nextScanAt || feed.scanning) return;
+    const timer = setInterval(() => tick(value => value + 1), 30000);
     return () => clearInterval(timer);
-  }, [nextScanAt]);
-  const minutes = nextScanAt ? Math.max(0, Math.ceil((Date.parse(nextScanAt) - now) / 60000)) : 0;
+  }, [nextScanAt, feed.scanning]);
+  const minutes = nextScanAt ? Math.max(0, Math.ceil((Date.parse(nextScanAt) - Date.now()) / 60000)) : 0;
   const time = minutes >= 60 ? Math.floor(minutes / 60) + "h " + minutes % 60 + "m" : minutes + "m";
-  const label = feed.busy === "scan" ? "扫描中" : nextScanAt ? minutes ? time + " 后同步" : "即将同步" :
+  const count = progress ? "扫描中 " + progress.completed + "/" + progress.total : "正在启动";
+  const active = progress?.activeSources.join("、");
+  const label = feed.scanning ? count + (active ? " · " + active : "") :
+    nextScanAt ? minutes ? time + " 后同步" : "即将同步" :
     lastScan ? "上次 " + new Date(lastScan).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "尚未同步";
-  return <View accessibilityLabel={label} style={{ ...inline, gap: space.xs, flexShrink: 1, backgroundColor: t.surface1,
-    borderRadius: radius.large, paddingVertical: space.xs, paddingHorizontal: space.sm }}>
-    <StatusDot theme={theme} tone={feed.offline || error ? "danger" : nextScanAt ? "success" : "muted"} />
-    {width >= 350 && <Text numberOfLines={1} style={{ ...digits, fontSize: font.small, color: t.muted, flexShrink: 1 }}>
-      {width < 520 ? nextScanAt ? minutes >= 60 ? Math.floor(minutes / 60) + "h" : time : lastScan ? label.slice(3) : "待扫" : label}
-    </Text>}
+  const summary = !feed.scanning && result ? result.total ?
+    "新增 " + result.added + " 条" + (result.failed ? " · " + result.failed + " 源异常" : "") : "无可扫描信源" : "";
+  const compact = width < 520;
+  const status = compact && feed.scanning ? count : label;
+  const style = { ...digits, fontSize: font.small, color: t.muted, flexShrink: 1 };
+  return <View accessibilityLabel={[label, summary].filter(Boolean).join("，")} accessibilityLiveRegion="polite"
+    style={{ ...inline, gap: space.xs, flexShrink: 1, maxWidth: compact ? 158 : 320, backgroundColor: t.surface1,
+      borderRadius: radius.large, paddingVertical: space.xs, paddingHorizontal: space.sm }}>
+    <StatusDot theme={theme} tone={feed.offline ? "danger" : feed.scanning ? "info" : error ? "warning" : nextScanAt ? "success" : "muted"} />
+    <View style={{ minWidth: 0, flexShrink: 1 }}>
+      <Text numberOfLines={1} style={style}>{status}</Text>
+      {!!summary && <Text numberOfLines={1} style={style}>{summary}</Text>}
+    </View>
   </View>;
 }
 
@@ -318,7 +341,7 @@ export function DesignInbox({ theme, feed, width }: Controls & { width: number }
     open(undefined);
     feed.clear();
   }
-  const { snapshot, offline, disabled, busy } = feed;
+  const { snapshot, offline, disabled, scanning } = feed;
   const failure = offline && <Notice theme={theme} tone="danger" message={offline}>
     <Button theme={theme} label="重试" onPress={feed.retry} />
   </Notice>;
@@ -360,9 +383,10 @@ export function DesignInbox({ theme, feed, width }: Controls & { width: number }
              if ("proposal" in target) select(target.proposal);
              else if ("material" in target) inspect(target.material);
              else open(target.lesson);
-           }} scanError={snapshot?.radar.error} tools={<>
+           }} scanError={scanning ? undefined : snapshot?.radar.error} tools={<>
              {snapshot && <SyncStatus theme={theme} feed={feed} width={width} />}
-             <Button theme={theme} label="立即扫描" icon="Radar" size="sm" disabled={disabled} busy={busy === "scan"} showBusyIndicator onPress={feed.scan} />
+             <Button theme={theme} label="立即扫描" icon="Radar" size="sm" disabled={disabled || !snapshot || scanning}
+               busy={scanning} showBusyIndicator onPress={feed.scan} />
            </>} /> : <Preferences {...common} visual={visual} model={preferences} />}
       </Page>}
   </Frame>;

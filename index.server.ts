@@ -92,7 +92,7 @@ export default function contribute(server: PluginServerContext) {
   registerVisual(server, designAI);
   const radar = new Radar(inbox, designAI);
   registerDesignInbox(server, inbox, {
-    ...proposalActions(inbox, designAI), scan: force => radar.scan(force), reschedule: () => radar.reschedule(),
+    ...proposalActions(inbox, designAI), startScan: force => radar.start(force), reschedule: () => radar.reschedule(),
   });
   radar.reschedule();
   const cleanupFactory = registerFactory(server, {

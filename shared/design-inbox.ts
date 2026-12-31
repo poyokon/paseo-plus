@@ -69,17 +69,26 @@ export const proposal = z.strictObject({
   appliedAt: z.iso.datetime().optional(), appliedPath: text.optional(),
 });
 export type Proposal = z.infer<typeof proposal>;
-export const inboxSnapshot = z.strictObject({
+const storedInbox = z.strictObject({
   settings: designSettings,
   items: z.array(proposal),
   radar: z.strictObject({ lastScan: z.iso.datetime().optional(), nextScanAt: z.iso.datetime().optional(), error: text.optional() }),
+});
+export const inboxSnapshot = storedInbox.extend({
+  radar: storedInbox.shape.radar.extend({
+    progress: z.strictObject({
+      startedAt: z.iso.datetime(), completed: z.int().nonnegative(), total: z.int().nonnegative(),
+      activeSources: z.array(designSource.shape.name),
+    }).optional(),
+    result: z.strictObject({ added: z.int().nonnegative(), failed: z.int().nonnegative(), total: z.int().nonnegative() }).optional(),
+  }),
 });
 export type InboxSnapshot = z.infer<typeof inboxSnapshot>;
 const empty = z.strictObject({});
 const inboxEvent = z.union([inboxSnapshot, z.strictObject({ error: text })]);
 export type InboxEvent = z.infer<typeof inboxEvent>;
 export const watchInbox = defineSubscription({ name: "design-inbox.watch", input: z.strictObject({ attempt: z.int().optional() }), event: inboxEvent });
-export const scanInbox = defineRpc({ name: "design-inbox.scan-now", input: empty.extend({ force: z.boolean().optional() }), output: z.object({ added: z.int() }) });
+export const scanInbox = defineRpc({ name: "design-inbox.scan-now", input: empty.extend({ force: z.boolean().optional() }), output: z.strictObject({ started: z.boolean() }) });
 export const updateInbox = defineRpc({ name: "design-inbox.update-settings", input: designSettings.extend({ sources: sources.optional(), sourceStates: designSettings.shape.sourceStates.optional() }), output: designSettings });
 export const listInbox = defineRpc({ name: "design-inbox.list", input: empty, output: inboxSnapshot });
 const selection = z.strictObject({ id: text, revision: z.int().nonnegative() });
@@ -93,7 +102,7 @@ export const refineProposal = defineRpc({
   input: z.union([selection.extend({ feedback: text.max(500).regex(/^[^\r\n]+$/) }), selection.extend({ restore: z.literal(true) })]),
   output: proposal,
 });
-export const inboxFile = inboxSnapshot.extend({
+export const inboxFile = storedInbox.extend({
   version: z.literal(1), suppressed: z.array(text),
 }).refine(({ items, suppressed }) =>
   new Set(items.map(item => item.id)).size === items.length &&
