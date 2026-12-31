@@ -793,7 +793,7 @@ export function BotForm({
   });
   const workspaces = useWorkspaces({
     hosts: [hostId],
-    where: (ws) => advancedOpen && workspacesVisible && !ws.background && allowsBotProject(draft.scope, ws.project.id),
+    where: (ws) => advancedOpen && workspacesVisible && !ws.background && allowsBotProject(draft.scope, ws.project?.id ?? null),
   });
   const catalog = useBotRuntimeCatalog(hostId, draft.runtime.provider, customProvider);
   const matchedModel = !customProvider && catalog.matchedProvider

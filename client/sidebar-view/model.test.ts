@@ -2027,7 +2027,7 @@ function chatGroups(id: string, day: number, overrides: Partial<ChatAgent> = {})
     workspace: { kind: "workspace", id: "shared", hostId: "h", key: "h/shared" },
     parentAgentId: null, parentAgent: null, provider: "codex", backgroundWork: { count: 0 },
     requiresAttention: false, attentionReason: null, metadata: {}, cwd: "", currentModeId: null,
-    model: null, thinkingOptionId: null,
+    model: null, thinkingOptionId: null, lastUsage: null, sessionMetrics: [], pendingPermissions: [],
     id, ref, hostId: "h", workspaceId: "shared", title: id, status: "idle", background: false,
     createdAt: date, updatedAt: date, lastActivityAt: date, labels: { "paseo-bots.bot": "b" },
     ...overrides,

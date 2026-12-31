@@ -606,8 +606,9 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
       if (!projectDisplayNameOverride && workspace.projectDisplayName && workspace.projectDisplayName !== "bot-workspaces") {
         metaParts.push(workspace.projectDisplayName);
       }
-    } else if (projectDisplayNameOverride ?? workspace.projectDisplayName) {
-      metaParts.push(projectDisplayNameOverride ?? workspace.projectDisplayName);
+    } else {
+      const name = projectDisplayNameOverride ?? workspace.projectDisplayName;
+      if (name) metaParts.push(name);
     }
   }
   if (hostLabel) {

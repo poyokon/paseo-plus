@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import type { PluginHookContext, PluginHookEvents, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHookContext, PluginHookPayload, PluginServerContext } from "@getpaseo/plugin/server";
 import type { AutoReviewOptions } from "./feature";
 import type { PermissionBeforeDecision } from "../permission-hook";
 import type { LocalChecks } from "../factory/local-checks";
@@ -120,7 +120,7 @@ function fixture(
       return () => handlers.delete(name);
     },
   } as unknown as PluginServerContext;
-  const event: PluginHookEvents["agent.permission.before"] = {
+  const event: PluginHookPayload<"agent.permission.before"> = {
     agent: { id: "agent", cwd, workspaceId: "ws", parentAgentId: null, title: null, provider: "antigravity", background: false, metadata: {} },
     request: command("paseo plugin ls"),
   };

@@ -87,8 +87,8 @@ async function resolveSource(paseo: Paseo, input: Capture, options: Options, cal
   const workspaceTitle = clean(workspace.title || workspace.name || "");
   const source: TodoSource = {
     kind: botId ? "bot" : "workspace", botId, botName: bot ? clean(bot.name) : upstream,
-    agentId, workspaceId, workspaceTitle, projectId: workspace.projectId,
-    projectName: clean(workspace.projectCustomName || workspace.projectDisplayName || workspace.projectId),
+    agentId, workspaceId, workspaceTitle, projectId: workspace.projectId ?? undefined,
+    projectName: clean(workspace.projectCustomName || workspace.projectDisplayName || workspace.projectId || ""),
     branch: clean(workspace.gitRuntime?.currentBranch || "") || undefined,
   };
   return { agent, source, settings, clean, workspaceTitle };

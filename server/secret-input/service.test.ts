@@ -20,6 +20,7 @@ registerHooks({
     return next(specifier, context);
   },
 });
+const { testNotifications } = await import("../../test-support/plugin-context");
 
 const [
   { createSecretAgentTools, registerSecretInput, SECRET_INPUT_PROMPT_MARKER },
@@ -51,6 +52,7 @@ function createToolContext(agentId: string, cwd: string): AgentToolContext {
   return {
     agent,
     paseo: {} as AgentToolContext["paseo"],
+    notifications: testNotifications,
     signal: new AbortController().signal,
   };
 }

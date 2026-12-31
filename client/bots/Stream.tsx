@@ -1,8 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useSettings } from "@getpaseo/plugin/client";
-import * as HostUI from "@getpaseo/plugin/client/ui";
-import { Markdown, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useMemo, useRef, useState, type ComponentType } from "react";
+import { AgentChat as NativeChat, Markdown, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { parseFactoryCard } from "../../shared/factory-card";
 import { parseChoicesBlock, type NormalizedChoicesSpec } from "../../shared/quick-choices";
@@ -19,9 +18,6 @@ import { FindBar } from "./FindBar";
 import { canFork } from "./chat-stream";
 import { quoteMessage } from "./logic";
 
-const NativeChat = (HostUI as typeof HostUI & {
-  AgentChat?: ComponentType<{ agentId: string; hostId: string; composer: false }>;
-}).AgentChat;
 const modes: { value: ChatDisplay; label: string; description: string }[] = [
   { value: "full", label: "完整", description: "逐条显示工具调用和回复" },
   { value: "collapseToolCalls", label: "折叠工具调用", description: "合并连续的工具调用" },

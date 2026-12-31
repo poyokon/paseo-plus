@@ -171,7 +171,8 @@ const INDICATOR_PRIORITY: Readonly<Record<WorkspaceIndicator, number>> = {
   needs_input: 1,
   attention: 2,
   running: 3,
-  done: 4,
+  waiting: 4,
+  done: 5,
 };
 
 const UNREAD_PRIORITY: Readonly<Record<WorkspaceIndicator, number>> = {
@@ -179,7 +180,8 @@ const UNREAD_PRIORITY: Readonly<Record<WorkspaceIndicator, number>> = {
   failed: 1,
   attention: 2,
   running: 3,
-  done: 4,
+  waiting: 4,
+  done: 5,
 };
 
 const TEXT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
@@ -411,7 +413,7 @@ export function botWorkspaceSearchMeta<T extends WorkspaceSearchInput & {
 ): T {
   const bot = resolveWorkspaceBot(ws, lookup, botHostId);
   const displayName = resolveBotProjectDisplayName(
-    { hostId: ws.hostId, displayName: ws.projectDisplayName, rootPath: ws.projectRootPath },
+    { hostId: ws.hostId, displayName: ws.projectDisplayName ?? "", rootPath: ws.projectRootPath },
     index,
     botHostId,
   );

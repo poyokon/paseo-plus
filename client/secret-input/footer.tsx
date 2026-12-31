@@ -1,6 +1,5 @@
 import { OperationApproval } from "./approval";
-import type { ComponentType } from "react";
-import type { PluginClientContext, PluginHostProps } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginChatFooterItemProps as Props } from "@getpaseo/plugin/client";
 import { useWorkspaceLayout } from "@getpaseo/plugin/client";
 import { View } from "react-native";
 import { Card } from "../ui/primitives";
@@ -9,12 +8,7 @@ import { PasswordLibrary } from "./password-library";
 import { useAgentSecrets } from "./store";
 import { SECRET_INPUT_PANEL_ID } from "../../shared/secret-input";
 
-type Props = PluginHostProps & { agentId: string; workspaceId?: string };
-type Client = PluginClientContext & {
-  addChatFooterItem?(item: { id: string; Component: ComponentType<Props> }): () => void;
-};
-
-export function registerCredentialFooter(client: Client) {
+export function registerCredentialFooter(client: PluginClientContext) {
   return client.addChatFooterItem?.({ id: "credential-request", Component: Footer }) ?? (() => {});
 }
 

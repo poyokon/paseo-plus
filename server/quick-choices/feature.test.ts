@@ -18,6 +18,7 @@ const loader = registerHooks({
     return next(specifier, context);
   },
 });
+const { openCapabilities } = await import("../../test-support/plugin-context");
 after(() => {
   loader.deregister();
 });
@@ -29,7 +30,7 @@ const [
 
 type SettingsState = PluginSettingsState<typeof quickChoicesSettingsSchema>;
 
-function makeRequest(overrides?: Partial<PluginSessionOpenRequest> & {
+function makeRequest(overrides?: Partial<Omit<PluginSessionOpenRequest, "capabilities">> & {
   capabilities?: { appendSystemPrompt?: boolean };
   parentAgentId?: string | null;
   internal?: boolean;
@@ -53,6 +54,7 @@ function makeRequest(overrides?: Partial<PluginSessionOpenRequest> & {
     env: {},
     mcpServers: {},
     ...overrides,
+    capabilities: openCapabilities(overrides?.capabilities),
   };
 }
 

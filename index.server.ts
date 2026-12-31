@@ -103,9 +103,10 @@ export default function contribute(server: PluginServerContext) {
       if (candidates.length) return inbox.collect(candidates);
     },
   });
-  const botCleanup = registerBotCleanup(server, async id => cleanupBots.bridge.resolveBotById?.(id), cleanupFactory.cleanBotTask);
+  const botCleanup = registerBotCleanup(server, async id => cleanupBots.bridge.resolveBotById?.(id),
+    cleanupFactory.cleanBotTask, undefined, upstream);
   const cleanupSupervisor = registerSupervisorWorkspaces(server, cleanupFactory.archiveSupervisor, undefined,
-    cleanupBots.bridge.resolveBotForAgent, botCleanup);
+    cleanupBots.bridge.resolveBotForAgent, botCleanup, upstream);
   const stopBotRouting = cleanupBots.subscribe(cleanupFactory.refreshBotNotifications);
   const cleanupSidebarPending = registerSidebarPending(server, cleanupBots.isInspection, undefined, cleanupSupervisor.observe);
   const cleanupQuickChoices = registerQuickChoices(server);

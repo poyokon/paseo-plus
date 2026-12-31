@@ -21,6 +21,7 @@ import type {
 } from "./tools";
 
 const loader = registerLocalTs();
+const { testNotifications, hookIdentity, openCapabilities } = await import("../../test-support/plugin-context");
 
 const { BOT_ID_METADATA_KEY, botRecordSchema } = await import("../../shared/bots");
 const { createBotAutonomy } = await import("../bots/autonomy");
@@ -67,18 +68,20 @@ function makeToolContext(agentId = "agent-1", workspaceId: string | null = "ws-1
         }),
       },
     } as unknown as AgentToolContext["paseo"],
+    notifications: testNotifications,
     signal: new AbortController().signal,
   };
 }
 
 function makeHookContext(): PluginHookContext {
   return {
+    ...hookIdentity,
     paseo: {} as PluginHookContext["paseo"],
     signal: new AbortController().signal,
   };
 }
 
-type OpenRequestOverrides = Partial<PluginSessionOpenRequest> & {
+type OpenRequestOverrides = Partial<Omit<PluginSessionOpenRequest, "capabilities">> & {
   capabilities?: { appendSystemPrompt?: boolean };
   parentAgentId?: string | null;
 };
@@ -104,6 +107,7 @@ function makeOpenRequest(
     env: {},
     mcpServers: {},
     ...overrides,
+    capabilities: openCapabilities(overrides?.capabilities),
   };
 }
 

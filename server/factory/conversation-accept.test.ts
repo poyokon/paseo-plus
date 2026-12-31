@@ -9,6 +9,7 @@ import type { FactoryDelivery, FactoryRun } from "../../shared/factory";
 import type { DeliverRunInput } from "./delivery";
 
 const loader = registerLocalTs();
+const { testNotifications, hookIdentity, openCapabilities } = await import("../../test-support/plugin-context");
 after(() => {
   loader.deregister();
 });
@@ -57,6 +58,7 @@ function makeToolContext(paseo: AgentToolContext["paseo"], agentId = OWNER_AGENT
   return {
     agent: { id: agentId, workspaceId, parentAgentId: null, provider: "codex", cwd: "/tmp/offline-sup", title: "Supervisor", background: false, metadata: {} },
     paseo,
+    notifications: testNotifications,
     signal: new AbortController().signal,
   };
 }
@@ -140,11 +142,12 @@ async function createOfflineHarness(t: TestContext, initialRun: FactoryRun, clea
 
   const hook = createFactoryOpenHook(runner.getToolHandlers());
   const openReq: PluginSessionOpenRequest = {
+    capabilities: openCapabilities(),
     agentId: OWNER_AGENT, workspaceId: OWNER_WS, provider: "codex", cwd: "/tmp/offline-sup",
     reason: "create", purpose: "interactive", title: "Supervisor", background: false,
     labels: {}, metadata: {}, tools: [], env: {}, mcpServers: {},
   };
-  const hookCtx: PluginHookContext = { paseo: paseo as unknown as PluginHookContext["paseo"], signal: new AbortController().signal };
+  const hookCtx: PluginHookContext = { ...hookIdentity, paseo: paseo as unknown as PluginHookContext["paseo"], signal: new AbortController().signal };
   const injected = await hook({ request: openReq }, hookCtx);
   assert.ok(injected, "normal supervisor session must receive injected factory tools");
   assert.ok(injected.appendSystemPrompt?.some((chunk) => chunk.includes(FACTORY_AUTOPILOT_PROMPT_MARKER)));

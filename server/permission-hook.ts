@@ -1,6 +1,6 @@
-import type { PluginHookContext, PluginHookEvents, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHookContext, PluginHookPayload, PluginServerContext } from "@getpaseo/plugin/server";
 
-export type PermissionBeforeEvent = PluginHookEvents["agent.permission.before"];
+export type PermissionBeforeEvent = PluginHookPayload<"agent.permission.before">;
 
 export type PermissionBeforeDecision =
   | { type: "allow" }

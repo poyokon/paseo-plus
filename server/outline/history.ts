@@ -10,11 +10,7 @@ export type Timeline = Handle["timeline"];
 type Page = Awaited<ReturnType<Timeline["refetch"]>>;
 type Message = Pick<Page["entries"][number], "seqStart" | "seqEnd" | "turnId" | "item">;
 
-type IndexedTimeline = Timeline & {
-  listPrompts?(): Promise<{ prompts: { seq: number; preview: string }[] }>;
-};
-
-export async function previewTurns(timeline: IndexedTimeline, signal: AbortSignal): Promise<Turn[] | undefined> {
+export async function previewTurns(timeline: Timeline, signal: AbortSignal): Promise<Turn[] | undefined> {
   if (!timeline.listPrompts) return;
   try {
     const { prompts } = await withAbort(timeline.listPrompts(), signal);
