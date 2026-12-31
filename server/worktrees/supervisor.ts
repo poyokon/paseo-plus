@@ -359,7 +359,7 @@ export function registerSupervisorWorkspaces(
         !!issued.local === (ws.workspaceKind !== "worktree") &&
         issued.botId === ws.metadata?.[TASK_BOT] && ws.metadata?.[CREATION_KEY] === key &&
         issued.caller === ws.metadata[SUPERVISOR_AGENT] && issued.parent === ws.parentWorkspaceId &&
-        (!issued.branch || ws.gitRuntime?.currentBranch === issued.branch) && ws.workspaceDirectory === workspace.cwd) {
+        (!issued.branch || (ws.gitRuntime ? ws.gitRuntime.currentBranch : ws.branch) === issued.branch) && ws.workspaceDirectory === workspace.cwd) {
         await grants.put({ local: issued.local, botId: issued.botId, revision: config.revision, id: ws.id, proof, checkout: issued.checkout, prNumber: issued.prNumber,
           closedTasks: issued.closedTasks, deleteBranch: issued.deleteBranch });
       }
