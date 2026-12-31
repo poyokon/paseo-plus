@@ -13,8 +13,8 @@ const { proposalActions } = await import("./actions");
 const { Radar } = await import("./radar");
 const { learn } = await import("./learning");
 const { DEFAULT_NEXT_PROMPT_SETTINGS } = await import("../../shared/next-prompt");
-const { publicAddress } = await import("./source");
-const { designSource } = await import("../../shared/design-inbox");
+const { publicAddress, selectSourceAddress } = await import("./source");
+const { designSource, defaultSources } = await import("../../shared/design-inbox");
 loader.deregister();
 
 const readNextPromptSettings = async () => DEFAULT_NEXT_PROMPT_SETTINGS;
@@ -90,6 +90,68 @@ test("legacy settings hydrate six sources, preserve history and reject unsafe or
   assert.deepEqual((await new InboxStore().list()).settings.sources, [source]);
   await store.update({ ...settings, sources: [] });
   assert.deepEqual((await new InboxStore().list()).settings.sources, []);
+});
+
+test("Fake-IP requires an exact built-in HTTPS page and a consistent DNS answer", () => {
+  const choose = (url: string, ...ips: string[]) =>
+    selectSourceAddress(new URL(url), ips.map(address => ({ address })));
+  const fake = "198.18.1.20";
+  assert.equal(publicAddress(fake), false);
+  for (const { url } of defaultSources) {
+    assert.equal(choose(url, fake, "198.19.0.1"), fake);
+    for (const other of [url + "/more", url + "?other", url.replace("https:", "http:"),
+      url.replace(/^(https:..[^/]+)/, "$1:444"), url.replace("https://", "https://user@")]) {
+      assert.throws(() => choose(other, fake), /Fake-IP/);
+    }
+    assert.throws(() => choose(url), /拦截/);
+    for (const ip of ["127.0.0.1", "169.254.169.254", "10.0.0.1", "::1", "::ffff:198.18.1.20", "192.0.2.1"]) {
+      assert.throws(() => choose(url, ip), /拦截/);
+      assert.throws(() => choose(url, fake, ip), /拦截/);
+      assert.throws(() => choose(url, "1.1.1.1", ip), /拦截/);
+    }
+    assert.throws(() => choose(url, fake, "1.1.1.1"), /拦截/);
+  }
+  assert.throws(() => choose("https://developer.apple.com.example.org/", fake), /Fake-IP/);
+  assert.equal(choose("https://example.org/", "1.1.1.1", "8.8.8.8"), "1.1.1.1");
+});
+
+test("scheduled learning recovers after failed scans and persists candidates without auto-applying", async t => {
+  const { store, file, target } = await isolated(t);
+  const { settings } = await store.list();
+  const stale = "2025-01-01T00:00:00.000Z";
+  const sourceStates = Object.fromEntries(settings.sources.map(({ id }) =>
+    [id, { lastCheckedAt: stale, addedCount: 0, status: "error", error: "解析失败" }]));
+  await writeFile(file, JSON.stringify({ version: 1, items: [], suppressed: [],
+    settings: { ...settings, sourceStates }, radar: { lastScan: stale } }));
+  const entry = learn("review", ["工具栏按钮重叠"])[0];
+  let calls = 0;
+  const radar = new Radar(store, { readNextPromptSettings, fetcher: async () => "设计规范", complete: async () => {
+    calls++;
+    return [JSON.stringify({ proposals: [{ ...entry.draft, diffSummary: "工具栏按钮需要换行。" }] })];
+  } });
+  const stop = new AbortController();
+  t.after(() => { stop.abort(); return radar.close(); });
+  await new Promise<void>((resolve, reject) => {
+    const limit = setTimeout(() => reject(new Error("scheduled scan timed out")), 5000);
+    store.subscribe(async event => {
+      if ("radar" in event && event.radar.lastScan !== stale) {
+        clearTimeout(limit);
+        resolve();
+      }
+    }, stop.signal);
+    radar.reschedule();
+  });
+  const state = await new InboxStore().list();
+  assert.equal(calls, settings.sources.length);
+  assert.equal(state.radar.error, undefined);
+  assert.ok(state.radar.nextScanAt && state.radar.lastScan && state.radar.nextScanAt > state.radar.lastScan);
+  assert.equal(state.items.length, 1);
+  assert.equal(state.items[0].status, "pending");
+  assert.equal(state.items[0].source.kind, "external-radar");
+  await assert.rejects(readFile(target), { code: "ENOENT" });
+  await radar.scan();
+  assert.equal(calls, settings.sources.length);
+  assert.ok(Object.values((await store.list()).settings.sourceStates).every(s => s.status === "unchanged"));
 });
 
 test("radar cleans, deduplicates, coalesces, skips unchanged bodies and isolates failures", async t => {
