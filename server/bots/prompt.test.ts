@@ -251,6 +251,61 @@ test("upstream opens preserve shared prompts and factory cards while excluding h
   }
 });
 
+test("engineering guidance prefers installed skills and only falls back on missing paths", async t => {
+  const { engineeringGuidance } = await import("../engineering-skills");
+  const { mkdir, writeFile, symlink, link, rm } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const name = "project-goals";
+  const root = await skillHome(t, [name]);
+  const entry = (prefix: string, mapped = false) =>
+    join(root, "../..", prefix, mapped ? "poyokon-" + name : name, "SKILL.md");
+  const codex = entry(".codex/plugins/poyokon/skills");
+  const claude = entry(".claude/plugins/poyokon/skills");
+  const agy = entry(".gemini/config/skills", true);
+  const read = () => engineeringGuidance([name]);
+  const add = async (file: string, declared: string, body: string) => {
+    await mkdir(join(file, ".."), { recursive: true });
+    await writeFile(file, "---\nname: " + declared + "\n---\n" + body);
+  };
+  const unavailable = async () => {
+    const text = await read();
+    assert.match(text, /project-goals:unavailable/);
+    assert.doesNotMatch(text, /:loaded|fixture-body|body-/);
+    assert.ok(!text.includes(root));
+  };
+  await add(agy, name, "body-wrong");
+  await unavailable();
+  await add(agy, "poyokon-" + name, "body-agy");
+  assert.match(await read(), /project-goals:loaded\]\nbody-agy$/);
+  await add(claude, name, "body-claude");
+  assert.match(await read(), /body-claude$/);
+  await add(codex, name, "body-codex");
+  assert.match(await read(), /body-codex$/);
+  await add(codex, name, "body-" + "x".repeat(32768));
+  await unavailable();
+  await add(codex, name, "body-{{secret:example}}");
+  await unavailable();
+  await rm(codex);
+  await link(claude, codex);
+  await unavailable();
+  await rm(codex);
+  await symlink(claude, codex);
+  await unavailable();
+  await rm(codex);
+  await symlink(codex + ".missing", codex);
+  await unavailable();
+  await rm(codex);
+  const codexDir = join(codex, "..");
+  await rm(codexDir, { recursive: true });
+  await symlink(codexDir + ".missing", codexDir);
+  await unavailable();
+  await rm(codexDir);
+  assert.match(await read(), /body-claude$/);
+  await rm(claude);
+  await rm(agy);
+  assert.deepEqual(deliveredSkills(await read()), [name]);
+});
+
 test("interactive Plus and enabled upstream Bots read only on demand and recheck live access", async t => {
   const root = await skillHome(t, ["project-goals"]);
   const { mkdir, writeFile, symlink, link, rm } = await import("node:fs/promises");
