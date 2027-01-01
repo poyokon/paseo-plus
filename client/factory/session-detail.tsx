@@ -559,7 +559,7 @@ export function FactorySessionDetailView({
   const isRunning = session.isActive && !readOnly;
   const dispatch = node?.dispatch;
   const reused = dispatch && run.dispatches?.some(item =>
-    item.agentId === session.agentId && item.executionId !== dispatch.executionId);
+    item.agentId.trim() === session.agentId && item.executionId !== dispatch.executionId);
   const start = reused ? Date.parse(dispatch.startedAt) : null;
   const end = node?.nextDispatchAt ? Date.parse(node.nextDispatchAt) : Infinity;
 

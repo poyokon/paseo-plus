@@ -2283,14 +2283,36 @@ test("岗位树保留每轮派发，合并实时状态和分片，排除源会�
   assert.equal(tree.groups[2].nodes[0].historical, true);
   assert.match(tree.groups[2].nodes[1].marker!, /模型切换.*推理升档/);
   assert.equal(tree.groups[3].nodes.length, 2);
+  assert.equal(tree.groups[3].nodes[1].marker, "");
   assert.equal(tree.defaultNode.shard?.id, "s1");
   assert.equal(tree.nodes.some(n => n.session?.agentId === "source"), false);
   assert.equal(buildRunProgress(run).stages[0].agentId, "plan");
   assert.equal(systemAuditEvents(run).length, 4);
   const done = { ...run, phase: "done" as const, status: "done" as const };
   assert.equal(buildSessionTree(done).defaultNode.session?.agentId, "reviewer");
-  const idle = { ...run, activeAgentId: null, status: "ready" as const };
+  const idle = { ...run, phase: "review" as const, activeAgentId: null, status: "ready" as const };
   assert.equal(buildSessionTree(idle, undefined, new Map([["new", { id: "new", status: "error" }]])).defaultNode.session?.agentId, "new");
+  const staleLive = new Map([
+    ["old", { id: "old", status: "error", model: "live-override", updatedAt: "2026-12-17T09:59:00.000Z" }],
+  ]);
+  const idleWithStale = buildSessionTree({
+    ...idle,
+    reviewShards: [{ ...run.reviewShards![0], status: "approved" }],
+  }, undefined, staleLive);
+  const oldNode = idleWithStale.groups[2].nodes[0];
+  assert.equal(oldNode.session?.status, "idle");
+  assert.equal(oldNode.session?.isActive, false);
+  assert.equal(oldNode.session?.modelLabel, "m1（请求） · medium（请求）");
+  assert.equal(oldNode.session?.updatedAt, dispatch.startedAt);
+  assert.equal(idleWithStale.defaultNode.session?.agentId, "reviewer");
+  const runningAdvisor = buildSessionTree({
+    ...run,
+    activeAgentId: "advisor",
+    status: "running",
+    reviewShards: [{ ...run.reviewShards![0], status: "approved" }],
+  }, undefined, new Map([["advisor", { id: "advisor", status: "running", model: "live-advisor" }]]));
+  assert.equal(runningAdvisor.defaultNode.session?.agentId, "advisor");
+  assert.equal(runningAdvisor.defaultNode.session?.isActive, true);
   assert.deepEqual(buildSessionTree(makeRun("empty", { leadAgentId: null, activeAgentId: null, slotAgentIds: {} }))
     .groups.map(group => group.label), ["系统审计"]);
 });

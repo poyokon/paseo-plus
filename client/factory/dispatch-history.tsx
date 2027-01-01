@@ -115,7 +115,7 @@ export function DispatchAudit({ theme, run }: { theme: PluginTheme; run: Factory
                     (item.itemIds?.length ? " · " + item.itemIds.join(", ") : ""),
                   item.role, item.model + " → " + (item.observedModel || "—"),
                   (item.effort || "—") + " → " + (item.observedEffort || "—"), item.reason,
-                  item.quotaPct == null ? "—" : item.quotaPct + "%",
+                  item.quotaPct == null ? "—" : Number(item.quotaPct.toFixed(1)) + "%",
                   item.finishedAt ? formatDurationMs(Date.parse(item.finishedAt) - Date.parse(item.startedAt)) : active ? "执行中" : "—",
                   (item.inputTokens ?? "—") + " / " + (item.outputTokens ?? "—"),
                 ])}

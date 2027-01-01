@@ -3073,15 +3073,17 @@ export function buildSessionTree(run: FactoryRun, sessions: readonly RunSessionI
       const latestExecution = item ? item === dispatches.at(-1)
         : slot === (run.activeSlot ?? (run.phase === "prepare" ? "planner" : "builder"));
       const current = run.activeAgentId ? run.activeAgentId === id : latestExecution && !shard;
-      if (current && run.status === "running") {
-        session = { ...session, status: "running", statusLabel: "运行中", tone: "info", isActive: true };
-      }
-      session = applyLiveAgentToSession(session, live.get(id));
-      if (current && run.status === "failed") {
-        session = { ...session, status: "error", statusLabel: "出错", tone: "danger", isActive: false };
-      } else if (isFactoryPermissionWaiting(run) && (run.permissionWaitingAgentIds?.includes(id) ?? current)
-        && session.status !== "waiting") {
-        session = { ...session, status: "waiting", statusLabel: "待授权", tone: "warning", isActive: false };
+      if (!historical || (current && !item?.finishedAt)) {
+        if (current && run.status === "running") {
+          session = { ...session, status: "running", statusLabel: "运行中", tone: "info", isActive: true };
+        }
+        session = applyLiveAgentToSession(session, live.get(id));
+        if (current && run.status === "failed") {
+          session = { ...session, status: "error", statusLabel: "出错", tone: "danger", isActive: false };
+        } else if (isFactoryPermissionWaiting(run) && (run.permissionWaitingAgentIds?.includes(id) ?? current)
+          && session.status !== "waiting") {
+          session = { ...session, status: "waiting", statusLabel: "待授权", tone: "warning", isActive: false };
+        }
       }
     }
     nodes.push({ key: item ? "dispatch:" + item.executionId : "agent:" + id,
@@ -3099,7 +3101,7 @@ export function buildSessionTree(run: FactoryRun, sessions: readonly RunSessionI
       ? current : { agentId: id, slot: item.slot, title: item.role, roleLabel, status: "idle", tone: "muted",
         statusLabel: item.finishedAt ? "已结束" : "待命", isActive: false, modelLabel: dispatchLabel(item),
         summary: null, updatedAt: item.finishedAt ?? item.startedAt, eventCount: 0, shard };
-    add(base, item, dispatchChange(previous.get(item.slot), item));
+    add(base, item, item.advisory ? "" : dispatchChange(previous.get(item.slot), item));
     if (!item.advisory) previous.set(item.slot, item);
   }
   for (const session of sessions) {
@@ -3119,11 +3121,13 @@ export function buildSessionTree(run: FactoryRun, sessions: readonly RunSessionI
   }
   const workers = nodes.filter(node => node.session && !node.dispatch?.advisory);
   const latest = workers.findLast(node => node.session?.slot === "reviewer" || node.session?.slot === "builder");
-  const active = !isTerminalRun(run) ? nodes.findLast(node => node.session && run.permissionWaitingAgentIds?.includes(node.session.agentId))
-    ?? nodes.findLast(node => node.session?.agentId === run.activeAgentId &&
+  const liveEligible = (node: SessionTreeNode) =>
+    !node.historical || (Boolean(run.activeAgentId) && node.session?.agentId === run.activeAgentId && !node.dispatch?.finishedAt);
+  const active = !isTerminalRun(run) ? nodes.findLast(node => node.session && liveEligible(node) && run.permissionWaitingAgentIds?.includes(node.session.agentId))
+    ?? nodes.findLast(node => node.session?.agentId === run.activeAgentId && liveEligible(node) &&
       ["running", "waiting", "error"].includes(node.session.status))
-    ?? nodes.findLast(node => node.session?.status === "running" || node.session?.status === "waiting")
-    ?? nodes.findLast(node => node.session?.status === "error") : undefined;
+    ?? nodes.findLast(node => liveEligible(node) && (node.session?.status === "running" || node.session?.status === "waiting"))
+    ?? nodes.findLast(node => liveEligible(node) && node.session?.status === "error") : undefined;
   const groups = sessionGroups.map(label => ({ label, nodes: nodes.filter(node => node.group === label) }))
     .filter(group => group.nodes.length);
   return { nodes, groups, defaultNode: active ?? latest ?? workers.at(-1) ?? nodes.findLast(n => n.session) ?? nodes.at(-1)! };
