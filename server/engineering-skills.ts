@@ -10,7 +10,28 @@ export type EngineeringSkill = typeof names[number];
 async function readEntry(name: EngineeringSkill) {
   const home = homedir();
   if (!names.includes(name) || !isAbsolute(home)) return;
-  const path = join(await realpath(home), ".agents", "skills", name, "SKILL.md");
+  const root = await realpath(home);
+  const sources = [
+    [".codex/plugins/poyokon/skills", name],
+    [".claude/plugins/poyokon/skills", name],
+    [".gemini/config/skills", "poyokon-" + name],
+    [".agents/skills", name],
+  ] as const;
+  source: for (const [directory, declaredName] of sources) {
+    let path = root;
+    for (const part of [...directory.split("/"), declaredName, "SKILL.md"]) {
+      path = join(path, part);
+      const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (!info) continue source;
+      if (info.isSymbolicLink()) return;
+    }
+    return readBody(path, declaredName);
+  }
+}
+
+async function readBody(path: string, name: string) {
   if (await realpath(path) !== path) return;
   const expected = await lstat(path);
   if (!expected.isFile() || expected.nlink !== 1 || expected.size > 32_768) return;

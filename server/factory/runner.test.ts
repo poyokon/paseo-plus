@@ -17240,7 +17240,7 @@ test("design receipt shard finalization keeps rejection reasons, verifies assign
 
 test("engineering skills follow actual routing and effective scope across new runs, rework and revisions", async t => {
   const dir = await makeTempDir(t);
-  const root = await skillHome(t, ["design-principles", "empirical-research", "project-goals"]);
+  const root = await skillHome(t, ["design-principles", "empirical-research", "project-goals"], "codex");
   const store = new FactoryStore(join(dir, "runs.json"));
   let rework = false;
   const { paseo, sentPrompts } = createFakePaseo(() => runner.getToolHandlers(),
