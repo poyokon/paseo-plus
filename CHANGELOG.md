@@ -1,5 +1,64 @@
 # Changelog
 
+## [1.1.0](https://github.com/poyokon/paseo-plus/compare/v1.0.0...v1.1.0) (2027-01-01)
+
+
+### Features
+
+* add multi-host support across dashboard, factory, todos and fix client host isolation ([#231](https://github.com/poyokon/paseo-plus/issues/231)) ([2566d21](https://github.com/poyokon/paseo-plus/commit/2566d219fa654bd6eac6cb634508f1410eb2c79b))
+* **auto-review:** adapt to Paseo 0.23.0 blocking permission hooks and harden review paths ([#244](https://github.com/poyokon/paseo-plus/issues/244)) ([dbd82f5](https://github.com/poyokon/paseo-plus/commit/dbd82f5508495eba5ec6e7e9cd0a6929fb5cd9e8))
+* **bots:** add minimal external adapter for upstream paseo-bots ([#227](https://github.com/poyokon/paseo-plus/issues/227)) ([379c6a2](https://github.com/poyokon/paseo-plus/commit/379c6a2b90beb192a619f81d701f4c6b07486c45))
+* **bots:** simplify late draft receipts, group sidebar drafts, and compact closed receipts ([#250](https://github.com/poyokon/paseo-plus/issues/250)) ([1b011f8](https://github.com/poyokon/paseo-plus/commit/1b011f8d141773f36decba98ce4861170a80f617))
+* **credentials:** add a searchable password library with PIN unlock ([#260](https://github.com/poyokon/paseo-plus/issues/260)) ([af80974](https://github.com/poyokon/paseo-plus/commit/af80974fd4306791467d857270ca1a7c776dd3e9))
+* **credentials:** request saves and single-use access in chat ([#262](https://github.com/poyokon/paseo-plus/issues/262)) ([bdc29a2](https://github.com/poyokon/paseo-plus/commit/bdc29a22d8215bc0fa817996c19eab6acd226333))
+* **design-inbox:** add discovery, a searchable library and scoped design preferences ([#264](https://github.com/poyokon/paseo-plus/issues/264)) ([1a9723d](https://github.com/poyokon/paseo-plus/commit/1a9723d4de86b4f355aa6106aa46c47a1bf46da2))
+* **design-inbox:** promote Design Learning Inbox to standalone sidebar screen ([9ac143b](https://github.com/poyokon/paseo-plus/commit/9ac143be762b4a0e3bc42630bd6fc5c8b44ab224))
+* **design-inbox:** turn pasted screenshots into verifiable project rules ([#259](https://github.com/poyokon/paseo-plus/issues/259)) ([33d8c1d](https://github.com/poyokon/paseo-plus/commit/33d8c1d9b1959e33afa4dbd7b6453c4c36b32603))
+* **design-inbox:** upgrade to AI-powered radar, custom sources, AI refine, and Linear-style review UI ([4bede7a](https://github.com/poyokon/paseo-plus/commit/4bede7ac3b356285cceb027b2ccaf693c478a15b))
+* **design:** add design contract, AST guardrails, and Design Learning Inbox ([be5e817](https://github.com/poyokon/paseo-plus/commit/be5e817cedd997afbfc06af4e6a708d9f35f5694))
+* **factory-ui:** add tabbed run detail shell and session tree ([#273](https://github.com/poyokon/paseo-plus/issues/273)) ([8236a0f](https://github.com/poyokon/paseo-plus/commit/8236a0f6be262adb2ba2ff7068fbba33c3e3d735))
+* **factory:** add graceful shutdown drain, auto-resume for idempotent checkpoints, and lost-receipt rescue ([#239](https://github.com/poyokon/paseo-plus/issues/239)) ([246dfaa](https://github.com/poyokon/paseo-plus/commit/246dfaae4950ebffd6389536f0707f29f1639833))
+* **factory:** add parallel sharded independent review ([#232](https://github.com/poyokon/paseo-plus/issues/232)) ([2ad6117](https://github.com/poyokon/paseo-plus/commit/2ad611764b6718972f334b6f8b01712e79fdc6cb))
+* **factory:** guide blocked runs and resume authorized work safely ([#258](https://github.com/poyokon/paseo-plus/issues/258)) ([f0a51a1](https://github.com/poyokon/paseo-plus/commit/f0a51a1aaa08c8308b0229e1e11b23db6912847f))
+* **factory:** include sanitized host preview status in reviewer evidence index and prompts ([#238](https://github.com/poyokon/paseo-plus/issues/238)) ([620cc86](https://github.com/poyokon/paseo-plus/commit/620cc8646494112e78021e4cefc73d772e311ddf))
+* **live-speed:** add split per-host rate pills toggle for sidebar ([#233](https://github.com/poyokon/paseo-plus/issues/233)) ([96b2f14](https://github.com/poyokon/paseo-plus/commit/96b2f14125632a8b660c4821cfbbe9d7987b58da))
+* load engineering skills on demand for Bots and Software Factory ([#261](https://github.com/poyokon/paseo-plus/issues/261)) ([77863e2](https://github.com/poyokon/paseo-plus/commit/77863e2dd118a8aa38aacc9db1e3e40b6869233d))
+* **outline:** add session outline side panel for workspaces and bots ([#246](https://github.com/poyokon/paseo-plus/issues/246)) ([176d3d2](https://github.com/poyokon/paseo-plus/commit/176d3d2cc09bac3d721b52415744671a6c8a79b8))
+* **outline:** show collapsible chapters below the latest chat reply ([#252](https://github.com/poyokon/paseo-plus/issues/252)) ([a34c459](https://github.com/poyokon/paseo-plus/commit/a34c4594fccd0844ef05f364285008153434126e))
+* **providers:** manage ACP providers and include DeepSeek Harness ([#226](https://github.com/poyokon/paseo-plus/issues/226)) ([5dd0c07](https://github.com/poyokon/paseo-plus/commit/5dd0c070f4c50f172dadbbd7602c99fb5095dc70))
+* **schedules,bots:** support upstream bots in script alerts and hide legacy quick-start ([#263](https://github.com/poyokon/paseo-plus/issues/263)) ([00edd39](https://github.com/poyokon/paseo-plus/commit/00edd39aaaaa790146efcb3d8ef14dfb52d1c2c6))
+* **schedules:** add bot escalation session modes for script schedules ([#253](https://github.com/poyokon/paseo-plus/issues/253)) ([54593f6](https://github.com/poyokon/paseo-plus/commit/54593f611cd26983d6a10815078ace587035157d))
+* **schedules:** add local script scheduler with anomaly-driven bot escalation ([#243](https://github.com/poyokon/paseo-plus/issues/243)) ([71f247b](https://github.com/poyokon/paseo-plus/commit/71f247b25216a6603866e8c268a3694a8e33f889))
+* **schedules:** add read-only schedule center screen and collector ([#234](https://github.com/poyokon/paseo-plus/issues/234)) ([cabc253](https://github.com/poyokon/paseo-plus/commit/cabc2530c406076f09331e7d067615d7fd85ec36))
+* **schedules:** adopt observatory-style card strip and grouped run feed ([#256](https://github.com/poyokon/paseo-plus/issues/256)) ([730a954](https://github.com/poyokon/paseo-plus/commit/730a9547106b17b1006561cecdddbf048005628f))
+* **sidebar:** surface upstream paseo-bots chats as individual rows with avatars ([#228](https://github.com/poyokon/paseo-plus/issues/228)) ([544bf76](https://github.com/poyokon/paseo-plus/commit/544bf76a6be9d75c459b6ae2a7de64bd7ed9fb3d))
+* **todos:** add priorities, project and bot assignments, and grouped views ([#224](https://github.com/poyokon/paseo-plus/issues/224)) ([41ab503](https://github.com/poyokon/paseo-plus/commit/41ab50318b0de397e2421234fe0bb13d4e302125))
+
+
+### Bug Fixes
+
+* **auto-review:** extract sanitized gh CI checks and escalate authorized high-risk denials ([#266](https://github.com/poyokon/paseo-plus/issues/266)) ([d1589ad](https://github.com/poyokon/paseo-plus/commit/d1589ad2009936979adeb4d87228a620a95192c9))
+* **bots:** align first message, optimize chat rendering, and support multi-host sidebar display ([#222](https://github.com/poyokon/paseo-plus/issues/222)) ([2c33578](https://github.com/poyokon/paseo-plus/commit/2c33578677264860fc8bfa0575d37ec7786c3f62))
+* **design-inbox:** restore scheduled learning for built-in sources behind Fake-IP proxies ([#265](https://github.com/poyokon/paseo-plus/issues/265)) ([887e6e6](https://github.com/poyokon/paseo-plus/commit/887e6e64b77da19c175e5416b8da8ca4b2d4a2ec))
+* **design-inbox:** run radar scans asynchronously with live progress ([#268](https://github.com/poyokon/paseo-plus/issues/268)) ([483b559](https://github.com/poyokon/paseo-plus/commit/483b559ba1eeff55f0fdd1c84c097f6a7940f71a))
+* **factory:** allow a single -B before Python -m in host checks ([#225](https://github.com/poyokon/paseo-plus/issues/225)) ([7a0801d](https://github.com/poyokon/paseo-plus/commit/7a0801d4b6d7fdbff3fa9ddbb689d7ee4a39ca52))
+* **factory:** classify host check kind by command instead of path arguments ([#240](https://github.com/poyokon/paseo-plus/issues/240)) ([690da1d](https://github.com/poyokon/paseo-plus/commit/690da1d5454e80d7a611335ebbb7149407f4222b))
+* **factory:** preserve remote previews across plugin reload and restore leases ([#237](https://github.com/poyokon/paseo-plus/issues/237)) ([4a21564](https://github.com/poyokon/paseo-plus/commit/4a21564e8335ea6cccdb32de187a71f1cdccbc74))
+* **insights:** isolate read-only analysis agents in dedicated background workspace ([#257](https://github.com/poyokon/paseo-plus/issues/257)) ([a436f43](https://github.com/poyokon/paseo-plus/commit/a436f435a8bf9868507f24c1398680a231cf9826))
+* **live-speed:** count in-flight requests and remove token rate limits ([#255](https://github.com/poyokon/paseo-plus/issues/255)) ([d2a7a77](https://github.com/poyokon/paseo-plus/commit/d2a7a7765e16757c654c317b93e3598d467fb0c6))
+* **live-speed:** prevent burst spikes, frozen decode window, and calibration skew ([#235](https://github.com/poyokon/paseo-plus/issues/235)) ([12e3056](https://github.com/poyokon/paseo-plus/commit/12e3056ee7b9c82ed9c7a15af27cf86fd084cbd7))
+* **live-speed:** reconcile turn usage and aggregate rolling token rates ([#254](https://github.com/poyokon/paseo-plus/issues/254)) ([bb6633e](https://github.com/poyokon/paseo-plus/commit/bb6633e80fc8d70df1af6709da55337c08b04bb8))
+* **next-prompt:** support Paseo 0.23.0 PromptEditor for desktop prefill ([#248](https://github.com/poyokon/paseo-plus/issues/248)) ([db6e58c](https://github.com/poyokon/paseo-plus/commit/db6e58ca5535f0e2ccb7ee50948580da72903460))
+* **next-prompt:** use server.paseo for background predictions under Paseo 0.23.0 ([#242](https://github.com/poyokon/paseo-plus/issues/242)) ([e1869cc](https://github.com/poyokon/paseo-plus/commit/e1869ccfcd93535268368978cddad2859d87d9ea))
+* **observatory-stats:** normalize ACP model labels, attribute per-model hours, and trim unchanged edit lines ([#236](https://github.com/poyokon/paseo-plus/issues/236)) ([52d4ad2](https://github.com/poyokon/paseo-plus/commit/52d4ad23e12bd15ccc9127558fb5ed16d88e24dc))
+* **quota:** deduplicate shared accounts across hosts in multi-host view ([#245](https://github.com/poyokon/paseo-plus/issues/245)) ([73f21d1](https://github.com/poyokon/paseo-plus/commit/73f21d1d2334cd9fe2f0261395f09ec91ea8ede4))
+* **schedules:** use server.paseo for background script escalation under Paseo 0.23.0 ([#247](https://github.com/poyokon/paseo-plus/issues/247)) ([6b90d3e](https://github.com/poyokon/paseo-plus/commit/6b90d3e74cf469043092bb1ab1eccfc0eccff6f7))
+* **sidebar:** aggregate multi-host factory tasks and pending signals across bots ([#230](https://github.com/poyokon/paseo-plus/issues/230)) ([e8444df](https://github.com/poyokon/paseo-plus/commit/e8444dfc5abb0e79ed40fc95742c56f12ffe1f17))
+* **sidebar:** keep closed upstream bot chats visible and sync background updates ([#229](https://github.com/poyokon/paseo-plus/issues/229)) ([561e439](https://github.com/poyokon/paseo-plus/commit/561e439f6f29537543b5d34500336a397d1d0b58))
+* **sidebar:** surface bot permission, subagent, and secret approvals ([#269](https://github.com/poyokon/paseo-plus/issues/269)) ([04b0671](https://github.com/poyokon/paseo-plus/commit/04b0671871686e734acb549d87e4581a664923af))
+* **skills:** resolve installed engineering skills before legacy entries ([#274](https://github.com/poyokon/paseo-plus/issues/274)) ([c658dba](https://github.com/poyokon/paseo-plus/commit/c658dba2e5589c53ba86cc3545db99741aaf7335))
+* **worktrees:** issue supervisor and upstream bot auto-archive grants on create.after ([#267](https://github.com/poyokon/paseo-plus/issues/267)) ([7bc17fc](https://github.com/poyokon/paseo-plus/commit/7bc17fc44460278b43af1fc2c6ddaf18f0d44a73))
+
 ## 1.0.0 (2026-12-26)
 
 
