@@ -1,3 +1,4 @@
+import { previewLibraryRuns } from "./preview-library";
 import { dispatchGuidance } from "./engineering-skills";
 import { selectDesign, trackDesign, confirmDelivery, recordDesignReview } from "./design";
 import { upstreamOwnerKey } from "../../shared/upstream-bots";
@@ -283,36 +284,11 @@ function matchesReview(run: FactoryRun, agent: AgentSnapshot) {
     getRunRepos(run).some(repo => repo.worktreeIsolated && repo.workspaceId === agent.workspaceId && repo.cwd === agent.cwd);
 }
 
-function previewLibraryRuns() {
-  const at = new Date().toISOString();
-  const goal = "读者能从检索到完成借阅";
-  const acceptance = ["按书名找到可借图书", "借阅后库存减少", "读者能在个人借阅记录中查看书名、借出日期和应还日期", "归还后图书可再次借阅"];
-  return (["running", "canceled", "done"] as const).map(status => {
-    const running = status === "running";
-    const canceled = status === "canceled";
-    const id = canceled ? "preview-library" : `preview-library-${status}`;
-    return FactoryRunSchema.parse({
-      id, title: "合成示例 · 图书借阅清单" + (running ? " · 登记" : canceled ? "" : " · 归还"), requirement: goal,
-      projectId: "preview-library", projectName: "图书馆示例", workspaceId: id,
-      workspaceName: "合成示例", cwd: "/preview-library", worktreeIsolated: false, executionKind: "ops-local",
-      phase: running ? "build" : status, status, createdAt: at, updatedAt: at, completedAt: running ? null : at,
-      plan: {
-        goal, summary: goal, steps: ["检索图书", "登记借阅", "归还图书"], acceptance,
-        nonGoals: ["预约排队", "跨馆调拨"], stopConditions: ["借阅闭环通过后停止"],
-        items: acceptance.map((criterion, index) => ({
-          id: "M" + (index + 1), criterion,
-          state: status === "done" || index === 0 ? "verified" : index === 1 ? "ready" : "pending",
-        })),
-      },
-    });
-  });
-}
-
 export class FactoryRunner {
   private readonly previewSample = process.env.PREVIEW_MODE === "true"
     ? process.env.PASEO_FACTORY_PREVIEW_SAMPLE : undefined;
   private readonly previewSamples = this.previewSample === "library" || this.previewSample === "library-with-card"
-    ? previewLibraryRuns() : [];
+    ? previewLibraryRuns(this.previewSample === "library-with-card") : [];
   private readonly store: FactoryStore;
   private readonly hostChecks: HostChecksManager;
   private readonly verifyWorkspace: typeof verifyFactoryWorkspace;
@@ -2532,7 +2508,7 @@ export class FactoryRunner {
     const snapshot = FactorySnapshotSchema.parse({
       ...(this.previewSample === "library-with-card" ? { conversationSample: true } : {}),
       hostId,
-      runs: [...this.runs.values(), ...this.previewSamples.filter(sample => !this.runs.has(sample.id))],
+      runs: [...this.runs.values(), ...this.previewSamples.map(sample => sample.run).filter(run => !this.runs.has(run.id))],
       profiles,
       slotBindings: resolveSlotBindings(profiles, settings.slotProfileIds),
       settings,
@@ -4589,6 +4565,16 @@ export class FactoryRunner {
     paseo: PaseoApi,
   ): Promise<FactorySessionDetail> {
     await this.ensureLoaded();
+    if (!this.runs.has(input.runId)) {
+      const sample = this.previewSamples.find(item => item.run.id === input.runId);
+      if (sample?.sessions) {
+        const agentId = input.agentId.trim();
+        const detail = sample.sessions.get(agentId);
+        if (!detail || agentId === sample.run.originAgentId?.trim()) throw new Error("未找到示例岗位会话");
+        const entries = detail.entries.slice(-(input.limit ?? 80));
+        return { ...detail, entries, hasOlder: entries.length < detail.entries.length };
+      }
+    }
     const current = this.requireRun(input.runId);
     return fetchRunSessionDetail(current, input.agentId, paseo, input.limit ?? 80);
   }

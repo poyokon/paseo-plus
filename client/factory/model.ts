@@ -2258,16 +2258,20 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
   const phase = run.phase === "review" && run.status === "running" && run.activeSlot === "reviewer"
     ? "build"
     : run.phase;
-  const planAgentId = run.slotAgentIds?.planner ?? (run.activeSlot === "planner" ? run.activeAgentId : null);
-  const buildAgentId = run.slotAgentIds?.builder ?? (run.activeSlot === "builder" ? run.activeAgentId : null);
+  function stageAgent(slot: FactorySlot) {
+    const id = (run.activeSlot === slot ? run.activeAgentId : null) || run.slotAgentIds?.[slot] ||
+      run.dispatches?.findLast(item => item.slot === slot && !item.advisory)?.agentId;
+    return id && id !== run.originAgentId ? id : null;
+  }
+  const planAgentId = stageAgent("planner");
+  const buildAgentId = stageAgent("builder");
   const shardReviewAgentId =
     run.reviewShards?.find((shard) => shard.status === "running" && shard.agentId?.trim())?.agentId?.trim() ??
     run.reviewShards?.find((shard) => shard.agentId?.trim())?.agentId?.trim() ??
     null;
   const reviewAgentId =
     shardReviewAgentId ??
-    run.slotAgentIds?.reviewer ??
-    (run.activeSlot === "reviewer" ? run.activeAgentId : null);
+    stageAgent("reviewer");
   const parallelReview = summarizeParallelReview(run);
 
   let planStatus: RunProgressStageStatus = "pending";
@@ -2987,4 +2991,144 @@ export function resolveScopedWorkbenchSelection<T extends ScopedFactoryRun>(
   }
   const fallback = queue.needsYou[0] ?? queue.active[0] ?? queue.completed[0] ?? null;
   return fallback ? { kind: "run", entry: fallback } : null;
+}
+
+export function isExceptionalEvent(event: FactoryRun["events"][number]): boolean {
+  return /fail|error|interrupt|timeout|blocked|drift|paused|held|permission_waiting|rework|reject/.test(event.kind)
+    || /失败|异常|超时|中断|漂移/.test(event.detail);
+}
+
+type Dispatch = NonNullable<FactoryRun["dispatches"]>[number];
+const sessionGroups = ["源会话", "规划", "编码与返工", "独立复核与顾问", "系统审计"] as const;
+type SessionGroup = typeof sessionGroups[number];
+
+export type SessionTreeNode = {
+  key: string;
+  label: string;
+  group: SessionGroup;
+  sourceId?: string;
+  session?: RunSessionItem;
+  shard?: FactoryReviewShard;
+  dispatch?: Dispatch;
+  historical?: boolean;
+  marker?: string;
+  nextDispatchAt?: string;
+};
+
+export function systemAuditEvents(run: FactoryRun) {
+  return run.events.filter(event =>
+    /recover|resum|retry|retried|interrupt|fail|permission|escalat|effort|upgrade|reconcil|remote_head|remote_delivery|^pr_/.test(event.kind)
+    || (event.slot === "host" && /升档|提档|恢复|对账|漂移/.test(event.detail)));
+}
+
+function dispatchChange(previous: Dispatch | undefined, item: Dispatch) {
+  if (!previous) return /(?:推理缺陷返工|按复杂度) \w+ → \w+/.test(item.reason) ? "推理升档" : "";
+  const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+  const from = levels.indexOf((previous.observedEffort || previous.effort || "").toLowerCase());
+  const to = levels.indexOf((item.observedEffort || item.effort || "").toLowerCase());
+  return [
+    (previous.observedModel || previous.model) !== (item.observedModel || item.model) ? "模型切换" : "",
+    from >= 0 && to > from ? "推理升档" : "",
+  ].filter(Boolean).join(" · ");
+}
+
+export function buildSessionTree(run: FactoryRun, sessions: readonly RunSessionItem[] = buildRunSessions(run),
+  live: ReadonlyMap<string, LiveAgentHint> = new Map()) {
+  const origin = run.originAgentId?.trim();
+  const lead = run.leadAgentId?.trim();
+  const dispatches = run.dispatches ?? [];
+  const nodes: SessionTreeNode[] = [];
+  const known = new Map(sessions.map(item => [item.agentId, item]));
+  const shards = new Map(run.reviewShards?.map(shard => [shard.executionId, shard]));
+  const last = new Map<string, Dispatch>();
+  const latestSlot = new Map<FactorySlot, Dispatch>();
+  for (const item of dispatches) {
+    last.set(item.agentId.trim(), item);
+    if (!item.advisory) latestSlot.set(item.slot, item);
+  }
+  const sourceId = origin || lead;
+  if (sourceId) nodes.push({ key: "source", label: "打开原对话 ↗", group: "源会话", sourceId });
+
+  function add(base: RunSessionItem, item?: Dispatch, marker?: string) {
+    const id = base.agentId;
+    if (!id || id === origin || (!base.slot && id === lead)) return;
+    const shard = base.shard ?? undefined;
+    const slot = item?.slot ?? base.slot;
+    const group = item?.advisory || slot === "reviewer" ? "独立复核与顾问" : slot === "planner" ? "规划" : "编码与返工";
+    const role = item?.advisory ? "顾问 · " + item.role : base.roleLabel;
+    const version = item ?? shard;
+    const round = version ? " · v" + version.requirementRevision + " · 返工 " + version.reworkRound : "";
+    const historical = Boolean(item && !shard && (
+      item.advisory || latestSlot.get(item.slot) !== item ||
+      (run.slotAgentIds?.[item.slot] && run.slotAgentIds[item.slot] !== id) ||
+      item.requirementRevision !== run.requirementRevision ||
+      (item.slot !== "planner" && item.reworkRound !== run.reworkRound)
+    ));
+    let session = { ...base, roleLabel: role };
+    if (item && historical) {
+      session = { ...session, summary: null, modelLabel: dispatchLabel(item), updatedAt: item.finishedAt || item.startedAt,
+        status: "idle", statusLabel: item.finishedAt ? "已结束" : "历史", isActive: false, tone: "muted" };
+    }
+    if (!item || last.get(id) === item) {
+      const latestExecution = item ? item === dispatches.at(-1)
+        : slot === (run.activeSlot ?? (run.phase === "prepare" ? "planner" : "builder"));
+      const current = run.activeAgentId ? run.activeAgentId === id : latestExecution && !shard;
+      if (!historical || (current && !item?.finishedAt)) {
+        if (current && run.status === "running") {
+          session = { ...session, status: "running", statusLabel: "运行中", tone: "info", isActive: true };
+        }
+        session = applyLiveAgentToSession(session, live.get(id));
+        if (current && run.status === "failed") {
+          session = { ...session, status: "error", statusLabel: "出错", tone: "danger", isActive: false };
+        } else if (isFactoryPermissionWaiting(run) && (run.permissionWaitingAgentIds?.includes(id) ?? current)
+          && session.status !== "waiting") {
+          session = { ...session, status: "waiting", statusLabel: "待授权", tone: "warning", isActive: false };
+        }
+      }
+    }
+    nodes.push({ key: item ? "dispatch:" + item.executionId : "agent:" + id,
+      group, label: role + round, session, dispatch: item, historical, marker, shard });
+  }
+
+  const previous = new Map<FactorySlot, Dispatch>();
+  for (const item of dispatches) {
+    const id = item.agentId.trim();
+    const shard = shards.get(item.executionId);
+    const current = known.get(id);
+    const scope = item.itemIds?.length ? " · " + item.itemIds.join(", ") : "";
+    const roleLabel = FACTORY_SLOT_LABELS[item.slot] + scope;
+    const base: RunSessionItem = current?.slot === item.slot && current.shard?.executionId === shard?.executionId
+      ? current : { agentId: id, slot: item.slot, title: item.role, roleLabel, status: "idle", tone: "muted",
+        statusLabel: item.finishedAt ? "已结束" : "待命", isActive: false, modelLabel: dispatchLabel(item),
+        summary: null, updatedAt: item.finishedAt ?? item.startedAt, eventCount: 0, shard };
+    add(base, item, item.advisory ? "" : dispatchChange(previous.get(item.slot), item));
+    if (!item.advisory) previous.set(item.slot, item);
+  }
+  for (const session of sessions) {
+    if (!last.has(session.agentId) && (session.slot || session.agentId === run.activeAgentId)) add(session);
+  }
+  for (const shard of shards.values()) {
+    if (!shard.agentId) nodes.push({ key: "shard:" + shard.id, label: "独立复核 · " + shard.itemIds.join(", "),
+      group: "独立复核与顾问", shard });
+  }
+  nodes.push({ key: "audit", label: "系统审计", group: "系统审计" });
+  const nextStart = new Map<string, string>();
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const node = nodes[i];
+    if (!node.dispatch || !node.session) continue;
+    node.nextDispatchAt = nextStart.get(node.session.agentId);
+    nextStart.set(node.session.agentId, node.dispatch.startedAt);
+  }
+  const workers = nodes.filter(node => node.session && !node.dispatch?.advisory);
+  const latest = workers.findLast(node => node.session?.slot === "reviewer" || node.session?.slot === "builder");
+  const liveEligible = (node: SessionTreeNode) =>
+    !node.historical || (Boolean(run.activeAgentId) && node.session?.agentId === run.activeAgentId && !node.dispatch?.finishedAt);
+  const active = !isTerminalRun(run) ? nodes.findLast(node => node.session && liveEligible(node) && run.permissionWaitingAgentIds?.includes(node.session.agentId))
+    ?? nodes.findLast(node => node.session?.agentId === run.activeAgentId && liveEligible(node) &&
+      ["running", "waiting", "error"].includes(node.session.status))
+    ?? nodes.findLast(node => liveEligible(node) && (node.session?.status === "running" || node.session?.status === "waiting"))
+    ?? nodes.findLast(node => liveEligible(node) && node.session?.status === "error") : undefined;
+  const groups = sessionGroups.map(label => ({ label, nodes: nodes.filter(node => node.group === label) }))
+    .filter(group => group.nodes.length);
+  return { nodes, groups, defaultNode: active ?? latest ?? workers.at(-1) ?? nodes.findLast(n => n.session) ?? nodes.at(-1)! };
 }

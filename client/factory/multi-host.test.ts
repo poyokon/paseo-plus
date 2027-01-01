@@ -1242,12 +1242,12 @@ test("useLiveSession forwards hostId as AgentRef for remote runs in ArtifactBenc
   (rootView.props.onLayout as (e: unknown) => void)({ nativeEvent: { layout: { width: 1200, height: 800 } } });
   tree = harness.renderer.rerender();
 
-  // Expand 技术详情 so FactoryArtifactBench renders ArtifactBenchSessionRow
-  const techDetailsBtn = findAll(tree, (n) => n.type === "Pressable" && collectText(n).includes("技术详情"))[0];
-  assert.ok(techDetailsBtn, "should render 技术详情 toggle");
-  (techDetailsBtn.props.onPress as () => void)();
+  const sessionsTab = findAll(tree, (n) => n.type === "Pressable" && collectText(n).includes("岗位会话"))[0];
+  assert.ok(sessionsTab, "should render 岗位会话 toggle");
+  (sessionsTab.props.onPress as () => void)();
   tree = harness.renderer.rerender();
 
+  tree = harness.renderer.rerender();
   const expectedRef = {
     kind: "agent",
     id: "agent-shared-1",
@@ -1262,38 +1262,15 @@ test("useLiveSession forwards hostId as AgentRef for remote runs in ArtifactBenc
   assert.ok(collectText(tree).includes("待审批"), "ArtifactBench session row should overlay live permission state from Host B");
   assert.equal(collectText(tree).includes("出错"), false, "must not misread local Host A agent with the same agentId");
 
-  // Open SessionDetailView for the remote session -> both main detail and switcher pill must pass AgentRef
-  harness.useAgentCalls.length = 0;
-  const viewDetailBtn = findAll(tree, (n) => n.type === "Pressable" && collectText(n).trim() === "看详情")[0];
-  assert.ok(viewDetailBtn, "should expose builder session detail button");
-  (viewDetailBtn.props.onPress as () => void)();
-  tree = harness.renderer.rerender();
-
-  assert.ok(
-    harness.useAgentCalls.length >= 2 &&
-      harness.useAgentCalls.every((call) => JSON.stringify(call) === JSON.stringify(expectedRef)),
-    "FactorySessionDetailView and RunSessionSwitcherBar must pass AgentRef with hostId=host-b",
-  );
+  assert.ok(harness.sessionDetailCalls.some(call => call.hostId === "host-b" && call.agentId === "agent-shared-1"));
+  assert.ok(harness.useAgentCalls.every(call => JSON.stringify(call) === JSON.stringify(expectedRef)));
   assert.ok(collectText(tree).includes("待审批"), "SessionDetailView should display overlaid live permission status");
   assert.equal(collectText(tree).includes("Wrong Local Agent"), false, "SessionDetailView must not overlay local Host A agent");
 
   // Backward compatibility: omitting hostId passes bare agentId string
   harness.useAgentCalls.length = 0;
   function BareProbe() {
-    harness.sessionDetailMod.useLiveSession({
-      agentId: "agent-local-1",
-      slot: "builder",
-      roleLabel: "实现",
-      title: "Local",
-      status: "idle",
-      statusLabel: "已结束",
-      tone: "muted",
-      isActive: false,
-      modelLabel: null,
-      summary: null,
-      updatedAt: null,
-      eventCount: 0,
-    });
+    harness.sessionDetailMod.useLiveSession("agent-local-1");
     return null;
   }
   harness.renderer.render({ type: BareProbe, key: null, props: {} });

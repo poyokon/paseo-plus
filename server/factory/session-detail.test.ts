@@ -200,6 +200,37 @@ describe("session-detail direct binding & slot resolution", () => {
 });
 
 describe("fetchRunSessionDetail access control", () => {
+  test("authorizes exact historical dispatch ids but never the origin, even if dispatched", async () => {
+    const dispatch = {
+      executionId: "exec-1", agentId: "build-10", slot: "builder", requirementRevision: 1,
+      reworkRound: 1, profileId: "dev", role: "开发", provider: "codex", model: "test",
+      modeId: null, effort: null, observedModel: null, observedEffort: null, reason: "返工",
+      complexity: "routine", quotaPct: null, startedAt: "2026-12-17T08:00:00.000Z",
+    };
+    const run = makeRun({
+      originAgentId: "origin", slotAgentIds: { builder: "current" },
+      dispatches: [
+        dispatch,
+        { ...dispatch, executionId: "exec-2", agentId: "advisor", advisory: true, slot: "reviewer" },
+        { ...dispatch, executionId: "exec-3", agentId: "origin" },
+      ],
+    });
+    const mock = makeFakePaseo({});
+    for (const [id, slot] of [["build-10", "builder"], ["advisor", "reviewer"]]) {
+      assert.equal(resolveRunSessionSlot(run, id), slot);
+      assert.equal(isDirectRunAgent(run, id), true);
+      assert.equal((await fetchRunSessionDetail(run, id, mock.paseo)).slot, slot);
+    }
+    assert.deepEqual(mock.refreshCalls, []);
+    for (const id of [" origin ", "build-1"]) {
+      assert.equal(resolveRunSessionSlot(run, id), null);
+      assert.equal(isDirectRunAgent(run, id), false);
+      await assert.rejects(fetchRunSessionDetail(run, id, mock.paseo), /不属于/);
+    }
+    assert.deepEqual(mock.refCalls, ["build-10", "advisor", "build-1"]);
+    assert.deepEqual(mock.refetchCalls, ["build-10", "advisor"]);
+  });
+
   test("rejects unrelated sessions in the same workspace for both shared and isolated runs", async () => {
     for (const worktreeIsolated of [false, true]) {
       const run = makeRun({

@@ -1,16 +1,16 @@
 import {
+  useHosts,
   useWorkspace,
   useWorkspaceLayout,
   type PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { useMemo, useState } from "react";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { useState } from "react";
 import { Text, View } from "react-native";
 import { Button, Card, Notice, row } from "../ui/primitives";
 import { createUiTokens, font, space, stroke } from "../ui/tokens";
-import { FactoryArtifactBench } from "./artifact-bench";
-import { buildRunSessions, pickWorkspaceRun, runTitle } from "./model";
-import { FactorySessionDetailView } from "./session-detail";
+import { FactoryRunDetailShell } from "./artifact-bench";
+import { pickWorkspaceRun } from "./model";
 import { FactoryStartModal } from "./start-modal";
 import { factoryPanelRunId, useFactoryFeed } from "./store";
 
@@ -32,25 +32,17 @@ function FactoryPanelContent(
   const { workspaceId, theme, layout, host, navigation, initialTargetRunId } = props;
   const t = createUiTokens(theme);
   const feed = useFactoryFeed();
+  const hosts = useHosts();
   const toast = useToast();
   const workspaceLayout = useWorkspaceLayout(workspaceId);
   const workspace = useWorkspace(workspaceId);
   const [startOpen, setStartOpen] = useState(false);
   const [pinnedRunId, setPinnedRunId] = useState<string | null>(initialTargetRunId);
-  const [selectedSessionAgentId, setSelectedSessionAgentId] = useState<string | null>(null);
 
   const targetRun = pinnedRunId ? feed.runs.find((item) => item.id === pinnedRunId) ?? null : null;
   const workspaceRun = pickWorkspaceRun(feed.runs, workspaceId);
   const run = targetRun ?? workspaceRun;
   const readOnly = feed.connectionState !== "connected" || Boolean(feed.error);
-  const runSessions = useMemo(
-    () => (run ? buildRunSessions(run, feed.profiles, feed.slotBindings) : []),
-    [run, feed.profiles, feed.slotBindings],
-  );
-  const activeSession = selectedSessionAgentId
-    ? runSessions.find((item) => item.agentId === selectedSessionAgentId) ?? null
-    : null;
-
   function handleOpenAgent(agentId: string) {
     if (navigation) {
       navigation.openAgent({ agentId, serverId: host.id });
@@ -68,16 +60,7 @@ function FactoryPanelContent(
 
   return (
     <View style={{ flex: 1, backgroundColor: t.surface0 }}>
-      <ScrollView
-        style={{ flex: 1 }}
-        contentContainerStyle={{
-          gap: space.md,
-          padding: layout.compact ? space.md : space.lg,
-          maxWidth: 860,
-          width: "100%",
-          alignSelf: "center",
-        }}
-      >
+      <View style={{ flex: 1, minHeight: 0, gap: space.sm, padding: layout.compact ? space.md : space.lg }}>
         {feed.error ? (
           <Notice theme={theme} tone="warning" message={`连接异常：${feed.error}`}>
             <Button theme={theme} size="sm" icon="RefreshCw" label="刷新" onPress={() => void feed.refresh()} />
@@ -96,19 +79,6 @@ function FactoryPanelContent(
           </Card>
         ) : run ? (
           <>
-            <View style={{ ...row, justifyContent: "space-between" }}>
-              {activeSession ? <Text
-                numberOfLines={1}
-                style={{
-                  color: t.foreground,
-                  fontSize: font.title,
-                  fontWeight: "700",
-                  flex: 1,
-                  minWidth: 0,
-                }}
-              >
-                {runTitle(run)}
-              </Text> : null}
               <View style={row}>
                 <Button
                   theme={theme}
@@ -130,32 +100,15 @@ function FactoryPanelContent(
                   onPress={() => setStartOpen(true)}
                 />
               </View>
-            </View>
-
-            {activeSession ? (
-              <FactorySessionDetailView
-                key={`${run.id}:${activeSession.agentId}`}
-                theme={theme}
-                run={run}
-                session={activeSession}
-                allSessions={runSessions}
-                readOnly={readOnly}
-                onBackToRun={() => setSelectedSessionAgentId(null)}
-                onSelectSession={(agentId) => setSelectedSessionAgentId(agentId)}
-                onOpenAgent={handleOpenAgent}
-              />
-            ) : (
-              <FactoryArtifactBench
-                workbench
-                key={run.id}
-                theme={theme}
-                run={run}
-                readOnly={readOnly}
-                sessions={runSessions}
-                onSelectSession={(agentId) => setSelectedSessionAgentId(agentId)}
-                onOpenAgent={handleOpenAgent}
-              />
-            )}
+            <FactoryRunDetailShell
+              key={JSON.stringify([host.id, run.id])}
+              theme={theme}
+              run={run}
+              hostId={host.id}
+              hostLabel={hosts.length > 1 ? host.label || host.id : undefined}
+              readOnly={readOnly}
+              onOpenAgent={handleOpenAgent}
+            />
           </>
         ) : (
           <Card theme={theme} style={{ borderWidth: stroke.thin, borderColor: t.border }}>
@@ -191,7 +144,7 @@ function FactoryPanelContent(
             </View>
           </Card>
         )}
-      </ScrollView>
+      </View>
 
       <FactoryStartModal
         theme={theme}
@@ -202,7 +155,6 @@ function FactoryPanelContent(
         onOpenChange={setStartOpen}
         onStarted={(started) => {
           setPinnedRunId(started.id);
-          setSelectedSessionAgentId(null);
         }}
       />
     </View>

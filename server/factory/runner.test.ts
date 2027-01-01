@@ -16823,13 +16823,50 @@ test("Preview library samples exist only in snapshots and cannot enter recovery 
   process.env.PREVIEW_MODE = "true";
   const preview = new FactoryRunner(options);
   t.after(() => preview.close());
-  assert.deepEqual((await preview.snapshot()).runs.map(run => run.status), ["running", "canceled", "done"]);
+  const { runs } = await preview.snapshot();
+  assert.deepEqual(runs.map(run => run.status), ["running", "canceled", "done"]);
+  const paseo = new Proxy({} as PaseoApi, { get: () => assert.fail("sample must never access live agents") });
+  for (const run of runs) {
+    const history = run.dispatches!;
+    assert.equal(history[0].slot, "planner");
+    assert.deepEqual(history.filter(d => d.slot === "builder").map(d => [d.reworkRound, d.observedEffort]),
+      [[0, "medium"], [1, "high"]]);
+    assert.ok(history.some(d => d.advisory && d.readOnly));
+    assert.equal(run.reviewShards?.length, 2);
+    for (const shard of run.reviewShards!) {
+      const dispatch = history.find(d => d.executionId === shard.executionId);
+      assert.equal(dispatch?.agentId, shard.agentId);
+      assert.equal(dispatch?.shardId, shard.id);
+      assert.deepEqual(dispatch?.itemIds, shard.itemIds);
+      assert.equal(dispatch?.startedAt, run.reviewShards![0].startedAt);
+    }
+    for (const kind of ["permission_waiting", "permission_cleared", "effort_escalated", "recovered"]) {
+      assert.ok(run.events.some(event => event.kind === kind));
+    }
+    for (const { agentId, slot } of history) {
+      const detail = await preview.getSessionDetail({ runId: run.id, agentId }, paseo);
+      assert.equal(detail.slot, slot);
+      assert.ok(detail.entries.some(entry => entry.kind === "assistant"));
+      if (slot === "builder") assert.ok(detail.entries.some(entry => entry.kind === "shell"));
+    }
+    assert.equal(await preview.getRun(run.id), null);
+  }
+  const active = runs[0].reviewShards!.find(shard => shard.status === "running")!;
+  assert.equal(runs[0].activeAgentId, active.agentId);
+  const query = { runId: runs[0].id, agentId: active.agentId!, limit: 1 };
+  const page = await preview.getSessionDetail(query, paseo);
+  assert.equal(page.entries.length, 1);
+  assert.equal(page.hasOlder, true);
+  await assert.rejects(preview.getSessionDetail({ ...query, runId: runs[1].id }, paseo), /未找到示例岗位会话/);
+  await assert.rejects(normal.getSessionDetail(query, paseo), /未找到工厂任务/);
   assert.equal((await preview.snapshot()).conversationSample, true);
   process.env.PASEO_FACTORY_PREVIEW_SAMPLE = "library";
   const legacy = new FactoryRunner(options);
   t.after(() => legacy.close());
   assert.equal((await legacy.snapshot()).conversationSample, undefined);
   assert.equal((await legacy.snapshot()).runs.length, 3);
+  assert.equal((await legacy.snapshot()).runs[0].dispatches, undefined);
+  await assert.rejects(legacy.getSessionDetail(query, paseo), /未找到工厂任务/);
   assert.deepEqual((await preview.snapshot({ projectId: "unrelated" })).runs, []);
   assert.deepEqual(await preview.readRunsForWorktreeManager(), []);
   assert.deepEqual(await store.load(), []);

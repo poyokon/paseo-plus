@@ -1,9 +1,9 @@
 import { canSupplementEvidence, missingTestEvidence, getCheckIssue } from "../../shared/factory-evidence";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl } from "@getpaseo/plugin/client";
-import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useRef, useState, type ReactNode } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
+import { Platform, Pressable, type ScrollView as NativeScrollView, Text, View } from "react-native";
 import {
   FACTORY_REPO_ROLE_LABELS,
   FACTORY_STOP_AT_LABELS,
@@ -18,47 +18,41 @@ import {
   type FactoryRun,
   type FactoryStopAt,
 } from "../../shared/factory";
-import { Button, StatusDot, row } from "../ui/primitives";
+import { Button, row } from "../ui/primitives";
 import { alphaHex, createUiTokens, readableSurfaceTheme, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
 import {
   FACTORY_CONTINUE_LABEL,
   FACTORY_CONTINUE_WAITING,
   factoryControlFeedback,
   HUMAN_DELIVERY_LABELS,
-  HUMAN_EXECUTION_KIND_LABELS,
   buildAcceptanceSummary,
   buildArtifactStats,
   conversationPreviews,
   deliveryPresentation,
   hasLegacyPrReceipt,
   hasResumedLegacyDelivery,
-  reviewReadyPresentation,
   reviewFixRequest,
   saveResultHint,
   snapshotVerificationBlockReason,
   runControlActions,
   workbenchRunOverview,
   additionalWorkbenchTechnicalIssue,
-  workbenchTechnicalIssue,
   readableWorkbenchIssue,
   buildPlanDecisionBrief,
   buildRunSessions,
+  dispatchLabel,
   detectRunStall,
-  formatCompactTime,
   formatDurationMs,
   isNonGitRun,
   resolveExternalPrUiState,
-  primaryConversationAgentId,
   runProjectDisplayLabel,
   runTitle,
   safeUrl,
-  summarizeParallelReview,
-  type RunSessionItem,
   describeLocalBranchCleanup,
 } from "./model";
-import { DispatchHistory } from "./dispatch-history";
+import { DispatchAudit } from "./dispatch-history";
 import { FactoryPlanDisclosure } from "./plan-disclosure";
-import { RunProgressTrack, useLiveSession } from "./session-detail";
+import { RunProgressTrack, FactorySessions } from "./session-detail";
 import { useFactoryClock, useFactoryFeed } from "./store";
 
 const MONO_FONT = Platform.OS === "ios" ? "Menlo" : Platform.OS === "android" ? "monospace" : "monospace";
@@ -573,212 +567,24 @@ function defaultDiffRepoId(repos: readonly FactoryRepoTarget[]): string | null {
 function extractFilePatch(patch: string, filePath: string): string {
   if (!patch.trim()) return "";
   const chunks = patch.split(/(?=^diff --git )/m);
-  const matched = chunks.find((chunk) => chunk.includes(` b/${filePath}`) || chunk.includes(`a/${filePath}`));
-  return matched ? matched.trim() : "";
+  if (!chunks.some(chunk => chunk.startsWith("diff --git "))) return patch;
+  return chunks.filter(chunk => {
+    const header = chunk.split("\n", 1)[0].trimEnd();
+    return header.endsWith(` b/${filePath}`) || header.startsWith(`diff --git a/${filePath} b/`);
+  }).join("\n").trim();
 }
 
-function pipelineStageLabel(run: FactoryRun): string {
-  const stopAt = resolveArtifactDeliveryPolicy(run).stopAt;
-  const delivery = deliveryPresentation(run);
-  if (delivery) return delivery.label;
-  const modeSuffix =
-    run.phase !== "done" && run.phase !== "canceled"
-      ? stopAt
-        ? ` · ${FACTORY_STOP_AT_LABELS[stopAt]}`
-        : run.autopilot
-          ? " · 全自动"
-          : ""
-      : "";
-  if (run.phase === "prepare") return `阶段 1/3 · 调研与规划${modeSuffix}`;
-  if (run.phase === "build") {
-    if (run.activeSlot === "reviewer") {
-      const parallel = summarizeParallelReview(run);
-      return parallel
-        ? `阶段 2/3 · 并行独立复核 (${parallel.completed}/${parallel.total})${modeSuffix}`
-        : `阶段 2/3 · 独立复核${modeSuffix}`;
-    }
-    if (run.reworkRound > 0) return `阶段 2/3 · 自动返工 (${run.reworkRound}/${run.maxRework})${modeSuffix}`;
-    return `阶段 2/3 · 编码与实跑校验${modeSuffix}`;
-  }
-  if (run.phase === "review" && run.status === "ready") return reviewReadyPresentation(run).label;
-  return `阶段 3/3 · 验收与交付${modeSuffix}`;
-}
+const DETAIL_TABS = ["总览", "岗位会话", "复核与检查", "改动与预览", "事件与调度"] as const;
+type DetailTab = typeof DETAIL_TABS[number];
 
-function calloutMetaForRun(
-  run: FactoryRun,
-  stats: ReturnType<typeof buildArtifactStats>,
-  stalled: boolean,
-  elapsedLabel: string,
-): { icon: string; toneColorKey: "success" | "warning" | "danger" | "info" | "muted"; title: string; detail: string } {
-  const delivery = deliveryPresentation(run);
-  if (delivery) {
-    return {
-      icon: run.phase === "done" ? "CheckCircle2" : delivery.active ? "Clock" : "AlertCircle",
-      toneColorKey: run.phase === "done" ? "success" : run.status === "failed" ? "danger"
-        : delivery.active || run.phase === "canceled" ? "muted" : "warning",
-      title: delivery.label,
-      detail: run.status === "interrupted" || run.status === "failed"
-        ? workbenchTechnicalIssue(delivery.detail) ?? ""
-        : delivery.detail || run.delivery?.summary || "",
-    };
-  }
-  if (run.phase === "prepare" && run.status === "needs_input") {
-    return {
-      icon: "CheckCircle2",
-      toneColorKey: "success",
-      title: stats.questionCount > 0 ? `调研完成 · 待确认 ${stats.questionCount} 项` : "调研完成 · 等待启动执行",
-      detail: "已核实仓库与环境前提，确认下方要点后自动推进编码、检查与复核。",
-    };
-  }
-  if (run.phase === "review" && run.status === "ready") {
-    const readiness = reviewReadyPresentation(run);
-    return {
-      icon: readiness.tone === "success" ? "CheckCircle2" : "AlertCircle",
-      toneColorKey: readiness.tone,
-      title: readiness.label,
-      detail: readiness.kind === "blocked" ? "暂不能交付。" : workbenchRunOverview(run).impact ?? run.review?.summary ?? "",
-    };
-  }
-  if (isFactoryPermissionWaiting(run)) {
-    return { icon: "AlertCircle", toneColorKey: "warning", title: "需要授权", detail: "请查看具体请求，再决定是否允许。" };
-  }
-  if (stalled) {
-    return {
-      icon: "Clock",
-      toneColorKey: "muted",
-      title: `上次更新在 ${elapsedLabel} 前`,
-      detail: "暂时不用操作。",
-    };
-  }
-  const parallelReview = run.activeSlot === "reviewer" ? summarizeParallelReview(run) : null;
-  return {
-    icon: "Cpu",
-    toneColorKey: "muted",
-    title: `${stats.teamPulse.roleLabel}${stats.teamPulse.elapsedLabel ? ` · ${stats.teamPulse.elapsedLabel}` : ""}`,
-    detail:
-      run.activeSlot === "planner"
-        ? "正在只读调研代码与环境前提，无需手动干预。"
-        : run.activeSlot === "reviewer"
-          ? parallelReview
-            ? `正在以 ${parallelReview.running || parallelReview.total} 路独立复核分片并行核验验收项与共享检查证据（已完成 ${parallelReview.completed}/${parallelReview.total}）。`
-            : "正在以独立复核模型核验改动与检查证据。"
-          : "正在隔离环境中自动实现改动并执行宿主检查。",
-  };
-}
-
-function ArtifactBenchSessionRow({
-  theme,
-  session: baseSession,
-  hostId,
-  showSummary,
-  onSelectSession,
-  onOpenAgent,
-}: {
-  theme: PluginTheme;
-  session: RunSessionItem;
-  hostId?: string;
-  showSummary: boolean;
-  onSelectSession?: (agentId: string) => void;
-  onOpenAgent(agentId: string): void;
-}) {
-  const t = createUiTokens(theme);
-  const sessionItem = useLiveSession(baseSession, hostId);
-  return (
-    <View
-      style={{
-        paddingHorizontal: 14,
-        paddingVertical: 10,
-        borderTopWidth: stroke.thin,
-        borderTopColor: t.border,
-        flexDirection: "row",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: space.sm,
-      }}
-    >
-      <Pressable
-        accessibilityRole={onSelectSession ? "button" : undefined}
-        disabled={!onSelectSession}
-        onPress={() => onSelectSession?.(sessionItem.agentId)}
-        style={{ flex: 1, minWidth: 0, gap: 3 }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <StatusDot theme={theme} tone={sessionItem.tone} size={7} />
-          <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "600" }}>
-            {sessionItem.roleLabel}
-          </Text>
-          <Text style={{ color: t.muted, fontSize: 11 }}>
-            {sessionItem.statusLabel}
-          </Text>
-          {sessionItem.modelLabel ? (
-            <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11 }}>
-              · {sessionItem.modelLabel}
-            </Text>
-          ) : null}
-          {sessionItem.updatedAt ? (
-            <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-              · {formatCompactTime(sessionItem.updatedAt)}
-            </Text>
-          ) : null}
-        </View>
-        {sessionItem.summary && showSummary ? (
-          <Text numberOfLines={2} style={{ color: t.muted, fontSize: 12, lineHeight: 17, paddingLeft: 13 }}>
-            {sessionItem.summary}
-          </Text>
-        ) : null}
-      </Pressable>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
-        {onSelectSession ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`查看${sessionItem.roleLabel}会话详情`}
-            onPress={() => onSelectSession(sessionItem.agentId)}
-            style={({ pressed }) => ({
-              paddingHorizontal: 9,
-              paddingVertical: 4,
-              borderRadius: radius.small,
-              borderWidth: stroke.thin,
-              borderColor: t.border,
-              backgroundColor: pressed ? t.surface2 : t.surface1,
-            })}
-          >
-            <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>
-              看详情
-            </Text>
-          </Pressable>
-        ) : null}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`打开${sessionItem.roleLabel}原对话`}
-          onPress={() => onOpenAgent(sessionItem.agentId)}
-          style={({ pressed }) => ({
-            paddingHorizontal: 8,
-            paddingVertical: 4,
-            borderRadius: radius.small,
-            borderWidth: stroke.thin,
-            borderColor: t.border,
-            backgroundColor: pressed ? t.surface2 : t.surface0,
-          })}
-        >
-          <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>
-            原对话 ↗
-          </Text>
-        </Pressable>
-      </View>
-    </View>
-  );
-}
-
-export function FactoryArtifactBench({
+export function FactoryRunDetailShell({
   theme: inputTheme,
   run,
   hostId,
   readOnly,
-  showTitle = false,
-  workbench = false,
+  hostLabel,
   showConversationLink = true,
-  sessions,
-  onSelectSession,
+  initialAgentId,
   onOpenAgent,
   onOpenWorkspace,
 }: {
@@ -786,11 +592,9 @@ export function FactoryArtifactBench({
   run: FactoryRun;
   hostId?: string;
   readOnly: boolean;
-  showTitle?: boolean;
-  workbench?: boolean;
+  hostLabel?: string;
   showConversationLink?: boolean;
-  sessions?: readonly RunSessionItem[];
-  onSelectSession?: (agentId: string) => void;
+  initialAgentId?: string | null;
   onOpenAgent(agentId: string): void;
   onOpenWorkspace?: () => void;
 }) {
@@ -817,8 +621,9 @@ export function FactoryArtifactBench({
   const [diffError, setDiffError] = useState<string | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
   const [deliveryOpen, setDeliveryOpen] = useState(false);
-  const [detailsOpen, setDetailsOpen] = useState(false);
-  const [notesOpen, setNotesOpen] = useState(false);
+  const [tab, setTab] = useState<DetailTab>(initialAgentId ? "岗位会话" : "总览");
+  const [selected, setSelected] = useState<{ key?: string; agentId?: string } | null>(initialAgentId ? { agentId: initialAgentId } : null);
+  const [selectedIssues, setSelectedIssues] = useState<string[]>([]);
   const [checking, setChecking] = useState(false);
   const [checkingRepoId, setCheckingRepoId] = useState<string | null>(null);
   const [deployingStaging, setDeployingStaging] = useState(false);
@@ -832,26 +637,29 @@ export function FactoryArtifactBench({
   const runChanged = run.id !== lastRunId;
   const revisionChanged = !runChanged && run.revision !== lastRunRevision;
 
+  if (runChanged || revisionChanged) {
+    setSelectedIssues([]);
+    setDeliveryOpen(false);
+    diffRequestSeqRef.current += 1;
+    setDiffData(null);
+    setDiffError(null);
+    setDiffLoadedRepoId(null);
+    setDiffOpen(false);
+    setDiffLoading(false);
+    setSelectedFile(null);
+  }
   if (runChanged) {
     runSessionSeqRef.current += 1;
-    diffRequestSeqRef.current += 1;
     setLastRunId(run.id);
     setLastRunRevision(run.revision);
     setAnswers(run.planAnswers ?? {});
     setCustomInputs({});
     setDeliveryMode(deliveryPolicy.defaultMode);
     setAllowBlockedAccept(false);
-    setDiffOpen(false);
     setSelectedDiffRepoId(null);
-    setSelectedFile(null);
-    setDiffData(null);
-    setDiffLoadedRepoId(null);
-    setDiffLoading(false);
-    setDiffError(null);
-    setDetailsOpen(false);
+    setTab("总览");
+    setSelected(null);
     setMoreOpen(false);
-    setDeliveryOpen(false);
-    setNotesOpen(false);
     setChecking(false);
     setCheckingRepoId(null);
     setDeployingStaging(false);
@@ -876,10 +684,10 @@ export function FactoryArtifactBench({
   const currentDiffLoadedRepoId = runChanged ? null : diffLoadedRepoId;
   const currentDiffLoading = runChanged ? false : diffLoading;
   const currentDiffError = runChanged ? null : diffError;
-  const currentNotesOpen = runChanged ? false : notesOpen;
   const currentChecking = runChanged ? false : checking;
   const currentCheckingRepoId = runChanged ? null : checkingRepoId;
   const currentDeployingStaging = runChanged ? false : deployingStaging;
+  if (readOnly && undo.pending) undo.cancelPending();
   const currentUndoPending =
     runChanged ||
     revisionChanged ||
@@ -917,12 +725,11 @@ export function FactoryArtifactBench({
   const stats = useMemo(() => buildArtifactStats(run, nowMs, acceptance), [run, nowMs, acceptance]);
   const previewFailed = acceptance.previewState.status === "failed";
   const planBrief = useMemo(() => (run.plan ? buildPlanDecisionBrief(run.plan, run.planAnswers) : null), [run.plan, run.planAnswers]);
-  const stall = useMemo(() => detectRunStall(run, nowMs), [run, nowMs]);
   const resolvedSessions = useMemo(
-    () => sessions ?? buildRunSessions(run, feed.profiles, feed.slotBindings),
-    [sessions, run, feed.profiles, feed.slotBindings],
+    () => buildRunSessions(run, feed.profiles, feed.slotBindings),
+    [run, feed.profiles, feed.slotBindings],
   );
-  const conversationAgentId = showConversationLink ? primaryConversationAgentId(run) : null;
+  const conversationAgentId = showConversationLink ? run.originAgentId?.trim() || run.leadAgentId?.trim() : null;
   const busy = feed.busyRunIds.has(run.id) || pendingControlIds.has(run.id);
   const disabled = readOnly || busy;
   const isOpsLocal = deliveryPolicy.isNonGit;
@@ -936,7 +743,7 @@ export function FactoryArtifactBench({
   const {
     isTerminal, hasLinkedPr, allPrsKnown, showRemoteRecoveryBanner, showTopDiscard, showPrStatusBar,
     merged: prMerged, closed: prClosed, statusSummary: prStatusSummary,
-  } = resolveExternalPrUiState(run, !workbench || !readOnly);
+  } = resolveExternalPrUiState(run, !readOnly);
   const mergeNeedsReview = run.status === "interrupted" || run.status === "failed";
   const rawDeliveryMode = reuseLegacyPr ? "push-pr" : runChanged ? deliveryPolicy.defaultMode : deliveryMode;
   const effectiveDeliveryMode: FactoryDeliveryMode = deliveryPolicy.allowedModes.includes(rawDeliveryMode)
@@ -1006,12 +813,12 @@ export function FactoryArtifactBench({
     setDiffData(null);
     setDiffLoadedRepoId(null);
     setDiffError(null);
-    setDiffOpen(true);
-    void ensureDiffLoaded(repoId);
+    setDiffOpen(canLoadDiff);
+    if (canLoadDiff) void ensureDiffLoaded(repoId);
   }
 
   function handleSelectFile(file: FactoryDiffFile) {
-    if (!isCurrentRunSession()) return;
+    if (!isCurrentRunSession() || !canLoadDiff) return;
     if (currentSelectedFile === file.path && currentDiffOpen) {
       setSelectedFile(null);
       setDiffOpen(false);
@@ -1243,19 +1050,14 @@ export function FactoryArtifactBench({
     });
   }
 
-  async function handleToggleArchive() {
-    if (!isCurrentRunSession() || disabled) return;
-    const nextArchived = !run.archivedAt;
-    try {
-      await feed.archiveRuns({ runIds: [run.id], archived: nextArchived });
-      if (isCurrentRunSession()) {
-        undo.flash(nextArchived ? "✓ 已归档" : "✓ 已恢复", run.id);
-      }
-    } catch (error) {
-      if (isCurrentRunSession()) {
-        toast.error(error instanceof Error ? error.message : "操作失败");
-      }
-    }
+  function armArchive() {
+    if (!isCurrentRunSession() || disabled || !isTerminal) return;
+    const archived = !run.archivedAt;
+    undo.arm({
+      id: "archive:" + run.id, runId: run.id, expectedRevision: run.revision,
+      label: archived ? "归档" : "恢复归档", doneLabel: archived ? "✓ 已归档" : "✓ 已恢复",
+      execute: async () => { await feed.archiveRuns({ runIds: [run.id], archived }); },
+    });
   }
 
   const hasAnyRepoDiffStats = multiRepo && orderedRepos.some((repo) => Boolean(repo.diffStats));
@@ -1274,21 +1076,9 @@ export function FactoryArtifactBench({
     );
   const displayPatch =
     currentSelectedFile && activeDiffData
-      ? extractFilePatch(activeDiffData.patch, currentSelectedFile) || activeDiffData.patch
+      ? extractFilePatch(activeDiffData.patch, currentSelectedFile)
       : activeDiffData?.patch ?? "";
-  const callout = calloutMetaForRun(run, stats, stall.stalled, formatDurationMs(stall.elapsedMs));
-  const calloutIconColor =
-    callout.toneColorKey === "success"
-      ? t.success
-      : callout.toneColorKey === "warning"
-        ? t.warning
-        : callout.toneColorKey === "danger"
-          ? t.danger
-          : callout.toneColorKey === "info"
-            ? t.info
-            : t.muted;
   const projectLabel = runProjectDisplayLabel(run);
-  const branchShort = run.branch ? run.branch.replace(/^factory\//, "") : null;
   const prUrl = safeUrl(run.delivery?.prUrl) ?? safeUrl(run.prUrl);
   const prNumber = run.delivery?.prNumber ?? run.prNumber ?? null;
   const prPlatform = run.delivery?.prPlatform ?? run.prPlatform ?? null;
@@ -1309,11 +1099,8 @@ export function FactoryArtifactBench({
     (Boolean(run.stagingEnvId) || availableStagingEnvs.length > 0);
   const stagingTargetLabel = run.stagingEnvName ?? availableStagingEnvs[0]?.name ?? null;
 
-  const overview = workbench ? workbenchRunOverview(run) : null;
-  const featuredPreview = workbench ? conversationPreviews(run).primaryUrl : null;
-  const ActionButton = featuredPreview ? QuietButton : MonoPrimaryButton;
-  const result = run.status === "running" ? null
-    : run.build?.summary?.trim() || run.delivery?.summary?.trim() || run.review?.summary?.trim();
+  const overview = workbenchRunOverview(run);
+  const stall = detectRunStall(run, nowMs);
   const failure = run.status === "failed" || run.status === "interrupted";
   const technicalIssue = failure
     ? additionalWorkbenchTechnicalIssue(run.lastError, overview?.issue)
@@ -1323,14 +1110,14 @@ export function FactoryArtifactBench({
   const recoveryLabel = recovery === "retry" ? "重试"
     : busy ? FACTORY_CONTINUE_WAITING
     : factoryCanPreserveChanges(run) ? "保留改动继续" : FACTORY_CONTINUE_LABEL;
-  const canRecover = Boolean(recovery) && !readOnly;
   const waitingPermission = isFactoryPermissionWaiting(run);
+  const permissionAgent = run.permissionWaitingAgentIds?.[0] || run.activeAgentId;
   const fixRequest = reviewFixRequest(run);
-  async function handleReviewFix() {
-    if (!isCurrentRunSession() || !fixRequest || disabled || controlRunIdsRef.current.has(run.id)) return;
+  async function handleReviewFix(feedback: string, selectedAdvisories: string[]) {
+    if (!isCurrentRunSession() || !canRework || disabled || controlRunIdsRef.current.has(run.id)) return;
     setControlPending(true);
     try {
-      const updated = await feed.requestChanges({ runId: run.id, expectedRevision: run.revision, feedback: fixRequest });
+      const updated = await feed.requestChanges({ runId: run.id, expectedRevision: run.revision, feedback, selectedAdvisories });
       if (updated.id !== run.id || updated.requirementRevision <= run.requirementRevision) {
         throw new Error("还没确认是否开始修改，请刷新后查看。");
       }
@@ -1341,65 +1128,160 @@ export function FactoryArtifactBench({
       setControlPending(false);
     }
   }
-  const localSave = workbench && !reuseLegacyPr && deliveryPolicy.allowedModes.length === 1;
-  const promoteDelivery = workbench && !readOnly && isReadyAccept && !reuseLegacyPr && !featuredPreview &&
-    !hasLinkedPr && !prUrl && !run.recoveryPending && !run.remoteActivity && !snapshotVerificationBlockReason(run);
+  const localSave = !reuseLegacyPr && deliveryPolicy.allowedModes.length === 1;
+  const canDiscard = showTopDiscard || isWaitingReply || isReadyAccept;
+  const canShowDelivery = isReadyAccept && (!fixRequest || deliveryPolicy.stopAt === null);
+  const hasMore = !readOnly && (canDiscard || isTerminal || (waitingPermission && controlActions.includes("pause")));
+  const latest = run.dispatches?.at(-1);
+  const elapsed = stats.teamPulse.elapsedLabel || "0 秒";
+  const issueCount = acceptance.blockers.length + acceptance.failedChecks.length;
+  const fileCount = hasAnyRepoDiffStats
+    ? orderedRepos.reduce((sum, repo) => sum + (repo.diffStats?.fileCount ?? 0), 0) : stats.fileCount;
+  const muted = { color: t.muted, fontSize: font.small, lineHeight: 18 };
+  const body = { color: t.foreground, fontSize: font.body, lineHeight: 21 };
+  const overviewScroll = useRef<NativeScrollView>(null);
+  function selectTab(next: DetailTab) {
+    setMoreOpen(false);
+    setTab(next);
+    if (next === "总览" && tab === next) overviewScroll.current?.scrollTo({ y: 0 });
+  }
   const mainAction = waitingPermission ? {
-      label: run.activeAgentId ? "查看授权请求" : "刷新状态",
-      press: () => run.activeAgentId ? onOpenAgent(run.activeAgentId) : void feed.refresh(),
+      label: "查看授权请求", press: () => permissionAgent ? onOpenAgent(permissionAgent) : void feed.refresh(),
     }
-    : fixRequest && !readOnly ? { label: "帮我修好并检查", press: () => void handleReviewFix(), disabled }
-    : featuredPreview ? { label: "看效果", press: () => void handleOpenUrl(featuredPreview) }
-    : prUrl ? { label: "查看合并请求", press: () => void handleOpenUrl(prUrl) }
-    : promoteDelivery ? { label: deliveryOpen ? "收起选项" : isOpsLocal ? "保存报告" : localSave ? "保存成果" : "选择交付方式",
-      press: () => setDeliveryOpen((open) => !open), disabled: busy, expanded: deliveryOpen }
-    : recovery && canRecover ? { label: recoveryLabel, press: () => void handleControl(recovery), disabled }
+    : readOnly && !recovery ? null
+    : isWaitingReply ? { label: "确认方案", press: () => selectTab("总览") }
+    : canShowDelivery ? { label: "采纳交付", press: () => {
+        setDeliveryOpen(true);
+        selectTab("总览");
+      } }
+    : recovery ? { label: recoveryLabel, press: () => void handleControl(recovery) }
+    : controlActions.includes("pause") ? { label: "暂停", press: () => void handleControl("pause") }
     : null;
-  const hasMore = !readOnly && (showRemoteRecoveryBanner || showPrStatusBar || isReadyAccept || isWaitingReply ||
-    isTerminal || showTopDiscard || controlActions.includes("pause") || (canRecover && (featuredPreview || prUrl)));
-
-  const environmentDetails = (
-    <>
-      <DispatchHistory key={run.id} run={run} theme={theme} />
-      {resolvedSessions.length > 0 ? (
-        <GenSectionBox theme={theme}>
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              paddingHorizontal: 14,
-              paddingVertical: 9,
-            }}
-          >
-            <Text style={{ color: t.muted, fontSize: 12, fontWeight: "600" }}>
-              任务会话（{resolvedSessions.length}）
-            </Text>
-            <Text style={{ color: t.muted, fontSize: 11 }}>
-              点任意会话查看执行详情与时间线
-            </Text>
+  const warning = waitingPermission ? overview.impact
+    : showRemoteRecoveryBanner ? "远端 PR 漂移 / 对账暂停 · 请在总览核对远端状态"
+    : failure ? [overview.issue || (run.lastError?.includes("dirty_worktree") ? "工作树存在未提交改动。" : null), overview.impact, overview.next].filter(Boolean).join(" ") : stall.hint;
+  const badgeColor = failure && !paused ? t.danger : t.statusTones[overview.tone ?? (isTerminal ? "success" : "info")];
+  const header = (
+    <View style={{ gap: space.sm }}>
+      <View style={{ ...row, justifyContent: "space-between" }}>
+        <View style={{ ...row, flexGrow: 1, flexShrink: 1, minWidth: 0 }}>
+          <Text accessibilityRole="header" numberOfLines={2} style={{ flexShrink: 1, color: t.foreground, fontSize: font.heading, fontWeight: "700" }}>
+            {runTitle(run)}
+          </Text>
+          <Text style={{ ...muted, fontWeight: "600", color: badgeColor, backgroundColor: t.tint(badgeColor),
+            paddingHorizontal: space.sm, paddingVertical: 2, borderRadius: radius.small }}>{busy ? "处理中…" : overview.status}</Text>
+        </View>
+        <View style={row}>
+          {mainAction && <MonoPrimaryButton theme={theme} label={mainAction.label} disabled={disabled && !waitingPermission} onPress={mainAction.press} />}
+          {conversationAgentId ? <QuietButton theme={theme} label="回主管对话" onPress={() => onOpenAgent(conversationAgentId)} />
+            : onOpenWorkspace ? <QuietButton theme={theme} label="打开工作区" onPress={onOpenWorkspace} /> : null}
+          {hasMore && <QuietButton theme={theme} label={moreOpen ? "收起更多" : "更多"} onPress={() => setMoreOpen(open => !open)} />}
+        </View>
+      </View>
+      {hasMore && moreOpen && <View style={{ ...row, justifyContent: "flex-end" }}>
+        {waitingPermission && controlActions.includes("pause") &&
+          <QuietButton theme={theme} label="先暂停" disabled={disabled} onPress={() => void handleControl("pause")} />}
+        {canDiscard && <QuietButton theme={theme} label="丢弃" disabled={disabled}
+          onPress={() => armDiscard(showTopDiscard ? { cleanupWorktree: false } : undefined)} />}
+        {isTerminal && <>
+          <QuietButton theme={theme} label={run.archivedAt ? "恢复归档" : "归档"} disabled={disabled} onPress={armArchive} />
+          <QuietButton theme={theme} label="删除记录" disabled={disabled} onPress={armDelete} />
+        </>}
+      </View>}
+      <ScrollView horizontal style={{ flexGrow: 0 }} showsHorizontalScrollIndicator={false}>
+        <Text selectable style={muted}>{[
+          readOnly && "只读模式", hostLabel, projectLabel, run.branch, deliveryPolicy.stopAt ? FACTORY_STOP_AT_LABELS[deliveryPolicy.stopAt] : "手动交付",
+          "返工 " + run.reworkRound + "/" + run.maxRework, "总耗时 " + elapsed,
+          latest && "最新调度 " + dispatchLabel(latest) + "（非账单口径）",
+        ].filter(Boolean).join("  ·  ")}</Text>
+      </ScrollView>
+      {warning ? <Pressable accessibilityRole="button" onPress={() => selectTab(failure && !showRemoteRecoveryBanner ? "事件与调度" : "总览")}
+        style={{ padding: space.sm, borderRadius: radius.small, backgroundColor: t.tint(failure ? t.danger : t.warning) }}>
+        <Text numberOfLines={2} style={{ ...muted, color: t.foreground }}>{warning}</Text>
+      </Pressable> : null}
+      {!waitingPermission && run.slotExecution && (run.status === "interrupted" || run.status === "running") &&
+        (run.lastError?.includes("待处理请求") || run.events.at(-1)?.kind === "permission_waiting") &&
+        <QuietButton theme={theme} label="查看原岗位请求" onPress={() => onOpenAgent(run.slotExecution!.agentId)} />}
+      {currentUndoPending ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            backgroundColor: t.surface0,
+            borderWidth: stroke.thin,
+            borderColor: t.danger,
+            borderRadius: 10,
+            paddingHorizontal: 14,
+            paddingVertical: 10,
+            gap: space.sm,
+          }}
+        >
+          <Text style={{ color: t.foreground, fontSize: font.small, flex: 1 }}>
+            即将{currentUndoPending.label}（3.5 秒内可撤销）
+          </Text>
+          <View style={row}>
+            <QuietButton theme={theme} label="撤销" onPress={() => undo.undo(run.id)} />
+            <Button theme={theme} size="sm" variant="danger" label="立即执行" onPress={() => undo.commitNow(run.id)} />
           </View>
-          {resolvedSessions.map((sessionItem) => (
-            <ArtifactBenchSessionRow
-              key={sessionItem.agentId}
-              theme={theme}
-              session={sessionItem}
-              hostId={hostId}
-              showSummary={run.phase !== "prepare"}
-              onSelectSession={onSelectSession}
-              onOpenAgent={onOpenAgent}
-            />
-          ))}
-        </GenSectionBox>
+        </View>
       ) : null}
 
+      {currentUndoHitstop ? (
+        <Text style={{ color: t.success, fontSize: font.small, fontWeight: "600" }}>
+          {currentUndoHitstop}
+        </Text>
+      ) : null}
+      <ScrollView horizontal style={{ flexGrow: 0, borderBottomWidth: stroke.thin, borderColor: t.border }}
+        showsHorizontalScrollIndicator={false}>
+        {DETAIL_TABS.map(name => {
+          const selected = tab === name;
+          const count = name === "复核与检查" ? issueCount : name === "改动与预览" ? fileCount : 0;
+          return <Pressable key={name} accessibilityRole="tab" accessibilityLabel={name} accessibilityState={{ selected }}
+            onPress={() => selectTab(name)} style={{ flexDirection: "row", alignItems: "center", gap: space.xs,
+              paddingHorizontal: space.md, minHeight: 44, borderBottomWidth: 2, borderColor: selected ? t.accent : "transparent" }}>
+            <Text numberOfLines={1} style={{ ...body, fontWeight: selected ? "700" : "500", color: selected ? t.foreground : t.muted }}>{name}</Text>
+            {count > 0 && <Text style={{ ...muted, fontWeight: "700", borderRadius: radius.small, paddingHorizontal: 5,
+              backgroundColor: name === "复核与检查" ? t.tint(t.danger) : t.surface2,
+              color: name === "复核与检查" ? t.danger : t.foreground }}>{name === "复核与检查" ? "● " : ""}{count}</Text>}
+          </Pressable>;
+        })}
+      </ScrollView>
+    </View>
+  );
+
+  function renderChanges() {
+    const inlineDiff = currentDiffOpen ? (
+      <View
+        style={{
+          borderTopWidth: stroke.thin,
+          borderTopColor: t.border,
+          padding: 14,
+          backgroundColor: t.surface0,
+          gap: space.sm,
+        }}
+      >
+        {currentDiffLoading ? (
+          <Text style={{ color: t.muted, fontSize: font.small }}>加载 Diff 中…</Text>
+        ) : currentDiffError ? (
+          <View style={{ ...row, justifyContent: "space-between" }}>
+            <Text style={{ color: t.warning, fontSize: font.small, flex: 1 }}>
+              暂无法加载 Diff：{currentDiffError}
+            </Text>
+            <QuietButton theme={theme} label="重试" onPress={() => void ensureDiffLoaded(activeDiffRepoId)} />
+          </View>
+        ) : displayPatch ? (
+          <Text selectable style={{ color: t.foreground, fontFamily: MONO_FONT, fontSize: 11, lineHeight: 16 }}>
+            {displayPatch}
+          </Text>
+        ) : (
+          <Text style={{ color: t.muted, fontSize: font.small }}>{activeDiffData?.truncated ? "差异已截断，未包含此文件" : "暂无代码差异"}</Text>
+        )}
+      </View>
+    ) : null;
+    return (
+      <>
       <GenSectionBox theme={theme}>
-        <GenKeyValueRow
-          theme={theme}
-          first
-          label="自动化流水线"
-          value={pipelineStageLabel(run)}
-        />
         {!isOpsLocal ? (
           <GenKeyValueRow
             theme={theme}
@@ -1441,44 +1323,6 @@ export function FactoryArtifactBench({
             value="本地工作目录（不建 Git 分支）"
           />
         )}
-        <GenKeyValueRow
-          theme={theme}
-          label="自动检查"
-          value={
-            stats.totalChecks > 0
-              ? `${stats.checkBadgeLabel} · ${stats.checksPassed}/${stats.totalChecks} 命令`
-              : "未检查 · 0 次运行"
-          }
-          valueColor={
-            stats.checkBadgeTone === "success"
-              ? t.success
-              : stats.checkBadgeTone === "danger"
-                ? t.danger
-                : t.muted
-          }
-          trailing={
-            !readOnly && !isTerminal ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={disabled || currentChecking || currentCheckingRepoId !== null}
-                onPress={() => void handleRunChecks()}
-                style={({ pressed }) => ({
-                  paddingHorizontal: 8,
-                  paddingVertical: 3,
-                  borderRadius: radius.small,
-                  borderWidth: stroke.thin,
-                  borderColor: t.border,
-                  backgroundColor: pressed ? t.surface2 : t.surface1,
-                  opacity: disabled || currentChecking || currentCheckingRepoId !== null ? 0.45 : 1,
-                })}
-              >
-                <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>
-                  {currentChecking ? "跑中…" : "跑检查"}
-                </Text>
-              </Pressable>
-            ) : null
-          }
-        />
         <GenKeyValueRow
           theme={theme}
           label="Preview 实时预览"
@@ -1526,7 +1370,7 @@ export function FactoryArtifactBench({
             onPress={prUrl ? () => void handleOpenUrl(prUrl) : undefined}
           />
         ) : null}
-        {workbench && run.delivery?.prCheckedAt ? (
+        {run.delivery?.prCheckedAt ? (
           <GenKeyValueRow
             theme={theme}
             label="合并状态上次同步"
@@ -1744,10 +1588,167 @@ export function FactoryArtifactBench({
           })}
         </GenSectionBox>
       ) : null}
-    </>
-  );
+      {!isOpsLocal && (displayFiles.length > 0 || currentDiffOpen || hasMultiRepoChanges) ? (
+        <GenSectionBox theme={theme}>
+          <Pressable
+            accessibilityRole="button"
+            disabled={!canLoadDiff}
+            onPress={() => {
+              if (!canLoadDiff) return;
+              const nextOpen = !currentDiffOpen;
+              setDiffOpen(nextOpen);
+              if (nextOpen && !activeDiffData && !currentDiffLoading) void ensureDiffLoaded(activeDiffRepoId);
+            }}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingHorizontal: 14,
+              paddingVertical: 10,
+              backgroundColor: pressed ? t.surface1 : "transparent",
+            })}
+          >
+            <Text style={{ color: t.muted, fontSize: 12, fontWeight: "600" }}>
+              变更文件（{displayFiles.length}）
+            </Text>
+            {canLoadDiff && <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <Text style={{ color: t.muted, fontSize: 11 }}>{currentDiffOpen ? "收起 Diff" : "查看 Diff"}</Text>
+              <Icon name={currentDiffOpen ? "ChevronUp" : "ChevronDown"} size={13} color={t.muted} />
+            </View>}
+          </Pressable>
 
-  const planActions = (
+          {multiRepo ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 6,
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+                borderTopWidth: stroke.thin,
+                borderTopColor: t.border,
+                backgroundColor: t.surface0,
+              }}
+            >
+              {orderedRepos.map((repo) => {
+                const selected = repo.projectId === activeDiffRepoId;
+                const fileCount = repo.diffStats?.fileCount ?? 0;
+                return (
+                  <Pressable
+                    key={repo.projectId}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    accessibilityLabel={`切换 Diff 仓库 ${repo.projectName}`}
+                    onPress={() => handleSelectDiffRepo(repo.projectId)}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                      paddingHorizontal: 9,
+                      paddingVertical: 4,
+                      borderRadius: radius.small,
+                      borderWidth: stroke.thin,
+                      borderColor: selected ? t.foreground : t.border,
+                      backgroundColor: selected ? t.foreground : pressed ? t.surface2 : t.surface1,
+                    })}
+                  >
+                    <Text
+                      style={{
+                        color: selected ? t.surface0 : t.foreground,
+                        fontSize: 11,
+                        fontWeight: selected ? "600" : "500",
+                      }}
+                    >
+                      {repo.projectName}
+                    </Text>
+                    {fileCount > 0 ? (
+                      <Text
+                        style={{
+                          color: selected ? t.surface0 : t.muted,
+                          fontSize: 10,
+                          fontVariant: ["tabular-nums"],
+                        }}
+                      >
+                        {fileCount}f
+                      </Text>
+                    ) : null}
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
+
+          {displayFiles.map((file) => {
+            const active = currentSelectedFile === file.path && currentDiffOpen;
+            return (
+              <View key={file.path}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: active, disabled: !canLoadDiff }}
+                  disabled={!canLoadDiff} onPress={() => handleSelectFile(file)}
+                  style={({ pressed }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    paddingHorizontal: 14,
+                    paddingVertical: 9,
+                    borderTopWidth: stroke.thin,
+                    borderTopColor: t.border,
+                    backgroundColor: active || pressed ? t.surface1 : "transparent",
+                    gap: space.sm,
+                  })}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flex: 1, minWidth: 0 }}>
+                    <Text
+                      style={{
+                        color:
+                          file.status === "A"
+                            ? t.success
+                            : file.status === "D"
+                              ? t.danger
+                              : t.muted,
+                        fontFamily: MONO_FONT,
+                        fontSize: 11,
+                        fontWeight: "700",
+                        width: 16,
+                      }}
+                    >
+                      {file.status}
+                    </Text>
+                    <Text numberOfLines={1} style={{ color: t.foreground, fontFamily: MONO_FONT, fontSize: 12, flex: 1 }}>
+                      {file.path}
+                    </Text>
+                  </View>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
+                    {file.insertions > 0 ? (
+                      <Text style={{ color: t.success, fontFamily: MONO_FONT, fontSize: 11 }}>
+                        +{file.insertions}
+                      </Text>
+                    ) : null}
+                    {file.deletions > 0 ? (
+                      <Text style={{ color: t.danger, fontFamily: MONO_FONT, fontSize: 11 }}>
+                        -{file.deletions}
+                      </Text>
+                    ) : null}
+                    <DiffRatioBar theme={theme} insertions={file.insertions} deletions={file.deletions} width={32} />
+                  </View>
+                </Pressable>
+                {active && inlineDiff}
+              </View>
+            );
+          })}
+
+          {!displayFiles.some(file => file.path === currentSelectedFile) && inlineDiff}
+        </GenSectionBox>
+      ) : null}
+      {stats.previewUrl && <Text selectable style={muted}>Preview · {stats.previewUrl}</Text>}
+      {stagingUrl && <Text selectable style={muted}>Staging · {stagingUrl}</Text>}
+      </>
+    );
+  }
+
+  const planActions = tab === "总览" && (
     <>
       {isWaitingReply && planBrief ? (
         <View style={{ gap: space.sm }}>
@@ -1886,278 +1887,118 @@ export function FactoryArtifactBench({
           <View style={{ ...row, justifyContent: "space-between", paddingTop: 2 }}>
             <MonoPrimaryButton
               theme={theme}
-              icon={workbench ? undefined : "Play"}
+              icon="Play"
               label={unansweredCount > 0 ? `请先选完 ${unansweredCount} 题` : "开始执行"}
               disabled={disabled || unansweredCount > 0}
               onPress={() => void handleApproveStart()}
             />
-            {!workbench ? (
-              <Button theme={theme} size="sm" variant="ghost" label="丢弃"
-                disabled={disabled} onPress={() => armDiscard()} />
-            ) : null}
           </View>
         </View>
       ) : null}
     </>
   );
 
-  const blockerDetails = (
+  const canRework = !readOnly && !isTerminal && !run.archivedAt && !run.remoteActivity && !run.recoveryPending &&
+    !run.delivery?.merged && !deliveryPresentation(run)?.active && run.phase === "review" &&
+    ["ready", "interrupted", "failed"].includes(run.status);
+  const selectedBlockers = acceptance.blockers.filter(item => selectedIssues.includes("blocker:" + item));
+  const selectedAdvisories = acceptance.advisories.filter(item => selectedIssues.includes("advisory:" + item));
+  const feedback = selectedBlockers.join("\n");
+  function findings(kind: "blocker" | "advisory", label: string, items: string[]) {
+    if (!items.length) return null;
+    const color = kind === "blocker" ? t.danger : t.muted;
+    return <View style={{ gap: space.xs }}>
+      <View style={row}>
+        <Text style={{ ...body, color, fontWeight: "700" }}>{label}（{items.length}）</Text>
+        {kind === "blocker" && <QuietButton theme={theme} label="复制阻塞摘要" onPress={() =>
+          void copyText([runTitle(run), ...items.map(item => "• " + item)].join("\n"))
+            .then(() => toast.show("已复制阻塞摘要"), () => toast.error("复制失败，请选择文字复制"))} />}
+      </View>
+      {items.map(item => {
+        const key = kind + ":" + item;
+        const checked = selectedIssues.includes(key);
+        return <Pressable key={key} accessibilityRole={canRework ? "checkbox" : undefined} disabled={!canRework || disabled}
+          accessibilityState={{ checked }} style={{ flexDirection: "row", gap: space.sm, paddingVertical: space.sm }}
+          onPress={() => setSelectedIssues(prev => prev.includes(key) ? prev.filter(id => id !== key) : [...prev, key])}>
+          {canRework && <Icon name={checked ? "CheckSquare" : "Square"} size={16} color={color} />}
+          <Text selectable style={{ ...body, flex: 1 }}>{item}</Text>
+        </Pressable>;
+      })}
+    </View>;
+  }
+  const coverage = run.review?.coverage;
+  const coverageItems = coverage?.items ?? run.reviewShards?.flatMap(shard => shard.coverage?.items ?? []) ?? [];
+  const outside = coverage?.outsideScope ?? run.reviewShards?.flatMap(shard => shard.coverage?.outsideScope ?? []) ?? [];
+  const reviewDetails = tab === "复核与检查" && (
     <>
-      {acceptance.blockers.length > 0 ? (
-        <GenSectionBox theme={theme}>
-          <View style={{ paddingHorizontal: 14, paddingVertical: 9, backgroundColor: alphaHex(t.danger, t.dark ? 0.12 : 0.07) }}>
-            <Text style={{ color: t.danger, fontSize: 12, fontWeight: "700" }}>
-              阻塞项（{acceptance.blockers.length}）
-            </Text>
-          </View>
-          {acceptance.blockers.map((blocker, idx) => (
-            <View
-              key={`${idx}:${blocker}`}
-              style={{
-                flexDirection: "row",
-                alignItems: "flex-start",
-                gap: 10,
-                paddingHorizontal: 14,
-                paddingVertical: 10,
-                borderTopWidth: stroke.thin,
-                borderTopColor: t.border,
-              }}
-            >
-              <Icon name="AlertTriangle" size={14} color={t.danger} />
-              <Text style={{ color: t.foreground, fontSize: 13, lineHeight: 19, flex: 1 }}>
-                {blocker}
-              </Text>
-            </View>
-          ))}
-        </GenSectionBox>
-      ) : null}
-    </>
-  );
-
-  const verificationDetails = (
-    <>
-      {run.phase !== "prepare" && ((!workbench && run.build?.summary) || acceptance.advisories.length > 0 || acceptance.unverified.length > 0) ? (
-        <GenSectionBox theme={theme}>
-          <View style={{ paddingHorizontal: 14, paddingVertical: 9 }}>
-            <Text style={{ color: t.muted, fontSize: 12, fontWeight: "600" }}>
-              改动摘要与验收提示
-            </Text>
-          </View>
-          {!workbench && run.build?.summary ? (
-            <View style={{ paddingHorizontal: 14, paddingVertical: 10, borderTopWidth: stroke.thin, borderTopColor: t.border, gap: 3 }}>
-              <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>编码结果</Text>
-              <Text selectable style={{ color: t.foreground, fontSize: 13, lineHeight: 19 }}>
-                {run.build.summary}
-              </Text>
-            </View>
-          ) : null}
-          {acceptance.unverified.length > 0 ? (
-            <View style={{ paddingHorizontal: 14, paddingVertical: 10, borderTopWidth: stroke.thin, borderTopColor: t.border, gap: 4 }}>
-              <Text style={{ color: t.warning, fontSize: 11, fontWeight: "600" }}>
-                未验证项（{acceptance.unverified.length}）
-              </Text>
-              {acceptance.unverified.map((item, idx) => (
-                <Text key={`${idx}:${item}`} selectable style={{ color: t.foreground, fontSize: 12, lineHeight: 18 }}>
-                  · {item}
-                </Text>
-              ))}
-            </View>
-          ) : null}
-          {acceptance.advisories.length > 0 ? (
-            <View style={{ paddingHorizontal: 14, paddingVertical: 10, borderTopWidth: stroke.thin, borderTopColor: t.border, gap: 4 }}>
-              <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
-                注意事项（{acceptance.advisories.length}）
-              </Text>
-              {acceptance.advisories.map((item, idx) => (
-                <Text key={`${idx}:${item}`} selectable style={{ color: t.muted, fontSize: 12, lineHeight: 18 }}>
-                  · {item}
-                </Text>
-              ))}
-            </View>
-          ) : null}
-        </GenSectionBox>
-      ) : null}
-
-      {!isOpsLocal && canLoadDiff && (displayFiles.length > 0 || currentDiffOpen || hasMultiRepoChanges) ? (
-        <GenSectionBox theme={theme}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => {
-              const nextOpen = !currentDiffOpen;
-              setDiffOpen(nextOpen);
-              if (nextOpen && !activeDiffData && !currentDiffLoading) void ensureDiffLoaded(activeDiffRepoId);
-            }}
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              paddingHorizontal: 14,
-              paddingVertical: 10,
-              backgroundColor: pressed ? t.surface1 : "transparent",
-            })}
-          >
-            <Text style={{ color: t.muted, fontSize: 12, fontWeight: "600" }}>
-              变更文件（{displayFiles.length}）
-            </Text>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-              <Text style={{ color: t.muted, fontSize: 11 }}>{currentDiffOpen ? "收起 Diff" : "查看 Diff"}</Text>
-              <Icon name={currentDiffOpen ? "ChevronUp" : "ChevronDown"} size={13} color={t.muted} />
-            </View>
-          </Pressable>
-
-          {multiRepo ? (
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: 6,
-                paddingHorizontal: 14,
-                paddingVertical: 8,
-                borderTopWidth: stroke.thin,
-                borderTopColor: t.border,
-                backgroundColor: t.surface0,
-              }}
-            >
-              {orderedRepos.map((repo) => {
-                const selected = repo.projectId === activeDiffRepoId;
-                const fileCount = repo.diffStats?.fileCount ?? 0;
-                return (
-                  <Pressable
-                    key={repo.projectId}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected }}
-                    accessibilityLabel={`切换 Diff 仓库 ${repo.projectName}`}
-                    onPress={() => handleSelectDiffRepo(repo.projectId)}
-                    style={({ pressed }) => ({
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 4,
-                      paddingHorizontal: 9,
-                      paddingVertical: 4,
-                      borderRadius: radius.small,
-                      borderWidth: stroke.thin,
-                      borderColor: selected ? t.foreground : t.border,
-                      backgroundColor: selected ? t.foreground : pressed ? t.surface2 : t.surface1,
-                    })}
-                  >
-                    <Text
-                      style={{
-                        color: selected ? t.surface0 : t.foreground,
-                        fontSize: 11,
-                        fontWeight: selected ? "600" : "500",
-                      }}
-                    >
-                      {repo.projectName}
-                    </Text>
-                    {fileCount > 0 ? (
-                      <Text
-                        style={{
-                          color: selected ? t.surface0 : t.muted,
-                          fontSize: 10,
-                          fontVariant: ["tabular-nums"],
-                        }}
-                      >
-                        {fileCount}f
-                      </Text>
-                    ) : null}
-                  </Pressable>
-                );
-              })}
-            </View>
-          ) : null}
-
-          {displayFiles.slice(0, 12).map((file) => {
-            const active = currentSelectedFile === file.path && currentDiffOpen;
-            return (
+      <Text style={{ ...body, fontWeight: "700" }}>复核结论 · {!run.review ? "暂无结论" : run.review.verdict === "approved" ? "已通过" : "需返工"}</Text>
+      {run.review && <Text selectable style={body}>{run.review.summary}</Text>}
+      {findings("blocker", "阻塞项", acceptance.blockers)}
+      {findings("advisory", "可选建议", acceptance.advisories)}
+      {acceptance.unverified.length > 0 && <Text selectable style={body}>未验证项（{acceptance.unverified.length}）{"\n"}{acceptance.unverified.join("\n")}</Text>}
+      <View style={row}>
+        {canRework && (acceptance.blockers.length + acceptance.advisories.length > 0) &&
+          <MonoPrimaryButton theme={theme} label="发起返工" disabled={disabled || (!feedback && !selectedAdvisories.length) || feedback.length > 4000}
+            onPress={() => void handleReviewFix(feedback, selectedAdvisories)} />}
+        {feedback.length > 4000 && <Text style={muted}>所选阻塞项超过 4000 字，请减少勾选。</Text>}
+        {fixRequest && !readOnly && <QuietButton theme={theme} label="帮我修好并检查" disabled={disabled}
+          onPress={() => void handleReviewFix(fixRequest, [])} />}
+        {!readOnly && canSupplementEvidence(run) && <QuietButton theme={theme} label="仅补证复核 · 停在预览"
+          disabled={disabled} onPress={() => void handleControl("retry", true)} />}
+      </View>
+      {coverageItems.length > 0 && <Text style={{ ...body, fontWeight: "700" }}>验收覆盖</Text>}
+      {coverageItems.map((item, index) => <View key={index} style={{ gap: 3 }}>
+        <Text selectable style={body}>{item.passed ? "✓" : "✗"} {item.id} · {item.evidence}</Text>
+        {item.files.length > 0 && <Text selectable style={muted}>{item.files.join(" · ")}</Text>}
+      </View>)}
+      {outside.length > 0 && <Text selectable style={muted}>范围外 · {outside.join(" · ")}</Text>}
+      {!!run.reviewShards?.length && <Text style={{ ...body, fontWeight: "700" }}>并行分片</Text>}
+      {run.reviewShards?.map(shard => <Text selectable key={shard.id} style={body}>
+        {shard.itemIds.join(", ")} · {shard.status} · {shard.error || shard.summary || "等待回执"}
+      </Text>)}
+      {run.plan?.items?.length ? <FactoryPlanDisclosure theme={theme} run={run} /> : null}
+      <Text style={{ ...body, fontWeight: "700" }}>主机检查 · {run.checkRuns.length}</Text>
+        <GenKeyValueRow
+          theme={theme}
+          label="自动检查"
+          value={
+            stats.totalChecks > 0
+              ? `${stats.checkBadgeLabel} · ${stats.checksPassed}/${stats.totalChecks} 命令`
+              : "未检查 · 0 次运行"
+          }
+          valueColor={
+            stats.checkBadgeTone === "success"
+              ? t.success
+              : stats.checkBadgeTone === "danger"
+                ? t.danger
+                : t.muted
+          }
+          trailing={
+            !readOnly && !isTerminal ? (
               <Pressable
-                key={file.path}
                 accessibilityRole="button"
-                onPress={() => handleSelectFile(file)}
+                disabled={disabled || currentChecking || currentCheckingRepoId !== null}
+                onPress={() => void handleRunChecks()}
                 style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  paddingHorizontal: 14,
-                  paddingVertical: 9,
-                  borderTopWidth: stroke.thin,
-                  borderTopColor: t.border,
-                  backgroundColor: active || pressed ? t.surface1 : "transparent",
-                  gap: space.sm,
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                  borderRadius: radius.small,
+                  borderWidth: stroke.thin,
+                  borderColor: t.border,
+                  backgroundColor: pressed ? t.surface2 : t.surface1,
+                  opacity: disabled || currentChecking || currentCheckingRepoId !== null ? 0.45 : 1,
                 })}
               >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flex: 1, minWidth: 0 }}>
-                  <Text
-                    style={{
-                      color:
-                        file.status === "A"
-                          ? t.success
-                          : file.status === "D"
-                            ? t.danger
-                            : t.muted,
-                      fontFamily: MONO_FONT,
-                      fontSize: 11,
-                      fontWeight: "700",
-                      width: 16,
-                    }}
-                  >
-                    {file.status}
-                  </Text>
-                  <Text numberOfLines={1} style={{ color: t.foreground, fontFamily: MONO_FONT, fontSize: 12, flex: 1 }}>
-                    {file.path}
-                  </Text>
-                </View>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
-                  {file.insertions > 0 ? (
-                    <Text style={{ color: t.success, fontFamily: MONO_FONT, fontSize: 11 }}>
-                      +{file.insertions}
-                    </Text>
-                  ) : null}
-                  {file.deletions > 0 ? (
-                    <Text style={{ color: t.danger, fontFamily: MONO_FONT, fontSize: 11 }}>
-                      -{file.deletions}
-                    </Text>
-                  ) : null}
-                  <DiffRatioBar theme={theme} insertions={file.insertions} deletions={file.deletions} width={32} />
-                </View>
-              </Pressable>
-            );
-          })}
-
-          {currentDiffOpen ? (
-            <View
-              style={{
-                borderTopWidth: stroke.thin,
-                borderTopColor: t.border,
-                padding: 14,
-                backgroundColor: t.surface0,
-                gap: space.sm,
-              }}
-            >
-              {currentDiffLoading ? (
-                <Text style={{ color: t.muted, fontSize: font.small }}>加载 Diff 中…</Text>
-              ) : currentDiffError ? (
-                <View style={{ ...row, justifyContent: "space-between" }}>
-                  <Text style={{ color: t.warning, fontSize: font.small, flex: 1 }}>
-                    暂无法加载 Diff：{currentDiffError}
-                  </Text>
-                  <QuietButton theme={theme} label="重试" onPress={() => void ensureDiffLoaded(activeDiffRepoId)} />
-                </View>
-              ) : displayPatch ? (
-                <Text selectable style={{ color: t.foreground, fontFamily: MONO_FONT, fontSize: 11, lineHeight: 16 }}>
-                  {displayPatch.slice(0, 6000)}
+                <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>
+                  {currentChecking ? "跑中…" : "跑检查"}
                 </Text>
-              ) : (
-                <Text style={{ color: t.muted, fontSize: font.small }}>暂无代码差异</Text>
-              )}
-            </View>
-          ) : null}
-        </GenSectionBox>
-      ) : null}
-
+              </Pressable>
+            ) : null
+          }
+        />
       {run.checkRuns.length > 0 ? (
         <GenSectionBox theme={theme}>
-          {run.checkRuns.slice(multiRepo ? -10 : -5).reverse().map((check, index) => {
+          {run.checkRuns.slice().reverse().map((check, index) => {
             const issue = getCheckIssue(check);
             const passed = issue === null;
             const logUrl = safeUrl(check.logUrl);
@@ -2217,10 +2058,6 @@ export function FactoryArtifactBench({
             gap: space.sm,
           }}
         >
-          {canSupplementEvidence(run) && (
-            <ActionButton theme={theme} icon="RotateCcw" label="仅补证复核 · 停在预览"
-              disabled={disabled} onPress={() => void handleControl("retry", true)} />
-          )}
           {!isOpsLocal && !reuseLegacyPr && !localSave ? (
             <View style={row}>
               {deliveryPolicy.allowedModes.map((mode) => {
@@ -2279,582 +2116,209 @@ export function FactoryArtifactBench({
             </Pressable>
           ) : null}
 
-          <View style={{ ...row, justifyContent: "space-between" }}>
-            <View style={row}>
-              <ActionButton
-                theme={theme}
-                icon="Check"
-                label={localSave ? isOpsLocal ? "保存报告并结束" : "保存到本地并结束"
-                  : promoteDelivery ? "确认交付"
-                  : reuseLegacyPr ? "复用原 PR" : isOpsLocal ? "标记完成" : "采纳交付"}
-                disabled={acceptDisabled}
-                onPress={() => void handleAccept()}
-              />
-              {conversationAgentId ? (
-                <QuietButton
-                  theme={theme}
-                  icon="MessageSquare"
-                  label="继续对话调整"
-                  onPress={() => onOpenAgent(conversationAgentId)}
-                />
-              ) : null}
-            </View>
-            {!promoteDelivery ? <Button
-              theme={theme}
-              variant="ghost"
-              size="sm"
-              label="丢弃"
-              disabled={disabled}
-              onPress={() => armDiscard()}
-            /> : null}
-          </View>
+          <MonoPrimaryButton
+            theme={theme}
+            icon="Check"
+            label={localSave ? isOpsLocal ? "保存报告并结束" : "保存到本地并结束"
+              : reuseLegacyPr ? "复用原 PR" : "确认交付"}
+            disabled={acceptDisabled}
+            onPress={() => void handleAccept()}
+          />
         </View>
       ) : null}
     </>
   );
 
-  const receiptActions = (
+  const overviewDetails = tab === "总览" && (
     <>
-      {isTerminal ? (
+      {planActions}
+      {isReadyAccept && <>
+        {overview.issue && <Text style={{ ...body, color: t.danger }}>{overview.issue}</Text>}
+        {overview.impact && <Text style={muted}>{overview.impact}</Text>}
+        {(run.build?.summary || run.review?.summary) && <Text selectable style={body}>{run.build?.summary || run.review?.summary}</Text>}
+        {fixRequest && <QuietButton theme={theme} label="查看复核与检查" onPress={() => selectTab("复核与检查")} />}
+        {deliveryOpen && canShowDelivery && acceptActions}
+      </>}
+      {isTerminal && <>
+        {run.delivery?.merged && <Text style={muted}>{run.delivery.prMergedBy === "external" ? "外部已合并" : "已合并完成"}</Text>}
+        <Text selectable style={body}>{run.delivery?.summary || run.build?.summary || (run.phase === "done" ? "任务已完成" : "任务已丢弃")}</Text>
+        {cleanupReceiptItems.length > 0 && <Text style={muted}>收尾清理：{cleanupReceiptItems.join(" · ")}</Text>}
+      </>}
+      {prUrl && !showPrStatusBar && <QuietButton theme={theme} label="查看合并请求" onPress={() => void handleOpenUrl(prUrl)} />}
+      {showRemoteRecoveryBanner ? (
         <View
           style={{
-            borderTopWidth: stroke.thin,
-            borderTopColor: t.border,
-            paddingTop: space.md,
-            gap: space.xs,
-          }}
-        >
-          <View style={{ ...row, justifyContent: "space-between" }}>
-            {!workbench ? <Text style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
-              {run.archivedAt
-                ? `已归档 · ${run.phase === "done" ? "任务已完成" : "任务已丢弃"}`
-                : prUrl
-                  ? `${run.delivery?.merged ? (run.delivery.prMergedBy === "external" ? "PR 已外部合并：" : "PR 已合并：") : "PR："}${prNumber ? `#${prNumber} ` : ""}${prUrl}`
-                  : run.phase === "done"
-                    ? "任务已完成"
-                    : "任务已丢弃"}
-            </Text> : null}
-            <View style={row}>
-              {!workbench && prUrl ? (
-                <QuietButton
-                  theme={theme}
-                  icon="ExternalLink"
-                  label="打开 PR"
-                  onPress={() => void handleOpenUrl(prUrl)}
-                />
-              ) : null}
-              <QuietButton
-                theme={theme}
-                icon={run.archivedAt ? "RotateCcw" : "Archive"}
-                label={run.archivedAt ? "恢复归档" : "归档"}
-                disabled={disabled}
-                onPress={() => void handleToggleArchive()}
-              />
-              <Button
-                theme={theme}
-                size="sm"
-                variant="ghost"
-                label="删除记录"
-                disabled={disabled}
-                onPress={armDelete}
-              />
-            </View>
-          </View>
-          {cleanupReceiptItems.length > 0 ? (
-            <Text style={{ color: t.success, fontSize: 12, fontWeight: "500" }}>
-              收尾清理：{cleanupReceiptItems.join(" · ")}
-            </Text>
-          ) : null}
-        </View>
-      ) : null}
-    </>
-  );
-
-  const reviewNote = run.review?.summary?.trim();
-  const visibleReviewNote = reviewNote && (!workbench || reviewNote !== result) ? reviewNote : null;
-  const noteConstraints = run.confirmedConstraints.filter((item) => item.trim());
-  const noteEvents = run.events.filter((event) => event.detail.trim()).slice(-8).reverse();
-  const notesDetails = (
-    <>
-      {visibleReviewNote || noteConstraints.length || noteEvents.length ? (
-        <View
-          style={{
-            borderTopWidth: stroke.thin,
-            borderTopColor: t.border,
-            paddingTop: space.sm,
+            backgroundColor: alphaHex(t.warning, t.dark ? 0.12 : 0.08),
+            borderWidth: stroke.thin,
+            borderColor: alphaHex(t.warning, 0.45),
+            borderRadius: 10,
+            paddingHorizontal: 14,
+            paddingVertical: 12,
             gap: space.sm,
           }}
         >
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ expanded: currentNotesOpen }}
-            onPress={() => setNotesOpen((v) => !v)}
-            style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 44 }}
-          >
-            <Text style={{ color: t.muted, fontSize: 12, fontWeight: "500" }}>
-              AI 说明与记录
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+            <Icon name="AlertTriangle" size={15} color={t.warning} />
+            <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "700" }}>
+              远端 PR 漂移 / 对账暂停
             </Text>
-            <Icon name={currentNotesOpen ? "ChevronUp" : "ChevronDown"} size={13} color={t.muted} />
-          </Pressable>
-
-          {currentNotesOpen ? (
-            <GenSectionBox theme={theme}>
-              {visibleReviewNote ? (
-                <View style={{ paddingHorizontal: 14, paddingVertical: 10 }}>
-                  <Text selectable style={{ color: t.muted, fontSize: 12, lineHeight: 18 }}>
-                    复核：{visibleReviewNote}
-                  </Text>
-                </View>
-              ) : null}
-              {noteConstraints.length > 0 ? (
-                <View style={{ paddingHorizontal: 14, paddingVertical: 10, borderTopWidth: stroke.thin, borderTopColor: t.border }}>
-                  <Text selectable style={{ color: t.muted, fontSize: 12, lineHeight: 18 }}>
-                    约束：{noteConstraints.join(" · ")}
-                  </Text>
-                </View>
-              ) : null}
-              {noteEvents.length > 0 ? <View style={{ paddingHorizontal: 14, paddingVertical: 10, borderTopWidth: stroke.thin, borderTopColor: t.border, gap: 4 }}>
-                {noteEvents.map((ev) => (
-                  <Text key={ev.id} numberOfLines={2} style={{ color: t.muted, fontSize: 11, fontFamily: MONO_FONT }}>
-                    {formatCompactTime(ev.at)} [{ev.slot}] {readableWorkbenchIssue(ev.detail) ?? "已记录状态变更。"}
-                  </Text>
-                ))}
-              </View> : null}
-            </GenSectionBox>
-          ) : null}
-        </View>
-      ) : null}
-    </>
-  );
-
-  const workbenchHeader = overview ? (
-    <View style={{ gap: space.md }}>
-      <Text accessibilityRole="header" textBreakStrategy="balanced"
-        style={{
-          color: t.foreground, fontSize: font.heading, lineHeight: 28, fontWeight: "700",
-          ...(Platform.OS === "web" ? { textWrap: "balance" } : {}),
-        }}>
-        {runTitle(run)}
-      </Text>
-      <View style={{ gap: space.xs }}>
-        {overview.issue ? (
-          <Text style={{ color: t.statusTones[overview.tone ?? "danger"], fontSize: font.body, lineHeight: 21 }}>{overview.issue}</Text>
-        ) : null}
-        {failure ? (
-          <Text style={{ color: paused ? t.muted : t.danger, fontSize: font.body, lineHeight: 21 }}>{[overview.status, overview.impact].filter(Boolean).join(" · ")}</Text>
-        ) : null}
-        {overview.next ? <Text style={{ color: t.muted, fontSize: font.body, lineHeight: 21 }}>{overview.next}</Text> : null}
-        {!failure && (!result || overview.impact || overview.tone) ? (
-          <Text style={{ color: t.muted, fontSize: font.body, lineHeight: 21 }}>
-            {overview.tone ? <Text style={{ color: t.statusTones[overview.tone] }}>{overview.status}</Text> : overview.status}
-            {overview.impact ? ` · ${overview.impact}` : null}
+          </View>
+          <Text style={{ color: t.muted, fontSize: 12, lineHeight: 18 }}>
+            {allPrsKnown
+              ? "同步前请先在对应 worktree 拉取远端提交；同步后将失效旧验证证据，需重新检查与复核。"
+              : "尚未确认全部 PR 编号，请先恢复任务以重新核对远端状态。"}
           </Text>
-        ) : null}
-        {busy ? <Text accessibilityLiveRegion="polite" style={{ color: t.muted, fontSize: font.body }}>处理中…</Text>
-          : stall.stalled && !waitingPermission ? <Text style={{ color: t.muted, fontSize: font.small }}>{stall.hint}</Text> : null}
-        {result && !failure ? (
-          <Text selectable style={{ color: t.foreground, fontSize: font.body, lineHeight: 22 }}>{result}</Text>
-        ) : null}
-      </View>
-      {mainAction || conversationAgentId || onOpenWorkspace || hasMore ? (
-        <View style={row}>
-          {!waitingPermission && run.slotExecution && (run.status === "interrupted" || run.status === "running") &&
-            (run.lastError?.includes("待处理请求") || run.events.at(-1)?.kind === "permission_waiting") &&
-            <QuietButton theme={theme} label="查看原岗位请求" onPress={() => onOpenAgent(run.slotExecution!.agentId)} />}
-          {mainAction ? <MonoPrimaryButton theme={theme} label={mainAction.label} disabled={mainAction.disabled} expanded={mainAction.expanded} onPress={mainAction.press} /> : null}
-          {waitingPermission && controlActions.includes("pause") && !readOnly ? (
-            <QuietButton theme={theme} label="先暂停" disabled={disabled} onPress={() => void handleControl("pause")} />
-          ) : fixRequest && featuredPreview ? (
-            <QuietButton theme={theme} label="看效果" onPress={() => void handleOpenUrl(featuredPreview)} />
-          ) : !waitingPermission && (conversationAgentId || onOpenWorkspace) ? (
-            <QuietButton theme={theme} label={conversationAgentId ? (featuredPreview ? "还要改一点" : "对话") : "打开工作区"}
-              onPress={() => conversationAgentId ? onOpenAgent(conversationAgentId) : onOpenWorkspace?.()} />
-          ) : null}
-          {hasMore ? (
-            <Pressable accessibilityRole="button" accessibilityState={{ expanded: moreOpen }}
-              onPress={() => setMoreOpen((open) => !open)}
-              style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: space.sm }}>
-              <Text style={{ color: t.muted, fontSize: font.body }}>
-                {moreOpen ? "收起更多" : featuredPreview && localSave && isReadyAccept && !fixRequest ? "保存成果与更多操作" : "更多"}
-              </Text>
-            </Pressable>
-          ) : null}
-        </View>
-      ) : null}
-    </View>
-  ) : null;
-
-  return (
-    <View
-      ref={rootRef}
-      style={{
-        backgroundColor: workbench ? t.surface0 : t.surface1,
-        borderWidth: workbench ? 0 : stroke.thin,
-        borderColor: t.border,
-        borderRadius: radius.large,
-        padding: workbench ? 0 : 20,
-        gap: workbench ? space.lg : 16,
-      }}
-    >
-      {workbench ? workbenchHeader : (
-        <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: space.md }}>
-          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-            {showTitle ? (
-              <Text
-                numberOfLines={2}
-                style={{
-                  color: t.foreground,
-                  fontSize: font.title,
-                  lineHeight: 22,
-                  fontWeight: "700",
-                }}
-              >
-                {runTitle(run)}
-              </Text>
-            ) : (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-                <StatusDot theme={theme} tone={stats.teamPulse.dotTone} size={7} />
-                <Text numberOfLines={1} style={{ color: t.foreground, fontSize: font.body, fontWeight: "700" }}>
-                  {stats.teamPulse.roleLabel}
-                </Text>
-                {stats.teamPulse.elapsedLabel ? (
-                  <Text style={{ color: t.muted, fontSize: font.small, fontVariant: ["tabular-nums"] }}>
-                    · {stats.teamPulse.elapsedLabel}
-                  </Text>
-                ) : null}
-              </View>
-            )}
-            <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, fontVariant: ["tabular-nums"] }}>
-              {[projectLabel, HUMAN_EXECUTION_KIND_LABELS[run.executionKind], branchShort].filter(Boolean).join(" · ")}
-            </Text>
-          </View>
-
-          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
-            {waitingPermission && run.activeAgentId ? (
-              <MonoPrimaryButton theme={theme} label="查看授权请求" onPress={() => onOpenAgent(run.activeAgentId!)} />
-            ) : conversationAgentId || onOpenWorkspace ? (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.xs }}>
+            {hasLinkedPr ? (
               <QuietButton
                 theme={theme}
-                icon="MessageSquare"
-                label="对话"
-                onPress={() => conversationAgentId ? onOpenAgent(conversationAgentId) : onOpenWorkspace?.()}
+                icon="RefreshCw"
+                label="刷新 PR 状态"
+                disabled={disabled}
+                onPress={() => void handleSyncPrStatus()}
               />
             ) : null}
-            {controlActions.includes("pause") ? (
-              <QuietButton
-                theme={theme}
-                icon="Pause"
-                label="暂停"
-                disabled={disabled}
-                onPress={() => void handleControl("pause")}
-              />
-            ) : controlActions.includes("resume") ? (
-              <MonoPrimaryButton
-                theme={theme}
-                icon="Play"
-                label={busy ? FACTORY_CONTINUE_WAITING
-                    : factoryCanPreserveChanges(run) ? "保留改动继续" : FACTORY_CONTINUE_LABEL}
-                disabled={disabled}
-                onPress={() => void handleControl("resume")}
-              />
-            ) : controlActions.includes("retry") ? (
-              <ActionButton
-                theme={theme}
-                icon="RotateCcw"
-                label="重试"
-                disabled={disabled}
-                onPress={() => void handleControl("retry")}
-              />
-            ) : null}
-            {showTopDiscard ? (
-              <QuietButton
-                theme={theme}
-                icon="Trash2"
-                label="丢弃"
-                disabled={disabled}
-                onPress={() => armDiscard({ cleanupWorktree: false })}
-              />
-            ) : null}
-          </View>
-        </View>
-      )}
-
-      {promoteDelivery && deliveryOpen ? acceptActions : null}
-      <FactoryPlanDisclosure key={run.id} theme={theme} run={run} />
-
-      {!workbench ? (
-        <>
-          <RunProgressTrack
-            theme={theme}
-            run={run}
-            onSelectSession={onSelectSession}
-          />
-
-          <View
-            style={{
-              backgroundColor:
-                callout.toneColorKey === "danger"
-                  ? alphaHex(t.danger, t.dark ? 0.1 : 0.06)
-                  : t.surface0,
-              borderWidth: stroke.thin,
-              borderColor:
-                callout.toneColorKey === "danger"
-                  ? alphaHex(t.danger, 0.4)
-                  : t.border,
-              borderRadius: 10,
-              paddingHorizontal: 14,
-              paddingVertical: 12,
-              gap: 6,
-            }}
-          >
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flex: 1, minWidth: 0 }}>
-                <Icon name={callout.icon} size={15} color={calloutIconColor} />
-                <Text numberOfLines={1} style={{ color: t.foreground, fontSize: 13, fontWeight: "700", flex: 1 }}>
-                  {callout.title}
-                </Text>
-              </View>
-
-            </View>
-            <Text numberOfLines={3} style={{ color: t.muted, fontSize: 13, lineHeight: 19, paddingLeft: 22 }}>
-              {callout.detail}
-            </Text>
-            {readOnly && run.status === "interrupted" ? (
-              <Text style={{ color: t.muted, fontSize: font.small }}>当前为只读模式，连接恢复后可继续。</Text>
-            ) : null}
-          </View>
-        </>
-      ) : null}
-
-      {!workbench || (hasMore && moreOpen) ? (
-        <>
-          {workbench ? (
-            <View style={row}>
-              {!waitingPermission && controlActions.includes("pause") ? (
-                <QuietButton theme={theme} label="暂停" disabled={disabled} onPress={() => void handleControl("pause")} />
-              ) : null}
-              {recovery && (featuredPreview || prUrl) ? (
-                <QuietButton theme={theme} label={recoveryLabel} disabled={disabled} onPress={() => void handleControl(recovery)} />
-              ) : null}
-              {showTopDiscard || isWaitingReply || promoteDelivery ? (
-                <QuietButton theme={theme} label="丢弃" disabled={disabled}
-                  onPress={() => armDiscard(showTopDiscard ? { cleanupWorktree: false } : undefined)} />
-              ) : null}
-            </View>
-          ) : null}
-          {showRemoteRecoveryBanner ? (
-            <View
-              style={{
-                backgroundColor: alphaHex(t.warning, t.dark ? 0.12 : 0.08),
-                borderWidth: stroke.thin,
-                borderColor: alphaHex(t.warning, 0.45),
-                borderRadius: 10,
-                paddingHorizontal: 14,
-                paddingVertical: 12,
-                gap: space.sm,
-              }}
-            >
-              <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-                <Icon name="AlertTriangle" size={15} color={t.warning} />
-                <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "700" }}>
-                  远端 PR 漂移 / 对账暂停
-                </Text>
-              </View>
-              <Text style={{ color: t.muted, fontSize: 12, lineHeight: 18 }}>
-                {allPrsKnown
-                  ? "同步前请先在对应 worktree 拉取远端提交；同步后将失效旧验证证据，需重新检查与复核。"
-                  : "尚未确认全部 PR 编号，请先恢复任务以重新核对远端状态。"}
-              </Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.xs }}>
-                {hasLinkedPr ? (
-                  <QuietButton
-                    theme={theme}
-                    icon="RefreshCw"
-                    label={workbench ? "刷新合并状态" : "刷新 PR 状态"}
-                    disabled={disabled}
-                    onPress={() => void handleSyncPrStatus()}
-                  />
-                ) : null}
-                {allPrsKnown ? (
-                  <>
-                    <QuietButton
-                      theme={theme}
-                      icon="RefreshCw"
-                      label="同步远端 HEAD"
-                      disabled={disabled}
-                      onPress={() => void handleSyncRemoteHead()}
-                    />
-                    <QuietButton
-                      theme={theme}
-                      icon="Check"
-                      label="确认外部已合并"
-                      disabled={disabled}
-                      onPress={() => void handleCloseExternalPr("merged")}
-                    />
-                    <QuietButton
-                      theme={theme}
-                      icon="X"
-                      label="确认外部已关闭"
-                      disabled={disabled}
-                      onPress={() => void handleCloseExternalPr("closed")}
-                    />
-                  </>
-                ) : null}
-              </View>
-            </View>
-          ) : null}
-
-          {showPrStatusBar ? (
-            <View
-              style={{
-                backgroundColor: alphaHex(
-                  prMerged
-                    ? t.success
-                    : prClosed
-                      ? t.warning
-                      : t.info,
-                  t.dark ? 0.12 : 0.08,
-                ),
-                borderWidth: stroke.thin,
-                borderColor: alphaHex(
-                  prMerged
-                    ? t.success
-                    : prClosed
-                      ? t.warning
-                      : t.info,
-                  0.4,
-                ),
-                borderRadius: 10,
-                paddingHorizontal: 14,
-                paddingVertical: 10,
-                gap: space.xs,
-              }}
-            >
-              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: space.xs }}>
-                <Text style={{ color: t.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }}>
-                  {prStatusSummary}
-                </Text>
-                {!workbench && run.delivery?.prCheckedAt ? (
-                  <Text style={{ color: t.muted, fontSize: 11 }}>
-                    上次同步：{run.delivery.prCheckedAt.replace("T", " ").slice(0, 19)}
-                  </Text>
-                ) : null}
-              </View>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.xs }}>
-                {workbench && prUrl ? (
-                  <QuietButton theme={theme} icon="ExternalLink" label="查看合并请求" onPress={() => void handleOpenUrl(prUrl)} />
-                ) : null}
-                {!workbench || !readOnly ? <>
+            {allPrsKnown ? (
+              <>
                 <QuietButton
                   theme={theme}
                   icon="RefreshCw"
-                  label={workbench ? "刷新合并状态" : "刷新 PR 状态"}
+                  label="同步远端 HEAD"
                   disabled={disabled}
-                  onPress={() => void handleSyncPrStatus()}
+                  onPress={() => void handleSyncRemoteHead()}
                 />
-                {allPrsKnown ? (
-                  prMerged ? (
-                    <Button
-                      theme={theme}
-                      variant="primary"
-                      size="sm"
-                      icon="Check"
-                      label="确认外部已合并"
-                      disabled={disabled}
-                      onPress={() => void handleCloseExternalPr("merged")}
-                    />
-                  ) : (
-                    <QuietButton
-                      theme={theme}
-                      icon="Check"
-                      label="确认外部已合并"
-                      disabled={disabled}
-                      onPress={() => void handleCloseExternalPr("merged")}
-                    />
-                  )
-                ) : null}
-                {allPrsKnown && prClosed ? (
-                  <QuietButton
-                    theme={theme}
-                    icon="X"
-                    label="确认外部已关闭"
-                    disabled={disabled}
-                    onPress={() => void handleCloseExternalPr("closed")}
-                  />
-                ) : null}
-                </> : null}
-              </View>
-            </View>
-          ) : null}
-
-          {!promoteDelivery ? acceptActions : null}
-          {receiptActions}
-        </>
-      ) : null}
-
-      {!workbench ? environmentDetails : null}
-
-      {planActions}
-
-      {!workbench ? <>{blockerDetails}{verificationDetails}</> : null}
-
-      {currentUndoPending ? (
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            backgroundColor: t.surface0,
-            borderWidth: stroke.thin,
-            borderColor: t.danger,
-            borderRadius: 10,
-            paddingHorizontal: 14,
-            paddingVertical: 10,
-            gap: space.sm,
-          }}
-        >
-          <Text style={{ color: t.foreground, fontSize: font.small, flex: 1 }}>
-            即将{currentUndoPending.label}（3 秒内可撤销）
-          </Text>
-          <View style={row}>
-            <QuietButton theme={theme} label="撤销" onPress={() => undo.undo(run.id)} />
-            <Button theme={theme} size="sm" variant="danger" label="立即执行" onPress={() => undo.commitNow(run.id)} />
+                <QuietButton
+                  theme={theme}
+                  icon="Check"
+                  label="确认外部已合并"
+                  disabled={disabled}
+                  onPress={() => void handleCloseExternalPr("merged")}
+                />
+                <QuietButton
+                  theme={theme}
+                  icon="X"
+                  label="确认外部已关闭"
+                  disabled={disabled}
+                  onPress={() => void handleCloseExternalPr("closed")}
+                />
+              </>
+            ) : null}
           </View>
         </View>
       ) : null}
 
-      {currentUndoHitstop ? (
-        <Text style={{ color: t.success, fontSize: font.small, fontWeight: "600" }}>
-          {currentUndoHitstop}
-        </Text>
-      ) : null}
-
-      {workbench ? (
-        <View style={{ borderTopWidth: stroke.thin, borderTopColor: t.border, gap: space.sm, paddingTop: space.sm }}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ expanded: detailsOpen }}
-            onPress={() => setDetailsOpen((open) => !open)}
-            style={{ ...row, justifyContent: "space-between", minHeight: 44 }}
-          >
-            <Text style={{ color: t.foreground, fontSize: font.body, fontWeight: "600" }}>技术详情</Text>
-            <Icon name={detailsOpen ? "ChevronUp" : "ChevronDown"} size={15} color={t.muted} />
-          </Pressable>
-          {detailsOpen ? (
-            <>
-              <Text style={{ color: t.muted, fontSize: 13 }}>
-                {[projectLabel, HUMAN_EXECUTION_KIND_LABELS[run.executionKind], branchShort].filter(Boolean).join(" · ")}
+      {showPrStatusBar ? (
+        <View
+          style={{
+            backgroundColor: alphaHex(
+              prMerged
+                ? t.success
+                : prClosed
+                  ? t.warning
+                  : t.info,
+              t.dark ? 0.12 : 0.08,
+            ),
+            borderWidth: stroke.thin,
+            borderColor: alphaHex(
+              prMerged
+                ? t.success
+                : prClosed
+                  ? t.warning
+                  : t.info,
+              0.4,
+            ),
+            borderRadius: 10,
+            paddingHorizontal: 14,
+            paddingVertical: 10,
+            gap: space.xs,
+          }}
+        >
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: space.xs }}>
+            <Text style={{ color: t.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }}>
+              {prStatusSummary}
+            </Text>
+            {run.delivery?.prCheckedAt ? (
+              <Text style={{ color: t.muted, fontSize: 11 }}>
+                上次同步：{run.delivery.prCheckedAt.replace("T", " ").slice(0, 19)}
               </Text>
-              {technicalIssue ? <Text selectable style={{ color: t.foreground, fontSize: font.body }}>{technicalIssue}</Text> : null}
-              <RunProgressTrack theme={theme} run={run} onSelectSession={onSelectSession} />
-              {blockerDetails}
-              {environmentDetails}
-              {verificationDetails}
-              {notesDetails}
-            </>
-          ) : null}
+            ) : null}
+          </View>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.xs }}>
+            {prUrl ? (
+              <QuietButton theme={theme} icon="ExternalLink" label="查看合并请求" onPress={() => void handleOpenUrl(prUrl)} />
+            ) : null}
+            {!readOnly ? <>
+            <QuietButton
+              theme={theme}
+              icon="RefreshCw"
+              label="刷新 PR 状态"
+              disabled={disabled}
+              onPress={() => void handleSyncPrStatus()}
+            />
+            {allPrsKnown ? (
+              prMerged ? (
+                <Button
+                  theme={theme}
+                  variant="primary"
+                  size="sm"
+                  icon="Check"
+                  label="确认外部已合并"
+                  disabled={disabled}
+                  onPress={() => void handleCloseExternalPr("merged")}
+                />
+              ) : (
+                <QuietButton
+                  theme={theme}
+                  icon="Check"
+                  label="确认外部已合并"
+                  disabled={disabled}
+                  onPress={() => void handleCloseExternalPr("merged")}
+                />
+              )
+            ) : null}
+            {allPrsKnown && prClosed ? (
+              <QuietButton
+                theme={theme}
+                icon="X"
+                label="确认外部已关闭"
+                disabled={disabled}
+                onPress={() => void handleCloseExternalPr("closed")}
+              />
+            ) : null}
+            </> : null}
+          </View>
         </View>
-      ) : notesDetails}
+      ) : null}
+      <RunProgressTrack theme={theme} run={run} onSelectSession={agentId => {
+        setSelected({ agentId });
+        selectTab("岗位会话");
+      }} />
+      {run.plan && <View style={{ gap: space.xs }}>
+        <Text style={{ ...body, fontWeight: "700" }}>方案摘要</Text>
+        <Text selectable style={body}>{run.plan.summary}</Text>
+      </View>}
+      {run.confirmedConstraints.length > 0 && <View style={{ gap: space.xs }}>
+        <Text style={{ ...body, fontWeight: "700" }}>已确认约束</Text>
+        {run.confirmedConstraints.map((item, i) => <Text key={i} selectable style={body}>· {item}</Text>)}
+      </View>}
+      <FactoryPlanDisclosure key={run.id} theme={theme} run={run} view="details" summaryVisible />
+    </>
+  );
+
+  return (
+    <View ref={rootRef} style={{ flex: 1, minWidth: 0, minHeight: 0, backgroundColor: t.surface0 }}>
+      {header}
+      {tab === "岗位会话" ? <FactorySessions theme={theme} run={run} hostId={hostId} sessions={resolvedSessions}
+        readOnly={readOnly} elapsed={elapsed} selected={selected} onSelect={setSelected} onOpenAgent={onOpenAgent} />
+        : <ScrollView key={tab} ref={overviewScroll} style={{ flex: 1 }} contentContainerStyle={{ gap: space.md, paddingVertical: space.md }}>
+        {tab === "总览" ? overviewDetails
+          : tab === "复核与检查" ? reviewDetails
+          : tab === "改动与预览" ? renderChanges()
+          : <>
+              {technicalIssue && <Text selectable style={body}>{technicalIssue}</Text>}
+              <DispatchAudit run={run} theme={theme} />
+            </>}
+      </ScrollView>}
     </View>
   );
 }

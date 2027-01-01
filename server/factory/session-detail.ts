@@ -518,6 +518,13 @@ export function resolveRunSessionSlot(run: FactoryRun, agentId: string): Factory
     const activeSlot = normalizeSlot(run.activeSlot);
     if (activeSlot) return activeSlot;
   }
+  const history = run.dispatches ?? [];
+  for (let i = history.length - 1; i >= 0; i--) {
+    const dispatch = history[i];
+    if (readString(dispatch.agentId) !== targetId) continue;
+    const slot = normalizeSlot(dispatch.slot);
+    if (slot) return slot;
+  }
   return resolveBoundEventSlot(run, targetId);
 }
 
