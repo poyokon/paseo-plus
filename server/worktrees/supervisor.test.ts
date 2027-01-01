@@ -152,6 +152,60 @@ test("MCP creation persists a merge-only grant and retains the branch after rest
   assert.deepEqual(JSON.parse(await readFile(file, "utf8")), []);
 });
 
+test("unwarmed gitRuntime at create.after signs from persisted worktreeSlug and branch, then archives once warmed", async t => {
+  for (const mode of ["supervisor", "upstream-bot", "before-after", "missing-slug", "missing-branch", "detached-later", "unowned-later"]) {
+    const dir = await mkdtemp(join(tmpdir(), "unwarmed-grants-"));
+    t.after(() => rm(dir, { recursive: true }));
+    const file = join(dir, "grants.json");
+    const isBot = mode === "upstream-bot";
+    const botId = upstreamOwnerId("bot");
+    const h = harness(
+      { autoArchive: !isBot, autoArchiveBot: isBot, deleteMergedBranch: true },
+      createGrantStore(file),
+      undefined,
+      undefined,
+      { findOwner: async id => id === botId ? { id, name: "Bot" } : undefined },
+    );
+    if (isBot) {
+      h.actor.labels["paseo-bots.bot"] = "bot";
+      h.ws.metadata = { [`"${WORKSPACE_SOURCE}"`]: "supervisor" };
+    }
+    const warmRuntime = h.ws.gitRuntime;
+    Object.assign(h.ws, {
+      gitRuntime: undefined,
+      branch: mode === "missing-branch" ? null : "feature",
+      worktreeSlug: mode === "missing-slug" ? undefined : "feature",
+    });
+    if (mode === "before-after") await h.create();
+    else await h.after();
+    const shouldIssue = mode !== "missing-slug" && mode !== "missing-branch";
+    assert.equal(Boolean(h.grants.get(h.ws.id)), shouldIssue, mode);
+    if (!shouldIssue) {
+      assert.equal(h.calls.writes, 0, mode);
+      await h.stop();
+      continue;
+    }
+    if (isBot) {
+      assert.equal(h.ws.metadata[TASK_BOT], botId);
+      assert.deepEqual(h.calls.labels, []);
+    }
+    Object.assign(h.ws, {
+      gitRuntime: mode === "detached-later"
+        ? { currentBranch: null, isPaseoOwnedWorktree: true }
+        : mode === "unowned-later"
+          ? { currentBranch: "feature", isPaseoOwnedWorktree: false }
+          : warmRuntime,
+    });
+    h.pr.isMerged = true;
+    h.emit();
+    await tick();
+    const shouldArchive = mode === "supervisor" || mode === "upstream-bot" || mode === "before-after";
+    assert.equal(h.calls.archives, shouldArchive ? 1 : 0, mode);
+    assert.equal(h.calls.deleteBranch, mode === "before-after", mode);
+    await h.stop();
+  }
+});
+
 test("marked MCP worktrees keep labels and reminders when supervisor signing is skipped", async () => {
   for (const scenario of ["bot-only", "unavailable", "mismatched"]) {
     const h = harness({ autoArchive: scenario !== "bot-only", autoArchiveBot: true });

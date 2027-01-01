@@ -77,7 +77,7 @@ export function UpstreamItemRow({ agent, active, shared }: {
   return <>{renderActivityRow({
     colors: shared.theme.colors, compact: shared.compact, active, title: agent.title, target: "会话",
     rowHovered, setRowHovered, effectiveIndicator: agent.indicator, botName: agent.name,
-    avatar: <UpstreamAvatar agent={agent} />, metaText: agent.statusLabel, pendingStatus: agent.pending,
+    avatar: <UpstreamAvatar agent={agent} />, inputLabel: agent.inputLabel, metaText: agent.indicator === "needs_input" ? "" : agent.statusLabel, pendingStatus: agent.pending,
     onOpen: open,
     isArchiving: busy, onArchive: () => setConfirming(true),
     onCapture: () => shared.onCaptureAgent({ agentId: agent.ref.id, hostId: agent.ref.hostId,

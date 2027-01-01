@@ -744,6 +744,16 @@ test("registerSecretInput tracks toolsReady across opens/closes and broadcasts a
     await revokeAllHandler({ agentId: "a1" }, {});
     assert.deepEqual(activeEvents.at(-1), { agents: [] });
 
+    const requestTool = openRes.tools.find(t => t.name === "paseo_credential_request")!;
+    const requestCall = requestTool.execute(intent, createToolContext("a1", tmpdir()));
+    assert.deepEqual(activeEvents.at(-1), { agents: [{ agentId: "a1", count: 0, hasPending: true }] });
+    const { request } = listHandler({ agentId: "a1" }, {}) as { request: { id: string } };
+    assert.equal(await rpcs.get(answerCredential.name)!({
+      agentId: "a1", requestId: request.id, action: "reject",
+    }, {}), "rejected");
+    await requestCall;
+    assert.deepEqual(activeEvents.at(-1), { agents: [] });
+
     await closeHook({ agent: { id: "a1" } }, {});
     assert.equal(sessionEvents.at(-1)?.toolsReady, false);
 

@@ -182,6 +182,19 @@ test("label and overflow pills use the same borderless surface across row states
   }
 });
 
+test("credential approval overrides running and competing badges, then restores the row", () => {
+  const keys = new Set([JSON.stringify(["host-a", "ws-1"])]);
+  const render = createRow({ indicator: "running",
+    botContext: { resolveBot: () => null, projectDisplayNameByKey: new Map(), secretWorkspaceKeys: keys },
+    pendingStatus: { kind: "decision", agentId: "a", workspaceId: "ws-1", turnId: "t" } });
+  const waiting = render();
+  assert.equal(children(waiting.urgent)[0].props.children, "凭据待确认");
+  assert.match(waiting.open.props.accessibilityLabel!, /状态 凭据待确认/);
+  assert.equal(waiting.metaRow, undefined);
+  keys.clear();
+  assert.equal(children(render().urgent)[0].props.children, "待决策");
+});
+
 test("urgent rows reserve title space and announce each urgent state with full title and labels", () => {
   for (const [indicator, status, color] of [
     ["failed", "出错", colors.statusDanger],

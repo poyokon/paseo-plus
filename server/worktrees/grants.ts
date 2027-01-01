@@ -21,8 +21,11 @@ export function fingerprint(ws: Workspace) {
   const caller = ws.metadata?.[SUPERVISOR_AGENT];
   const local = ["local_checkout", "directory"].includes(ws.workspaceKind) && ws.metadata?.[TASK_BOT] &&
     !ws.worktreeSlug && !ws.gitRuntime?.isPaseoOwnedWorktree;
-  const branch = local ? "local:" + ws.workspaceKind : ws.gitRuntime?.currentBranch;
-  if (!isSupervisorSource(ws.metadata) || (!local && !ws.gitRuntime?.isPaseoOwnedWorktree) ||
+  const ownedWorktree = ws.workspaceKind === "worktree" && (
+    ws.gitRuntime ? ws.gitRuntime.isPaseoOwnedWorktree === true : Boolean(ws.worktreeSlug?.trim())
+  );
+  const branch = local ? "local:" + ws.workspaceKind : (ws.gitRuntime ? ws.gitRuntime.currentBranch : ws.branch);
+  if (!isSupervisorSource(ws.metadata) || (!local && !ownedWorktree) ||
       typeof key !== "string" || !key || typeof caller !== "string" || !caller ||
       !ws.parentWorkspaceId || !ws.createdAt || !ws.workspaceDirectory || !ws.projectRootPath || !branch) return null;
   return createHash("sha256").update(JSON.stringify([

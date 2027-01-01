@@ -422,6 +422,8 @@ export function botWorkspaceSearchMeta<T extends WorkspaceSearchInput & {
   return { ...ws, projectDisplayName: names.filter(Boolean).join(" ") };
 }
 
+export const SECRET_INPUT_LABEL = "凭据待确认";
+
 export function matchesWorkspaceQuery(
   workspace: WorkspaceSearchInput,
   terms: readonly string[],

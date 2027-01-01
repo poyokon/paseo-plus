@@ -1,10 +1,11 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { UPSTREAM_BOT_LABEL } from "../../shared/bots";
-import { upstreamConversation, type Conversation } from "../sidebar-view/upstream";
+import { childSession, upstreamConversation, type ChildSession, type Conversation } from "../sidebar-view/upstream";
 
 type Agents = PluginClientContext["paseo"]["agents"];
 type Page = Awaited<ReturnType<Agents["list"]>>;
 type Update = Parameters<Parameters<Agents["subscribe"]>[0]>[0];
+export type UpstreamChildren = ReadonlyMap<string, ChildSession>;
 export type UpstreamSessions = ReadonlyMap<string, Conversation | null>;
 
 const options = {
@@ -13,7 +14,8 @@ const options = {
   sort: [{ key: "updated_at" as const, direction: "desc" as const }],
 };
 
-export function watchUpstreamSessions(agents: Agents, publish: (rows: UpstreamSessions) => void) {
+export function watchUpstreamSessions(agents: Agents, publish: (rows: UpstreamSessions, children: UpstreamChildren) => void) {
+  const children = new Map<string, ChildSession>();
   const rows = new Map<string, Conversation | null>();
   let flush: ReturnType<typeof setTimeout> | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
@@ -23,7 +25,7 @@ export function watchUpstreamSessions(agents: Agents, publish: (rows: UpstreamSe
     if (flush) return;
     flush = setTimeout(() => {
       flush = undefined;
-      publish(new Map(rows));
+      publish(new Map(rows), new Map(children));
     }, 40);
   }
 
@@ -48,10 +50,27 @@ export function watchUpstreamSessions(agents: Agents, publish: (rows: UpstreamSe
       const agent = event.kind === "upsert" ? event.agent : null;
       const id = event.kind === "remove" ? event.agentId : event.agent.id;
       touched?.add(id);
-      if (agent && !agent.labels[UPSTREAM_BOT_LABEL] && !rows.has(id)) return;
-      const next = agent && upstreamConversation(agent);
+      apply(id, agent);
+    }
+
+    function apply(id: string, agent: Page["entries"][number]["agent"] | null) {
+      const previous = children.get(id);
       const current = rows.get(id);
-      if (current && next && Date.parse(current.statusEnteredAt) > Date.parse(next.statusEnteredAt)) return;
+      const updatedAt = previous?.updatedAt ?? current?.statusEnteredAt;
+      if (agent && updatedAt && Date.parse(updatedAt) > Date.parse(agent.updatedAt)) return;
+
+      const child = agent && childSession(agent);
+      if (child) {
+        children.set(id, child);
+        if (previous?.parentId !== child.parentId || previous.parentHost !== child.parentHost ||
+            previous.waiting !== child.waiting) changed();
+      } else if (children.delete(id)) changed();
+
+      if (!rows.has(id)) {
+        if (agent && (child || !agent.labels[UPSTREAM_BOT_LABEL])) return;
+        if (!agent && previous) return;
+      }
+      const next = agent && !child ? upstreamConversation(agent) : null;
       if (current === next) return;
       rows.set(id, next);
       changed();
@@ -61,22 +80,18 @@ export function watchUpstreamSessions(agents: Agents, publish: (rows: UpstreamSe
       if (signal.aborted) return;
       const run = ++generation;
       const live = touched = new Set<string>();
-      const missing = new Set(rows.keys());
+      const missing = new Set([...rows.keys(), ...children.keys()]);
       try {
         while (!signal.aborted && generation === run) {
           for (const { agent } of page.entries) {
-            if (live.has(agent.id) || !agent.labels[UPSTREAM_BOT_LABEL]) continue;
+            if (live.has(agent.id)) continue;
             missing.delete(agent.id);
-            rows.set(agent.id, upstreamConversation(agent));
-            changed();
+            apply(agent.id, agent);
           }
           const cursor = page.pageInfo.nextCursor;
           if (!cursor) {
             for (const id of missing) {
-              if (!live.has(id) && rows.get(id)) {
-                rows.set(id, null);
-                changed();
-              }
+              if (!live.has(id)) apply(id, null);
             }
             touched = undefined;
             failures = 0;
